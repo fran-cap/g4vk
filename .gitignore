@@ -1,0 +1,58 @@
+# Upstream checkouts and downloaded reference material (large, reproducible)
+third_party/
+reference/
+
+# Build outputs
+build/
+build-*/
+builddir/
+artifacts/
+stage/
+*.tar.zst
+*.tar.xz
+*.tar.gz
+*.tgz
+
+# Target inventory reports may contain host names / serials: keep them local
+# unless deliberately added with `git add -f`.
+x200-probe-*.txt
+
+# Compiled shaders / captures produced while experimenting
+*.spv
+*.aub
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dll
+*.exe
+*.pdb
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*~
+Thumbs.db
+.DS_Store
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# Machine-specific captures and credentials: never publish
+*.rom
+*vbt*.bin
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+.env
+.env.*
+.ssh/

@@ -1,0 +1,599 @@
+/*
+ * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Queue submission: DRM_IOCTL_I915_GEM_EXECBUFFER2 on the render ring with
+ * the device's GEM context, relocations (no softpin: one global GTT shared
+ * with every other client, docs/research/04 section 1.3) and binary DRM
+ * syncobjs through I915_EXEC_FENCE_ARRAY.
+ *
+ * One execbuf per command buffer, in submission order.  Chaining command
+ * buffers into one execbuf would mean patching the MI_BATCH_BUFFER_END of
+ * each into an MI_BATCH_BUFFER_START, which breaks for command buffers
+ * submitted more than once or still pending; the ring executes execbufs in
+ * order anyway (no scheduler on Gen4), so the only cost is ioctl overhead.
+ * The waits go on the first execbuf, the signals on the last.  A submission
+ * with waits or signals but no command buffers uses the device's trivial
+ * batch.
+ *
+ * Split command buffers (host operations: indirect draws and CPU jobs,
+ * struct g4vk_host_op) are one execbuf per segment.  Before a segment that has
+ * host operations is submitted, the previous segment's execbuf is waited
+ * for on the CPU (GEM_WAIT on the command buffer's first batch BO, which
+ * every segment's execbuf references), then the operations run.  The
+ * first segment never has host operations (g4vk_cmd_buffer_split), so the
+ * wait covers, in this order: the submission's wait semaphores (attached
+ * to the first execbuf), every execbuf submitted earlier on this queue (the
+ * render ring executes one context's requests in order), and every command
+ * recorded before the operation in the same command buffer.  Each segment
+ * ends with MI_FLUSH and the ring flushes caches between batches, so GPU
+ * writes made by any of them (for
+ * example a vkCmdCopyBuffer into the indirect buffer) are visible to the
+ * CPU read; CPU writes are drained (sfence) before the next execbuf.  A
+ * CPU job that fails loses the device.  The submit call blocks for as long
+ * as that takes.
+ *
+ * Relocations are processed by the kernel on every execbuf: no
+ * I915_EXEC_NO_RELOC yet (correctness first).  Each relocation carries the
+ * address its dword holds (g4vk_reloc::presumed): the kernel skips the
+ * rewrite when that matches the target's placement, so it must describe the
+ * memory, not the target's latest known offset.  It is refreshed after
+ * every successful execbuf.
+ */
+
+#include "g4vk_private.h"
+
+#include <errno.h>
+#include <string.h>
+
+#include "common/i915/intel_gem.h"
+#include "common/intel_gem.h"
+#include "compiler/elk/elk_isa_info.h"
+#include "decoder/intel_decoder.h"
+#include "dev/intel_debug.h"
+#include "drm-uapi/i915_drm.h"
+#include "util/u_math.h"
+#include "vk_drm_syncobj.h"
+
+struct g4vk_execbuf {
+   struct g4vk_device *device;
+   uint64_t serial;
+
+   struct util_dynarray objects;   /* struct drm_i915_gem_exec_object2 */
+   struct util_dynarray bos;       /* struct g4vk_bo * */
+   struct util_dynarray relocs;    /* struct drm_i915_gem_relocation_entry */
+   struct util_dynarray fences;    /* struct drm_i915_gem_exec_fence */
+};
+
+static void
+execbuf_init(struct g4vk_execbuf *eb, struct g4vk_device *device)
+{
+   *eb = (struct g4vk_execbuf) { .device = device };
+   util_dynarray_init(&eb->objects, NULL);
+   util_dynarray_init(&eb->bos, NULL);
+   util_dynarray_init(&eb->relocs, NULL);
+   util_dynarray_init(&eb->fences, NULL);
+}
+
+static void
+execbuf_reset(struct g4vk_execbuf *eb)
+{
+   util_dynarray_clear(&eb->objects);
+   util_dynarray_clear(&eb->bos);
+   util_dynarray_clear(&eb->relocs);
+   util_dynarray_clear(&eb->fences);
+   eb->serial = ++eb->device->exec_serial;
+}
+
+static void
+execbuf_finish(struct g4vk_execbuf *eb)
+{
+   util_dynarray_fini(&eb->objects);
+   util_dynarray_fini(&eb->bos);
+   util_dynarray_fini(&eb->relocs);
+   util_dynarray_fini(&eb->fences);
+}
+
+static uint32_t
+execbuf_bo_count(const struct g4vk_execbuf *eb)
+{
+   return util_dynarray_num_elements(&eb->bos, struct g4vk_bo *);
+}
+
+static struct drm_i915_gem_exec_object2 *
+execbuf_object(struct g4vk_execbuf *eb, uint32_t index)
+{
+   return util_dynarray_element(&eb->objects,
+                                struct drm_i915_gem_exec_object2, index);
+}
+
+/* Adds @bo to the validation list once; returns false on OOM. */
+static bool
+execbuf_add_bo(struct g4vk_execbuf *eb, struct g4vk_bo *bo, bool write)
+{
+   if (bo->exec_serial == eb->serial) {
+      if (write)
+         execbuf_object(eb, bo->exec_index)->flags |= EXEC_OBJECT_WRITE;
+      return true;
+   }
+
+   struct drm_i915_gem_exec_object2 obj = {
+      .handle = bo->gem_handle,
+      .offset = bo->presumed_offset,
+      /* No EXEC_OBJECT_SUPPORTS_48B_ADDRESS (32-bit GTT), no PINNED. */
+      .flags = write ? EXEC_OBJECT_WRITE : 0,
+   };
+   if (!g4vk_dynarray_push(&eb->objects, struct drm_i915_gem_exec_object2,
+                             obj) ||
+       !g4vk_dynarray_push(&eb->bos, struct g4vk_bo *, bo))
+      return false;
+
+   bo->exec_index = execbuf_bo_count(eb) - 1;
+   bo->exec_serial = eb->serial;
+   return true;
+}
+
+static bool
+execbuf_add_fence(struct g4vk_execbuf *eb, struct vk_sync *sync,
+                  uint32_t flags)
+{
+   struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(sync);
+   assert(syncobj != NULL);
+
+   struct drm_i915_gem_exec_fence fence = {
+      .handle = syncobj->syncobj,
+      .flags = flags,
+   };
+   return g4vk_dynarray_push(&eb->fences, struct drm_i915_gem_exec_fence,
+                               fence);
+}
+
+/* Iterates @b (struct g4vk_batch_bo **) over every BO of @cmd that carries
+ * relocations: the batch BOs in execution order, then the state BOs.
+ */
+#define cmd_foreach_reloc_bo(cmd, b)                                        \
+   for (struct util_dynarray *_lists[] = { &(cmd)->batch_bos,               \
+                                           &(cmd)->state_bos },             \
+        **_l = _lists; _l < _lists + 2; _l++)                               \
+      util_dynarray_foreach(*_l, struct g4vk_batch_bo *, b)
+
+/* Validation list for one segment of a command buffer: the segment's first
+ * batch BO at index 0 (I915_EXEC_BATCH_FIRST), then every batch BO of the
+ * command buffer (those of other segments too: simpler, and their
+ * relocations are kept current), every state BO and every BO a relocation
+ * points at.  Relocation entries are written with validation list indices
+ * (I915_EXEC_HANDLE_LUT), one contiguous array per BO.
+ */
+static bool
+execbuf_add_cmd_buffer(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
+                       struct g4vk_batch_bo *first)
+{
+   if (!execbuf_add_bo(eb, first->bo, false))
+      return false;
+   cmd_foreach_reloc_bo(cmd, b) {
+      if (!execbuf_add_bo(eb, (*b)->bo, false))
+         return false;
+   }
+   cmd_foreach_reloc_bo(cmd, b) {
+      util_dynarray_foreach(&(*b)->relocs, struct g4vk_reloc, r) {
+         if (!execbuf_add_bo(eb, r->target, r->write))
+            return false;
+      }
+   }
+
+   /* Reserve first so the per-object pointers below stay valid. */
+   uint32_t total = 0;
+   cmd_foreach_reloc_bo(cmd, b)
+      total += util_dynarray_num_elements(&(*b)->relocs, struct g4vk_reloc);
+   /* (util_dynarray_resize() returns NULL when growing by zero.) */
+   if (total > 0 &&
+       !util_dynarray_resize(&eb->relocs, struct drm_i915_gem_relocation_entry,
+                             total))
+      return false;
+
+   struct drm_i915_gem_relocation_entry *out = eb->relocs.data;
+   cmd_foreach_reloc_bo(cmd, b) {
+      uint32_t n = util_dynarray_num_elements(&(*b)->relocs, struct g4vk_reloc);
+      struct drm_i915_gem_exec_object2 *obj =
+         execbuf_object(eb, (*b)->bo->exec_index);
+      obj->relocation_count = n;
+      obj->relocs_ptr = (uintptr_t)out;
+
+      util_dynarray_foreach(&(*b)->relocs, struct g4vk_reloc, r) {
+         *out++ = (struct drm_i915_gem_relocation_entry) {
+            .target_handle = r->target->exec_index,
+            .delta = r->delta,
+            .offset = r->offset,
+            .presumed_offset = r->presumed,
+         };
+      }
+   }
+   return true;
+}
+
+/* After a successful execbuf every relocated dword holds its target's new
+ * address.
+ */
+static void
+cmd_buffer_update_presumed(struct g4vk_cmd_buffer *cmd)
+{
+   cmd_foreach_reloc_bo(cmd, b) {
+      util_dynarray_foreach(&(*b)->relocs, struct g4vk_reloc, r)
+         r->presumed = r->target->presumed_offset;
+   }
+}
+
+/* ------------------------------------------------------------------------
+ * INTEL_DEBUG=bat
+ * ------------------------------------------------------------------------ */
+
+static struct intel_batch_decode_bo
+decode_get_bo(void *user_data, bool ppgtt, uint64_t address)
+{
+   struct g4vk_execbuf *eb = user_data;
+
+   util_dynarray_foreach(&eb->bos, struct g4vk_bo *, p) {
+      struct g4vk_bo *bo = *p;
+      if (bo->map != NULL && address >= bo->presumed_offset &&
+          address < bo->presumed_offset + bo->size) {
+         return (struct intel_batch_decode_bo) {
+            .addr = address,
+            .size = bo->size - (address - bo->presumed_offset),
+            .map = (char *)bo->map + (address - bo->presumed_offset),
+         };
+      }
+   }
+   return (struct intel_batch_decode_bo) { 0 };
+}
+
+struct g4vk_decoder {
+   struct intel_batch_decode_ctx ctx;
+   struct elk_isa_info isa;
+};
+
+VkResult
+g4vk_device_init_batch_decoder(struct g4vk_device *device)
+{
+   process_intel_debug_variable();
+   if (!INTEL_DEBUG(DEBUG_BATCH))
+      return VK_SUCCESS;
+
+   struct g4vk_decoder *dec =
+      vk_zalloc(&device->vk.alloc, sizeof(*dec), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (dec == NULL)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   elk_init_isa_info(&dec->isa, &device->physical->info);
+   intel_batch_decode_ctx_init_elk(&dec->ctx, &dec->isa,
+                                   &device->physical->info, stderr,
+                                   INTEL_BATCH_DECODE_DEFAULT_FLAGS, NULL,
+                                   decode_get_bo, NULL, NULL);
+   device->decoder = &dec->ctx;
+   return VK_SUCCESS;
+}
+
+void
+g4vk_device_finish_batch_decoder(struct g4vk_device *device)
+{
+   if (device->decoder == NULL)
+      return;
+
+   struct g4vk_decoder *dec =
+      container_of(device->decoder, struct g4vk_decoder, ctx);
+   intel_batch_decode_ctx_finish(&dec->ctx);
+   vk_free(&device->vk.alloc, dec);
+   device->decoder = NULL;
+}
+
+/* After the execbuf, so that presumed offsets and the relocated addresses
+ * in the batches are the real ones.  Each batch BO is printed on its own,
+ * up to its MI_BATCH_BUFFER_START: gen4 genxml (gen40.xml) describes
+ * neither MI_BATCH_BUFFER_START nor MI_BATCH_BUFFER_END, so the decoder
+ * neither follows the chain nor knows the command's length (it guesses
+ * one from the header and would read past the end of the BO).
+ */
+static void
+decode_execbuf(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd)
+{
+   struct intel_batch_decode_ctx *ctx = eb->device->decoder;
+   ctx->user_data = eb;
+
+   if (cmd == NULL) {
+      struct g4vk_bo *bo = eb->device->trivial_batch_bo;
+      fprintf(stderr, "g4vk: trivial batch @ 0x%08" PRIx64 "\n",
+              bo->presumed_offset);
+      intel_print_batch(ctx, bo->map, 8, bo->presumed_offset, false);
+      return;
+   }
+
+   uint32_t i = 0;
+   util_dynarray_foreach(&cmd->state_bos, struct g4vk_batch_bo *, b) {
+      fprintf(stderr, "g4vk: command buffer %p state BO %u @ 0x%08" PRIx64
+              ", %u bytes, %u relocations\n", (void *)cmd, i++,
+              (*b)->bo->presumed_offset, (*b)->used,
+              (unsigned)util_dynarray_num_elements(&(*b)->relocs,
+                                                        struct g4vk_reloc));
+   }
+
+   i = 0;
+   util_dynarray_foreach(&cmd->batch_bos, struct g4vk_batch_bo *, b) {
+      fprintf(stderr, "g4vk: command buffer %p batch BO %u @ 0x%08" PRIx64
+              ", %u bytes, %u relocations\n", (void *)cmd, i++,
+              (*b)->bo->presumed_offset, (*b)->used,
+              (unsigned)util_dynarray_num_elements(&(*b)->relocs,
+                                                        struct g4vk_reloc));
+      const uint32_t size = (*b)->chain_offset ? (*b)->chain_offset
+                                               : (*b)->used;
+      intel_print_batch(ctx, (*b)->bo->map, size,
+                        (*b)->bo->presumed_offset, false);
+      if ((*b)->chain_offset) {
+         const uint32_t *dw =
+            (const uint32_t *)(*b)->bo->map + (*b)->chain_offset / 4;
+         fprintf(stderr, "0x%08" PRIx64 ":  0x%08x 0x%08x: "
+                 "MI_BATCH_BUFFER_START -> 0x%08x\n",
+                 (*b)->bo->presumed_offset + (*b)->chain_offset,
+                 dw[0], dw[1], dw[1]);
+      }
+   }
+}
+
+/* ------------------------------------------------------------------------
+ * Submission
+ * ------------------------------------------------------------------------ */
+
+static VkResult
+execbuf_submit(struct g4vk_queue *queue, struct g4vk_execbuf *eb,
+               struct g4vk_cmd_buffer *cmd, struct g4vk_batch_bo *first)
+{
+   struct g4vk_device *device =
+      container_of(queue->vk.base.device, struct g4vk_device, vk);
+
+   uint32_t batch_len;
+   if (cmd != NULL) {
+      assert(first->bo->exec_index == 0);
+      batch_len = align(first->used, 8);
+   } else {
+      batch_len = 8;
+   }
+
+   const uint32_t fence_count =
+      util_dynarray_num_elements(&eb->fences, struct drm_i915_gem_exec_fence);
+
+   struct drm_i915_gem_execbuffer2 execbuf = {
+      .buffers_ptr = (uintptr_t)eb->objects.data,
+      .buffer_count = execbuf_bo_count(eb),
+      .batch_start_offset = 0,
+      .batch_len = batch_len,
+      .flags = I915_EXEC_RENDER | I915_EXEC_HANDLE_LUT |
+               I915_EXEC_BATCH_FIRST |
+               (fence_count ? I915_EXEC_FENCE_ARRAY : 0),
+      .rsvd1 = device->context_id,
+      /* Without I915_EXEC_FENCE_ARRAY i915 rejects a non-zero cliprects_ptr
+       * (EINVAL); a cleared dynarray keeps its storage, so the execbuf
+       * after one with fences (the next segment of a command buffer that
+       * waits on a semaphore) must not pass it.
+       */
+      .num_cliprects = fence_count,
+      .cliprects_ptr = fence_count ? (uintptr_t)eb->fences.data : 0,
+   };
+
+   /* Drain the CPU's write-combining buffers (HOST_COHERENT memory and the
+    * batches themselves are written through WC maps).
+    */
+#if defined(__i386__) || defined(__x86_64__)
+   __builtin_ia32_sfence();
+#endif
+
+   int ret = i915_gem_execbuf_ioctl(device->fd, &device->physical->info,
+                                    &execbuf);
+   if (ret != 0) {
+      const int err = errno;
+      if (err == ENOMEM || err == ENOSPC) {
+         return g4vk_loud_errorf(queue, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                 "execbuf failed: %s", strerror(err));
+      }
+      /* EIO: the context was banned after a GPU hang (it is created
+       * non-recoverable).  Anything else is a driver bug.  Either way no
+       * signal operation will ever complete.
+       */
+      mesa_loge("g4vk: execbuf failed: %s; device lost", strerror(err));
+      return vk_queue_set_lost(&queue->vk, "execbuf failed: %s",
+                               strerror(err));
+   }
+
+   /* Kernel placement for the next submission's presumed offsets. */
+   for (uint32_t i = 0; i < execbuf_bo_count(eb); i++) {
+      struct g4vk_bo *bo = *util_dynarray_element(&eb->bos, struct g4vk_bo *, i);
+      bo->presumed_offset = execbuf_object(eb, i)->offset;
+   }
+   if (cmd != NULL)
+      cmd_buffer_update_presumed(cmd);
+
+   if (device->decoder)
+      decode_execbuf(eb, cmd);
+
+   return VK_SUCCESS;
+}
+
+/* Waits until every execbuf that references @bo has completed. */
+static VkResult
+wait_bo_idle(struct g4vk_queue *queue, struct g4vk_bo *bo)
+{
+   struct g4vk_device *device =
+      container_of(queue->vk.base.device, struct g4vk_device, vk);
+
+   /* No timeout: a hung batch is reset by the kernel's hangcheck, which
+    * completes the request (the context is then banned and the next
+    * execbuf reports the loss).
+    */
+   struct drm_i915_gem_wait wait = {
+      .bo_handle = bo->gem_handle,
+      .timeout_ns = -1,
+   };
+   if (intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_WAIT, &wait) != 0) {
+      const int err = errno;
+      mesa_loge("g4vk: GEM_WAIT failed: %s; device lost", strerror(err));
+      return vk_queue_set_lost(&queue->vk, "GEM_WAIT failed: %s",
+                               strerror(err));
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
+run_host_ops(struct g4vk_queue *queue, struct g4vk_cmd_buffer *cmd,
+             uint32_t first, uint32_t end)
+{
+   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
+   for (uint32_t i = first; i < end; i++) {
+      const struct g4vk_host_op *op =
+         util_dynarray_element(&cmd->host_ops, struct g4vk_host_op, i);
+      switch (op->kind) {
+      case G4VK_HOST_OP_INDIRECT_DRAW:
+         gfx45_host_op_indirect_draw(op);
+         break;
+      case G4VK_HOST_OP_CPU_JOB: {
+         const VkResult result = op->job.execute(device, op->job.data);
+         if (result != VK_SUCCESS) {
+            mesa_loge("g4vk: CPU job failed: %d; device lost", result);
+            return vk_queue_set_lost(&queue->vk, "CPU job failed: %d", result);
+         }
+         break;
+      }
+      }
+   }
+   return VK_SUCCESS;
+}
+
+/* One execbuf: a segment of a command buffer, or the trivial batch. */
+struct exec_unit {
+   struct g4vk_cmd_buffer *cmd;   /* NULL: trivial batch */
+   uint32_t segment;
+};
+
+VkResult
+g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+{
+   struct g4vk_queue *queue = container_of(vk_queue, struct g4vk_queue, vk);
+   struct g4vk_device *device =
+      container_of(vk_queue->base.device, struct g4vk_device, vk);
+   VkResult result = VK_SUCCESS;
+
+   /* Sparse binding is not advertised (no queue family has
+    * SPARSE_BINDING), so the runtime never hands us binds.
+    */
+   assert(!vk_queue_submit_has_bind(submit));
+
+   if (submit->command_buffer_count == 0 && submit->wait_count == 0 &&
+       submit->signal_count == 0)
+      return VK_SUCCESS;
+
+   struct util_dynarray units;
+   util_dynarray_init(&units, NULL);
+   bool ok = true;
+   for (uint32_t c = 0; ok && c < submit->command_buffer_count; c++) {
+      struct g4vk_cmd_buffer *cmd =
+         container_of(submit->command_buffers[c], struct g4vk_cmd_buffer, vk);
+      /* The runtime only submits EXECUTABLE command buffers, i.e. ones
+       * whose recording succeeded.
+       */
+      assert(vk_command_buffer_get_record_result(&cmd->vk) == VK_SUCCESS);
+      const uint32_t n = MAX2(util_dynarray_num_elements(&cmd->segments,
+                                                         struct g4vk_segment),
+                              1);
+      for (uint32_t s = 0; ok && s < n; s++) {
+         const struct exec_unit u = { cmd, s };
+         ok = g4vk_dynarray_push(&units, struct exec_unit, u);
+      }
+   }
+   if (ok && submit->command_buffer_count == 0) {
+      const struct exec_unit u = { NULL, 0 };
+      ok = g4vk_dynarray_push(&units, struct exec_unit, u);
+   }
+   if (!ok) {
+      util_dynarray_fini(&units);
+      return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   const uint32_t exec_count =
+      util_dynarray_num_elements(&units, struct exec_unit);
+
+   struct g4vk_execbuf eb;
+   execbuf_init(&eb, device);
+
+   for (uint32_t e = 0; e < exec_count; e++) {
+      const struct exec_unit *u =
+         util_dynarray_element(&units, struct exec_unit, e);
+      struct g4vk_cmd_buffer *cmd = u->cmd;
+      struct g4vk_batch_bo *first = NULL;
+
+      if (cmd != NULL) {
+         const uint32_t seg_count =
+            util_dynarray_num_elements(&cmd->segments, struct g4vk_segment);
+         uint32_t first_batch = 0;
+         if (seg_count > 0) {
+            const struct g4vk_segment *seg =
+               util_dynarray_element(&cmd->segments, struct g4vk_segment,
+                                     u->segment);
+            first_batch = seg->first_batch;
+            const uint32_t op_end =
+               u->segment + 1 < seg_count ? seg[1].first_op :
+               util_dynarray_num_elements(&cmd->host_ops,
+                                          struct g4vk_host_op);
+            if (seg->first_op < op_end) {
+               /* Never the first segment: the previous execbuf is this
+                * command buffer's.
+                */
+               assert(u->segment > 0);
+               struct g4vk_batch_bo *b0 =
+                  *util_dynarray_element(&cmd->batch_bos,
+                                         struct g4vk_batch_bo *, 0);
+               result = wait_bo_idle(queue, b0->bo);
+               if (result != VK_SUCCESS)
+                  break;
+               result = run_host_ops(queue, cmd, seg->first_op, op_end);
+               if (result != VK_SUCCESS)
+                  break;
+            }
+         }
+         first = *util_dynarray_element(&cmd->batch_bos,
+                                        struct g4vk_batch_bo *, first_batch);
+      }
+
+      execbuf_reset(&eb);
+      if (cmd != NULL)
+         ok = execbuf_add_cmd_buffer(&eb, cmd, first);
+      else
+         ok = execbuf_add_bo(&eb, device->trivial_batch_bo, false);
+
+      /* Binary syncobjs only (the sync type has no TIMELINE feature): the
+       * wait/signal values are always 0.
+       */
+      if (e == 0) {
+         for (uint32_t i = 0; ok && i < submit->wait_count; i++) {
+            assert(submit->waits[i].wait_value == 0);
+            ok = execbuf_add_fence(&eb, submit->waits[i].sync,
+                                   I915_EXEC_FENCE_WAIT);
+         }
+      }
+      if (e == exec_count - 1) {
+         for (uint32_t i = 0; ok && i < submit->signal_count; i++) {
+            assert(submit->signals[i].signal_value == 0);
+            ok = execbuf_add_fence(&eb, submit->signals[i].sync,
+                                   I915_EXEC_FENCE_SIGNAL);
+         }
+      }
+
+      if (!ok) {
+         result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+         break;
+      }
+
+      result = execbuf_submit(queue, &eb, cmd, first);
+      if (result != VK_SUCCESS)
+         break;
+   }
+
+   execbuf_finish(&eb);
+   util_dynarray_fini(&units);
+   return result;
+}

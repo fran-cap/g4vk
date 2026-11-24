@@ -1,0 +1,491 @@
+# Build toolchain
+
+Status: 2026-11-22, first (research) pass. No driver code yet; this document
+covers how Mesa, the Vulkan CTS and the Vulkan demo tools get built for the
+ThinkPad X200 and how a build reaches the laptop.
+
+Legend used throughout:
+
+- **VERIFIED-RUN** - executed on the dev machine on 2026-11-22
+- **VERIFIED-STATIC** - checked against source, package indices or a parser, but not executed end to end
+- **UNTESTED** - written, never executed (nothing that needs a Linux userland could run, see section 2)
+
+## 1. Overview
+
+```
+Windows 10 dev machine                              ThinkPad X200 (Lubuntu 22.04.5)
+----------------------                              -------------------------------
+toolchain\run.ps1  --docker-->  ubuntu:22.04 image
+   (or run-wsl.sh in WSL)        setup-jammy.sh  (packages, meson, SPIRV-Tools, glslang)
+                                 build-mesa.sh          -> artifacts\x200-mesa-*.tar.zst
+                                 build-vulkan-tools.sh  -> artifacts\x200-vktools-*.tar.zst
+                                 build-cts.sh           -> artifacts\x200-deqp-vk-*.tar.zst
+scripts\deploy-to-x200.ps1  --scp/ssh-->  ~/x200-mesa/{mesa,vktools,cts}/<build>/ + current
+                                          source ~/x200-mesa/x200-env.sh   (per-shell opt-in)
+scripts\x200-probe.sh       read-only inventory of the laptop
+```
+
+Why a jammy userland and not "whatever WSL has": the laptop has glibc 2.35.
+Binaries linked on a newer distribution (Ubuntu 24.04 = glibc 2.39) fail to
+load there. Every build script refuses to run outside Ubuntu 22.04
+(`require_jammy` in `toolchain/common.sh`), and each artifact carries
+`X200-NEEDED-LIBS.txt`; the build fails if anything references a glibc symbol
+version above 2.35.
+
+### Files
+
+| Path | Purpose |
+| --- | --- |
+| `toolchain/versions.env` | All version pins (Mesa commit, meson, SPIRV-Tools, glslang, CTS, Vulkan-Tools) |
+| `toolchain/Dockerfile` | `FROM ubuntu:22.04`, runs `setup-jammy.sh` stage by stage |
+| `toolchain/setup-jammy.sh` | Package list and from-source pieces; shared by Docker and the WSL chroot |
+| `toolchain/native-x200.ini` | Meson native file pinning `llvm-config-15` |
+| `toolchain/common.sh` | Helpers: pins, work dirs, pinned fetch, tarball, ELF/glibc report |
+| `toolchain/build-mesa.sh` | Mesa: configure, build, DESTDIR install, tarball |
+| `toolchain/build-cts.sh` | Vulkan CTS `deqp-vk` |
+| `toolchain/build-vulkan-tools.sh` | `vkcube`, `vkcubepp`, `vulkaninfo` (+ a newer Vulkan loader, optional) |
+| `toolchain/run.ps1` | Windows entry point (Docker Desktop) |
+| `toolchain/run-wsl.sh` | Alternative entry point inside WSL (chroot, docker-in-WSL, native) |
+| `scripts/deploy-to-x200.ps1` | Copy artifacts to the laptop and unpack into a private prefix |
+| `scripts/x200-install.sh` | Laptop-side half of the deployment (invoked by the deploy script) |
+| `scripts/x200-env.sh` | Laptop: per-shell opt-in to the private build |
+| `scripts/x200-probe.sh` | Laptop: read-only inventory report |
+
+## 2. Enabling the Linux build path (one-time, needs the user)
+
+### Diagnosis (as far as an unelevated shell can see)
+
+| Check | Result on 2026-11-22 | How it was read |
+| --- | --- | --- |
+| Hypervisor running | **False** | `(Get-CimInstance Win32_ComputerSystem).HypervisorPresent` |
+| Virtualization enabled in firmware | True | `Win32_Processor.VirtualizationFirmwareEnabled`, `systeminfo` |
+| `VirtualMachinePlatform` feature | Enabled (InstallState 1) | `Get-CimInstance Win32_OptionalFeature` (works unelevated) |
+| `Microsoft-Windows-Subsystem-Linux` feature | Enabled (InstallState 1) | same |
+| `Microsoft-Hyper-V-All`, `HypervisorPlatform` | Disabled (InstallState 2) | same; not required for WSL2/Docker Desktop |
+| WSL | 3.0.5.0, default distro `Ubuntu` (version 2), stopped | `wsl --status`, `wsl -l -v` |
+| Docker | CLI 29.1.3 present; daemon not running (`com.docker.service` stopped) | `docker info` |
+| `hypervisorlaunchtype` | **could not be read**: `bcdedit` answers "Access is denied" unelevated | `bcdedit /enum` |
+| `Get-WindowsOptionalFeature -Online` | not usable: "The requested operation requires elevation" | |
+
+Conclusion: firmware virtualization is on and both required Windows features
+are enabled, yet no hypervisor is running. That combination points at the boot
+configuration: `hypervisorlaunchtype` is `Off`. The setting was
+confirmed as the cause on 2026-11-22: after `hypervisorlaunchtype auto` and a
+reboot, `HypervisorPresent` is True and WSL2 starts.
+
+Trade-off to be aware of: with the hypervisor on, tools that need bare-metal
+access to performance counters are restricted. The switch is a single BCD value
+and can be flipped back.
+
+### Fix (elevated prompt, then reboot)
+
+Open an **elevated** PowerShell or cmd ("Run as administrator"). The commands
+below keep the double quotes around `"{current}"` / `"{default}"` on purpose:
+cmd does not need them, but PowerShell (5.1 and 7) parses a bare `{current}`
+as a script block and hands bcdedit `-encodedCommand ...` instead (checked on
+this machine on 2026-11-22 with `cmd /c echo /enum {current}`).
+
+1. Read the current value:
+
+   ```
+   bcdedit /enum "{current}"
+   ```
+
+   Look for a `hypervisorlaunchtype` line (`Off` / `Auto`). If there is no such
+   line the value was never set; what the boot loader does then is UNVERIFIED
+   here, so run step 2 in either case.
+
+2. Turn the hypervisor back on:
+
+   ```
+   bcdedit /set hypervisorlaunchtype auto
+   ```
+
+3. This machine has two EFI system partitions, and plain `bcdedit` is known to
+   fail here even when elevated with *"The boot configuration data store could
+   not be opened. The system cannot find the file specified."* In that case
+   name the live store explicitly:
+
+   ```
+   mountvol S: /S
+   bcdedit /store S:\EFI\Microsoft\Boot\BCD /enum "{default}"
+   bcdedit /store S:\EFI\Microsoft\Boot\BCD /set "{default}" hypervisorlaunchtype auto
+   mountvol S: /D
+   ```
+
+   (`{default}` is the "Windows 10" entry on that store. Pick another free
+   letter if `S:` is taken. Check the `/enum` output shows `device
+   partition=C:` before running the `/set` line.)
+
+4. Only if step 1 was fine but the feature state differs from the table above,
+   check and enable the features (also elevated):
+
+   ```
+   Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform
+   Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux
+   Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -NoRestart
+   ```
+
+   or `dism /online /enable-feature /featurename:VirtualMachinePlatform /all /norestart`.
+
+5. Reboot.
+
+6. Verify, unelevated:
+
+   ```
+   .\toolchain\run.ps1 -Action check
+   wsl -d Ubuntu -- uname -r
+   ```
+
+   `run.ps1 -Action check` must report "Windows hypervisor running ... True".
+   Then start Docker Desktop (or use the WSL path, section 4).
+
+To go back to the bare-metal configuration later: the same commands with `off`
+instead of `auto`, and a reboot.
+
+## 3. Docker Desktop path (primary)
+
+```
+.\toolchain\run.ps1 -Action check          # prerequisites only; changes nothing
+.\toolchain\run.ps1 -Action image          # docker build -t x200-toolchain:jammy
+.\toolchain\run.ps1 -Action mesa           # -> artifacts\x200-mesa-27.0.0-devel-bb986060e010-core2.tar.zst
+.\toolchain\run.ps1 -Action vulkan-tools   # -> artifacts\x200-vktools-1.4.363.0-core2.tar.zst
+.\toolchain\run.ps1 -Action cts            # -> artifacts\x200-deqp-vk-1.4.7.1-core2.tar.zst
+.\toolchain\run.ps1 -Action all
+.\toolchain\run.ps1 -Action shell          # interactive shell in the container
+.\toolchain\run.ps1 -Action mesa -March penryn -ScriptArgs '--tests','--clean'
+```
+
+If script execution is blocked: `powershell -ExecutionPolicy Bypass -File .\toolchain\run.ps1 ...`.
+
+What the script sets up:
+
+- image `x200-toolchain:jammy`
+- named volume `x200-work` mounted at `/work`: `src/` (git checkouts), `build/`,
+  `stage/`, `ccache/`. Sources are **cloned inside the volume**, never bind
+  mounted from `C:\`: a Mesa tree has on the order of 10^5 small files, and
+  Windows-backed mounts are slow and lose exec bits and symlinks.
+- `<repo>\toolchain` mounted read-only at `/toolchain` (the scripts)
+- `<repo>\artifacts` mounted at `/out` (only finished tarballs are written there)
+
+Housekeeping: `docker volume rm x200-work` discards all sources, build trees and
+the compiler cache.
+
+### `build-mesa.sh`
+
+Pinned source: `MESA_COMMIT=bb986060e01093a611b962b32fcc90b8d961b706` (HEAD of
+`third_party/mesa`, `VERSION` = 27.0.0-devel), fetched with
+`git fetch --depth 1 origin <sha>` from gitlab.freedesktop.org into
+`/work/src/mesa`.
+
+Meson command line (all option names and values validated, section 7):
+
+```
+meson setup /work/build/mesa-core2 /work/src/mesa \
+  --native-file /toolchain/native-x200.ini \
+  --prefix /opt/x200-mesa --libdir lib --buildtype debugoptimized --wrap-mode nodownload \
+  -Dc_args="-march=core2 -mtune=core2" -Dcpp_args="-march=core2 -mtune=core2" \
+  -Dgallium-drivers=crocus,llvmpipe -Dvulkan-drivers=intel_hasvk,swrast \
+  -Dplatforms=x11 -Dtools=intel,drm-shim -Dintel-elk=true \
+  -Dglx=dri -Degl=enabled -Dgbm=enabled -Dglvnd=enabled \
+  -Dopengl=true -Dgles1=disabled -Dgles2=enabled -Dxlib-lease=disabled \
+  -Dvulkan-manifest-per-architecture=false \
+  -Dllvm=enabled -Dshared-llvm=enabled -Dspirv-tools=enabled \
+  -Dgallium-va=disabled -Dgallium-rusticl=false -Dvalgrind=disabled \
+  -Dlibunwind=disabled -Dlmsensors=disabled -Ddisplay-info=disabled \
+  -Dzstd=enabled -Dshader-cache=enabled -Dhtml-docs=disabled -Dperfetto=false \
+  -Dbuild-tests=false
+```
+
+Useful options: `--march core2|penryn|none` (the L9400 is a Penryn; `core2`
+stops at SSSE3, `penryn` adds SSE4.1 code generation; Mesa's own SSE4.1 paths
+are compiled with `-msse4.1` and selected at run time either way),
+`--tests` (unit tests, runs the `intel` suite: elk, isl, genxml),
+`--no-fetch --src DIR` (build a local tree as-is: the mode for driver work
+later), `--commit REV`, `--repo URL`, `--clean`, `--configure-only`,
+`--comp zst|xz|gz`.
+
+The install goes to a `DESTDIR` staging tree; the tarball root is the prefix
+content (`bin/ lib/ share/ include/` plus `X200-BUILD-INFO.txt` and
+`X200-NEEDED-LIBS.txt`).
+
+Expectation for the first run on real hardware: the Vulkan loader will list
+lavapipe but **no hasvk device**. hasvk only accepts Gen7-Gen8
+(`intel_get_device_info_from_fd(fd, &devinfo, 7, 8)`,
+`src/intel/vulkan_hasvk/anv_device.c:1603`); GM45 is Gen4.5. That gap is the
+project, not a toolchain fault. crocus (GL) does cover Gen4-Gen7.
+
+### `build-cts.sh`
+
+- Pin: `vulkan-cts-1.4.7.1`, the release Mesa CI builds `deqp-vk` from at the
+  pinned Mesa commit (`.gitlab-ci/container/build-deqp.sh`, `DEQP_VK_VERSION`).
+  `--mesa-ci-backports` applies the three upstream commits Mesa CI cherry-picks
+  on top of it.
+- `python3 external/fetch_sources.py` first (required by the CTS README).
+- `cmake -G Ninja -DDEQP_TARGET=default -DCMAKE_BUILD_TYPE=Release
+  -DSELECTED_BUILD_TARGETS=deqp-vk -DDEQP_DISABLE_VK_VIDEO_TESTS=ON`.
+- Target choice: there is **no `x11_xcb` target** in VK-GL-CTS. `targets/` at
+  this tag holds `android default fuchsia ios null nullws osx qnx raspi
+  surfaceless vulkan_headless wayland x11_egl x11_egl_glx x11_glx`. `default`
+  detects X11 and XCB itself (`targets/default/default.cmake`) and is what Mesa
+  CI uses. It also enables Wayland when the headers exist, so the image
+  deliberately has no Wayland development packages; the script checks
+  `DEQP_SUPPORT_X11=1` / `DEQP_SUPPORT_XCB=1` in `build.ninja` and warns on
+  `DEQP_SUPPORT_WAYLAND=1`.
+- Package: stripped `deqp-vk`, its `vulkan/` data directory, and
+  `mustpass/vk-main.txt.zst` (concatenated the way Mesa CI does it).
+
+### `build-vulkan-tools.sh`
+
+Vulkan-Tools `vulkan-sdk-1.4.363.0` (same SDK release as on the dev machine)
+needs the Vulkan-Headers 1.4.363 CMake package (`CMakeLists.txt:59`); jammy has
+1.3.204. The Vulkan-Loader package is not a Linux build dependency at this tag
+(it is only looked up for `APPLE OR BUILD_TESTS`, `CMakeLists.txt:60-62`; the
+tools open `libvulkan.so.1` at run time). The script builds Vulkan-Headers
+`v1.4.363` and, for the optional bundle only, Vulkan-Loader `v1.4.363` (the
+versions in Vulkan-Tools' `scripts/known_good.json`) into a private prefix
+with Wayland WSI off, then Vulkan-Tools with XCB + Xlib WSI. The
+artifact contains `bin/vkcube`, `bin/vkcubepp`, `bin/vulkaninfo` and a copy of
+the 1.4.363 loader under `lib/vulkan-loader/`, used only when `x200-env.sh` is
+sourced with `X200_BUNDLED_LOADER=1`.
+
+## 4. WSL path (no Docker Desktop)
+
+WSL2 needs the same hypervisor fix (section 2). From inside the WSL distro:
+
+```
+sudo apt-get install -y debootstrap
+bash /mnt/c/code/GIT/Yes_We_Vul-can_x200/toolchain/run-wsl.sh chroot setup
+bash /mnt/c/code/GIT/Yes_We_Vul-can_x200/toolchain/run-wsl.sh chroot mesa --march core2
+bash /mnt/c/code/GIT/Yes_We_Vul-can_x200/toolchain/run-wsl.sh chroot all
+bash /mnt/c/code/GIT/Yes_We_Vul-can_x200/toolchain/run-wsl.sh chroot shell
+```
+
+- `chroot`: `debootstrap --variant=minbase jammy` into
+  `~/x200-build/jammy-root`, provisioned by the same `setup-jammy.sh` the
+  Dockerfile uses; `/proc`, `/sys`, `/dev` and the work/out directories are bind
+  mounted for the duration of a command and unmounted on exit
+  (`run-wsl.sh chroot umount` if a run was killed). Needs `sudo` inside WSL.
+- `docker`: for a docker engine installed inside the WSL distro (`docker.io`);
+  same image and volume as section 3.
+- `native`: only when the WSL distro itself is Ubuntu 22.04; refused otherwise.
+
+Work data lives in `~/x200-build` on the WSL ext4 filesystem (override with
+`X200_WSL_HOME`; paths under `/mnt/<drive>` are rejected). Finished tarballs are
+copied to `<repo>/artifacts`.
+
+## 5. What is in the build environment, and why
+
+Derived from `third_party/mesa` at the pinned commit; package names and
+versions from the jammy / jammy-updates `Packages` indices (main + universe,
+amd64) fetched on 2026-11-22.
+
+| Requirement | Evidence | jammy has | Resolution |
+| --- | --- | --- | --- |
+| meson >= 1.7.0 | `meson.build:9` | 0.61.2 | `pip install meson==1.9.2` (Mesa CI's pin, `.gitlab-ci/container/install-meson.sh`) |
+| Python >= 3.10 with mako >= 0.8, yaml, packaging | `meson.build:1160-1243` | 3.10, mako 1.1.3 | apt: `python3-mako python3-yaml python3-packaging` |
+| libdrm >= 2.4.109 (no `libdrm_intel` needed: only gallium i915 asks for it) | `meson.build:779-812` | 2.4.113 (updates) | apt `libdrm-dev`; no wrap fallback needed |
+| CLC is forced on by crocus and hasvk | `meson.build:1028-1046` (`with_driver_using_cl`) | | cannot be avoided short of a prebuilt `mesa_clc` |
+| LLVM >= 15 once CLC is on | `meson.build:2031-2037` | 14 (release), **15.0.7** (updates, main) | apt `llvm-15-dev clang-15 libclang-15-dev libclang-cpp15-dev`; apt.llvm.org not needed |
+| LLVMSPIRVLib `>= 15.0.0.0`, same major.minor as LLVM | `meson.build:2101-2117` | `libllvmspirvlib-15-dev` 15.0.0 (updates, universe); its `.pc` says `Version: 15.0.0.0` | apt; this is why LLVM 15 and not a newer LLVM from apt.llvm.org (no matching translator package) |
+| SPIRV-Tools >= 2024.1 | `meson.build:2122-2129` | 2022.1 | built from source, tag `vulkan-sdk-1.4.363.0` (= v2026.4), static + PIC into `/usr/local` |
+| glslangValidator >= 12.2 (BVH shaders: lavapipe) | `meson.build:738-765` | 11.8.0 | built from source, tag `vulkan-sdk-1.4.363.0` (= 16.6.0), `ENABLE_OPT=OFF` |
+| flex, bison | `meson.build:2222-2267` | yes | apt |
+| X11: xcb, xcb-randr, xcb-glx >= 1.8.1, xcb-shm, xcb-dri3 >= 1.13, xcb-present >= 1.13, xcb-sync, xcb-xfixes, xcb-keysyms, x11-xcb, xshmfence >= 1.1, xxf86vm, glproto >= 1.4.14, x11 >= 1.6, xext | `meson.build:2337-2411` | xcb 1.14 | apt `libxcb-*-dev libx11-dev libxext-dev libx11-xcb-dev libxshmfence-dev libxxf86vm-dev x11proto-dev` |
+| libglvnd >= 1.3.2 | `meson.build:694` | 1.4.0 | apt `libglvnd-dev` |
+| wayland-protocols >= 1.50 | `meson.build:2287` | 1.25 | not installed; `-Dplatforms=x11` |
+| Rust >= 1.85, bindgen >= 0.71.1 | `meson.build:937-970` | | not needed: `with_any_rust` is only rusticl, nvk, panfrost-rust, etnaviv tools, virtgpu_kumquat |
+| zlib, zstd, expat, libelf, libudev | `meson.build:1897-1990`, `2181` | yes | apt |
+| Intel tools need `program_invocation_name`, expat | `meson.build:1790-1797`, `1947` | glibc | fine on Linux; `intel-ui` (GTK/epoxy) not selected |
+| cmake >= 3.22.1 (SPIRV-Tools, glslang, Vulkan-Tools, Vulkan-Loader), >= 3.20 (CTS) | their `CMakeLists.txt` at the pinned tags | 3.22.1 | apt |
+
+Not derivable from the sources alone, therefore **UNTESTED**: whether Mesa main
+actually compiles against LLVM 15.0.7 / SPIRV-LLVM-Translator 15.0.0 in
+practice (the declared minimum says yes), and whether GCC 11.4 compiles all of
+Mesa main and CTS 1.4.7.1 without issues.
+
+### Target-side (laptop) run-time dependencies
+
+The Mesa artifact links against shared LLVM, so the laptop needs
+`libLLVM-15.so.1` (package `libllvm15`, in jammy-updates; normally present
+because jammy's own Mesa 23.2 uses it). `x200-install.sh` compares
+`X200-NEEDED-LIBS.txt` with the laptop's `ldconfig` cache and prints anything
+missing. If that dependency becomes a problem, `X200_SHARED_LLVM=disabled`
+makes `build-mesa.sh` link LLVM statically (UNTESTED). The exact list of needed
+libraries is only known after the first real build.
+
+## 6. Deploying and using a build on the laptop
+
+```
+.\scripts\deploy-to-x200.ps1 -Target user@<ip-or-ssh-alias>            # newest artifacts -> ~/x200-mesa
+.\scripts\deploy-to-x200.ps1 -Target x200 -Artifact .\artifacts\x200-mesa-...tar.zst
+.\scripts\deploy-to-x200.ps1 -Target x200 -System                      # /opt/x200-mesa, sudo prompt once
+.\scripts\deploy-to-x200.ps1 -Target x200 -ProbeOnly                   # inventory only
+.\scripts\deploy-to-x200.ps1 -Target x200 -DryRun                      # print the ssh/scp commands
+```
+
+`-Target` is mandatory: the script has no default host, so pass
+`user@address` or add a `Host` entry to `~/.ssh/config` and pass its alias.
+
+Layout on the laptop (default prefix `~/x200-mesa`, no root involved):
+
+```
+~/x200-mesa/mesa/<artifact-name>/      one directory per deployed build (newest 3 kept)
+~/x200-mesa/mesa/current -> <artifact-name>
+~/x200-mesa/vktools/current, ~/x200-mesa/cts/current
+~/x200-mesa/{lib,share,bin,include} -> mesa/current/...
+~/x200-mesa/x200-env.sh, x200-probe.sh
+```
+
+Nothing is written outside the prefix; `x200-install.sh` refuses `/usr`, `/opt`
+itself, `$HOME` itself and any non-empty directory it did not create. `-System`
+uses `/opt/x200-mesa` (the configured prefix, so compiled-in paths such as the
+drirc directory resolve); the directory is created once with
+`sudo install -d -o <user>` over `ssh -t`, which asks for the password on the
+terminal, and later deployments need no sudo. `.tar.zst` needs the `zstd`
+program on the laptop (UNVERIFIED whether it is installed; the installer says
+so and `--comp xz` at build time avoids it).
+
+Using it, per shell:
+
+```
+source ~/x200-mesa/x200-env.sh          # hasvk + lavapipe ICDs, GL via the private build
+X200_VK=lvp source ~/x200-mesa/x200-env.sh
+X200_GL=llvmpipe source ~/x200-mesa/x200-env.sh
+x200_status
+x200_off                                # back to system Mesa in this shell
+```
+
+Variables set (names checked against `third_party/mesa/docs/envvars.rst` and
+`docs/install.rst`, "Running against a local build"):
+
+- `VK_DRIVER_FILES` and the deprecated `VK_ICD_FILENAMES`, both: the Vulkan
+  loader in jammy is 1.3.204, and `VK_DRIVER_FILES` only exists from loader
+  1.3.207 on (Vulkan-Loader `docs/LoaderInterfaceArchitecture.md`).
+- `LD_LIBRARY_PATH=<prefix>/mesa/current/lib`: the system libglvnd
+  (`libGL.so.1`, `libEGL.so.1`) loads `libGLX_mesa.so.0` / `libEGL_mesa.so.0` by
+  soname, and the ICD manifests reference `libvulkan_intel_hasvk.so` /
+  `libvulkan_lvp.so` by bare name (`-Dvulkan-manifest-per-architecture=false`),
+  so the tree is relocatable.
+- `GBM_BACKENDS_PATH`, `MESA_SHADER_CACHE_DIR` (separate cache directory),
+  optionally `MESA_LOADER_DRIVER_OVERRIDE` / `LIBGL_ALWAYS_SOFTWARE`.
+- `LIBGL_DRIVERS_PATH` is **not** set: it no longer exists (removed in Mesa
+  24.2, `docs/relnotes/24.2.0.rst`).
+
+Limits: the X server itself keeps using the distro Mesa (glamor in the
+modesetting DDX); only clients started from the opted-in shell use the private
+build. Snap applications (Firefox) bring their own Mesa and ignore all of this.
+
+Inventory: `bash ~/x200-mesa/x200-probe.sh` (or `-ProbeOnly` / `-Probe` from the
+dev machine, which stores the report under `reference\x200-probe\`). The script
+is read-only; debugfs and `dmesg` sections need root and are reported as "not
+readable" unless the user runs it with `sudo -E` personally. Run it from a
+terminal inside the X session for complete `glxinfo` / `xdpyinfo` output.
+
+## 7. What works today, and what is untested
+
+### VERIFIED-RUN (2026-11-22, on the Windows dev machine)
+
+- `python -m pip install --user meson mako pyyaml packaging`: meson 1.12.1,
+  Mako 1.4.3, PyYAML 6.0.3, packaging 26.3; `meson --version` -> 1.12.1
+  (`%APPDATA%\Python\Python312\Scripts` is on PATH).
+- Mesa Python generators run natively:
+  `python third_party\mesa\src\intel\genxml\gen_pack_header.py third_party\mesa\src\intel\genxml\gen45.xml --engines=render,blitter,compute --pack`
+  produced a 2772-line header with 45 `GFX45_*` structs (output kept outside the repo).
+- `meson introspect --buildoptions third_party\mesa\meson.build` works; every
+  `-D` option and value in `build-mesa.sh` was checked against it (192 options
+  in the tree, 28 distinct ones used, 0 mismatches).
+- Vulkan SDK 1.4.363.0 tools: `glslangValidator -V --target-env vulkan1.1`
+  (glslang 16.6.0) on a trivial vertex shader, `spirv-val --target-env
+  vulkan1.1`, `spirv-dis`, `spirv-as` (SPIRV-Tools v2026.4) all exit 0; output
+  is SPIR-V 1.3 as expected for Vulkan 1.1.
+- `docker info`: CLI works, daemon not running. Docker Desktop was not started
+  (it cannot work without the hypervisor).
+- `toolchain\run.ps1 -Action check` and `-Action mesa` in PowerShell 7.7 and
+  Windows PowerShell 5.1: prerequisite table printed, refusal with the fix
+  instructions, exit codes 1 / 2.
+- `scripts\deploy-to-x200.ps1 -DryRun` in both PowerShell editions (command
+  construction, artifact selection, argument validation).
+- `x200-install.sh` + `x200-env.sh` with fake artifacts under Git Bash:
+  refusal of `/usr/...`, unpack, `current` link, activation, re-activation with
+  other knobs, `x200_off` restoring `PATH` / `LD_LIBRARY_PATH` exactly.
+- `x200-probe.sh` under Git Bash (control flow only; almost every probed tool
+  is absent there).
+- `common.sh`: `load_versions`, `require_jammy` refusal, `fetch_pinned` (real
+  shallow fetch of Vulkan-Headers `v1.4.363`, twice), `make_tarball`.
+- Fetch-by-SHA of the pinned Mesa commit from gitlab.freedesktop.org
+  (`git fetch --depth 1 --filter=tree:0 origin bb986060...`).
+- All pinned tags exist (`git ls-remote`): `vulkan-cts-1.4.7.1`,
+  `vulkan-sdk-1.4.363.0` in Vulkan-Tools / SPIRV-Tools / SPIRV-Headers / glslang,
+  `v1.4.363` in Vulkan-Headers / Vulkan-Loader.
+
+### VERIFIED-STATIC
+
+- `bash -n` on all nine `.sh` files (Git Bash, LF line endings confirmed
+  byte-wise); PowerShell parser (`Parser::ParseFile`, 0 errors) on both `.ps1`
+  in PowerShell 7.7 and 5.1.
+- Every apt package in `setup-jammy.sh` exists in jammy / jammy-updates (main,
+  universe; amd64 `Packages.gz` downloaded and searched).
+- `LLVMSPIRVLib.pc` `Version: 15.0.0.0`, `/usr/bin/llvm-config-15`, and
+  `opencl-c.h` under `/usr/lib/llvm-15/lib/clang/15.0.7/include` confirmed by
+  unpacking the actual jammy `.deb` files.
+- CTS target, CMake minimum versions, Vulkan-Tools / Vulkan-Loader option
+  names, glslang's `glslangValidator` install symlink: read from the upstream
+  files at the pinned tags.
+
+### UNTESTED (needs Docker or WSL, i.e. the hypervisor)
+
+- `docker build` of the image; `setup-jammy.sh` as a whole (apt install, pip,
+  SPIRV-Tools and glslang source builds).
+- `build-mesa.sh`, `build-cts.sh`, `build-vulkan-tools.sh` beyond argument
+  parsing: no configure, compile, install or packaging has run. Expect at
+  least one round of fixes on first use.
+- `run.ps1` beyond the prerequisite check (image build, volume, `docker run`
+  with the bind mounts); `run-wsl.sh` entirely.
+- `elf_report` on a real Mesa / CTS install tree. The function itself was run
+  during the review pass with MSYS2 `readelf` / `objdump` on a tree holding a
+  jammy `libzstd.so.1.4.8` and a non-ELF executable script: DT_NEEDED list,
+  highest `GLIBC_` version (2.14) and the limit guard work. That run exposed an
+  abort on non-ELF executables (Mesa installs scripts such as `intel_dump_gpu`
+  into `bin/`), which would have killed `build-mesa.sh` after the compile and
+  before the tarball; fixed in `common.sh`.
+- `deploy-to-x200.ps1` against a real host; `x200-install.sh --system` (sudo);
+  everything on the laptop itself (it was powered off).
+- `ubuntu:22.04` is not pinned by digest (the registry could not be queried
+  through a running daemon); pin it after the first successful build.
+
+### Native Windows build attempts (bounded: three configure attempts, then stopped)
+
+Goal: get at least the elk compiler unit tests configured with MSYS2 (ucrt64
+GCC 13.1, MSYS flex/bison, native meson 1.12.1). Result: **not possible with
+upstream meson logic**, for structural reasons:
+
+1. `-Dtools=intel` with all drivers off: first failed because the MSYS2 Python
+   was picked up without mako/yaml (fixed by putting Python 3.12 first on PATH).
+2. Same, retried: `meson.build:1796: ERROR: Intel tools require the
+   program_invocation_name variable` - a glibc-only symbol; MinGW has none.
+3. `-Dgallium-drivers=crocus`: `meson.build:1049: ERROR: Feature llvm cannot be
+   enabled: CLC requires LLVM` - crocus forces CLC, which needs LLVM, clang and
+   SPIRV-LLVM-Translator development libraries, and after that libdrm.
+
+`src/intel` is only entered when an Intel driver or the Intel tools are enabled
+(`src/meson.build:101`, `with_any_intel`), and each of those needs Linux
+(DRM, glibc). The elk unit tests therefore run in the container
+(`build-mesa.sh --tests`). No MSYS2 packages were installed and nothing under
+`third_party/` was modified by these attempts.
+
+## 8. Expected build times
+
+**Estimates, not measurements** (nothing could be built today). Assumptions:
+Ryzen 9800X3D (8 cores / 16 threads), Docker Desktop on WSL2 with its default
+memory limit of half the host RAM (16 GB), cold ccache.
+
+| Step | Estimate | Notes |
+| --- | --- | --- |
+| Image build | 10-20 min | dominated by apt downloads (~1.5 GB of LLVM/clang) and the SPIRV-Tools build |
+| Mesa, clean | 5-15 min | two gallium + two Vulkan drivers, mesa_clc, Intel tools; seconds to a few minutes incremental with ccache |
+| Vulkan-Tools (+ headers, loader) | 1-3 min | |
+| Vulkan CTS `deqp-vk`, clean | 45-120 min | very large; `build-cts.sh` limits jobs to RAM / 3 GiB, so about 5 parallel jobs at the default 16 GB VM size; raise the WSL memory limit (`%UserProfile%\.wslconfig`, `[wsl2] memory=28GB`) to use all cores |
+| CTS disk use | 20-40 GB in the volume | source + externals + build tree |
+
+Replace this table with measured numbers after the first successful run.

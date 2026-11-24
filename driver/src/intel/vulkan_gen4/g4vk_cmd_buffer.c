@@ -1,0 +1,653 @@
+/*
+ * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Command buffers on top of the common vk_command_pool/vk_command_buffer.
+ * Commands are written directly into write-combined batch BOs.  A command
+ * buffer starts with one 8 KiB batch BO and chains to batch BOs twice as
+ * large (up to 1 MiB each) with MI_BATCH_BUFFER_START when it runs out of
+ * space, as hasvk does on its relocation path (anv_batch_chain.c), instead
+ * of crocus's grow-and-copy.  Relocations are recorded per batch BO with a
+ * pointer to the target BO; the validation-list indices are only known at
+ * submit time (g4vk_queue.c).
+ *
+ * Indirect state (unit state, viewports, binding tables, surface state,
+ * CURBE, vertex data of internal draws, vkCmdUpdateBuffer data) goes into a
+ * second stream of 64 KiB state BOs with their own relocation lists.  The
+ * current state BO is the Surface State Base Address; moving to a new one
+ * invalidates STATE_BASE_ADDRESS (re-emitted by the next draw).
+ */
+
+#include "g4vk_private.h"
+
+#include "util/os_time.h"
+#include "util/u_atomic.h"
+#include "vk_command_pool.h"
+#include "vk_util.h"
+
+#define G4VK_BATCH_BO_FIRST_SIZE (8 * 1024)
+#define G4VK_BATCH_BO_MAX_SIZE   (1024 * 1024)
+#define G4VK_STATE_BO_SIZE       (64 * 1024)
+
+static struct g4vk_device *
+cmd_device(struct g4vk_cmd_buffer *cmd)
+{
+   return g4vk_cmd_buffer_device(cmd);
+}
+
+static VkResult
+batch_bo_create(struct g4vk_cmd_buffer *cmd, uint32_t size,
+                struct g4vk_batch_bo **out)
+{
+   struct g4vk_device *device = cmd_device(cmd);
+
+   struct g4vk_batch_bo *batch =
+      vk_zalloc(&cmd->vk.pool->alloc, sizeof(*batch), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (batch == NULL)
+      return vk_error(cmd, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   VkResult result = g4vk_bo_create(device, size, &batch->bo);
+   if (result != VK_SUCCESS)
+      goto fail_alloc;
+
+   result = g4vk_bo_map(device, batch->bo);
+   if (result != VK_SUCCESS)
+      goto fail_bo;
+
+   util_dynarray_init(&batch->relocs, NULL);
+   *out = batch;
+   return VK_SUCCESS;
+
+fail_bo:
+   g4vk_bo_unref(device, batch->bo);
+fail_alloc:
+   vk_free(&cmd->vk.pool->alloc, batch);
+   return result;
+}
+
+static void
+batch_bo_destroy(struct g4vk_cmd_buffer *cmd, struct g4vk_batch_bo *batch)
+{
+   util_dynarray_fini(&batch->relocs);
+   g4vk_bo_unref(cmd_device(cmd), batch->bo);
+   vk_free(&cmd->vk.pool->alloc, batch);
+}
+
+static void
+cmd_buffer_free_batches(struct g4vk_cmd_buffer *cmd)
+{
+   util_dynarray_foreach(&cmd->batch_bos, struct g4vk_batch_bo *, b)
+      batch_bo_destroy(cmd, *b);
+   util_dynarray_clear(&cmd->batch_bos);
+   cmd->current = NULL;
+
+   util_dynarray_foreach(&cmd->state_bos, struct g4vk_batch_bo *, b)
+      batch_bo_destroy(cmd, *b);
+   util_dynarray_clear(&cmd->state_bos);
+   cmd->state_bo = NULL;
+
+   util_dynarray_foreach(&cmd->temp_bos, struct g4vk_bo *, b)
+      g4vk_bo_unref(cmd_device(cmd), *b);
+   util_dynarray_clear(&cmd->temp_bos);
+
+   util_dynarray_clear(&cmd->segments);
+   util_dynarray_foreach(&cmd->host_ops, struct g4vk_host_op, op) {
+      if (op->kind == G4VK_HOST_OP_CPU_JOB)
+         op->job.destroy(cmd_device(cmd), op->job.data);
+   }
+   util_dynarray_clear(&cmd->host_ops);
+   cmd->split_batch = NULL;
+   cmd->split_used = 0;
+}
+
+struct g4vk_bo *
+g4vk_cmd_buffer_temp_bo(struct g4vk_cmd_buffer *cmd, uint64_t size)
+{
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return NULL;
+
+   struct g4vk_bo *bo;
+   VkResult result = g4vk_bo_create(cmd_device(cmd), align64(size, 4096), &bo);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return NULL;
+   }
+   if (!g4vk_dynarray_push(&cmd->temp_bos, struct g4vk_bo *, bo)) {
+      g4vk_bo_unref(cmd_device(cmd), bo);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return NULL;
+   }
+   return bo;
+}
+
+/* Recording state that does not survive a reset.  The storage that the
+ * runtime's dynamic vertex-input and sample-location pointers refer to is
+ * left alone (the runtime clears it).
+ */
+static void
+cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
+{
+   cmd->state.render_ready = false;
+   cmd->state.sba_valid = false;
+   cmd->state.vs = NULL;
+   cmd->state.fs = NULL;
+   memset(cmd->state.vb, 0, sizeof(cmd->state.vb));
+   memset(&cmd->state.ib, 0, sizeof(cmd->state.ib));
+   memset(&cmd->state.rendering, 0, sizeof(cmd->state.rendering));
+   cmd->state.fb_emitted = false;
+   memset(&cmd->state.desc, 0, sizeof(cmd->state.desc));
+   cmd->state.cs = NULL;
+   memset(&cmd->state.cs_desc, 0, sizeof(cmd->state.cs_desc));
+   cmd->state.occlusion_active = 0;
+   memset(cmd->state.push, 0, sizeof(cmd->state.push));
+}
+
+static VkResult
+cmd_buffer_add_batch_bo(struct g4vk_cmd_buffer *cmd, uint32_t size)
+{
+   struct g4vk_batch_bo *batch;
+   VkResult result = batch_bo_create(cmd, size, &batch);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (!g4vk_dynarray_push(&cmd->batch_bos, struct g4vk_batch_bo *, batch)) {
+      batch_bo_destroy(cmd, batch);
+      return vk_error(cmd, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   if (cmd->current != NULL)
+      gfx45_batch_bo_chain(cmd, cmd->current, batch);
+   cmd->current = batch;
+   return VK_SUCCESS;
+}
+
+bool
+g4vk_cmd_buffer_reserve(struct g4vk_cmd_buffer *cmd, uint32_t dwords)
+{
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   const uint32_t bytes = dwords * 4;
+   struct g4vk_batch_bo *batch = cmd->current;
+   assert(batch != NULL);
+
+   if (batch->used + bytes + G4VK_BATCH_RESERVED <= batch->bo->size)
+      return true;
+
+   uint32_t size = MIN2(batch->bo->size * 2, G4VK_BATCH_BO_MAX_SIZE);
+   while (size < bytes + G4VK_BATCH_RESERVED)
+      size *= 2;
+
+   VkResult result = cmd_buffer_add_batch_bo(cmd, size);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return false;
+   }
+   return true;
+}
+
+uint32_t *
+g4vk_cmd_buffer_emit_dwords(struct g4vk_cmd_buffer *cmd, uint32_t dwords)
+{
+   if (!g4vk_cmd_buffer_reserve(cmd, dwords))
+      return NULL;
+
+   struct g4vk_batch_bo *batch = cmd->current;
+   uint32_t *p = (uint32_t *)batch->bo->map + batch->used / 4;
+   batch->used += dwords * 4;
+   return p;
+}
+
+static bool
+bo_contains(const struct g4vk_batch_bo *b, const void *location)
+{
+   return b != NULL && (const char *)location >= (const char *)b->bo->map &&
+          (const char *)location + 4 <= (const char *)b->bo->map + b->used;
+}
+
+uint32_t
+g4vk_cmd_buffer_reloc(struct g4vk_cmd_buffer *cmd, void *location,
+                      struct g4vk_bo *target, uint32_t delta, bool write)
+{
+   struct g4vk_batch_bo *b;
+   if (bo_contains(cmd->current, location))
+      b = cmd->current;
+   else if (bo_contains(cmd->state_bo, location))
+      b = cmd->state_bo;
+   else
+      UNREACHABLE("relocation outside the current batch and state BOs");
+
+   struct g4vk_reloc reloc = {
+      .offset = (char *)location - (char *)b->bo->map,
+      .delta = delta,
+      .target = target,
+      .presumed = target->presumed_offset,
+      .write = write,
+   };
+   if (!g4vk_dynarray_push(&b->relocs, struct g4vk_reloc, reloc))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   return (uint32_t)reloc.presumed + delta;
+}
+
+bool
+g4vk_cmd_buffer_state_reserve(struct g4vk_cmd_buffer *cmd, uint32_t size)
+{
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   /* Room for the alignment padding of the allocations that follow. */
+   size += 256;
+
+   struct g4vk_batch_bo *s = cmd->state_bo;
+   if (s != NULL && s->used + size <= s->bo->size)
+      return true;
+
+   struct g4vk_batch_bo *state;
+   VkResult result =
+      batch_bo_create(cmd, MAX2(G4VK_STATE_BO_SIZE, align(size + 64, 4096)),
+                      &state);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return false;
+   }
+   if (!g4vk_dynarray_push(&cmd->state_bos, struct g4vk_batch_bo *, state)) {
+      batch_bo_destroy(cmd, state);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+
+   /* Offset 0 is never handed out, so that a zero binding-table or
+    * surface-state pointer stands out in a decoded batch.
+    */
+   state->used = 64;
+   cmd->state_bo = state;
+   cmd->state.sba_valid = false;
+   return true;
+}
+
+void *
+g4vk_cmd_buffer_state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size,
+                            uint32_t alignment, uint32_t *offset)
+{
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return NULL;
+
+   struct g4vk_batch_bo *s = cmd->state_bo;
+   const uint32_t start = s != NULL ? align(s->used, alignment) : 0;
+   if (s == NULL || start + size > s->bo->size) {
+      /* The caller did not reserve enough: a driver bug, but never write
+       * out of bounds.
+       */
+      assert(!"state allocation without reservation");
+      g4vk_cmd_invalid(cmd);
+      return NULL;
+   }
+
+   s->used = start + size;
+   *offset = start;
+   void *p = (char *)s->bo->map + start;
+   memset(p, 0, size);
+   return p;
+}
+
+/* ------------------------------------------------------------------------
+ * Segments and host operations
+ * ------------------------------------------------------------------------ */
+
+bool
+g4vk_cmd_buffer_split(struct g4vk_cmd_buffer *cmd)
+{
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   /* Only the commands of earlier host operations since the last split:
+    * those never write memory a later host operation reads (no storage
+    * writes on the GPU; colour and depth attachments aliasing an indirect
+    * buffer are not considered).
+    */
+   if (cmd->split_batch == cmd->current && cmd->split_used == cmd->current->used)
+      return true;
+
+   const uint32_t op_count =
+      util_dynarray_num_elements(&cmd->host_ops, struct g4vk_host_op);
+   if (util_dynarray_num_elements(&cmd->segments, struct g4vk_segment) == 0) {
+      const struct g4vk_segment first = { 0, 0 };
+      if (!g4vk_dynarray_push(&cmd->segments, struct g4vk_segment, first)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return false;
+      }
+   }
+
+   /* Terminate the batch instead of chaining: the next segment is its own
+    * execbuf.  Nothing of the 3D state survives an execbuf on Gen4 (no
+    * hardware contexts; other clients' batches run in between).  The
+    * MI_FLUSH makes the segment's render-cache writes visible to a host
+    * operation, which reads them through a WC map once the batch is idle.
+    */
+   gfx45_cmd_buffer_emit_barrier(cmd);
+   gfx45_cmd_buffer_end_batch(cmd);
+   cmd->current = NULL;
+   VkResult result = cmd_buffer_add_batch_bo(cmd, G4VK_BATCH_BO_FIRST_SIZE);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return false;
+   }
+   const struct g4vk_segment seg = {
+      .first_batch =
+         util_dynarray_num_elements(&cmd->batch_bos, struct g4vk_batch_bo *) - 1,
+      .first_op = op_count,
+   };
+   if (!g4vk_dynarray_push(&cmd->segments, struct g4vk_segment, seg)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+
+   cmd->state.render_ready = false;
+   cmd->state.sba_valid = false;
+   cmd->state.fb_emitted = false;
+   gfx45_cmd_buffer_begin_batch(cmd);
+   return true;
+}
+
+bool
+g4vk_cmd_buffer_add_host_op(struct g4vk_cmd_buffer *cmd,
+                            const struct g4vk_host_op *op)
+{
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+   /* g4vk_cmd_buffer_split() comes first, so the op lands in a segment
+    * that is not the first.
+    */
+   assert(util_dynarray_num_elements(&cmd->segments, struct g4vk_segment) > 1);
+   if (!g4vk_dynarray_push(&cmd->host_ops, struct g4vk_host_op, *op)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+   return true;
+}
+
+void
+g4vk_cmd_buffer_end_host_op(struct g4vk_cmd_buffer *cmd)
+{
+   cmd->split_batch = cmd->current;
+   cmd->split_used = cmd->current != NULL ? cmd->current->used : 0;
+}
+
+bool
+g4vk_cmd_buffer_add_cpu_job(struct g4vk_cmd_buffer *cmd,
+                            const struct g4vk_cpu_job *job)
+{
+   /* Unlike an indirect draw, a job may read what the commands of an
+    * earlier host operation (an indirect draw's 3DPRIMITIVE) write, so it
+    * shares a segment only with the jobs directly before it.
+    */
+   const uint32_t op_count =
+      util_dynarray_num_elements(&cmd->host_ops, struct g4vk_host_op);
+   if (op_count == 0 ||
+       util_dynarray_element(&cmd->host_ops, struct g4vk_host_op,
+                             op_count - 1)->kind != G4VK_HOST_OP_CPU_JOB)
+      cmd->split_batch = NULL;
+
+   const struct g4vk_host_op op = {
+      .kind = G4VK_HOST_OP_CPU_JOB,
+      .job = *job,
+   };
+   if (!g4vk_cmd_buffer_split(cmd) || !g4vk_cmd_buffer_add_host_op(cmd, &op)) {
+      job->destroy(cmd_device(cmd), job->data);
+      return false;
+   }
+   g4vk_cmd_buffer_end_host_op(cmd);
+   return true;
+}
+
+/* ------------------------------------------------------------------------
+ * vk_command_buffer_ops
+ * ------------------------------------------------------------------------ */
+
+static VkResult
+g4vk_cmd_buffer_create(struct vk_command_pool *pool,
+                       VkCommandBufferLevel level,
+                       struct vk_command_buffer **cmd_out)
+{
+   struct g4vk_cmd_buffer *cmd =
+      vk_zalloc(&pool->alloc, sizeof(*cmd), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (cmd == NULL)
+      return vk_error(pool->base.device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   /* Secondaries record into a vk_cmd_queue (replayed at
+    * vkCmdExecuteCommands).
+    */
+   VkResult result = vk_command_buffer_init_with_params(
+      &cmd->vk, &(struct vk_command_buffer_init_params) {
+         .pool = pool,
+         .ops = &g4vk_cmd_buffer_ops,
+         .level = level,
+         .needs_cmd_queue = level == VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+      });
+   if (result != VK_SUCCESS) {
+      vk_free(&pool->alloc, cmd);
+      return result;
+   }
+
+   util_dynarray_init(&cmd->batch_bos, NULL);
+   util_dynarray_init(&cmd->state_bos, NULL);
+   util_dynarray_init(&cmd->temp_bos, NULL);
+   util_dynarray_init(&cmd->segments, NULL);
+   util_dynarray_init(&cmd->host_ops, NULL);
+
+   /* Storage for the dynamic state the runtime keeps by pointer;
+    * vk_dynamic_graphics_state_clear() preserves these pointers.
+    */
+   cmd->vk.dynamic_graphics_state.vi = &cmd->state._dynamic_vi;
+   cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->state._dynamic_sl;
+
+   *cmd_out = &cmd->vk;
+   return VK_SUCCESS;
+}
+
+static void
+g4vk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
+                      VkCommandBufferResetFlags flags)
+{
+   struct g4vk_cmd_buffer *cmd =
+      container_of(vk_cmd, struct g4vk_cmd_buffer, vk);
+
+   vk_command_buffer_reset(&cmd->vk);
+   /* No BO cache yet, so RELEASE_RESOURCES and a plain reset are the same:
+    * the batch BOs go back to the kernel.
+    */
+   cmd_buffer_free_batches(cmd);
+   cmd_buffer_reset_state(cmd);
+}
+
+static void
+g4vk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
+{
+   struct g4vk_cmd_buffer *cmd =
+      container_of(vk_cmd, struct g4vk_cmd_buffer, vk);
+
+   cmd_buffer_free_batches(cmd);
+   util_dynarray_fini(&cmd->batch_bos);
+   util_dynarray_fini(&cmd->state_bos);
+   util_dynarray_fini(&cmd->temp_bos);
+   util_dynarray_fini(&cmd->segments);
+   util_dynarray_fini(&cmd->host_ops);
+   vk_command_buffer_finish(&cmd->vk);
+   vk_free(&cmd->vk.pool->alloc, cmd);
+}
+
+const struct vk_command_buffer_ops g4vk_cmd_buffer_ops = {
+   .create = g4vk_cmd_buffer_create,
+   .reset = g4vk_cmd_buffer_reset,
+   .destroy = g4vk_cmd_buffer_destroy,
+};
+
+/* ------------------------------------------------------------------------
+ * Recording
+ * ------------------------------------------------------------------------ */
+
+VKAPI_ATTR VkResult VKAPI_CALL
+g4vk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+                        const VkCommandBufferBeginInfo *pBeginInfo)
+{
+   VK_FROM_HANDLE(g4vk_cmd_buffer, cmd, commandBuffer);
+
+   /* Resets the command buffer (and its batch BOs) if it was used before. */
+   vk_command_buffer_begin(&cmd->vk, pBeginInfo);
+   cmd_buffer_reset_state(cmd);
+
+   /* Secondaries record into the runtime's vk_cmd_queue instead (see
+    * g4vk_CreateDevice) and never write their batch BO; it is allocated
+    * anyway so that every command buffer has one.
+    */
+   VkResult result = cmd_buffer_add_batch_bo(cmd, G4VK_BATCH_BO_FIRST_SIZE);
+   if (result != VK_SUCCESS)
+      return vk_command_buffer_set_error(&cmd->vk, result);
+
+   gfx45_cmd_buffer_begin_batch(cmd);
+   return vk_command_buffer_get_record_result(&cmd->vk);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+g4vk_EndCommandBuffer(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(g4vk_cmd_buffer, cmd, commandBuffer);
+
+   /* Ending inside a render pass is invalid usage; never hand out such a
+    * batch.
+    */
+   if (cmd->state.rendering.active)
+      g4vk_cmd_invalid(cmd);
+
+   if (cmd->current != NULL && !vk_command_buffer_has_error(&cmd->vk))
+      gfx45_cmd_buffer_end_batch(cmd);
+
+   return vk_command_buffer_end(&cmd->vk);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+g4vk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+                         const VkDependencyInfo *pDependencyInfo)
+{
+   VK_FROM_HANDLE(g4vk_cmd_buffer, cmd, commandBuffer);
+
+   /* Image layouts carry no meaning on Gen4 (no aux surfaces), so every
+    * barrier is the same full flush.
+    */
+   gfx45_cmd_buffer_emit_barrier(cmd);
+}
+
+/* ------------------------------------------------------------------------
+ * Events
+ *
+ * An event's state lives in host memory (struct g4vk_event), where
+ * vkSetEvent, vkResetEvent and vkGetEventStatus work on it.  Gen4 has no
+ * command that waits on memory (no MI_SEMAPHORE_WAIT), so the device-side
+ * commands are CPU jobs (g4vk_cmd_buffer_add_cpu_job): a job runs at submit
+ * time once everything recorded before it has executed, and before
+ * anything recorded after it.
+ *
+ *  - vkCmdSetEvent2 / vkCmdResetEvent2 store the state from the job, so
+ *    every stage of the source scope has completed (and its writes left
+ *    the GPU caches at the end of the batch) when the event is set.
+ *  - vkCmdWaitEvents2 polls the state from the job, then emits the full
+ *    barrier for the destination scope.  An event set by the host after
+ *    the submission is seen when vkSetEvent runs on another thread; the
+ *    submitting thread is blocked meanwhile (as for any CPU job), so a
+ *    wait that is never satisfied fails the submission with
+ *    VK_ERROR_DEVICE_LOST after G4VK_EVENT_WAIT_TIMEOUT_NS instead of
+ *    blocking forever.  Inside a render pass only events set by earlier
+ *    device commands may be waited on (no host-set ones), which the
+ *    ordering of the jobs already satisfies: there the wait is only the
+ *    barrier, and no job splits the render pass.
+ * ------------------------------------------------------------------------ */
+
+#define G4VK_EVENT_WAIT_TIMEOUT_NS (10ull * 1000 * 1000 * 1000)
+
+struct event_job {
+   struct g4vk_event *event;
+   uint32_t state;   /* VK_EVENT_SET or VK_EVENT_RESET to store; 0 waits */
+};
+
+static VkResult
+event_job_execute(struct g4vk_device *device, void *data)
+{
+   struct event_job *job = data;
+   if (job->state != 0) {
+      p_atomic_set(&job->event->state, job->state);
+      return VK_SUCCESS;
+   }
+   const int64_t deadline = os_time_get_nano() + G4VK_EVENT_WAIT_TIMEOUT_NS;
+   while (p_atomic_read(&job->event->state) != VK_EVENT_SET) {
+      if (os_time_get_nano() > deadline) {
+         mesa_loge("g4vk: vkCmdWaitEvents: the event was not set within "
+                   "%u s", (unsigned)(G4VK_EVENT_WAIT_TIMEOUT_NS / 1000000000ull));
+         return VK_ERROR_DEVICE_LOST;
+      }
+      os_time_sleep(20);
+   }
+   return VK_SUCCESS;
+}
+
+static void
+event_job_destroy(struct g4vk_device *device, void *data)
+{
+   free(data);
+}
+
+static void
+cmd_event_job(struct g4vk_cmd_buffer *cmd, VkEvent _event, uint32_t state)
+{
+   VK_FROM_HANDLE(g4vk_event, event, _event);
+
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+   struct event_job *job = malloc(sizeof(*job));
+   if (job == NULL) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   *job = (struct event_job) { .event = event, .state = state };
+   const struct g4vk_cpu_job cpu_job = {
+      .execute = event_job_execute,
+      .destroy = event_job_destroy,
+      .data = job,
+   };
+   if (!g4vk_cmd_buffer_add_cpu_job(cmd, &cpu_job) &&
+       !vk_command_buffer_has_error(&cmd->vk))
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+g4vk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent event,
+                  const VkDependencyInfo *pDependencyInfo)
+{
+   VK_FROM_HANDLE(g4vk_cmd_buffer, cmd, commandBuffer);
+   cmd_event_job(cmd, event, VK_EVENT_SET);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+g4vk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent event,
+                    VkPipelineStageFlags2 stageMask)
+{
+   VK_FROM_HANDLE(g4vk_cmd_buffer, cmd, commandBuffer);
+   cmd_event_job(cmd, event, VK_EVENT_RESET);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+g4vk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
+                    const VkEvent *pEvents,
+                    const VkDependencyInfo *pDependencyInfos)
+{
+   VK_FROM_HANDLE(g4vk_cmd_buffer, cmd, commandBuffer);
+
+   if (!cmd->state.rendering.active) {
+      for (uint32_t i = 0; i < eventCount; i++)
+         cmd_event_job(cmd, pEvents[i], 0);
+   }
+   if (!vk_command_buffer_has_error(&cmd->vk))
+      gfx45_cmd_buffer_emit_barrier(cmd);
+}

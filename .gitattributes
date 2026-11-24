@@ -1,0 +1,33 @@
+# Everything that is executed or parsed on Linux must keep LF line endings,
+# regardless of core.autocrlf on the Windows dev machine.
+*.sh            text eol=lf
+*.env           text eol=lf
+*.ini           text eol=lf
+Dockerfile      text eol=lf
+Dockerfile.*    text eol=lf
+*.dockerfile    text eol=lf
+.dockerignore   text eol=lf
+*.py            text eol=lf
+*.patch         text eol=lf -whitespace
+*.diff          text eol=lf -whitespace
+# The Mesa driver overlay is compiled on Linux (build-mesa.sh refuses CRLF).
+driver/**       text eol=lf
+driver/*.patch  text eol=lf -whitespace
+
+# Windows-side entry points: CRLF is fine for both PowerShell 5.1 and 7.
+*.ps1           text eol=crlf
+*.cmd           text eol=crlf
+*.bat           text eol=crlf
+
+*.md            text
+*.txt           text
+
+# Binary reference material
+*.pdf           binary
+*.png           binary
+*.jpg           binary
+*.zst           binary
+*.xz            binary
+*.gz            binary
+*.spv           binary
+*.aub           binary

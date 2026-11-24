@@ -1,0 +1,1092 @@
+/*
+ * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Unofficial Vulkan driver for Intel Gen4.5 (G4X / GM45) graphics.
+ * Milestone M4: graphics pipelines through the common runtime (vk_shader),
+ * VS/FS compiled per state-derived elk key at draw time, Gen4 unit state,
+ * one colour attachment plus packed depth/stencil, descriptors (UBOs,
+ * sampled images, samplers) through per-stage binding tables, push
+ * constants through CURBE, BLT copies, X11 swapchains through the common
+ * WSI code.  See STATUS.md for what is refused.
+ */
+
+#ifndef G4VK_PRIVATE_H
+#define G4VK_PRIVATE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "dev/intel_device_info.h"
+#include "isl/isl.h"
+#include "util/hash_table.h"
+#include "util/list.h"
+#include "util/log.h"
+#include "util/simple_mtx.h"
+#include "util/u_dynarray.h"
+
+#include "vk_buffer.h"
+#include "vk_buffer_view.h"
+#include "vk_command_buffer.h"
+#include "vk_descriptor_set_layout.h"
+#include "vk_device.h"
+#include "vk_device_memory.h"
+#include "vk_graphics_state.h"
+#include "vk_image.h"
+#include "vk_instance.h"
+#include "vk_log.h"
+#include "vk_physical_device.h"
+#include "vk_query_pool.h"
+#include "vk_queue.h"
+#include "vk_sampler.h"
+#include "vk_shader.h"
+#include "vk_sync.h"
+#include "wsi_common.h"
+
+#include "compiler/spirv/nir_spirv.h"
+#include "compiler/elk/elk_compiler.h"
+
+#include "g4vk_bo.h"
+
+struct pipe_context;
+struct pipe_screen;
+#include "g4vk_entrypoints.h"
+
+/* util_dynarray_append() cannot report allocation failure; this can. */
+#define g4vk_dynarray_push(buf, type, v) ({                     type *__p = util_dynarray_grow(buf, type, 1);                if (__p != NULL)                                                *__p = (v);                                               __p != NULL;                                              })
+
+/* vk_errorf() is silent in release builds unless debug logging is enabled
+ * on the instance; failures the user must see also go to mesa_loge().
+ */
+#define g4vk_loud_errorf(obj, error, fmt, ...)                          (mesa_loge("g4vk: " fmt, ##__VA_ARGS__),                            vk_errorf(obj, error, fmt, ##__VA_ARGS__))
+
+#define G4VK_API_VERSION VK_MAKE_API_VERSION(0, 1, 1, VK_HEADER_VERSION)
+
+#define G4VK_MAX_MEMORY_TYPES 2
+#define G4VK_MAX_MEMORY_HEAPS 1
+
+/* Must match get_properties() (maxPerSetDescriptors). */
+#define G4VK_MAX_PER_SET_DESCRIPTORS 1024
+
+struct intel_batch_decode_ctx;
+struct intel_vue_map;
+struct elk_compiler;
+struct nir_shader;
+
+struct g4vk_instance {
+   struct vk_instance vk;
+};
+
+VK_DEFINE_HANDLE_CASTS(g4vk_instance, vk.base, VkInstance,
+                       VK_OBJECT_TYPE_INSTANCE)
+
+struct g4vk_memory_type {
+   VkMemoryPropertyFlags property_flags;
+   uint32_t heap_index;
+};
+
+struct g4vk_physical_device {
+   struct vk_physical_device vk;
+
+   struct g4vk_instance *instance;
+   struct intel_device_info info;
+   struct isl_device isl_dev;
+   struct elk_compiler *compiler;
+
+   /* Render node used for queries; owned by the physical device. */
+   int local_fd;
+   char path[64];
+
+   bool has_master;
+   int64_t master_major, master_minor;
+   bool has_local;
+   int64_t local_major, local_minor;
+
+   uint64_t gtt_size;
+
+   struct {
+      uint32_t type_count;
+      struct g4vk_memory_type types[G4VK_MAX_MEMORY_TYPES];
+      uint32_t heap_count;
+      VkMemoryHeap heaps[G4VK_MAX_MEMORY_HEAPS];
+   } memory;
+
+   uint8_t pipeline_cache_uuid[VK_UUID_SIZE];
+   uint8_t driver_uuid[VK_UUID_SIZE];
+   uint8_t device_uuid[VK_UUID_SIZE];
+
+   struct vk_sync_type sync_syncobj_type;
+   const struct vk_sync_type *sync_types[2];
+
+   struct wsi_device wsi_device;
+
+   /* llvmpipe screen for compute on the CPU (g4vk_compute.c), created on
+    * first use under cpu_mtx.
+    */
+   simple_mtx_t cpu_mtx;
+   struct pipe_screen *cpu_screen;
+};
+
+VK_DEFINE_HANDLE_CASTS(g4vk_physical_device, vk.base, VkPhysicalDevice,
+                       VK_OBJECT_TYPE_PHYSICAL_DEVICE)
+
+struct g4vk_queue {
+   struct vk_queue vk;
+};
+
+/* ------------------------------------------------------------------------
+ * Compiled kernels.  A variant is one elk compilation for one key; each
+ * kernel lives in its own BO (KSP is a relocated graphics address on Gen4,
+ * docs/research/07 A12, with General State Base Address = 0).
+ * ------------------------------------------------------------------------ */
+
+struct g4vk_variant {
+   struct g4vk_bo *bo;          /* the kernel at offset 0; mapped */
+   uint32_t program_size;
+   void *prog_data;             /* elk_{vs,fs,sf,clip}_prog_data, ralloc */
+   void *key;                   /* [uint32_t size][size bytes], ralloc */
+
+   /* VS/FS: prog_data->param, kept (elk may reorder VS uniforms). */
+   uint32_t *param;
+
+   /* VS/FS that spill: scratch for every thread of the stage. */
+   struct g4vk_bo *scratch_bo;
+   uint32_t scratch_per_thread;   /* bytes, power of two >= 1 KiB */
+};
+
+/* CURBE parameter of a VS/FS: a push-constant dword at byte offset x.
+ * Values below 2^16 are elk builtins (elk_param_builtin).
+ */
+#define G4VK_PARAM_PUSH(x)       (0x10000u | (x))
+#define G4VK_PARAM_IS_PUSH(p)    (((p) & 0xffff0000u) == 0x10000u)
+#define G4VK_PARAM_PUSH_OFFSET(p) ((p) & 0xffffu)
+/* gl_ViewIndex of the view being drawn (multiview replay). */
+#define G4VK_PARAM_VIEW_INDEX    0x20000u
+/* Bytes of the storage buffer (OpArrayLength) or elements of the texel
+ * buffer at stage surface slot x.
+ */
+#define G4VK_PARAM_BUFFER_SIZE(x)       (0x30000u | (x))
+#define G4VK_PARAM_IS_BUFFER_SIZE(p)    (((p) & 0xffff0000u) == 0x30000u)
+#define G4VK_PARAM_BUFFER_SIZE_SLOT(p)  ((p) & 0xffffu)
+
+#define G4VK_MAX_SETS            4
+#define G4VK_MAX_PUSH_SIZE       128
+#define G4VK_MAX_DYNAMIC_BUFFERS 16
+
+/* Per-stage binding-table layout (STATUS.md "Binding tables"):
+ *
+ *   FS:  [0 .. surface_start - 1] render targets 0 .. n-1, n the highest
+ *        colour output location written plus one, at least 1 (null
+ *        surfaces where the rendering has no attachment);
+ *        [surface_start ..] the shader's surfaces in bind-map order;
+ *   VS:  [0 ..] the shader's surfaces.
+ *
+ * A shader's surfaces are its sampled images first, then its UBOs, each
+ * (set, binding, array element) once, in first-use order.  Texture
+ * instructions carry the binding-table index of their image and the index
+ * of their sampler in the stage's SAMPLER_STATE array; load_ubo carries the
+ * binding-table index of its buffer.
+ */
+/* 8 RTs + 16 sampled images + 4 storage images + 12 UBOs + 4 SSBOs = 44
+ * at the per-stage limits; the binding-table index is 8 bits.  Entries
+ * that elk's sampler key covers (textures, ELK_MAX_SAMPLERS) are allocated
+ * first and must stay below 32.
+ */
+#define G4VK_MAX_STAGE_SURFACES  64
+#define G4VK_MAX_STAGE_SAMPLERS  16   /* 4-bit sampler index */
+
+enum g4vk_bind_kind {
+   G4VK_BIND_TEXTURE,
+   G4VK_BIND_UBO,
+   G4VK_BIND_SAMPLER,
+   /* A sampled view of an input attachment: one layer, the view's base
+    * layer plus the multiview view being replayed (texelFetch at
+    * gl_FragCoord, nir_lower_input_attachments).
+    */
+   G4VK_BIND_INPUT_ATTACHMENT,
+   /* A uniform texel buffer: SURFTYPE_BUFFER of the view's format, read
+    * with ld (texelFetch); out-of-range ld returns zero.
+    */
+   G4VK_BIND_TEXEL_BUFFER,
+   /* A storage buffer read as a UBO: the same buffer SURFACE_STATE. */
+   G4VK_BIND_SSBO,
+};
+
+/* g4vk_bind_entry::set of the driver's own nearest sampler, used by texel
+ * fetches and size queries that have no sampler descriptor.
+ */
+#define G4VK_BIND_SET_INTERNAL 0xff
+
+/* g4vk_bind_entry::flags of samplers: the texture dimensionalities they
+ * are used with, for the Gen4 address-mode rules (genX_draw.c
+ * emit_samplers).
+ */
+#define G4VK_SAMPLER_USED_CUBE   (1u << 0)
+#define G4VK_SAMPLER_USED_1D     (1u << 1)
+#define G4VK_SAMPLER_USED_OTHER  (1u << 2)
+
+struct g4vk_bind_entry {
+   uint8_t kind;        /* enum g4vk_bind_kind */
+   uint8_t set;
+   uint16_t binding;
+   uint32_t element;    /* array element */
+   uint32_t flags;
+};
+
+struct g4vk_bind_map {
+   uint32_t surface_start;     /* binding-table index of surfaces[0] */
+   uint32_t surface_count;
+   struct g4vk_bind_entry surfaces[G4VK_MAX_STAGE_SURFACES];
+   uint32_t sampler_count;
+   struct g4vk_bind_entry samplers[G4VK_MAX_STAGE_SAMPLERS];
+   /* Byte offset of the gl_ViewIndex uniform, UINT32_MAX if unused. */
+   uint32_t view_index_offset;
+   /* Buffer sizes (get_ssbo_size, texel buffer txs): the uniform dword at
+    * buffer_size_offset + 4 * s is the size of surface slot s, for
+    * s < buffer_size_count (G4VK_PARAM_BUFFER_SIZE).
+    */
+   uint32_t buffer_size_offset;
+   uint32_t buffer_size_count;
+   /* G4VK_SHADER_* */
+   uint32_t flags;
+};
+
+/* g4vk_bind_map::flags: the pipeline enables sample shading (FS). */
+#define G4VK_SHADER_SAMPLE_SHADING (1u << 0)
+/* The shader has texture operations emulated per variant with the sampler
+ * state (g4vk_nir_tex.c).
+ */
+#define G4VK_SHADER_TEX_EMU        (1u << 1)
+
+/* Driver texture state of a variant key: G4VK_IB_SAMPLER_* and G4VK_TS_*
+ * by sampler index, G4VK_IB_TEX_* and G4VK_TX_* by binding-table index.
+ * (Not in elk's gfx6_gather_wa: that is a PACKED enum, one byte.)
+ */
+struct g4vk_tex_key {
+   uint32_t samp[ELK_MAX_SAMPLERS];
+   uint32_t tex[ELK_MAX_SAMPLERS];
+   /* G4VK_SHADER_TEX_EMU: mipLodBias, minLod, maxLod by sampler index. */
+   float lod[G4VK_MAX_STAGE_SAMPLERS][3];
+};
+
+/* The draw-time VS variant key.  Hashed as bytes: memset it. */
+struct g4vk_vs_key {
+   struct elk_vs_prog_key elk;
+   struct g4vk_tex_key tex;
+};
+
+/* The draw-time FS variant key: elk's key plus the state of the
+ * per-variant lowering of g4vk_nir_msaa.c.  Hashed as bytes: memset it.
+ */
+struct g4vk_fs_key {
+   struct elk_fs_prog_key elk;
+   struct g4vk_tex_key tex;
+   uint8_t samples;            /* of the rendering: 1 or 4 */
+   uint8_t sample_mask;        /* pipeline pSampleMask, low 4 bits */
+   bool per_sample;            /* gl_FragCoord at the sample position */
+   bool alpha_to_coverage;
+   uint32_t pad;
+};
+
+/* g4vk_nir_lower.c: texelFetch/textureSize/textureSamples of a 4-sample
+ * image on its 2W x 2H surface.
+ */
+const char *g4vk_nir_lower_ms_tex(nir_tex_instr *tex, bool *removed);
+
+/* g4vk_nir_tex.c: NULL, or what the sampler state does not allow. */
+const char *g4vk_nir_lower_tex_emu(nir_shader *nir,
+                                   const struct elk_sampler_prog_key_data *key,
+                                   const struct g4vk_tex_key *gk);
+
+/* g4vk_nir_msaa.c */
+bool g4vk_nir_lower_fs_msaa(nir_shader *nir, const struct g4vk_fs_key *key);
+
+struct g4vk_variant_cache {
+   simple_mtx_t lock;
+   void *mem_ctx;
+   struct hash_table *table;    /* key -> struct g4vk_variant */
+};
+
+struct g4vk_shader {
+   struct vk_shader vk;
+   /* Lowered NIR; variants are compiled from clones of it. */
+   struct nir_shader *nir;
+   /* Descriptors the NIR refers to, by binding-table / sampler index. */
+   struct g4vk_bind_map bind;
+   struct g4vk_variant_cache variants;
+};
+
+/* A compute shader (g4vk_compute.c): llvmpipe state plus the descriptor
+ * table layout of its constant buffer 0.
+ */
+#define G4VK_CS_MAX_BINDINGS 64
+#define G4VK_CS_MAX_SLOTS    256
+/* llvmpipe's flat slots (PIPE_MAX_SHADER_SAMPLER_VIEWS, PIPE_MAX_SAMPLERS,
+ * PIPE_MAX_SHADER_IMAGES).
+ */
+#define G4VK_CS_MAX_TEXTURES 128
+#define G4VK_CS_MAX_SAMPLERS 32
+#define G4VK_CS_MAX_IMAGES   64
+#define G4VK_CS_NO_SLOT      UINT32_MAX
+
+/* One (set, binding) a compute shader uses: its first slot in each slot
+ * space it is accessed through (G4VK_CS_NO_SLOT if not), one slot per array
+ * element.  A combined image/sampler has a texture and a sampler slot.
+ */
+struct g4vk_cs_binding {
+   uint32_t set;
+   uint32_t binding;
+   uint32_t count;
+   uint32_t slot;      /* descriptor table (UBO, SSBO) */
+   uint32_t tex;       /* sampler views (sampled images, uniform texel buffers) */
+   uint32_t samp;      /* sampler states */
+   uint32_t img;       /* shader images (storage images, storage texel buffers) */
+};
+
+struct g4vk_cs_shader {
+   struct vk_shader vk;
+   /* Lowered NIR (serialised form; llvmpipe owns a clone). */
+   struct nir_shader *nir;
+   void *cso;
+   uint32_t block[3];
+   uint32_t binding_count;
+   uint32_t slot_count, tex_count, samp_count, img_count;
+   /* Image slots the shader may write (stores, atomics): copied back. */
+   uint64_t img_written;
+   struct g4vk_cs_binding bindings[G4VK_CS_MAX_BINDINGS];
+};
+
+struct g4vk_device {
+   struct vk_device vk;
+   struct g4vk_physical_device *physical;
+
+   /* llvmpipe context (g4vk_compute.c), created on first use; every use
+    * holds cpu_mtx.
+    */
+   simple_mtx_t cpu_mtx;
+   struct pipe_context *cpu_ctx;
+
+   int fd;
+   uint32_t context_id;
+
+   /* MI_BATCH_BUFFER_END + MI_NOOP: the batch for submissions that carry
+    * only waits and signals.
+    */
+   struct g4vk_bo *trivial_batch_bo;
+
+   /* Bumped for every execbuf; see g4vk_bo::exec_serial. */
+   uint64_t exec_serial;
+
+   /* The driver's own command entrypoints, for primaries and for replaying
+    * secondaries (vk_device::command_dispatch_table).
+    */
+   struct vk_device_dispatch_table cmd_dispatch;
+
+   /* INTEL_DEBUG=bat */
+   struct intel_batch_decode_ctx *decoder;
+
+   /* Driver-supplied CLIP and SF kernels, keyed on elk_clip/sf_prog_key. */
+   struct g4vk_variant_cache ff_kernels;
+
+   /* Internal shaders for clears (g4vk_shader.c): the VS passes the
+    * position through, the FS writes push-constant dwords 0-3 to RT 0
+    * unconverted (so the same shader clears float and integer formats).
+    */
+   struct {
+      struct g4vk_shader *vs;
+      struct g4vk_shader *fs;
+   } clear;
+
+   /* Internal fragment shaders for depth/stencil copies (Y-tiled, so not
+    * on the BLT engine): both fetch one texel of binding-table entry 1 at
+    * frag_coord + push.xy.  read_fs writes (texel >> push[3]) & push[2]
+    * to an integer RT 0; depth_fs writes it as depth (push[4] != 0: the
+    * raw bits as a float, else (texel & push[2]) * push[3] as a float).
+    */
+   struct {
+      /* Colour resolve of a 4-sample image's 2W x 2H surface: RT0 = the
+       * average of texels 2 * (frag_coord.xy + push.xy) + {0,1}^2, or the
+       * first (sample 0) if push[2] != 0.
+       */
+      struct g4vk_shader *resolve_fs;
+      struct g4vk_shader *read_fs;
+      struct g4vk_shader *depth_fs;
+      /* Discards unless (texel & push[2]) != 0: one stencil bit plane. */
+      struct g4vk_shader *stencil_fs;
+      /* vkCmdBlitImage: RT0 = texture(t, frag_coord.xy * push.xy +
+       * push.zw) of a one-level surface, returning float, int or uint
+       * (enum g4vk_blit_kind).
+       */
+      struct g4vk_shader *blit_fs[3];
+      /* Linear blits of 3D images: the float blit FS sampling two source
+       * slices (textures 1 and 2) and mixing them with weight push[4].
+       */
+      struct g4vk_shader *blit_3d_fs;
+   } copy;
+
+   /* Fragment shader without outputs, for pipelines that have none. */
+   struct g4vk_shader *empty_fs;
+
+   struct g4vk_queue queue;
+};
+
+VK_DEFINE_HANDLE_CASTS(g4vk_device, vk.base, VkDevice,
+                       VK_OBJECT_TYPE_DEVICE)
+
+struct g4vk_device_memory {
+   struct vk_device_memory vk;
+   struct g4vk_bo *bo;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_device_memory, vk.base, VkDeviceMemory,
+                               VK_OBJECT_TYPE_DEVICE_MEMORY)
+
+struct g4vk_buffer {
+   struct vk_buffer vk;
+
+   /* Set by vkBindBufferMemory2; not owned. */
+   struct g4vk_bo *bo;
+   uint64_t offset;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_buffer, vk.base, VkBuffer,
+                               VK_OBJECT_TYPE_BUFFER)
+
+struct g4vk_buffer_view {
+   struct vk_buffer_view vk;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_buffer_view, vk.base, VkBufferView,
+                               VK_OBJECT_TYPE_BUFFER_VIEW)
+
+struct g4vk_image {
+   struct vk_image vk;
+
+   /* One surface: Gen4 stores stencil packed with depth. */
+   struct isl_surf surf;
+
+   /* Set by vkBindImageMemory2; not owned. */
+   struct g4vk_bo *bo;
+   uint64_t offset;
+
+   /* BC6H/BC7 (no Gen4 sampler support): @surf holds the decoded texels
+    * (linear, RGBA16F or RGBA8), and the application's blocks live in
+    * @block_surf (linear, the compressed format) at @block_offset in the
+    * same memory.  Copies and compute read and write the blocks
+    * (g4vk_image_physical_alias); every write of them is followed by a CPU
+    * decode into @surf (g4vk_cmd_buffer_decode_bc).
+    */
+   bool bc_emulated;
+   struct isl_surf block_surf;
+   uint64_t block_offset;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_image, vk.base, VkImage,
+                               VK_OBJECT_TYPE_IMAGE)
+
+/* A shallow alias of @in as copies and compute see it, @out: a 4-sample
+ * image as its single-sample 2W x 2H surface (g4vk_image.c), every sample
+ * alike; a BC-emulated image as its block surface.  Any other image is
+ * copied unchanged.
+ */
+static inline void
+g4vk_image_physical_alias(const struct g4vk_image *in, struct g4vk_image *out)
+{
+   *out = *in;
+   if (in->bc_emulated) {
+      out->surf = in->block_surf;
+      out->offset = in->offset + in->block_offset;
+      out->bc_emulated = false;
+   }
+   if (in->vk.samples == VK_SAMPLE_COUNT_4_BIT) {
+      out->vk.extent.width *= 2;
+      out->vk.extent.height *= 2;
+      out->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   }
+}
+
+struct g4vk_image_view {
+   struct vk_image_view vk;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_image_view, vk.base, VkImageView,
+                               VK_OBJECT_TYPE_IMAGE_VIEW)
+
+struct g4vk_sampler {
+   struct vk_sampler vk;
+   /* What SAMPLER_STATE needs beyond vk_sampler (packed per draw). */
+   VkFilter mag_filter, min_filter;
+   VkSamplerMipmapMode mipmap_mode;
+   float mip_lod_bias, min_lod, max_lod;
+   bool anisotropy_enable;
+   float max_anisotropy;
+   bool compare_enable;
+   VkCompareOp compare_op;
+   bool unnormalized_coordinates;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_sampler, vk.base, VkSampler,
+                               VK_OBJECT_TYPE_SAMPLER)
+
+/* Host-side state only; device-side event commands are not implemented. */
+struct g4vk_event {
+   struct vk_object_base base;
+   uint32_t state; /* VK_EVENT_SET or VK_EVENT_RESET */
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_event, base, VkEvent,
+                               VK_OBJECT_TYPE_EVENT)
+
+struct g4vk_query_pool {
+   struct vk_query_pool vk;
+   /* Occlusion pools: 32 bytes per query (g4vk_query.c), mapped. */
+   struct g4vk_bo *bo;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_query_pool, vk.base, VkQueryPool,
+                               VK_OBJECT_TYPE_QUERY_POOL)
+
+/* ------------------------------------------------------------------------
+ * Descriptors: CPU-side only in M2.  A set is an array of typed slots; the
+ * mapping to Gen4 binding tables / sampler state is M3+ work.
+ * ------------------------------------------------------------------------ */
+
+struct g4vk_descriptor_set_binding_layout {
+   VkDescriptorType type;
+   uint32_t descriptor_count;
+   /* Index of the first slot of this binding in g4vk_descriptor_set. */
+   uint32_t descriptor_index;
+   /* Dynamic buffers: index of the first one in the set's dynamic offsets
+    * (binding-number order, as vkCmdBindDescriptorSets consumes them).
+    */
+   uint32_t dynamic_index;
+   /* descriptor_count entries, or NULL. */
+   struct g4vk_sampler **immutable_samplers;
+};
+
+struct g4vk_descriptor_set_layout {
+   struct vk_descriptor_set_layout vk;
+
+   uint32_t binding_count; /* highest binding number + 1 */
+   uint32_t descriptor_count;
+   struct g4vk_descriptor_set_binding_layout *bindings;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_descriptor_set_layout, vk.base,
+                               VkDescriptorSetLayout,
+                               VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT)
+
+struct g4vk_descriptor {
+   VkDescriptorType type;
+   union {
+      struct {
+         struct g4vk_image_view *image_view;
+         struct g4vk_sampler *sampler;
+         VkImageLayout layout;
+      } image;
+      struct {
+         struct g4vk_buffer *buffer;
+         VkDeviceSize offset;
+         VkDeviceSize range;
+      } buffer;
+      struct g4vk_buffer_view *buffer_view;
+   };
+};
+
+struct g4vk_descriptor_pool;
+
+struct g4vk_descriptor_set {
+   struct vk_object_base base;
+   struct g4vk_descriptor_set_layout *layout;
+   struct g4vk_descriptor_pool *pool;
+   struct list_head pool_link;
+   uint32_t descriptor_count;
+   struct g4vk_descriptor descriptors[];
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_descriptor_set, base, VkDescriptorSet,
+                               VK_OBJECT_TYPE_DESCRIPTOR_SET)
+
+struct g4vk_descriptor_pool {
+   struct vk_object_base base;
+   VkDescriptorPoolCreateFlags flags;
+   uint32_t max_sets;
+   uint32_t max_descriptors;
+   uint32_t set_count;
+   uint32_t descriptor_count;
+   struct list_head sets;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_descriptor_pool, base, VkDescriptorPool,
+                               VK_OBJECT_TYPE_DESCRIPTOR_POOL)
+
+/* ------------------------------------------------------------------------
+ * Command buffers: commands go straight into batch BOs (no software command
+ * list).  When a batch BO fills up, it is chained to a new, larger one with
+ * MI_BATCH_BUFFER_START.  Every address written into a batch is recorded as
+ * a relocation; the kernel processes them on every execbuf (no NO_RELOC).
+ * ------------------------------------------------------------------------ */
+
+struct g4vk_reloc {
+   uint32_t offset;     /* byte offset of the address dword in its BO */
+   uint32_t delta;
+   struct g4vk_bo *target;
+   /* Target address the dword holds now: written at record time, updated
+    * after every execbuf.  The kernel skips a relocation whose presumed
+    * offset matches the target's position, so this must be the value in
+    * memory, not the target's latest known offset.
+    */
+   uint64_t presumed;
+   bool write;
+};
+
+/* An address in a packed command or state: @bo + @offset, or the absolute
+ * value @offset if @bo is NULL (General State Base Address is 0).
+ */
+struct g4vk_address {
+   struct g4vk_bo *bo;
+   uint64_t offset;
+   bool write;
+};
+
+struct g4vk_batch_bo {
+   struct g4vk_bo *bo;
+   uint32_t used;                 /* bytes */
+   /* Offset of the MI_BATCH_BUFFER_START to the next batch BO, 0 if this
+    * is the last one (a chained BO is never empty).
+    */
+   uint32_t chain_offset;
+   struct util_dynarray relocs;   /* struct g4vk_reloc */
+};
+
+struct g4vk_vb_binding {
+   struct g4vk_bo *bo;     /* NULL: unbound */
+   uint64_t offset;        /* in @bo */
+   uint64_t size;
+};
+
+struct g4vk_ib_binding {
+   struct g4vk_bo *bo;
+   uint64_t offset;
+   uint64_t size;
+   VkIndexType type;
+};
+
+/* Colour attachments supported per render pass: one render-target write
+ * per attachment from the FS, binding-table entries 0-7 (elk's
+ * nr_color_regions; crocus exposes 8 render targets on Gen4).
+ */
+#define G4VK_MAX_RTS 8
+
+/* One subresource rendered to: an image view's, or one an image clear
+ * renders to directly.
+ */
+struct g4vk_attachment {
+   struct g4vk_image *image;   /* NULL: none */
+   VkFormat format;            /* view format */
+   uint32_t level, layer;
+   /* Colour resolve at the end of the pass (resolve_image NULL: none). */
+   struct g4vk_image *resolve_image;
+   VkFormat resolve_format;
+   uint32_t resolve_level, resolve_layer;
+   VkResolveModeFlagBits resolve_mode;
+};
+
+struct g4vk_rendering {
+   bool active;
+   VkRect2D area;
+   /* Framebuffer size: the smallest attachment, else the render area. */
+   uint32_t width, height;
+   uint32_t color_count;
+   struct g4vk_attachment color[G4VK_MAX_RTS];   /* image may be NULL */
+   /* Packed depth/stencil (Gen4 has no separate stencil). */
+   struct g4vk_attachment ds;
+   bool has_depth, has_stencil;
+   /* Multiview: every draw and clear is replayed once per view in
+    * view_mask, rendering to array layer (attachment layer + view).
+    */
+   uint32_t view_mask;
+   uint32_t layer_count;      /* VkRenderingInfo::layerCount */
+   /* Added to every attachment layer while emitting: the view being
+    * replayed, or the layer a layered clear is writing.  Changing it
+    * re-emits the depth buffer (state.fb_emitted).
+    */
+   uint32_t layer_offset;
+   /* Drawing Rectangle Origin: set only by the internal depth/stencil
+    * writes (no colour attachment, shaders that subtract it from
+    * gl_FragCoord), for a cube face whose intra-tile position is not
+    * 8-pixel aligned (genX_draw.c face_image_surf).
+    */
+   uint32_t origin_x, origin_y;
+   /* The emitted depth buffer selects a level/layer other than 0 through
+    * LOD / Minimum Array Element (computed depth refused: genX_draw.c).
+    */
+   bool ds_native_select;
+   /* Sample count of the attachments (1 or 4).  A 4-sample rendering is
+    * done at twice the width and height on the 2W x 2H surfaces of its
+    * images (g4vk_image.c); width, height, area and every rectangle stay
+    * logical and are scaled when emitted (g4vk_rendering_scale).
+    */
+   uint32_t samples;
+   /* VK_RENDERING_SUSPENDING_BIT: no resolves at this end. */
+   bool suspending;
+   /* No attachment: samples follows the pipeline's rasterizationSamples
+    * (genX_draw.c fill_app_state).
+    */
+   bool no_attachments;
+};
+
+/* 2 for a 4-sample image (stored at twice the width and height), else 1. */
+static inline uint32_t
+g4vk_image_ms_scale(const struct vk_image *image)
+{
+   return image->samples == VK_SAMPLE_COUNT_4_BIT ? 2 : 1;
+}
+
+static inline uint32_t
+g4vk_rendering_scale(const struct g4vk_rendering *r)
+{
+   return r->samples == 4 ? 2 : 1;
+}
+
+enum g4vk_blit_kind {
+   G4VK_BLIT_FLOAT,
+   G4VK_BLIT_SINT,
+   G4VK_BLIT_UINT,
+};
+
+struct g4vk_descriptor_state {
+   struct g4vk_descriptor_set *sets[G4VK_MAX_SETS];
+   uint32_t dynamic_offsets[G4VK_MAX_SETS][G4VK_MAX_DYNAMIC_BUFFERS];
+};
+
+/* Host operations: CPU work done at submit time between two segments of a
+ * command buffer (g4vk_queue.c).  A command buffer that records one is
+ * split there: the batch is terminated and a new one begins, so that the
+ * operation runs after everything recorded before it has executed and
+ * before anything recorded after it is submitted.  Indirect draws use it
+ * to read their parameters; it is also where CPU pre/post steps of later
+ * work (compute, storage buffers) can go.
+ */
+enum g4vk_host_op_kind {
+   /* Read a VkDraw(Indexed)IndirectCommand and write it into a
+    * placeholder 3DPRIMITIVE (MI_NOOPs at record time).
+    */
+   G4VK_HOST_OP_INDIRECT_DRAW,
+   /* A CPU job (g4vk_cmd_buffer_add_cpu_job): @execute runs at every
+    * submission of the command buffer, @destroy once at reset or destroy.
+    * Everything the job uses is resolved at record time and owned by
+    * @data.  A failing @execute loses the device.
+    */
+   G4VK_HOST_OP_CPU_JOB,
+};
+
+struct g4vk_device;
+
+struct g4vk_cpu_job {
+   VkResult (*execute)(struct g4vk_device *device, void *data);
+   void (*destroy)(struct g4vk_device *device, void *data);
+   void *data;
+};
+
+struct g4vk_host_op {
+   enum g4vk_host_op_kind kind;
+   union {
+      struct g4vk_cpu_job job;
+      struct {
+         struct g4vk_batch_bo *batch;   /* holds the placeholder */
+         uint32_t prim_offset;          /* bytes, in @batch */
+         /* Draw-parameter VB data (first vertex, base instance) to patch:
+          * @params_state + @params_offset, or NULL.
+          */
+         struct g4vk_batch_bo *params_state;
+         uint32_t params_offset;
+         struct g4vk_bo *bo;            /* the indirect buffer, mapped */
+         uint64_t offset;               /* of this draw's command in @bo */
+         /* vkCmdDraw*IndirectCount: the draw is skipped unless @index is
+          * below the count at @count_offset in @count_bo (mapped).
+          */
+         struct g4vk_bo *count_bo;
+         uint64_t count_offset;
+         uint32_t index;
+         uint32_t topology;             /* _3DPRIM_* */
+         bool indexed;
+      } draw;
+   };
+};
+
+/* One execbuf of a split command buffer: batch_bos[first_batch] onwards up
+ * to the next segment, preceded by host_ops[first_op] up to the next
+ * segment's first_op.
+ */
+struct g4vk_segment {
+   uint32_t first_batch;
+   uint32_t first_op;
+};
+
+struct g4vk_cmd_buffer {
+   struct vk_command_buffer vk;
+
+   /* struct g4vk_batch_bo *, in execution order. */
+   struct util_dynarray batch_bos;
+   struct g4vk_batch_bo *current;
+
+   /* Indirect state (unit state, viewports, binding tables, surface state,
+    * constants, small uploads).  The current one is the Surface State Base
+    * Address.  struct g4vk_batch_bo * (a BO plus its relocations).
+    */
+   struct util_dynarray state_bos;
+   struct g4vk_batch_bo *state_bo;
+
+   /* Scratch BOs of this recording (temporaries of depth/stencil
+    * copies), struct g4vk_bo *, released at reset.
+    */
+   struct util_dynarray temp_bos;
+
+   /* struct g4vk_segment: empty when the command buffer was never split
+    * (one execbuf), else every segment including the first.
+    */
+   struct util_dynarray segments;
+   /* struct g4vk_host_op, in recording order. */
+   struct util_dynarray host_ops;
+   /* Batch position right after the last host operation's commands: a
+    * host operation recorded when nothing has been recorded since needs no
+    * new split.
+    */
+   struct g4vk_batch_bo *split_batch;
+   uint32_t split_used;
+
+   struct {
+      /* Emitted in this command buffer: PIPELINE_SELECT and the invariant
+       * 3D state; STATE_BASE_ADDRESS for the current state_bo.
+       */
+      bool render_ready;
+      bool sba_valid;
+      /* 3DSTATE_DEPTH_BUFFER and DRAWING_RECTANGLE (non-pipelined) for
+       * the current rendering are in the batch.
+       */
+      bool fb_emitted;
+
+      struct g4vk_shader *vs, *fs;
+      struct g4vk_cs_shader *cs;
+      struct g4vk_vb_binding vb[MESA_VK_MAX_VERTEX_BINDINGS];
+      struct g4vk_ib_binding ib;
+      struct g4vk_rendering rendering;
+      struct g4vk_descriptor_state desc;
+      /* The compute bind point. */
+      struct g4vk_descriptor_state cs_desc;
+      /* Occlusion queries begun and not ended (statistics enabled). */
+      uint32_t occlusion_active;
+      uint8_t push[G4VK_MAX_PUSH_SIZE];
+
+      struct vk_vertex_input_state _dynamic_vi;
+      struct vk_sample_locations_state _dynamic_sl;
+   } state;
+};
+
+VK_DEFINE_HANDLE_CASTS(g4vk_cmd_buffer, vk.base, VkCommandBuffer,
+                       VK_OBJECT_TYPE_COMMAND_BUFFER)
+
+extern const struct vk_command_buffer_ops g4vk_cmd_buffer_ops;
+
+/* Space for MI_BATCH_BUFFER_START (2 dwords) or MI_BATCH_BUFFER_END
+ * (1 dword) plus QWord padding, kept free at the end of every batch BO.
+ */
+#define G4VK_BATCH_RESERVED 16
+
+/* Returns space for @dwords dwords in the current batch BO, chaining to a
+ * new batch BO when needed.  NULL on allocation failure; the error is then
+ * recorded on the command buffer.
+ */
+uint32_t *g4vk_cmd_buffer_emit_dwords(struct g4vk_cmd_buffer *cmd,
+                                      uint32_t dwords);
+
+/* Makes sure @dwords dwords fit in the current batch BO without chaining
+ * (chains first if they do not).  False on allocation failure.
+ */
+bool g4vk_cmd_buffer_reserve(struct g4vk_cmd_buffer *cmd, uint32_t dwords);
+
+/* Records a relocation for the address dword at @location, which must be
+ * inside the current batch BO or the current state BO, and returns the
+ * value to write there now: the target's presumed address plus @delta.
+ */
+uint32_t g4vk_cmd_buffer_reloc(struct g4vk_cmd_buffer *cmd, void *location,
+                               struct g4vk_bo *target, uint32_t delta,
+                               bool write);
+
+/* Indirect state.  g4vk_cmd_buffer_state_reserve() makes sure @size bytes
+ * fit in the current state BO, switching to a new one (and invalidating
+ * STATE_BASE_ADDRESS) if needed; callers reserve an upper bound for
+ * everything one operation allocates, so that all of it lands in one
+ * state BO.  g4vk_cmd_buffer_state_alloc() returns the CPU pointer and the
+ * offset from Surface State Base Address, NULL on failure (the error is
+ * recorded on @cmd).
+ */
+bool g4vk_cmd_buffer_state_reserve(struct g4vk_cmd_buffer *cmd,
+                                   uint32_t size);
+void *g4vk_cmd_buffer_state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size,
+                                  uint32_t align, uint32_t *offset);
+
+/* Invalid usage (or a driver bug) detected while recording: logged with
+ * its location, and the command buffer is never submittable.
+ */
+#define g4vk_cmd_invalid(cmd)                                                do {                                                                         mesa_loge("g4vk: invalid usage or driver bug at %s:%d", __FILE__,                   __LINE__);                                                      vk_command_buffer_set_error(&(cmd)->vk, VK_ERROR_UNKNOWN);             } while (0)
+
+static inline struct g4vk_device *
+g4vk_cmd_buffer_device(struct g4vk_cmd_buffer *cmd)
+{
+   return container_of(cmd->vk.base.device, struct g4vk_device, vk);
+}
+
+/* Host operations (struct g4vk_host_op).  g4vk_cmd_buffer_split() ends
+ * the current segment, unless nothing was recorded since the last host
+ * operation, and starts a new one (the 3D state is re-emitted in the new
+ * batch).  The caller then records the commands the operation patches,
+ * adds the operation(s) with g4vk_cmd_buffer_add_host_op() and closes with
+ * g4vk_cmd_buffer_end_host_op().  False on failure, with the error
+ * recorded on @cmd.
+ */
+bool g4vk_cmd_buffer_split(struct g4vk_cmd_buffer *cmd);
+bool g4vk_cmd_buffer_add_host_op(struct g4vk_cmd_buffer *cmd,
+                                 const struct g4vk_host_op *op);
+void g4vk_cmd_buffer_end_host_op(struct g4vk_cmd_buffer *cmd);
+/* Appends a CPU job (G4VK_HOST_OP_CPU_JOB): it runs at submit time after
+ * everything recorded before it has executed and before anything recorded
+ * after it.  @job is copied; on failure @job->destroy has been called.
+ */
+bool g4vk_cmd_buffer_add_cpu_job(struct g4vk_cmd_buffer *cmd,
+                                 const struct g4vk_cpu_job *job);
+
+/* g4vk_compute.c */
+void g4vk_cpu_physical_device_init(struct g4vk_physical_device *pdevice);
+void g4vk_cpu_physical_device_finish(struct g4vk_physical_device *pdevice);
+void g4vk_cpu_device_init(struct g4vk_device *device);
+void g4vk_cpu_device_finish(struct g4vk_device *device);
+uint32_t g4vk_cpu_subgroup_size(void);
+const struct nir_shader_compiler_options *
+g4vk_cs_nir_options(struct g4vk_physical_device *pdevice);
+struct spirv_to_nir_options g4vk_cs_spirv_options(void);
+void g4vk_cs_preprocess_nir(struct nir_shader *nir);
+struct vk_shader_compile_info;
+VkResult g4vk_cs_compile(struct g4vk_device *device,
+                         struct vk_shader_compile_info *info,
+                         const VkAllocationCallbacks *pAllocator,
+                         struct vk_shader **out);
+struct blob_reader;
+VkResult g4vk_cs_deserialize(struct g4vk_device *device,
+                             struct blob_reader *blob,
+                             const VkAllocationCallbacks *pAllocator,
+                             struct vk_shader **out);
+
+/* g4vk_shader.c */
+extern const struct vk_device_shader_ops g4vk_device_shader_ops;
+
+VkResult g4vk_physical_device_init_compiler(struct g4vk_physical_device *pdevice);
+void g4vk_physical_device_finish_compiler(struct g4vk_physical_device *pdevice);
+
+VkResult g4vk_device_init_shaders(struct g4vk_device *device);
+void g4vk_device_finish_shaders(struct g4vk_device *device);
+
+/* Find or compile a variant.  NULL on failure (logged). */
+struct g4vk_variant *g4vk_shader_get_vs(struct g4vk_device *device,
+                                        struct g4vk_shader *shader,
+                                        const struct g4vk_vs_key *key);
+struct g4vk_variant *g4vk_shader_get_fs(struct g4vk_device *device,
+                                        struct g4vk_shader *shader,
+                                        const struct g4vk_fs_key *key,
+                                        const struct intel_vue_map *vue_map);
+struct g4vk_variant *g4vk_get_clip_kernel(struct g4vk_device *device,
+                                          const void *key /* elk_clip */,
+                                          const struct intel_vue_map *vue_map);
+struct g4vk_variant *g4vk_get_sf_kernel(struct g4vk_device *device,
+                                        const void *key /* elk_sf */,
+                                        const struct intel_vue_map *vue_map);
+
+/* Per-gen code (genX_*.c, compiled with GFX_VERx10=45).  Only Gen4.5 is
+ * built; the genX pattern is in place so that other Gen4/5 variants could
+ * be added without restructuring.
+ */
+#define genX(x) gfx45_##x
+#include "g4vk_genX.h"
+#undef genX
+
+/* g4vk_device.c */
+VkResult g4vk_device_init_batch_decoder(struct g4vk_device *device);
+void g4vk_device_finish_batch_decoder(struct g4vk_device *device);
+
+/* A BO that lives until the command buffer is reset or destroyed; NULL
+ * (and the command buffer in the error state) on failure.
+ */
+struct g4vk_bo *g4vk_cmd_buffer_temp_bo(struct g4vk_cmd_buffer *cmd,
+                                        uint64_t size);
+
+/* g4vk_nir_lower.c: fquantize2f16 and half packing as 32-bit code. */
+bool g4vk_nir_lower_half_floats(struct nir_shader *nir);
+bool g4vk_nir_zero_unwritten_inputs(struct nir_shader *nir,
+                                    uint64_t slots_valid);
+bool g4vk_nir_defer_loop_demotes(struct nir_shader *nir);
+
+/* g4vk_nir_lower.c: returns NULL, or what the shader uses that is refused. */
+const char *g4vk_nir_lower_descriptors(struct nir_shader *nir,
+                                       const struct vk_shader_compile_info *info,
+                                       struct g4vk_bind_map *map);
+
+/* g4vk_formats.c */
+enum isl_format g4vk_get_surface_format(VkFormat format);
+/* The compressed format of a BC6H/BC7 image's blocks, or
+ * ISL_FORMAT_UNSUPPORTED if @format is sampled natively.
+ */
+enum isl_format g4vk_get_bc_emulated_format(VkFormat format);
+/* Records a CPU job decoding @level, layers (3D: slices) [@layer,
+ * @layer + @count) of a BC-emulated @image's blocks into its surface.
+ */
+void g4vk_cmd_buffer_decode_bc(struct g4vk_cmd_buffer *cmd,
+                               struct g4vk_image *image, uint32_t level,
+                               uint32_t layer, uint32_t count);
+/* Integer border colours in the shader (genX_draw.c texture_key,
+ * g4vk_shader.c apply_int_border), carried in struct g4vk_tex_key (until
+ * M5b part 2 in elk's gfx6_gather_wa[], a one-byte PACKED enum that
+ * dropped the texture bits, so the substitution never ran).  Per sampler
+ * index: the
+ * CLAMP_TO_BORDER axes and the border colour; per texture (binding-table)
+ * index: integer format and channel count.
+ */
+#define G4VK_IB_SAMPLER_AXES      0x7       /* bit c: axis c clamps to border */
+#define G4VK_IB_SAMPLER_KIND_SHIFT 3        /* 0 transparent black, 1 opaque
+                                             * black, 2 opaque white */
+#define G4VK_IB_SAMPLER_VALID     (1u << 5)
+#define G4VK_IB_TEX_CHANNELS_SHIFT 16       /* 1-4 */
+#define G4VK_IB_TEX_INT           (1u << 20)
+/* For shaders with G4VK_SHADER_TEX_EMU (g4vk_nir_tex.c), per sampler index:
+ * compare op, address modes (3 bits per axis); per texture index: a
+ * UNORM depth format (Dref clamped), and the channel count above for
+ * every format.
+ */
+#define G4VK_TS_CMP_OP_SHIFT      6         /* VkCompareOp */
+#define G4VK_TS_MAG_LINEAR        (1u << 10)  /* magFilter LINEAR */
+#define G4VK_TS_MIP_LINEAR        (1u << 12)  /* mipmapMode LINEAR */
+#define G4VK_TS_VALID             (1u << 13)
+#define G4VK_TX_DEPTH_UNORM       (1u << 19)
+#define G4VK_TS_WRAP_SHIFT        21        /* VkSamplerAddressMode u, v, w */
+#define G4VK_TX_CUBE_ARRAY        (1u << 30)  /* cube view sampled as 2D array */
+#define G4VK_TX_DEPTH             (1u << 31)  /* depth/stencil view: (D, 0, 0, 1) */
+
+/* The sampling swizzle of a format (see g4vk_formats.c), NULL if none. */
+const uint8_t *g4vk_format_swizzle(VkFormat vk_format);
+/* The format sampling/rendering uses for one aspect of @format. */
+enum isl_format g4vk_get_aspect_format(VkFormat format,
+                                       VkImageAspectFlags aspect);
+
+/* g4vk_queue.c */
+VkResult g4vk_queue_submit(struct vk_queue *queue,
+                           struct vk_queue_submit *submit);
+
+/* g4vk_stubs.c (generated by g4vk_stubs_gen.py) */
+extern const struct vk_device_entrypoint_table g4vk_stub_device_entrypoints;
+extern const struct vk_device_entrypoint_table g4vk_denied_common_entrypoints;
+
+/* g4vk_wsi.c */
+VkResult g4vk_init_wsi(struct g4vk_physical_device *pdevice);
+void g4vk_finish_wsi(struct g4vk_physical_device *pdevice);
+
+#endif /* G4VK_PRIVATE_H */

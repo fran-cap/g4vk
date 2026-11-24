@@ -1,0 +1,1636 @@
+/*
+ * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Shaders through the common runtime.  vk_device_shader_ops lets
+ * src/vulkan/runtime provide vkCreateGraphicsPipelines, the pipeline cache
+ * and vk_graphics_state tracking; the driver supplies SPIR-V/NIR options,
+ * state-independent NIR lowering and a vk_shader that holds that NIR.
+ *
+ * Machine code is compiled per variant, crocus-style: at draw time the
+ * command buffer derives an elk key from the bound state (genX_draw.c) and
+ * asks for the variant; a variant cache per vk_shader (VS, FS) or per
+ * device (driver CLIP and SF kernels, keyed on the VUE map and rasteriser
+ * state) makes sure an identical key is never compiled twice.  Every kernel
+ * lives in its own BO; KSP is a relocated address (docs/research/07 A12).
+ *
+ * vk_shader::compile lowers descriptors and push constants
+ * (g4vk_nir_lower.c), validates, and compiles the VS once with the default
+ * key so that a shader elk cannot compile fails at pipeline creation.
+ * Stages other than VS/FS, storage buffers/images and cull distances are
+ * refused with VK_ERROR_FEATURE_NOT_PRESENT, and so are the texture
+ * operations listed in g4vk_nir_lower.c (see STATUS.md).
+ *
+ * Variant keys: elk keys, with elk_sampler_prog_key_data::swizzles (unused
+ * by the elk back end, see elk_compiler.h) carrying the image-view swizzle
+ * of each texture, applied here with nir_lower_tex because Gen4 surface
+ * state has no channel select; and ::gather_channel_quirk_mask (read by elk
+ * only for gather4, which is refused) carrying the samplers with
+ * unnormalizedCoordinates, whose coordinates are divided by the texture
+ * size here: Gen4 SAMPLER_STATE has no non-normalized mode
+ * (docs/research/07 D11).
+ */
+
+#include "g4vk_private.h"
+
+#include <stdarg.h>
+
+#include "compiler/elk/elk_compiler.h"
+#include "compiler/elk/elk_nir.h"
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_builtin_builder.h"
+#include "compiler/nir/nir_serialize.h"
+#include "util/u_math.h"
+#include "dev/intel_debug.h"
+#include "util/blob.h"
+#include "util/hash_table.h"
+#include "util/ralloc.h"
+#include "vk_nir.h"
+#include "vk_pipeline.h"
+#include "vk_util.h"
+
+/* ------------------------------------------------------------------------
+ * Compiler
+ * ------------------------------------------------------------------------ */
+
+static void
+g4vk_compiler_log(void *data, unsigned *id, const char *fmt, ...)
+{
+   va_list args;
+   va_start(args, fmt);
+   if (INTEL_DEBUG(DEBUG_PERF))
+      mesa_logd_v(fmt, args);
+   va_end(args);
+}
+
+VkResult
+g4vk_physical_device_init_compiler(struct g4vk_physical_device *pdevice)
+{
+   process_intel_debug_variable();
+
+   pdevice->compiler = elk_compiler_create(NULL, &pdevice->info);
+   if (pdevice->compiler == NULL)
+      return vk_error(pdevice, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   pdevice->compiler->shader_debug_log = g4vk_compiler_log;
+   pdevice->compiler->shader_perf_log = g4vk_compiler_log;
+   /* As crocus: no NIR constant data (there is no buffer to put it in). */
+   pdevice->compiler->supports_shader_constants = false;
+   pdevice->compiler->constant_buffer_0_is_relative = true;
+   /* No CBIT on Gen4: bit_count is lowered (g4vk_preprocess_nir). */
+   for (unsigned i = 0; i < MESA_ALL_SHADER_STAGES; i++) {
+      if (pdevice->compiler->nir_options[i] != NULL)
+         pdevice->compiler->nir_options[i]->lower_bit_count = true;
+   }
+   return VK_SUCCESS;
+}
+
+void
+g4vk_physical_device_finish_compiler(struct g4vk_physical_device *pdevice)
+{
+   ralloc_free(pdevice->compiler);
+   pdevice->compiler = NULL;
+}
+
+/* ------------------------------------------------------------------------
+ * Variant caches
+ * ------------------------------------------------------------------------ */
+
+enum variant_kind {
+   VARIANT_VS = 1,
+   VARIANT_FS,
+   VARIANT_CLIP,
+   VARIANT_SF,
+};
+
+/* Keys are [uint32_t size][uint32_t kind][size - 4 bytes of elk key]. */
+static uint32_t
+variant_key_hash(const void *key)
+{
+   const uint32_t *k = key;
+   return _mesa_hash_data(k, sizeof(uint32_t) + k[0]);
+}
+
+static bool
+variant_key_equal(const void *a, const void *b)
+{
+   const uint32_t *x = a, *y = b;
+   return x[0] == y[0] && memcmp(x + 1, y + 1, x[0]) == 0;
+}
+
+static bool
+variant_cache_init(struct g4vk_variant_cache *cache)
+{
+   simple_mtx_init(&cache->lock, mtx_plain);
+   cache->mem_ctx = ralloc_context(NULL);
+   cache->table = cache->mem_ctx == NULL ? NULL :
+      _mesa_hash_table_create(cache->mem_ctx, variant_key_hash,
+                              variant_key_equal);
+   if (cache->table == NULL) {
+      ralloc_free(cache->mem_ctx);
+      cache->mem_ctx = NULL;
+      simple_mtx_destroy(&cache->lock);
+      return false;
+   }
+   return true;
+}
+
+static void
+variant_cache_finish(struct g4vk_device *device,
+                     struct g4vk_variant_cache *cache)
+{
+   if (cache->mem_ctx == NULL)
+      return;
+
+   hash_table_foreach(cache->table, entry) {
+      struct g4vk_variant *v = entry->data;
+      g4vk_bo_unref(device, v->bo);
+      if (v->scratch_bo != NULL)
+         g4vk_bo_unref(device, v->scratch_bo);
+   }
+   ralloc_free(cache->mem_ctx);
+   cache->mem_ctx = NULL;
+   simple_mtx_destroy(&cache->lock);
+}
+
+struct variant_job {
+   enum variant_kind kind;
+   const void *key;
+   uint32_t key_size;
+   struct g4vk_shader *shader;         /* VS, FS */
+   const struct intel_vue_map *vue_map; /* FS, CLIP, SF */
+};
+
+/* Compiles @job into @mem_ctx.  Returns the program and fills the prog_data
+ * pointer and size; NULL on failure (logged).
+ */
+/* One CURBE parameter per uniform dword: push constants (num_uniforms is
+ * set by g4vk_nir_lower_descriptors()).  elk grows param with reralloc() on
+ * its parent context, so it must be a ralloc array even when empty.
+ */
+static void
+setup_params(void *mem_ctx, const nir_shader *nir,
+             const struct g4vk_bind_map *bind,
+             struct elk_stage_prog_data *pd)
+{
+   const uint32_t n = nir->num_uniforms / 4;
+   pd->param = rzalloc_array(mem_ctx, uint32_t, MAX2(n, 1));
+   for (uint32_t i = 0; i < n; i++) {
+      if (i * 4 == bind->view_index_offset)
+         pd->param[i] = G4VK_PARAM_VIEW_INDEX;
+      else if (bind->buffer_size_count && i * 4 >= bind->buffer_size_offset &&
+               i * 4 < bind->buffer_size_offset + 4 * bind->buffer_size_count)
+         pd->param[i] = G4VK_PARAM_BUFFER_SIZE((i * 4 - bind->buffer_size_offset) / 4);
+      else
+         pd->param[i] = G4VK_PARAM_PUSH(i * 4);
+   }
+   pd->nr_params = n;
+}
+
+/* Encoding of g4vk_key_swizzle(): 0 is the identity, else bit 15 set and
+ * 3 bits per channel (nir_lower_tex: 0-3 component, 4 zero, 5 one).
+ */
+static void
+apply_view_swizzles(nir_shader *nir, const struct elk_sampler_prog_key_data *tex)
+{
+   nir_lower_tex_options opts = { 0 };
+   for (uint32_t i = 0; i < ARRAY_SIZE(opts.swizzles); i++) {
+      const uint16_t sw = i < ELK_MAX_SAMPLERS ? tex->swizzles[i] : 0;
+      for (uint32_t c = 0; c < 4; c++)
+         opts.swizzles[i][c] = sw ? (sw >> (3 * c)) & 7 : c;
+      if (sw)
+         opts.swizzle_result |= 1u << i;
+   }
+   if (opts.swizzle_result)
+      NIR_PASS(_, nir, nir_lower_tex, &opts);
+}
+
+/* Border colours of integer textures (see G4VK_IB_* in g4vk_private.h):
+ * where a CLAMP_TO_BORDER axis of the sampler puts the coordinate outside
+ * [0, 1) (integer textures are sampled NEAREST, so that is exactly when the
+ * texel is the border), the result is the border colour after the format's
+ * missing channels are filled (G and B 0; alpha is forced by the view
+ * swizzle), swizzled with the texture's key swizzle.  Runs before
+ * apply_view_swizzles, which then swizzles the texel operand of the select,
+ * so the result is the swizzle of the substituted texel (Vulkan: texel
+ * replacement, conversion to RGBA, then the component swizzle).
+ */
+struct int_border_keys {
+   const struct elk_sampler_prog_key_data *key;
+   const struct g4vk_tex_key *gk;
+};
+
+static bool
+lower_int_border_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   const struct int_border_keys *keys = data;
+   const struct elk_sampler_prog_key_data *key = keys->key;
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txl &&
+        tex->op != nir_texop_txb && tex->op != nir_texop_txd) ||
+       nir_alu_type_get_base_type(tex->dest_type) == nir_type_float ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
+       tex->sampler_index >= ELK_MAX_SAMPLERS ||
+       tex->texture_index >= ELK_MAX_SAMPLERS)
+      return false;
+   const uint32_t samp = keys->gk->samp[tex->sampler_index];
+   const uint32_t texk = keys->gk->tex[tex->texture_index];
+   if (!(samp & G4VK_IB_SAMPLER_VALID) || !(texk & G4VK_IB_TEX_INT))
+      return false;
+   const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (c < 0)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *coord = tex->src[c].src.ssa;
+   const int proj = nir_tex_instr_src_index(tex, nir_tex_src_projector);
+   if (proj >= 0)
+      coord = nir_fdiv(b, coord, tex->src[proj].src.ssa);
+   const int offs = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   const uint32_t dims = glsl_get_sampler_dim_coordinate_components(
+      tex->sampler_dim);
+   nir_def *size = offs >= 0 ? nir_i2f32(b, nir_get_texture_size(b, tex))
+                             : NULL;
+   nir_def *oob = nir_imm_false(b);
+   for (uint32_t a = 0; a < dims && a < 3; a++) {
+      if (!(samp & (1u << a)))
+         continue;
+      nir_def *u = nir_channel(b, coord, a);
+      if (size != NULL) {
+         u = nir_fadd(b, u, nir_fdiv(b, nir_i2f32(b, nir_channel(
+                         b, tex->src[offs].src.ssa, a)),
+                                     nir_channel(b, size, a)));
+      }
+      oob = nir_ior(b, oob, nir_ior(b, nir_flt_imm(b, u, 0.0f),
+                                    nir_fge_imm(b, u, 1.0f)));
+   }
+
+   const uint32_t kind = (samp >> G4VK_IB_SAMPLER_KIND_SHIFT) & 3;
+   const uint32_t nch = (texk >> G4VK_IB_TEX_CHANNELS_SHIFT) & 7;
+   const uint32_t one = kind == 2 ? 1 : 0;
+   uint32_t border[4] = { one, nch >= 2 ? one : 0, nch >= 3 ? one : 0,
+                          kind != 0 ? 1 : 0 };
+   /* The key swizzle (apply_view_swizzles) of the texture, applied here to
+    * the border so that the select below commutes with it.
+    */
+   const uint16_t sw = key->swizzles[tex->texture_index];
+   nir_def *bc[4];
+   for (uint32_t ch = 0; ch < 4; ch++) {
+      const uint32_t sel = sw ? (sw >> (3 * ch)) & 7 : ch;
+      bc[ch] = nir_imm_int(b, sel < 4 ? border[sel] : sel == 5 ? 1 : 0);
+   }
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *texel = &tex->def;
+   nir_def *bvec = nir_vec(b, bc, texel->num_components);
+   /* bvec is already swizzled; the texel operand is swizzled by
+    * apply_view_swizzles, after which the select yields the swizzle of
+    * the replaced texel.
+    */
+   nir_def *res = nir_bcsel(b, oob, bvec, texel);
+   nir_def_rewrite_uses_after(texel, res);
+   return true;
+}
+
+static void
+apply_int_border(nir_shader *nir, const struct elk_sampler_prog_key_data *tex,
+                 const struct g4vk_tex_key *gk)
+{
+   bool any = false;
+   for (uint32_t i = 0; i < ELK_MAX_SAMPLERS; i++)
+      any |= (gk->samp[i] & G4VK_IB_SAMPLER_VALID) != 0;
+   if (any) {
+      struct int_border_keys keys = { tex, gk };
+      NIR_PASS(_, nir, nir_shader_instructions_pass, lower_int_border_instr,
+               nir_metadata_control_flow, &keys);
+   }
+}
+
+static bool
+lower_unnormalized_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   const uint32_t mask = *(const uint32_t *)data;
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
+       tex->op == nir_texop_txf || tex->sampler_index >= 32 ||
+       !(mask & (1u << tex->sampler_index)))
+      return false;
+   const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (c < 0)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   /* Unnormalized samplers: 1D or 2D, one level, no arrays (Vulkan
+    * VUIDs), so the level-0 size scales every coordinate component.
+    */
+   nir_def *size = nir_i2f32(b, nir_get_texture_size(b, tex));
+   nir_def *coord = tex->src[c].src.ssa;
+   const uint32_t n = MIN2(coord->num_components, size->num_components);
+   nir_def *scaled = nir_fdiv(b, nir_trim_vector(b, coord, n),
+                              nir_trim_vector(b, size, n));
+   if (coord->num_components > n) {
+      nir_def *comps[4];
+      for (uint32_t i = 0; i < coord->num_components; i++)
+         comps[i] = i < n ? nir_channel(b, scaled, i) : nir_channel(b, coord, i);
+      scaled = nir_vec(b, comps, coord->num_components);
+   }
+   nir_src_rewrite(&tex->src[c].src, scaled);
+   return true;
+}
+
+static void
+apply_unnormalized(nir_shader *nir, const struct elk_sampler_prog_key_data *tex)
+{
+   uint32_t mask = tex->gather_channel_quirk_mask;
+   if (mask != 0) {
+      NIR_PASS(_, nir, nir_shader_instructions_pass, lower_unnormalized_instr,
+               nir_metadata_control_flow, &mask);
+   }
+}
+
+static const unsigned *
+variant_compile(struct g4vk_device *device, const struct variant_job *job,
+                void *mem_ctx, void **prog_data_out, size_t *prog_data_size,
+                uint32_t *program_size)
+{
+   const struct elk_compiler *compiler = device->physical->compiler;
+   const struct intel_device_info *devinfo = &device->physical->info;
+   const unsigned *program = NULL;
+   const char *what = "?";
+   char *error = NULL;
+
+   switch (job->kind) {
+   case VARIANT_VS: {
+      what = "vertex shader";
+      nir_shader *nir = nir_shader_clone(mem_ctx, job->shader->nir);
+      const struct g4vk_vs_key *g4_vs_key = job->key;
+      const struct elk_vs_prog_key *vs_key = &g4_vs_key->elk;
+      if (job->shader->bind.flags & G4VK_SHADER_TEX_EMU) {
+         const char *emu = g4vk_nir_lower_tex_emu(nir, &vs_key->base.tex,
+                                                  &g4_vs_key->tex);
+         if (emu != NULL) {
+            mesa_loge("g4vk: vertex shader variant uses %s", emu);
+            break;
+         }
+      }
+      apply_unnormalized(nir, &vs_key->base.tex);
+      apply_int_border(nir, &vs_key->base.tex, &g4_vs_key->tex);
+      apply_view_swizzles(nir, &vs_key->base.tex);
+      if (vs_key->copy_edgeflag) {
+         /* Polygon mode LINE/POINT (genX_draw.c): a constant edge flag of
+          * 1.0 for the CLIP kernel (crocus_lower_default_edgeflags); elk
+          * itself does not read copy_edgeflag.
+          */
+         nir_builder b =
+            nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+         nir_variable *var = nir_variable_create(nir, nir_var_shader_out,
+                                                 glsl_float_type(),
+                                                 "edgeflag");
+         var->data.location = VARYING_SLOT_EDGE;
+         nir_store_var(&b, var, nir_imm_float(&b, 1.0f), 0x1);
+      }
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+      struct elk_vs_prog_data *pd = rzalloc(mem_ctx, struct elk_vs_prog_data);
+      setup_params(mem_ctx, nir, &job->shader->bind, &pd->base.base);
+      elk_compute_vue_map(devinfo, &pd->base.vue_map,
+                          nir->info.outputs_written,
+                          INTEL_VUE_LAYOUT_SEPARATE, 1);
+
+      struct elk_compile_vs_params params = {
+         .base = {
+            .mem_ctx = mem_ctx,
+            .nir = nir,
+            .log_data = device,
+         },
+         .key = job->key,
+         .prog_data = pd,
+         /* Pre-gen6: the edge flag is the last VUE input (crocus). */
+         .edgeflag_is_last = true,
+      };
+      program = elk_compile_vs(compiler, &params);
+      error = params.base.error_str;
+      *prog_data_out = pd;
+      *prog_data_size = sizeof(*pd);
+      *program_size = pd->base.base.program_size;
+      break;
+   }
+   case VARIANT_FS: {
+      what = "fragment shader";
+      nir_shader *nir = nir_shader_clone(mem_ctx, job->shader->nir);
+      const struct g4vk_fs_key *g4_key = job->key;
+      const struct elk_fs_prog_key *fs_key = &g4_key->elk;
+      if (job->shader->bind.flags & G4VK_SHADER_TEX_EMU) {
+         const char *emu = g4vk_nir_lower_tex_emu(nir, &fs_key->base.tex,
+                                                  &g4_key->tex);
+         if (emu != NULL) {
+            mesa_loge("g4vk: fragment shader variant uses %s", emu);
+            break;
+         }
+      }
+      apply_unnormalized(nir, &fs_key->base.tex);
+      apply_int_border(nir, &fs_key->base.tex, &g4_key->tex);
+      apply_view_swizzles(nir, &fs_key->base.tex);
+      g4vk_nir_lower_fs_msaa(nir, g4_key);
+      g4vk_nir_zero_unwritten_inputs(nir, fs_key->input_slots_valid);
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+      struct elk_fs_prog_data *pd = rzalloc(mem_ctx, struct elk_fs_prog_data);
+      setup_params(mem_ctx, nir, &job->shader->bind, &pd->base);
+
+      struct elk_compile_fs_params params = {
+         .base = {
+            .mem_ctx = mem_ctx,
+            .nir = nir,
+            .log_data = device,
+         },
+         .key = job->key,
+         .prog_data = pd,
+         .vue_map = job->vue_map,
+         .allow_spilling = true,
+         .max_polygons = 1,
+      };
+      program = elk_compile_fs(compiler, &params);
+      error = params.base.error_str;
+      *prog_data_out = pd;
+      *prog_data_size = sizeof(*pd);
+      *program_size = pd->base.program_size;
+      break;
+   }
+   case VARIANT_CLIP: {
+      what = "CLIP kernel";
+      struct elk_clip_prog_data *pd =
+         rzalloc(mem_ctx, struct elk_clip_prog_data);
+      struct intel_vue_map vue_map = *job->vue_map;
+      unsigned size = 0;
+      program = elk_compile_clip(compiler, mem_ctx, job->key, pd, &vue_map,
+                                 &size);
+      *prog_data_out = pd;
+      *prog_data_size = sizeof(*pd);
+      *program_size = size;
+      break;
+   }
+   case VARIANT_SF: {
+      what = "SF kernel";
+      struct elk_sf_prog_data *pd = rzalloc(mem_ctx, struct elk_sf_prog_data);
+      struct intel_vue_map vue_map = *job->vue_map;
+      unsigned size = 0;
+      program = elk_compile_sf(compiler, mem_ctx, job->key, pd, &vue_map,
+                               &size);
+      *prog_data_out = pd;
+      *prog_data_size = sizeof(*pd);
+      *program_size = size;
+      break;
+   }
+   }
+
+   if (program == NULL) {
+      mesa_loge("g4vk: elk failed to compile the %s: %s", what,
+                error ? error : "(no message)");
+   }
+   return program;
+}
+
+/* The EU's mask stacks keep 16 entries in hardware; deeper nesting spills
+ * through a mask-stack overflow exception into a system routine (PRM G45
+ * Vol. 4 part 1, "Scratch Space"; part 2, 6 "Exceptions"), and g4vk has
+ * none (STATE_SIP 0).  `do` pushes LMask and CMask onto the loop stack,
+ * `if`/`iff` push onto the if stack.  Measured: 36 nested loops in a
+ * fragment shader hang the GPU (dEQP-VK.graphicsfuzz.
+ * cov-dfdx-dfdy-after-nested-loops, three times).  Scans the generated
+ * Gen4 code for the deepest nesting; NULL if it fits, else a description.
+ * elk compacts G4X code: an instruction with CmptCtrl (bit 29) set is 8
+ * bytes, else 16; the hardware opcode is bits 6:0 in both forms.
+ */
+#define G4VK_MASK_STACK_ENTRIES 16
+
+static const char *
+mask_stack_overflow(const uint32_t *code, uint32_t size, int *depths)
+{
+   int ifs = 0, loops = 0, max_ifs = 0, max_loops = 0;
+   for (uint32_t off = 0; off + 8 <= size;
+        off += (code[off / 4] & (1u << 29)) ? 8 : 16) {
+      switch (code[off / 4] & 0x7f) {
+      case 34: /* if */
+      case 35: /* iff */
+         ifs++;
+         max_ifs = MAX2(max_ifs, ifs);
+         break;
+      case 37: /* endif */
+         ifs--;
+         break;
+      case 38: /* do */
+         loops++;
+         max_loops = MAX2(max_loops, loops);
+         break;
+      case 39: /* while */
+         loops--;
+         break;
+      default:
+         break;
+      }
+   }
+   depths[0] = max_ifs;
+   depths[1] = max_loops;
+   if (max_ifs > G4VK_MASK_STACK_ENTRIES)
+      return "if statements nested deeper than the hardware mask stack (16)";
+   if (2 * max_loops > G4VK_MASK_STACK_ENTRIES)
+      return "loops nested deeper than the hardware mask stack (8)";
+   return NULL;
+}
+
+static struct g4vk_variant *
+variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
+            const struct variant_job *job)
+{
+   const uint32_t key_bytes = 2 * sizeof(uint32_t) + job->key_size;
+   uint32_t *key = alloca(key_bytes);
+   key[0] = sizeof(uint32_t) + job->key_size;
+   key[1] = job->kind;
+   memcpy(key + 2, job->key, job->key_size);
+
+   simple_mtx_lock(&cache->lock);
+
+   struct hash_entry *entry = _mesa_hash_table_search(cache->table, key);
+   if (entry != NULL) {
+      simple_mtx_unlock(&cache->lock);
+      return entry->data;
+   }
+
+   struct g4vk_variant *v = NULL;
+   void *mem_ctx = ralloc_context(NULL);
+   void *prog_data = NULL;
+   size_t prog_data_size = 0;
+   uint32_t program_size = 0;
+   const unsigned *program =
+      variant_compile(device, job, mem_ctx, &prog_data, &prog_data_size,
+                      &program_size);
+   if (program == NULL)
+      goto out;
+
+   if (job->kind == VARIANT_VS || job->kind == VARIANT_FS) {
+      const struct elk_stage_prog_data *spd = prog_data;
+      if (spd->num_relocs != 0) {
+         mesa_loge("g4vk: shader needs constant data relocations, "
+                   "not implemented");
+         goto out;
+      }
+      int depths[2];
+      const char *deep = mask_stack_overflow(program, program_size, depths);
+      if (deep != NULL) {
+         mesa_loge("g4vk: %s shader has %s (if depth %d, loop depth %d), "
+                   "not implemented",
+                   job->kind == VARIANT_VS ? "vertex" : "fragment", deep,
+                   depths[0], depths[1]);
+         goto out;
+      }
+   }
+
+   struct g4vk_bo *bo;
+   /* Some padding after the kernel: the EU prefetches instructions. */
+   if (g4vk_bo_create(device, align(program_size + 256, 4096), &bo) !=
+       VK_SUCCESS)
+      goto out;
+   if (g4vk_bo_map(device, bo) != VK_SUCCESS) {
+      g4vk_bo_unref(device, bo);
+      goto out;
+   }
+   memcpy(bo->map, program, program_size);
+   memset((char *)bo->map + program_size, 0, 256);
+
+   v = rzalloc(cache->mem_ctx, struct g4vk_variant);
+   if (v == NULL) {
+      g4vk_bo_unref(device, bo);
+      goto out;
+   }
+   v->bo = bo;
+   v->program_size = program_size;
+
+   if (job->kind == VARIANT_VS || job->kind == VARIANT_FS) {
+      const struct elk_stage_prog_data *spd = prog_data;
+      if (spd->total_scratch > 0) {
+         /* PerThreadScratchSpace is log2(bytes) - 10 (1 KiB .. 2 MiB); the
+          * buffer covers every thread the unit may run (crocus).
+          */
+         const struct intel_device_info *devinfo = &device->physical->info;
+         const uint32_t per_thread =
+            MAX2(util_next_power_of_two(spd->total_scratch), 1024);
+         const uint32_t threads = job->kind == VARIANT_VS ?
+            devinfo->max_vs_threads : devinfo->max_wm_threads;
+         if (per_thread > 2u << 20 ||
+             g4vk_bo_create(device, align((uint64_t)per_thread * threads,
+                                          4096),
+                            &v->scratch_bo) != VK_SUCCESS) {
+            mesa_loge("g4vk: cannot allocate %u bytes of scratch per thread",
+                      per_thread);
+            g4vk_bo_unref(device, bo);
+            ralloc_free(v);
+            v = NULL;
+            goto out;
+         }
+         v->scratch_per_thread = per_thread;
+      }
+   }
+   v->prog_data = ralloc_memdup(v, prog_data, prog_data_size);
+   v->key = ralloc_memdup(v, key, key_bytes);
+   if (v->prog_data == NULL || v->key == NULL ||
+       _mesa_hash_table_insert(cache->table, v->key, v) == NULL) {
+      g4vk_bo_unref(device, bo);
+      ralloc_free(v);
+      v = NULL;
+      goto out;
+   }
+
+   if (job->kind == VARIANT_VS || job->kind == VARIANT_FS) {
+      /* Keep the final parameter list (genX_draw.c fills CURBE from it);
+       * no pointer into the freed compile context survives.
+       */
+      struct elk_stage_prog_data *spd = v->prog_data;
+      v->param = ralloc_array(v, uint32_t, MAX2(spd->nr_params, 1));
+      if (v->param == NULL) {
+         _mesa_hash_table_remove_key(cache->table, v->key);
+         if (v->scratch_bo != NULL)
+            g4vk_bo_unref(device, v->scratch_bo);
+         g4vk_bo_unref(device, bo);
+         ralloc_free(v);
+         v = NULL;
+         goto out;
+      }
+      if (spd->nr_params > 0)
+         memcpy(v->param, spd->param, spd->nr_params * sizeof(uint32_t));
+      spd->param = v->param;
+      spd->relocs = NULL;
+   }
+
+out:
+   ralloc_free(mem_ctx);
+   simple_mtx_unlock(&cache->lock);
+   return v;
+}
+
+struct g4vk_variant *
+g4vk_shader_get_vs(struct g4vk_device *device, struct g4vk_shader *shader,
+                   const struct g4vk_vs_key *key)
+{
+   const struct variant_job job = {
+      .kind = VARIANT_VS,
+      .key = key,
+      .key_size = sizeof(struct g4vk_vs_key),
+      .shader = shader,
+   };
+   return variant_get(device, &shader->variants, &job);
+}
+
+struct g4vk_variant *
+g4vk_shader_get_fs(struct g4vk_device *device, struct g4vk_shader *shader,
+                   const struct g4vk_fs_key *key,
+                   const struct intel_vue_map *vue_map)
+{
+   /* The VUE map is a function of input_slots_valid in the key (always the
+    * separate-shader layout), so the key alone identifies the variant.
+    */
+   const struct variant_job job = {
+      .kind = VARIANT_FS,
+      .key = key,
+      .key_size = sizeof(struct g4vk_fs_key),
+      .shader = shader,
+      .vue_map = vue_map,
+   };
+   return variant_get(device, &shader->variants, &job);
+}
+
+struct g4vk_variant *
+g4vk_get_clip_kernel(struct g4vk_device *device, const void *key,
+                     const struct intel_vue_map *vue_map)
+{
+   const struct variant_job job = {
+      .kind = VARIANT_CLIP,
+      .key = key,
+      .key_size = sizeof(struct elk_clip_prog_key),
+      .vue_map = vue_map,
+   };
+   return variant_get(device, &device->ff_kernels, &job);
+}
+
+struct g4vk_variant *
+g4vk_get_sf_kernel(struct g4vk_device *device, const void *key,
+                   const struct intel_vue_map *vue_map)
+{
+   const struct variant_job job = {
+      .kind = VARIANT_SF,
+      .key = key,
+      .key_size = sizeof(struct elk_sf_prog_key),
+      .vue_map = vue_map,
+   };
+   return variant_get(device, &device->ff_kernels, &job);
+}
+
+/* ------------------------------------------------------------------------
+ * vk_shader
+ * ------------------------------------------------------------------------ */
+
+static const struct vk_shader_ops g4vk_shader_ops;
+
+static void
+g4vk_shader_destroy(struct vk_device *vk_device, struct vk_shader *vk_shader,
+                    const VkAllocationCallbacks *pAllocator)
+{
+   struct g4vk_device *device =
+      container_of(vk_device, struct g4vk_device, vk);
+   struct g4vk_shader *shader =
+      container_of(vk_shader, struct g4vk_shader, vk);
+
+   variant_cache_finish(device, &shader->variants);
+   ralloc_free(shader->nir);
+   vk_shader_free(vk_device, pAllocator, vk_shader);
+}
+
+/* The cached form is the lowered NIR: variants depend on draw-time state
+ * and are compiled again after a cache load.
+ */
+static bool
+g4vk_shader_serialize(struct vk_device *vk_device,
+                      const struct vk_shader *vk_shader, struct blob *blob)
+{
+   const struct g4vk_shader *shader =
+      container_of(vk_shader, struct g4vk_shader, vk);
+
+   blob_write_uint32(blob, shader->nir->info.stage);
+   blob_write_bytes(blob, &shader->bind, sizeof(shader->bind));
+   nir_serialize(blob, shader->nir, false);
+   return !blob->out_of_memory;
+}
+
+static VkResult
+g4vk_shader_get_executable_properties(
+   struct vk_device *device, const struct vk_shader *shader,
+   uint32_t *executable_count, VkPipelineExecutablePropertiesKHR *properties)
+{
+   /* VK_KHR_pipeline_executable_properties is not exposed. */
+   *executable_count = 0;
+   return VK_SUCCESS;
+}
+
+static VkResult
+g4vk_shader_get_executable_statistics(
+   struct vk_device *device, const struct vk_shader *shader,
+   uint32_t executable_index, uint32_t *statistic_count,
+   VkPipelineExecutableStatisticKHR *statistics)
+{
+   *statistic_count = 0;
+   return VK_SUCCESS;
+}
+
+static VkResult
+g4vk_shader_get_executable_internal_representations(
+   struct vk_device *device, const struct vk_shader *shader,
+   uint32_t executable_index, uint32_t *internal_representation_count,
+   VkPipelineExecutableInternalRepresentationKHR *internal_representations)
+{
+   *internal_representation_count = 0;
+   return VK_SUCCESS;
+}
+
+static const struct vk_shader_ops g4vk_shader_ops = {
+   .destroy = g4vk_shader_destroy,
+   .serialize = g4vk_shader_serialize,
+   .get_executable_properties = g4vk_shader_get_executable_properties,
+   .get_executable_statistics = g4vk_shader_get_executable_statistics,
+   .get_executable_internal_representations =
+      g4vk_shader_get_executable_internal_representations,
+};
+
+/* Takes ownership of @nir (freed on failure too). */
+static VkResult
+shader_create(struct g4vk_device *device, nir_shader *nir,
+              const struct g4vk_bind_map *bind,
+              const VkAllocationCallbacks *pAllocator,
+              struct g4vk_shader **out)
+{
+   struct g4vk_shader *shader =
+      vk_shader_zalloc(&device->vk, &g4vk_shader_ops, nir->info.stage,
+                       pAllocator, sizeof(*shader));
+   if (shader == NULL) {
+      ralloc_free(nir);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   if (!variant_cache_init(&shader->variants)) {
+      ralloc_free(nir);
+      vk_shader_free(&device->vk, pAllocator, &shader->vk);
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   /* Draw-time keys read nir->info (outputs_written, uses_discard); the
+    * lowering in preprocess and nir_builder shaders leave it stale or empty.
+    */
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+   ralloc_steal(NULL, nir);
+   shader->nir = nir;
+   shader->bind = *bind;
+   *out = shader;
+   return VK_SUCCESS;
+}
+
+/* What the driver implements, checked on the lowered NIR.  Returns NULL if
+ * @nir only uses that, else a description of the first thing it does not.
+ */
+static const char *
+shader_unsupported(const nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_VERTEX &&
+       nir->info.stage != MESA_SHADER_FRAGMENT)
+      return "shader stages other than vertex and fragment";
+
+   nir_foreach_variable_with_modes(var, nir,
+                                   nir_var_image | nir_var_mem_ssbo |
+                                   nir_var_mem_global | nir_var_mem_shared)
+      return "storage buffers/images the driver does not lower, or memory access";
+
+   /* gl_ClipDistance from the VS: the VS writes the outcodes into the VUE
+    * header and the CLIP kernel reads the distances from the VUE
+    * (elk_vec4_visitor emit_psiz_and_flags, elk_clip_tri load_clip_distance).
+    * No cull distances.
+    */
+   if (nir->info.cull_distance_array_size)
+      return "cull distances";
+   /* (FS gl_ClipDistance inputs: the VUE slots, interpolated by SF.) */
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_vulkan_resource_index:
+            case nir_intrinsic_load_vulkan_descriptor:
+            case nir_intrinsic_load_push_constant:
+            case nir_intrinsic_load_ssbo:
+            case nir_intrinsic_store_ssbo:
+            case nir_intrinsic_get_ssbo_size:
+            case nir_intrinsic_load_global:
+            case nir_intrinsic_store_global:
+               return "descriptors the driver does not lower";
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   return NULL;
+}
+
+static void
+default_vs_key(struct g4vk_vs_key *key)
+{
+   memset(key, 0, sizeof(*key));
+}
+
+static VkResult
+compile_one(struct g4vk_device *device, struct vk_shader_compile_info *info,
+            const struct vk_graphics_pipeline_state *state,
+            const VkAllocationCallbacks *pAllocator, struct vk_shader **out)
+{
+   nir_shader *nir = info->nir;
+
+   if (info->stage == MESA_SHADER_COMPUTE)
+      return g4vk_cs_compile(device, info, pAllocator, out);
+
+   struct g4vk_bind_map bind;
+   const char *unsupported = NULL;
+   if (nir->info.stage == MESA_SHADER_VERTEX ||
+       nir->info.stage == MESA_SHADER_FRAGMENT)
+      unsupported = g4vk_nir_lower_descriptors(nir, info, &bind);
+   /* Sample shading only moves gl_FragCoord to the sample position: every
+    * sample is shaded anyway (g4vk_nir_msaa.c).
+    */
+   if (unsupported == NULL && nir->info.stage == MESA_SHADER_FRAGMENT &&
+       state != NULL && state->ms != NULL &&
+       state->ms->sample_shading_enable)
+      bind.flags |= G4VK_SHADER_SAMPLE_SHADING;
+   if (unsupported == NULL)
+      unsupported = shader_unsupported(nir);
+   if (unsupported != NULL) {
+      ralloc_free(nir);
+      return g4vk_loud_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                              "%s shader uses %s, not implemented yet",
+                              mesa_shader_stage_name(info->stage),
+                              unsupported);
+   }
+
+   struct g4vk_shader *shader;
+   VkResult result = shader_create(device, nir, &bind, pAllocator, &shader);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (info->stage == MESA_SHADER_VERTEX) {
+      struct g4vk_vs_key key;
+      default_vs_key(&key);
+      if (g4vk_shader_get_vs(device, shader, &key) == NULL) {
+         vk_shader_destroy(&device->vk, &shader->vk, pAllocator);
+         return g4vk_loud_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                                 "the vertex shader does not compile for "
+                                 "Gen4.5 (see the elk message above)");
+      }
+   }
+
+   *out = &shader->vk;
+   return VK_SUCCESS;
+}
+
+static VkResult
+g4vk_compile_shaders(struct vk_device *vk_device, uint32_t shader_count,
+                     struct vk_shader_compile_info *infos,
+                     const struct vk_graphics_pipeline_state *state,
+                     const struct vk_features *enabled_features,
+                     const VkAllocationCallbacks *pAllocator,
+                     struct vk_shader **shaders_out)
+{
+   struct g4vk_device *device =
+      container_of(vk_device, struct g4vk_device, vk);
+   VkResult result = VK_SUCCESS;
+   uint32_t i;
+
+   for (i = 0; i < shader_count; i++) {
+      result = compile_one(device, &infos[i], state, pAllocator,
+                           &shaders_out[i]);
+      if (result != VK_SUCCESS)
+         break;
+   }
+
+   if (result != VK_SUCCESS) {
+      for (uint32_t j = 0; j < i; j++) {
+         vk_shader_destroy(vk_device, shaders_out[j], pAllocator);
+         shaders_out[j] = NULL;
+      }
+      shaders_out[i] = NULL;
+      for (uint32_t j = i + 1; j < shader_count; j++) {
+         ralloc_free(infos[j].nir);
+         shaders_out[j] = NULL;
+      }
+   }
+   return result;
+}
+
+static VkResult
+g4vk_deserialize_shader(struct vk_device *vk_device, struct blob_reader *blob,
+                        uint32_t binary_version,
+                        const VkAllocationCallbacks *pAllocator,
+                        struct vk_shader **shader_out)
+{
+   struct g4vk_device *device =
+      container_of(vk_device, struct g4vk_device, vk);
+   const mesa_shader_stage stage = blob_read_uint32(blob);
+   if (!blob->overrun && stage == MESA_SHADER_COMPUTE)
+      return g4vk_cs_deserialize(device, blob, pAllocator, shader_out);
+   if (blob->overrun || stage >= MESA_SHADER_STAGES ||
+       device->physical->compiler->nir_options[stage] == NULL)
+      return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
+   struct g4vk_bind_map bind;
+   blob_copy_bytes(blob, &bind, sizeof(bind));
+   if (blob->overrun ||
+       bind.surface_count + bind.surface_start > G4VK_MAX_STAGE_SURFACES ||
+       bind.sampler_count > G4VK_MAX_STAGE_SAMPLERS)
+      return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
+   nir_shader *nir =
+      nir_deserialize(NULL, device->physical->compiler->nir_options[stage],
+                      blob);
+   if (nir == NULL || blob->overrun) {
+      ralloc_free(nir);
+      return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   }
+
+   struct g4vk_shader *shader;
+   VkResult result = shader_create(device, nir, &bind, pAllocator, &shader);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *shader_out = &shader->vk;
+   return VK_SUCCESS;
+}
+
+/* ------------------------------------------------------------------------
+ * vk_device_shader_ops
+ * ------------------------------------------------------------------------ */
+
+static const struct nir_shader_compiler_options *
+g4vk_get_nir_options(struct vk_physical_device *vk_pdevice,
+                     mesa_shader_stage stage,
+                     const struct vk_pipeline_robustness_state *rs)
+{
+   struct g4vk_physical_device *pdevice =
+      container_of(vk_pdevice, struct g4vk_physical_device, vk);
+   if (stage == MESA_SHADER_COMPUTE)
+      return g4vk_cs_nir_options(pdevice);
+   return pdevice->compiler->nir_options[stage];
+}
+
+static struct spirv_to_nir_options
+g4vk_get_spirv_options(struct vk_physical_device *vk_pdevice,
+                       mesa_shader_stage stage,
+                       const struct vk_pipeline_robustness_state *rs)
+{
+   if (stage == MESA_SHADER_COMPUTE)
+      return g4vk_cs_spirv_options();
+   /* As hasvk; descriptors are lowered in g4vk_nir_lower.c. */
+   return (struct spirv_to_nir_options) {
+      .ubo_addr_format = nir_address_format_32bit_index_offset,
+      .ssbo_addr_format = nir_address_format_32bit_index_offset,
+      .phys_ssbo_addr_format = nir_address_format_64bit_global,
+      .push_const_addr_format = nir_address_format_logical,
+      .shared_addr_format = nir_address_format_32bit_offset,
+      .min_ubo_alignment = 16,
+      .min_ssbo_alignment = 4,
+   };
+}
+
+/* nir_lower_wpos_center() adds load_sample_pos_or_center, which elk only
+ * implements for Gen6+ (emit_samplepos_setup).  Only single-sampled
+ * rendering exists (no sample shading), so it is the pixel centre.
+ */
+static bool
+lower_sample_pos_or_center(nir_builder *b, nir_intrinsic_instr *intr,
+                           void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_sample_pos_or_center)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_vec2(b, 0.5f, 0.5f));
+   return true;
+}
+
+/* State-independent lowering, as hasvk's anv_shader_stage_to_nir() and
+ * anv_pipeline_lower_nir() do for the parts that apply.
+ */
+static void
+g4vk_preprocess_nir(struct vk_physical_device *vk_pdevice, nir_shader *nir,
+                    const struct vk_pipeline_robustness_state *rs)
+{
+   struct g4vk_physical_device *pdevice =
+      container_of(vk_pdevice, struct g4vk_physical_device, vk);
+
+   if (nir->info.stage == MESA_SHADER_COMPUTE) {
+      g4vk_cs_preprocess_nir(nir);
+      return;
+   }
+
+   /* The advertised subgroupSize describes the CPU compute path
+    * (g4vk_compute.c); subgroup operations are not supported in VS/FS
+    * (subgroupSupportedStages), and elk only accepts API subgroup sizes of
+    * 8 to 32.  Leave the size to the compiler.
+    */
+   if (nir->info.stage == MESA_SHADER_VERTEX ||
+       nir->info.stage == MESA_SHADER_FRAGMENT) {
+      nir->info.api_subgroup_size = 0;
+      nir->info.api_subgroup_size_draw_uniform = false;
+   }
+
+   /* OpKill / OpTerminateInvocation end the invocation.  elk's Gen4
+    * discard only clears the pixel's bit in the dispatch mask and leaves
+    * the channel executing; its HALT jumps only when a whole subspan is
+    * dead (any4h).  So `while (true) { discard; }` in a subspan that also
+    * holds a live or returned pixel loops forever: measured, a GPU hang
+    * (dEQP-VK.graphicsfuzz.while-inside-switch, twice).  terminate becomes
+    * demote plus a return, which nir_lower_returns turns into structured
+    * exits (loop breaks) that disable the channel.
+    */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool terminates = false;
+      NIR_PASS(terminates, nir, nir_lower_terminate_to_demote);
+      if (terminates) {
+         NIR_PASS(_, nir, nir_lower_halt_to_return);
+         NIR_PASS(_, nir, nir_lower_returns);
+      }
+      bool deferred = false;
+      NIR_PASS(deferred, nir, g4vk_nir_defer_loop_demotes);
+      if (deferred)
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   }
+
+   /* EarlyFragmentTests: the depth test uses the interpolated depth and
+    * gl_FragDepth writes have no effect (SPIR-V, Vulkan "Early Fragment
+    * Test Mode"); as a computed depth the hardware would test with it
+    * (dEQP-VK.spirv_assembly.instruction.graphics.early_fragment.*).
+    */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       nir->info.fs.early_fragment_tests) {
+      bool dropped = false;
+      nir_foreach_shader_out_variable(var, nir) {
+         if (var->data.location == FRAG_RESULT_DEPTH) {
+            var->data.mode = nir_var_shader_temp;
+            dropped = true;
+         }
+      }
+      if (dropped) {
+         nir_fixup_deref_modes(nir);
+         nir->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+         NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+      }
+   }
+
+   NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
+            nir_shader_get_entrypoint(nir), nir_var_shader_out);
+
+   const struct nir_lower_sysvals_to_varyings_options sysvals_to_varyings = {
+      .point_coord = true,
+      .primitive_id = nir->info.stage == MESA_SHADER_FRAGMENT,
+   };
+   NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sysvals_to_varyings);
+
+   const nir_opt_access_options opt_access_options = {
+      .is_vulkan = true,
+   };
+   NIR_PASS(_, nir, nir_opt_access, &opt_access_options);
+
+   /* Gen4 sample_d takes u, v and two gradients (mlen 7) or u, v, r and
+    * three (mlen 10); the array index of a 1D/2D array is a coordinate
+    * without a gradient, which elk sends as mlen 8 and asserts on
+    * (elk_fs_generator.cpp generate_tex, measured with
+    * dEQP-VK.glsl.texture_functions.texturegradoffset.*sampler2darray*).
+    * Array gradients become an explicit LOD.
+    */
+   const nir_lower_tex_options txd_opts = {
+      .lower_txd_array = true,
+   };
+   NIR_PASS(_, nir, nir_lower_tex, &txd_opts);
+
+   /* OpBitCount: elk emits CBIT, which Gen4 lacks (the generator asserts
+    * ver >= 7; GL never exposes bitCount on Gen4-6).  The options ask for
+    * the shift-and-add lowering (g4vk_physical_device_init_compiler), and
+    * elk itself never runs nir_lower_alu.
+    */
+   NIR_PASS(_, nir, nir_lower_alu);
+   NIR_PASS(_, nir, g4vk_nir_lower_half_floats);
+   /* Integer division and modulo become ALU code (nir_lower_idiv) instead
+    * of elk's Gen4 math-box INT_QUOTIENT/INT_REMAINDER sends.  Measured
+    * wrong: `value % pushC.bufferSize` in a SIMD16 FS loop, where the
+    * generated send carries the uniform divisor as the first operand and
+    * the per-pixel value in m3 (every odd-x pixel wrong,
+    * dEQP-VK.memory.pipeline_barrier.graphics.host_write_uniform_buffer.*,
+    * host_write_{uniform,storage}_texel_buffer.* and all.1024_*).
+    */
+   const nir_lower_idiv_options idiv_opts = { 0 };
+   NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
+
+   /* Vulkan uses the separate-shader linking model. */
+   nir->info.separate_shader = true;
+
+   const struct elk_nir_compiler_opts opts = { 0 };
+   elk_preprocess_nir(pdevice->compiler, nir, &opts);
+
+   /* Vulkan: FragCoord is the pixel centre; elk's Gen4 payload gives the
+    * pixel's integer corner (elk_nir_lower_frag_coord).  After
+    * elk_preprocess_nir, whose nir_lower_system_values turns the FragCoord
+    * variable into the load_frag_coord this pass looks for (before it, the
+    * pass found nothing: measured, gl_FragCoord.xy read x.0).
+    */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      NIR_PASS(_, nir, nir_lower_wpos_center);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sample_pos_or_center,
+               nir_metadata_control_flow, NULL);
+   }
+}
+
+static void
+g4vk_hash_state(struct vk_physical_device *device,
+                const struct vk_graphics_pipeline_state *state,
+                const struct vk_features *enabled_features,
+                VkShaderStageFlags stages, blake3_hash blake3_out)
+{
+   /* compile() uses only the FS's sample shading enable (a bind-map
+    * flag); everything else state-dependent is in the draw-time variant
+    * keys.
+    */
+   const bool sample_shading = (stages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
+                               state != NULL && state->ms != NULL &&
+                               state->ms->sample_shading_enable;
+   memset(blake3_out, 0, sizeof(blake3_hash));
+   blake3_out[0] = sample_shading;
+}
+
+static void
+g4vk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
+                      const mesa_shader_stage *stages,
+                      struct vk_shader **const shaders)
+{
+   struct g4vk_cmd_buffer *cmd =
+      container_of(vk_cmd, struct g4vk_cmd_buffer, vk);
+
+   for (uint32_t i = 0; i < stage_count; i++) {
+      struct g4vk_shader *shader = shaders[i] == NULL ? NULL :
+         container_of(shaders[i], struct g4vk_shader, vk);
+
+      switch (stages[i]) {
+      case MESA_SHADER_VERTEX:
+         cmd->state.vs = shader;
+         break;
+      case MESA_SHADER_FRAGMENT:
+         cmd->state.fs = shader;
+         break;
+      case MESA_SHADER_COMPUTE:
+         cmd->state.cs = shaders[i] == NULL ? NULL :
+            container_of(shaders[i], struct g4vk_cs_shader, vk);
+         break;
+      default:
+         /* compile() never creates other stages. */
+         assert(shader == NULL);
+         break;
+      }
+   }
+}
+
+static void
+g4vk_cmd_set_dynamic_graphics_state(struct vk_command_buffer *vk_cmd,
+                                    const struct vk_dynamic_graphics_state *state)
+{
+   vk_cmd_set_dynamic_graphics_state(vk_cmd, state);
+}
+
+const struct vk_device_shader_ops g4vk_device_shader_ops = {
+   .get_nir_options = g4vk_get_nir_options,
+   .get_spirv_options = g4vk_get_spirv_options,
+   .preprocess_nir = g4vk_preprocess_nir,
+   .hash_state = g4vk_hash_state,
+   .compile = g4vk_compile_shaders,
+   .deserialize = g4vk_deserialize_shader,
+   .cmd_bind_shaders = g4vk_cmd_bind_shaders,
+   .cmd_set_dynamic_graphics_state = g4vk_cmd_set_dynamic_graphics_state,
+};
+
+/* ------------------------------------------------------------------------
+ * Internal shaders for clears: the VS passes the position through, the FS
+ * writes push-constant dwords 0-3 to render target 0 (CURBE MOVs, no
+ * conversion: the same shader clears float and integer formats).
+ * ------------------------------------------------------------------------ */
+
+static VkResult
+create_internal_shader(struct g4vk_device *device, nir_shader *nir,
+                       uint32_t push_size, struct g4vk_shader **out)
+{
+   g4vk_preprocess_nir(&device->physical->vk, nir, &vk_robustness_disabled);
+   nir->num_uniforms = push_size;
+   struct g4vk_bind_map bind = {
+      .surface_start = nir->info.stage == MESA_SHADER_FRAGMENT ? 1 : 0,
+      .view_index_offset = UINT32_MAX,
+   };
+   return shader_create(device, nir, &bind, NULL, out);
+}
+
+/* The depth/stencil copy fragment shaders (see g4vk_device::copy). */
+enum copy_fs_kind {
+   COPY_FS_READ,
+   COPY_FS_DEPTH,
+   COPY_FS_STENCIL,
+};
+
+/* device->copy.resolve_fs. */
+static VkResult
+create_resolve_shader(struct g4vk_device *device, struct g4vk_shader **out)
+{
+   const struct elk_compiler *compiler = device->physical->compiler;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, compiler->nir_options[MESA_SHADER_FRAGMENT],
+      "g4vk-resolve-fs");
+
+   nir_def *pos = nir_load_frag_coord(&b);
+   nir_def *push = nir_load_uniform(&b, 4, 32, nir_imm_int(&b, 0),
+                                    .base = 0, .range = 16);
+   nir_def *base = nir_ishl_imm(&b,
+                                nir_iadd(&b,
+                                         nir_f2i32(&b,
+                                                   nir_trim_vector(&b, pos, 2)),
+                                         nir_trim_vector(&b, push, 2)), 1);
+   nir_def *s[4];
+   for (uint32_t i = 0; i < 4; i++) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_uint32;
+      tex->coord_components = 2;
+      tex->texture_index = 1;
+      tex->sampler_index = 0;
+      nir_def *coord = nir_iadd(&b, base, nir_imm_ivec2(&b, i & 1, i >> 1));
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      s[i] = &tex->def;
+   }
+   /* Float/normalized formats: the sampler returns floats. */
+   nir_def *avg = nir_fmul_imm(&b, nir_fadd(&b, nir_fadd(&b, s[0], s[1]),
+                                            nir_fadd(&b, s[2], s[3])), 0.25f);
+   nir_def *v = nir_bcsel(&b, nir_ine_imm(&b, nir_channel(&b, push, 2), 0),
+                          s[0], avg);
+   nir_variable *color = nir_variable_create(b.shader, nir_var_shader_out,
+                                             glsl_uvec4_type(), "out");
+   color->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, color, v, 0xf);
+
+   g4vk_preprocess_nir(&device->physical->vk, b.shader,
+                       &vk_robustness_disabled);
+   b.shader->num_uniforms = 32;
+   struct g4vk_bind_map bind = {
+      .surface_start = 1,
+      .view_index_offset = UINT32_MAX,
+      .surface_count = 1,
+      .surfaces = { { .kind = G4VK_BIND_TEXTURE } },
+      .sampler_count = 1,
+      .samplers = { { .kind = G4VK_BIND_SAMPLER } },
+   };
+   return shader_create(device, b.shader, &bind, NULL, out);
+}
+
+static VkResult
+create_copy_shader(struct g4vk_device *device, enum copy_fs_kind kind,
+                   struct g4vk_shader **out)
+{
+   static const char *const names[] = {
+      [COPY_FS_READ] = "g4vk-copy-read-fs",
+      [COPY_FS_DEPTH] = "g4vk-copy-depth-fs",
+      [COPY_FS_STENCIL] = "g4vk-copy-stencil-fs",
+   };
+   const struct elk_compiler *compiler = device->physical->compiler;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, compiler->nir_options[MESA_SHADER_FRAGMENT],
+      "%s", names[kind]);
+
+   nir_def *pos = nir_load_frag_coord(&b);
+   nir_def *push = nir_load_uniform(&b, 4, 32, nir_imm_int(&b, 0),
+                                    .base = 0, .range = 16);
+   nir_def *coord = nir_iadd(&b, nir_f2i32(&b, nir_trim_vector(&b, pos, 2)),
+                             nir_trim_vector(&b, push, 2));
+
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+   tex->op = nir_texop_txf;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_uint32;
+   tex->coord_components = 2;
+   tex->texture_index = 1;
+   tex->sampler_index = 0;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+   nir_def *texel = nir_channel(&b, &tex->def, 0);
+   nir_def *mask = nir_channel(&b, push, 2);
+
+   if (kind == COPY_FS_STENCIL) {
+      /* One bit plane of a stencil upload: keep the fragments whose texel
+       * has bit push[2] set (the stencil op writes that bit).
+       */
+      nir_discard_if(&b, nir_ieq_imm(&b, nir_iand(&b, texel, mask), 0));
+   } else if (kind == COPY_FS_DEPTH) {
+      nir_def *extra = nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0),
+                                        .base = 16, .range = 4);
+      nir_def *unorm = nir_fmul(&b, nir_u2f32(&b, nir_iand(&b, texel, mask)),
+                                nir_channel(&b, push, 3));
+      nir_def *depth = nir_bcsel(&b, nir_ine_imm(&b, extra, 0), texel, unorm);
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_float_type(), "depth");
+      out->data.location = FRAG_RESULT_DEPTH;
+      nir_store_var(&b, out, depth, 0x1);
+   } else {
+      nir_def *v = nir_iand(&b, nir_ushr(&b, texel, nir_channel(&b, push, 3)),
+                            mask);
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_uvec4_type(), "out");
+      out->data.location = FRAG_RESULT_DATA0;
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_store_var(&b, out, nir_vec4(&b, v, zero, zero, zero), 0xf);
+   }
+
+   g4vk_preprocess_nir(&device->physical->vk, b.shader,
+                       &vk_robustness_disabled);
+   b.shader->num_uniforms = 32;
+   struct g4vk_bind_map bind = {
+      .surface_start = 1,
+      .view_index_offset = UINT32_MAX,
+      .surface_count = 1,
+      .surfaces = { { .kind = G4VK_BIND_TEXTURE } },
+      .sampler_count = 1,
+      .samplers = { { .kind = G4VK_BIND_SAMPLER } },
+   };
+   return shader_create(device, b.shader, &bind, NULL, out);
+}
+
+/* The vkCmdBlitImage fragment shaders (see g4vk_device::copy). */
+static VkResult
+create_blit_shader(struct g4vk_device *device, enum g4vk_blit_kind kind,
+                   bool two_slices, struct g4vk_shader **out)
+{
+   static const char *const names[] = {
+      [G4VK_BLIT_FLOAT] = "g4vk-blit-float-fs",
+      [G4VK_BLIT_SINT] = "g4vk-blit-sint-fs",
+      [G4VK_BLIT_UINT] = "g4vk-blit-uint-fs",
+   };
+   static const nir_alu_type types[] = {
+      [G4VK_BLIT_FLOAT] = nir_type_float32,
+      [G4VK_BLIT_SINT] = nir_type_int32,
+      [G4VK_BLIT_UINT] = nir_type_uint32,
+   };
+   const struct elk_compiler *compiler = device->physical->compiler;
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, compiler->nir_options[MESA_SHADER_FRAGMENT],
+      "%s", two_slices ? "g4vk-blit-3d-fs" : names[kind]);
+
+   /* The pixel centre: g4vk_preprocess_nir() below applies
+    * nir_lower_wpos_center.
+    */
+   nir_def *pos = nir_trim_vector(&b, nir_load_frag_coord(&b), 2);
+   nir_def *push = nir_load_uniform(&b, 4, 32, nir_imm_int(&b, 0),
+                                    .base = 0, .range = 16);
+   /* No ffma: Gen4 has no MAD. */
+   nir_def *coord = nir_fadd(&b, nir_fmul(&b, pos, nir_trim_vector(&b, push, 2)),
+                             nir_channels(&b, push, 0xc));
+
+   /* Implicit LOD: the source surface has one level (elk's Gen4 SIMD8
+    * sample_l path aborts in its performance analysis).
+    */
+   nir_def *texel[2];
+   for (uint32_t t = 0; t < (two_slices ? 2 : 1); t++) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = types[kind];
+      tex->coord_components = 2;
+      tex->texture_index = 1 + t;
+      tex->sampler_index = 0;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      texel[t] = &tex->def;
+   }
+   nir_def *color = texel[0];
+   if (two_slices) {
+      nir_def *w = nir_load_uniform(&b, 1, 32, nir_imm_int(&b, 0),
+                                    .base = 16, .range = 4);
+      color = nir_flrp(&b, texel[0], texel[1], w);
+   }
+
+   const struct glsl_type *type =
+      kind == G4VK_BLIT_FLOAT ? glsl_vec4_type() :
+      kind == G4VK_BLIT_SINT ? glsl_ivec4_type() : glsl_uvec4_type();
+   nir_variable *outv = nir_variable_create(b.shader, nir_var_shader_out,
+                                            type, "out");
+   outv->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, outv, color, 0xf);
+
+   g4vk_preprocess_nir(&device->physical->vk, b.shader,
+                       &vk_robustness_disabled);
+   b.shader->num_uniforms = 32;
+   struct g4vk_bind_map bind = {
+      .surface_start = 1,
+      .view_index_offset = UINT32_MAX,
+      .surface_count = two_slices ? 2 : 1,
+      .surfaces = {
+         { .kind = G4VK_BIND_TEXTURE },
+         { .kind = G4VK_BIND_TEXTURE, .element = 1 },
+      },
+      .sampler_count = 1,
+      .samplers = { { .kind = G4VK_BIND_SAMPLER } },
+   };
+   return shader_create(device, b.shader, &bind, NULL, out);
+}
+
+VkResult
+g4vk_device_init_shaders(struct g4vk_device *device)
+{
+   const struct elk_compiler *compiler = device->physical->compiler;
+   VkResult result;
+
+   if (!variant_cache_init(&device->ff_kernels))
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, compiler->nir_options[MESA_SHADER_VERTEX],
+      "g4vk-clear-vs");
+   nir_variable *in_pos = nir_variable_create(b.shader, nir_var_shader_in,
+                                              glsl_vec4_type(), "pos");
+   in_pos->data.location = VERT_ATTRIB_GENERIC0;
+   nir_variable *out_pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                               glsl_vec4_type(), "gl_Position");
+   out_pos->data.location = VARYING_SLOT_POS;
+   nir_store_var(&b, out_pos, nir_load_var(&b, in_pos), 0xf);
+
+   result = create_internal_shader(device, b.shader, 0, &device->clear.vs);
+   if (result != VK_SUCCESS)
+      goto fail_ff;
+
+   b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, compiler->nir_options[MESA_SHADER_FRAGMENT],
+      "g4vk-clear-fs");
+   nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
+                                             glsl_vec4_type(), "out");
+   out_c->data.location = FRAG_RESULT_DATA0;
+   nir_def *value = nir_load_uniform(&b, 4, 32, nir_imm_int(&b, 0),
+                                     .base = 0, .range = 16);
+   nir_store_var(&b, out_c, value, 0xf);
+
+   result = create_internal_shader(device, b.shader, 16, &device->clear.fs);
+   if (result != VK_SUCCESS)
+      goto fail_vs;
+
+   result = create_resolve_shader(device, &device->copy.resolve_fs);
+   if (result != VK_SUCCESS)
+      goto fail_fs;
+   result = create_copy_shader(device, COPY_FS_READ, &device->copy.read_fs);
+   if (result != VK_SUCCESS)
+      goto fail_resolve;
+   result = create_copy_shader(device, COPY_FS_DEPTH, &device->copy.depth_fs);
+   if (result != VK_SUCCESS)
+      goto fail_read;
+   result = create_copy_shader(device, COPY_FS_STENCIL,
+                               &device->copy.stencil_fs);
+   if (result != VK_SUCCESS)
+      goto fail_depth;
+
+   b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, compiler->nir_options[MESA_SHADER_FRAGMENT],
+      "g4vk-empty-fs");
+   result = create_internal_shader(device, b.shader, 0, &device->empty_fs);
+   if (result != VK_SUCCESS)
+      goto fail_stencil;
+
+   for (uint32_t k = 0; k < ARRAY_SIZE(device->copy.blit_fs); k++) {
+      result = create_blit_shader(device, k, false, &device->copy.blit_fs[k]);
+      if (result != VK_SUCCESS)
+         goto fail_blit;
+   }
+   result = create_blit_shader(device, G4VK_BLIT_FLOAT, true,
+                               &device->copy.blit_3d_fs);
+   if (result != VK_SUCCESS)
+      goto fail_blit;
+
+   return VK_SUCCESS;
+
+fail_blit:
+   for (uint32_t k = 0; k < ARRAY_SIZE(device->copy.blit_fs); k++) {
+      if (device->copy.blit_fs[k] != NULL)
+         vk_shader_destroy(&device->vk, &device->copy.blit_fs[k]->vk, NULL);
+      device->copy.blit_fs[k] = NULL;
+   }
+   vk_shader_destroy(&device->vk, &device->empty_fs->vk, NULL);
+   device->empty_fs = NULL;
+fail_stencil:
+   vk_shader_destroy(&device->vk, &device->copy.stencil_fs->vk, NULL);
+   device->copy.stencil_fs = NULL;
+fail_depth:
+   vk_shader_destroy(&device->vk, &device->copy.depth_fs->vk, NULL);
+   device->copy.depth_fs = NULL;
+fail_read:
+   vk_shader_destroy(&device->vk, &device->copy.read_fs->vk, NULL);
+   device->copy.read_fs = NULL;
+fail_resolve:
+   vk_shader_destroy(&device->vk, &device->copy.resolve_fs->vk, NULL);
+   device->copy.resolve_fs = NULL;
+fail_fs:
+   vk_shader_destroy(&device->vk, &device->clear.fs->vk, NULL);
+   device->clear.fs = NULL;
+fail_vs:
+   vk_shader_destroy(&device->vk, &device->clear.vs->vk, NULL);
+   device->clear.vs = NULL;
+fail_ff:
+   variant_cache_finish(device, &device->ff_kernels);
+   return result;
+}
+
+void
+g4vk_device_finish_shaders(struct g4vk_device *device)
+{
+   if (device->copy.blit_3d_fs != NULL)
+      vk_shader_destroy(&device->vk, &device->copy.blit_3d_fs->vk, NULL);
+   device->copy.blit_3d_fs = NULL;
+   for (uint32_t k = 0; k < ARRAY_SIZE(device->copy.blit_fs); k++) {
+      if (device->copy.blit_fs[k] != NULL)
+         vk_shader_destroy(&device->vk, &device->copy.blit_fs[k]->vk, NULL);
+      device->copy.blit_fs[k] = NULL;
+   }
+   if (device->empty_fs != NULL)
+      vk_shader_destroy(&device->vk, &device->empty_fs->vk, NULL);
+   device->empty_fs = NULL;
+   if (device->copy.stencil_fs != NULL)
+      vk_shader_destroy(&device->vk, &device->copy.stencil_fs->vk, NULL);
+   device->copy.stencil_fs = NULL;
+   if (device->copy.depth_fs != NULL)
+      vk_shader_destroy(&device->vk, &device->copy.depth_fs->vk, NULL);
+   if (device->copy.read_fs != NULL)
+      vk_shader_destroy(&device->vk, &device->copy.read_fs->vk, NULL);
+   device->copy.depth_fs = device->copy.read_fs = NULL;
+   if (device->copy.resolve_fs != NULL)
+      vk_shader_destroy(&device->vk, &device->copy.resolve_fs->vk, NULL);
+   device->copy.resolve_fs = NULL;
+   if (device->clear.fs != NULL)
+      vk_shader_destroy(&device->vk, &device->clear.fs->vk, NULL);
+   if (device->clear.vs != NULL)
+      vk_shader_destroy(&device->vk, &device->clear.vs->vk, NULL);
+   device->clear.fs = device->clear.vs = NULL;
+   variant_cache_finish(device, &device->ff_kernels);
+}

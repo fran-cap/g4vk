@@ -1,0 +1,309 @@
+sudo: OK
+
+=== install ===
+Setting up gdb (12.1-0ubuntu1~22.04.2) ...
+Setting up mesa-utils (8.4.0-1ubuntu1) ...
+Processing triggers for man-db (2.10.2-1) ...
+Processing triggers for libc-bin (2.35-0ubuntu3.13) ...
+
+=== i915_params (root) ===
+disable_display=N
+disable_power_well=-1
+dmc_firmware_path=(null)
+edp_vswing=0
+enable_dc=-1
+enable_dpcd_backlight=-1
+enable_dp_mst=Y
+enable_dpt=Y
+enable_fbc=1
+enable_guc=-1
+enable_hangcheck=Y
+enable_ips=Y
+enable_psr=-1
+enable_psr2_sel_fetch=Y
+enable_sagv=Y
+error_capture=Y
+force_probe=
+force_reset_modeset_test=N
+gsc_firmware_path=(null)
+guc_firmware_path=(null)
+guc_log_level=-1
+huc_firmware_path=(null)
+invert_brightness=0
+lmem_bar_size=0
+lmem_size=0
+load_detect_test=N
+lvds_channel_mode=0
+memtest=N
+mitigations=auto
+mmio_debug=0
+modeset=-1
+nuclear_pageflip=N
+panel_use_ssc=-1
+psr_safest_params=N
+request_timeout_ms=20000
+reset=3
+vbt_firmware=(null)
+vbt_sdvo_panel_type=-1
+verbose_state_checks=Y
+
+=== dmesg_i915 (root) ===
+[    0.000000] Command line: BOOT_IMAGE=/boot/vmlinuz-6.8.12-x200s-slim root=UUID=<redacted> ro quiet i915.enable_fbc=1 drm.vblankoffdelay=1 mitigations=off pcie_ports=compat loglevel=3 rd.udev.log_level=3 udev.log_level=3 intel_iommu=off
+[    0.052752] Kernel command line: BOOT_IMAGE=/boot/vmlinuz-6.8.12-x200s-slim root=UUID=<redacted> ro quiet i915.enable_fbc=1 drm.vblankoffdelay=1 mitigations=off pcie_ports=compat loglevel=3 rd.udev.log_level=3 udev.log_level=3 intel_iommu=off
+[    0.664895] Linux agpgart interface v0.103
+[    0.708765] ACPI: bus type drm_connector registered
+[    1.435179] ata1.00: supports DRM functions and may not be fully accessible
+[    1.438400] ata1.00: supports DRM functions and may not be fully accessible
+[    2.567629] pci 0000:00:00.0: detected gtt size: 2097152K total, 262144K mappable
+[    2.568568] pci 0000:00:00.0: detected 32768K stolen memory
+[    2.568678] i915 0000:00:02.0: vgaarb: deactivate vga console
+[    2.571172] i915 0000:00:02.0: vgaarb: VGA decodes changed: olddecodes=io+mem,decodes=io+mem:owns=io+mem
+[    2.623499] i915 0000:00:02.0: [drm] Skipping intel_backlight registration
+[    2.624340] [drm] Initialized i915 1.6.0 20230929 for 0000:00:02.0 on minor 0
+[    2.630767] i915 display info: display version: 4
+[    2.630778] i915 display info: cursor_needs_physical: no
+[    2.630781] i915 display info: has_cdclk_crawl: no
+[    2.630782] i915 display info: has_cdclk_squash: no
+[    2.630784] i915 display info: has_ddi: no
+[    2.630786] i915 display info: has_dp_mst: no
+[    2.630788] i915 display info: has_dsb: no
+[    2.630790] i915 display info: has_fpga_dbg: no
+[    2.630792] i915 display info: has_gmch: yes
+[    2.630794] i915 display info: has_hotplug: yes
+[    2.630795] i915 display info: has_hti: no
+[    2.630797] i915 display info: has_ipc: no
+[    2.630799] i915 display info: has_overlay: no
+[    2.630801] i915 display info: has_psr: no
+[    2.630803] i915 display info: has_psr_hw_tracking: no
+[    2.630805] i915 display info: overlay_needs_physical: no
+[    2.630807] i915 display info: supports_tv: yes
+[    2.630809] i915 display info: has_hdcp: no
+[    2.630810] i915 display info: has_dmc: no
+[    2.630812] i915 display info: has_dsc: no
+[    2.936728] fbcon: i915drmfb (fb0) is primary device
+[    3.494506] i915 0000:00:02.0: [drm] fb0: i915drmfb frame buffer device
+[    6.128017] systemd[1]: Starting Load Kernel Module drm...
+[    6.163130] systemd[1]: modprobe@drm.service: Deactivated successfully.
+[    6.163572] systemd[1]: Finished Load Kernel Module drm.
+
+=== debugfs ===
+clients crtc-0 crtc-1 DP-1 DP-2 DP-3 encoder-0 encoder-1 encoder-2 encoder-3 encoder-4 encoder-5 encoder-6 framebuffer gem_names gt0 HDMI-A-1 HDMI-A-2 i915_capabilities i915_cdclk_info i915_cur_wm_latency i915_ddb_info i915_display_capabilities i915_display_info i915_dmc_info i915_dp_mst_info i915_dp_test_active i915_dp_test_data i915_dp_test_type i915_edp_psr_debug i915_edp_psr_status i915_engine_info i915_error_state i915_fbc_status i915_fifo_underrun_reset i915_forcewake_user i915_frequency_info i915_frontbuffer_tracking i915_gem_drop_caches i915_gem_framebuffer i915_gem_objects i915_gpu_info i915_hpd_short_storm_ctl i915_hpd_storm_ctl i915_ignore_long_hpd i915_lpsp_status i915_opregion i915_params i915_perf_noa_delay i915_power_domain_info i915_pri_wm_latency i915_rps_boost_info i915_runtime_pm_status i915_shared_dplls_info i915_spr_wm_latency i915_sr_status i915_sseu_status i915_swizzle_info i915_vbt i915_wa_registers i915_wedged internal_clients LVDS-1 name state VGA-1 
+--- i915_capabilities ---
+pch: 0
+graphics version: 4
+media version: 4
+graphics stepping: **
+media stepping: **
+display stepping: **
+base die stepping: **
+gt: 0
+memory-regions: 0x21
+page-sizes: 0x1000
+platform: GM45
+ppgtt-size: 0
+ppgtt-type: 0
+dma_mask_size: 36
+is_mobile: yes
+is_lp: no
+require_force_probe: no
+is_dgfx: no
+has_64bit_reloc: no
+has_64k_pages: no
+gpu_reset_clobbers_display: no
+has_reset_engine: no
+has_3d_pipeline: yes
+has_flat_ccs: no
+has_global_mocs: no
+has_gmd_id: no
+has_gt_uc: no
+has_heci_pxp: no
+has_heci_gscfi: no
+has_guc_deprivilege: no
+has_guc_tlb_invalidation: no
+has_l3_ccs_read: no
+has_l3_dpf: no
+has_llc: no
+has_logical_ring_contexts: no
+has_logical_ring_elsq: no
+has_media_ratio_mode: no
+has_mslice_steering: no
+has_oa_bpc_reporting: no
+has_oa_slice_contrib_limits: no
+has_oam: no
+has_one_eu_per_fuse_bit: no
+has_pxp: no
+has_rc6: no
+has_rc6p: no
+has_rps: no
+has_runtime_pm: no
+has_snoop: yes
+has_coherent_ggtt: yes
+tuning_thread_rr_after_dep: no
+unfenced_needs_alignment: no
+hws_needs_physical: no
+has_pooled_eu: no
+rawclk rate: 266667 kHz
+iommu: disabled
+available engines: 401
+slice total: 0, mask=0000
+subslice total: 0
+EU total: 0
+EU per subslice: 0
+--- i915_gem_objects ---
+13 shrinkable [0 free] objects, 3194880 bytes
+system: total:0x00000000eec79000 bytes
+stolen-system: total:0x0000000002000000 bytes
+--- i915_gem_fence_regs ---
+cat: /sys/kernel/debug/dri/0/i915_gem_fence_regs: No such file or directory
+--- i915_frequency_info ---
+no P-state info available
+Current CD clock frequency: 320000 kHz
+Max CD clock frequency: 320000 kHz
+Max pixel clock frequency: 288000 kHz
+--- i915_engine_info ---
+GT awake? no [0], 62088ms
+CS timestamp frequency: 976562 Hz, 1025 ns
+rcs0
+	Awake? 0
+	Barriers?: no
+	Latency: 40us
+	Forcewake: 0 domains, 0 active
+	Reset count: 0 (global 0)
+	Properties:
+		heartbeat_interval_ms: 2500 [default 2500]
+		max_busywait_duration_ns: 8000 [default 8000]
+		preempt_timeout_ms: 640 [default 640]
+		stop_timeout_ms: 100 [default 100]
+		timeslice_duration_ms: 1 [default 1]
+	Requests:
+	On hold?: 0
+	MMIO base:  0x00002000
+	CCID: 0x00009109
+	RING_START: 0x00005000
+	RING_HEAD:  0x00001a80
+	RING_TAIL:  0x00001a80
+	RING_CTL:   0x00003001
+	RING_MODE:  0x00000240 [idle]
+	ACTHD:  0x00000000_01a01a80
+	BBADDR: 0x00000000_00f350e0
+	DMA_FADDR: 0x00000000_00006a80
+	IPEIR: 0x00000000
+	IPEHR: 0x01000000
+HWSP:
+[0000] 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+*
+[0100] 00000219 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+[0120] 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+*
+[0200] 00000219 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+[0220] 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+*
+Idle? yes
+IRQ: disabled
+vcs0
+	Awake? 0
+	Barriers?: no
+	Latency: 9us
+	Forcewake: 0 domains, 0 active
+	Reset count: 0 (global 0)
+	Properties:
+		heartbeat_interval_ms: 2500 [default 2500]
+		max_busywait_duration_ns: 8000 [default 8000]
+		preempt_timeout_ms: 640 [default 640]
+		stop_timeout_ms: 100 [default 100]
+		timeslice_duration_ms: 1 [default 1]
+	Requests:
+	On hold?: 0
+	MMIO base:  0x00004000
+	RING_START: 0x0000d000
+	RING_HEAD:  0x00000390
+	RING_TAIL:  0x00000390
+	RING_CTL:   0x00003001
+	RING_MODE:  0x00000200 [idle]
+	ACTHD:  0x00000000_00000390
+
+=== error state ===
+No error state collected
+
+
+=== glxinfo ===
+name of display: :0
+display: :0  screen: 0
+direct rendering: Yes
+Extended renderer info (GLX_MESA_query_renderer):
+    Vendor: Intel (0x8086)
+    Device: Mesa Mobile Intel® GM45 Express Chipset (CTG) (0x2a42)
+    Version: 23.2.1
+    Accelerated: yes
+    Video memory: 1536MB
+    Unified memory: yes
+    Preferred profile: compat (0x2)
+    Max core profile version: 0.0
+    Max compat profile version: 2.1
+    Max GLES1 profile version: 1.1
+    Max GLES[23] profile version: 2.0
+OpenGL vendor string: Intel
+OpenGL renderer string: Mesa Mobile Intel® GM45 Express Chipset (CTG)
+OpenGL version string: 2.1 Mesa 23.2.1-1ubuntu3.1~22.04.3
+OpenGL shading language version string: 1.20
+
+OpenGL ES profile version string: OpenGL ES 2.0 Mesa 23.2.1-1ubuntu3.1~22.04.3
+OpenGL ES profile shading language version string: OpenGL ES GLSL ES 1.0.16
+
+
+=== vulkaninfo ===
+head: invalid trailing option -- 
+Try 'head --help' for more information.
+WARNING: [Loader Message] Code 0 : terminator_CreateInstance: Failed to CreateInstance in ICD 4.  Skipping ICD.
+==========
+VULKANINFO
+==========
+
+Vulkan Instance Version: 1.3.204
+
+
+Instance Extensions: count = 20
+-------------------------------
+VK_EXT_acquire_drm_display             : extension revision 1
+VK_EXT_acquire_xlib_display            : extension revision 1
+VK_EXT_debug_report                    : extension revision 10
+VK_EXT_debug_utils                     : extension revision 2
+VK_EXT_direct_mode_display             : extension revision 1
+VK_EXT_display_surface_counter         : extension revision 1
+VK_EXT_swapchain_colorspace            : extension revision 4
+VK_KHR_device_group_creation           : extension revision 1
+VK_KHR_display                         : extension revision 23
+VK_KHR_external_fence_capabilities     : extension revision 1
+VK_KHR_external_memory_capabilities    : extension revision 1
+VK_KHR_external_semaphore_capabilities : extension revision 1
+VK_KHR_get_display_properties2         : extension revision 1
+VK_KHR_get_physical_device_properties2 : extension revision 2
+VK_KHR_get_surface_capabilities2       : extension revision 1
+VK_KHR_surface                         : extension revision 25
+VK_KHR_surface_protected_capabilities  : extension revision 1
+VK_KHR_wayland_surface                 : extension revision 6
+VK_KHR_xcb_surface                     : extension revision 6
+VK_KHR_xlib_surface                    : extension revision 6
+
+Instance Layers: count = 3
+--------------------------
+VK_LAYER_INTEL_nullhw       INTEL NULL HW                1.1.73   version 1
+VK_LAYER_MESA_device_select Linux device selection layer 1.3.211  version 1
+VK_LAYER_MESA_overlay       Mesa Overlay layer           1.3.211  version 1
+
+Devices:
+========
+GPU0:
+	apiVersion         = 4206847 (1.3.255)
+	driverVersion      = 1 (0x0001)
+	vendorID           = 0x10005
+	deviceID           = 0x0000
+	deviceType         = PHYSICAL_DEVICE_TYPE_CPU
+	deviceName         = llvmpipe (LLVM 15.0.7, 128 bits)
+	driverID           = DRIVER_ID_MESA_LLVMPIPE
+	driverName         = llvmpipe
+	driverInfo         = Mesa 23.2.1-1ubuntu3.1~22.04.3 (LLVM 15.0.7)
+	conformanceVersion = 1.3.1.1
+	deviceUUID         = 6d657361-3233-2e32-2e31-2d3175627500
+	driverUUID         = 6c6c766d-7069-7065-5555-494400000000
+

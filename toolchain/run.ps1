@@ -1,0 +1,244 @@
+<#
+.SYNOPSIS
+    Windows entry point for the X200 Linux build toolchain (Docker Desktop path).
+
+.DESCRIPTION
+    Checks prerequisites, builds the ubuntu:22.04 toolchain image, creates the
+    named volume that holds sources / build trees / ccache on a Linux
+    filesystem, and runs the build scripts inside the container.
+
+    Artifacts (tarballs) are written to <repo>\artifacts.
+
+    Nothing here needs elevation, and nothing here tries to change boot
+    configuration or Windows features: if the hypervisor is not running the
+    script explains what to do (see docs\toolchain.md) and stops.
+
+.PARAMETER Action
+    check         only report the state of the prerequisites (default)
+    image         build the toolchain image
+    mesa          build Mesa            (toolchain/build-mesa.sh)
+    cts           build Vulkan CTS      (toolchain/build-cts.sh)
+    vulkan-tools  build vkcube etc.     (toolchain/build-vulkan-tools.sh)
+    all           image + mesa + vulkan-tools + cts
+    shell         interactive shell in the container
+
+.PARAMETER March
+    Value for -march/-mtune (default core2; "penryn" enables SSE4.1 codegen,
+    "none" disables the flag).
+
+.PARAMETER ScriptArgs
+    Extra arguments passed verbatim to the build script, e.g.
+    -ScriptArgs '--tests','--clean'
+
+.EXAMPLE
+    .\toolchain\run.ps1 -Action check
+.EXAMPLE
+    .\toolchain\run.ps1 -Action mesa -March core2
+.EXAMPLE
+    .\toolchain\run.ps1 -Action mesa -ScriptArgs '--tests'
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('check', 'image', 'mesa', 'cts', 'vulkan-tools', 'all', 'shell')]
+    [string]$Action = 'check',
+    [string]$March = 'core2',
+    [int]$Jobs = 0,
+    [string]$Image = 'x200-toolchain:jammy',
+    [string]$Volume = 'x200-work',
+    [switch]$NoCache,
+    [string[]]$ScriptArgs = @()
+)
+
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+
+$ToolchainDir = $PSScriptRoot
+$RepoRoot = Split-Path -Parent $ToolchainDir
+$ArtifactDir = Join-Path $RepoRoot 'artifacts'
+$DriverDir = Join-Path $RepoRoot 'driver'
+
+function Write-Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
+
+function Invoke-Native {
+    # Runs a native command with inherited console streams and throws on a
+    # non-zero exit code. (No 2>&1 here: under PowerShell 5.1 that would turn
+    # every stderr line of docker into a terminating error.)
+    param([Parameter(Mandatory)][string]$File, [string[]]$Arguments = @())
+    & $File @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "$File $($Arguments -join ' ') failed with exit code $LASTEXITCODE"
+    }
+}
+
+function Test-NativeQuiet([string]$CommandLine) {
+    # Exit-code-only probe through cmd.exe so that stderr noise never reaches
+    # PowerShell's error stream.
+    cmd.exe /d /c "$CommandLine >nul 2>&1"
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Get-Prerequisites {
+    $r = [ordered]@{
+        DockerCli         = $false
+        HypervisorPresent = $false
+        FirmwareVirt      = $null
+        VmPlatformFeature = $null
+        WslFeature        = $null
+        DockerDaemon      = $false
+    }
+    $r.DockerCli = [bool](Get-Command docker -ErrorAction SilentlyContinue)
+    try {
+        $r.HypervisorPresent = [bool](Get-CimInstance Win32_ComputerSystem).HypervisorPresent
+    } catch { }
+    try {
+        $r.FirmwareVirt = (Get-CimInstance Win32_Processor | Select-Object -First 1).VirtualizationFirmwareEnabled
+    } catch { }
+    try {
+        # Win32_OptionalFeature is readable without elevation
+        # (InstallState 1 = enabled, 2 = disabled); Get-WindowsOptionalFeature is not.
+        $f = Get-CimInstance Win32_OptionalFeature -Filter "Name='VirtualMachinePlatform' OR Name='Microsoft-Windows-Subsystem-Linux'"
+        foreach ($x in $f) {
+            if ($x.Name -eq 'VirtualMachinePlatform') { $r.VmPlatformFeature = ($x.InstallState -eq 1) }
+            if ($x.Name -eq 'Microsoft-Windows-Subsystem-Linux') { $r.WslFeature = ($x.InstallState -eq 1) }
+        }
+    } catch { }
+    if ($r.DockerCli) { $r.DockerDaemon = Test-NativeQuiet 'docker info' }
+    return $r
+}
+
+function Show-Prerequisites($p) {
+    Write-Host ''
+    Write-Host 'Prerequisites'
+    Write-Host ('  docker CLI on PATH ............... {0}' -f $p.DockerCli)
+    Write-Host ('  virtualization on in firmware .... {0}' -f $p.FirmwareVirt)
+    Write-Host ('  VirtualMachinePlatform feature ... {0}' -f $p.VmPlatformFeature)
+    Write-Host ('  WSL feature ...................... {0}' -f $p.WslFeature)
+    Write-Host ('  Windows hypervisor running ....... {0}' -f $p.HypervisorPresent)
+    Write-Host ('  docker daemon reachable .......... {0}' -f $p.DockerDaemon)
+    Write-Host ''
+}
+
+function Assert-Prerequisites($p) {
+    if (-not $p.DockerCli) {
+        throw 'docker.exe is not on PATH. Install Docker Desktop, or use toolchain/run-wsl.sh from inside WSL instead.'
+    }
+    if (-not $p.HypervisorPresent) {
+        $msg = @(
+            'The Windows hypervisor is not running (Win32_ComputerSystem.HypervisorPresent = False).',
+            'Docker Desktop and WSL2 cannot start without it; this script will not try to start them.',
+            '',
+            'Most likely cause on this machine: hypervisorlaunchtype is Off in the boot configuration.'
+        )
+        if ($p.VmPlatformFeature -eq $false) {
+            $msg += 'Additionally the VirtualMachinePlatform Windows feature is disabled.'
+        }
+        if ($p.FirmwareVirt -eq $false) {
+            $msg += 'Additionally virtualization (SVM / VT-x) is disabled in the firmware setup.'
+        }
+        $msg += @(
+            '',
+            'One-time fix, from an ELEVATED prompt, then reboot (details: docs\toolchain.md, section',
+            '"Enabling the Linux build path"):',
+            '    bcdedit /set hypervisorlaunchtype auto',
+            'If bcdedit answers "The boot configuration data store could not be opened":',
+            '    mountvol S: /S',
+            '    bcdedit /store S:\EFI\Microsoft\Boot\BCD /set "{default}" hypervisorlaunchtype auto',
+            '    mountvol S: /D'
+        )
+        throw ($msg -join [Environment]::NewLine)
+    }
+    if (-not $p.DockerDaemon) {
+        throw ('The docker daemon is not reachable ("docker info" failed). Start Docker Desktop, wait until ' +
+               'it reports "Engine running", then run this again. Alternative without Docker Desktop: toolchain/run-wsl.sh.')
+    }
+}
+
+function Build-Image {
+    Write-Step "docker build $Image"
+    $a = @('build', '-t', $Image, '-f', (Join-Path $ToolchainDir 'Dockerfile'))
+    if ($NoCache) { $a += '--no-cache' }
+    $a += $ToolchainDir
+    Invoke-Native docker $a
+}
+
+function Test-Image { return (Test-NativeQuiet "docker image inspect $Image") }
+
+function Initialize-Volume {
+    if (-not (Test-NativeQuiet "docker volume inspect $Volume")) {
+        Write-Step "docker volume create $Volume"
+        Invoke-Native docker @('volume', 'create', $Volume)
+    }
+    if (-not (Test-Path $ArtifactDir)) { New-Item -ItemType Directory -Path $ArtifactDir | Out-Null }
+}
+
+function Get-RunArguments([switch]$Interactive) {
+    $a = @('run', '--rm')
+    if ($Interactive) { $a += '-it' }
+    $a += @(
+        '-v', "${Volume}:/work",
+        '-v', "${ToolchainDir}:/toolchain:ro",
+        '-v', "${DriverDir}:/driver:ro",
+        '-v', "${ArtifactDir}:/out",
+        '-e', "X200_MARCH=$March",
+        $Image
+    )
+    return $a
+}
+
+function Invoke-BuildScript([string]$Script) {
+    if (-not (Test-Image)) { Build-Image }
+    Initialize-Volume
+    $inner = @('bash', "/toolchain/$Script", '--march', $March)
+    if ($Jobs -gt 0) { $inner += @('--jobs', "$Jobs") }
+    $inner += $ScriptArgs
+    Write-Step "$Script $($inner[2..($inner.Count - 1)] -join ' ')"
+    Invoke-Native docker ((Get-RunArguments) + $inner)
+}
+
+# ---------------------------------------------------------------------------
+
+$prereq = Get-Prerequisites
+Show-Prerequisites $prereq
+
+if ($Action -eq 'check') {
+    try {
+        Assert-Prerequisites $prereq
+        Write-Host 'All prerequisites for the Docker build path are met.' -ForegroundColor Green
+        exit 0
+    } catch {
+        Write-Host $_.Exception.Message -ForegroundColor Yellow
+        exit 1
+    }
+}
+
+try {
+    Assert-Prerequisites $prereq
+} catch {
+    Write-Host $_.Exception.Message -ForegroundColor Red
+    exit 2
+}
+
+switch ($Action) {
+    'image'        { Build-Image }
+    'mesa'         { Invoke-BuildScript 'build-mesa.sh' }
+    'cts'          { Invoke-BuildScript 'build-cts.sh' }
+    'vulkan-tools' { Invoke-BuildScript 'build-vulkan-tools.sh' }
+    'all' {
+        Build-Image
+        Invoke-BuildScript 'build-mesa.sh'
+        Invoke-BuildScript 'build-vulkan-tools.sh'
+        Invoke-BuildScript 'build-cts.sh'
+    }
+    'shell' {
+        if (-not (Test-Image)) { Build-Image }
+        Initialize-Volume
+        Invoke-Native docker ((Get-RunArguments -Interactive) + @('bash'))
+    }
+}
+
+Write-Host ''
+Write-Host "Artifacts: $ArtifactDir" -ForegroundColor Green
+Get-ChildItem $ArtifactDir -Filter 'x200-*.tar.*' -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 6 Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }, LastWriteTime |
+    Format-Table -AutoSize

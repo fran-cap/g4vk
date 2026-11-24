@@ -1,0 +1,48 @@
+Wire the out-of-tree Gen4.5 Vulkan driver (src/intel/vulkan_gen4) into Mesa's
+build: a vulkan-drivers choice 'intel_gen4', with_intel_gen4_vk, entry into
+src/intel via with_any_intel, and the subdir() call. The subdir() is in the
+top-level meson.build after subdir('src'), because the driver links
+libgallium, llvmpipe and the null sw winsys (CPU compute), which src/gallium
+defines after src/intel. Not added to with_driver_using_cl: the driver links
+no blorp and needs no CLC.
+Applied by toolchain/build-mesa.sh on top of the pinned commit.
+SPDX-License-Identifier: MIT
+
+--- a/meson.build
++++ b/meson.build
+@@ -303,6 +303,7 @@
+ 
+ with_intel_vk = _vulkan_drivers.contains('intel')
+ with_intel_hasvk = _vulkan_drivers.contains('intel_hasvk')
++with_intel_gen4_vk = _vulkan_drivers.contains('intel_gen4')
+ with_amd_vk = _vulkan_drivers.contains('amd')
+ with_freedreno_vk = _vulkan_drivers.contains('freedreno')
+ with_panfrost_vk = _vulkan_drivers.contains('panfrost')
+@@ -396,6 +397,7 @@
+   with_gallium_i915,
+   with_gallium_iris,
+   with_intel_hasvk,
++  with_intel_gen4_vk,
+   with_intel_tools,
+   with_intel_vk,
+ ].contains(true)
+@@ -2711,6 +2713,9 @@
+ subdir('include')
+ subdir('bin')
+ subdir('src')
++if with_intel_gen4_vk
++  subdir('src/intel/vulkan_gen4')
++endif
+ 
+ meson.add_devenv(devenv)
+ 
+--- a/meson.options
++++ b/meson.options
+@@ -193,6 +193,7 @@
+   type : 'array',
+   value : ['auto'],
+   choices : ['auto', 'amd', 'broadcom', 'freedreno', 'intel', 'intel_hasvk',
++             'intel_gen4',
+              'panfrost', 'swrast', 'virtio', 'imagination',
+              'microsoft-experimental', 'nouveau', 'asahi', 'gfxstream',
+              'kosmickrisp', 'all'],
