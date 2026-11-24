@@ -477,8 +477,12 @@ requirements), with the planned route. Closed items keep their number.
     which the face-coordinate emulation does not fetch. Refused at
     pipeline creation. `textureQueryLod` on cube maps is emulated since M6
     (face coordinates; the 20 `texturequerylod` cube cases pass).
-11. Integer `textureLod`/`textureGrad` of cube maps in vertex shaders (same
-    reason; other types emulated since M5b part 2).
+11. Integer `textureLod`/`textureGrad` of cube maps in vertex shaders
+    (other types emulated since M5b part 2): the emulation fetches texels
+    with `ld`, which on a cube needs the face selection and the face
+    coordinates mapped onto the cube surface layout. Refused at pipeline
+    creation. Route: the face-coordinate code of the cube
+    `textureQueryLod` emulation, then `ld` with the face as the layer.
 12. `maxVertexInputBindingStride` 2048 (one byte above the hardware pitch
     field). Kept as a draw-time refusal: a repacking path would need a CPU
     scan of the vertex range of every draw.
@@ -490,7 +494,10 @@ requirements), with the planned route. Closed items keep their number.
 15. (closed in M6: `textureCompressionBC`, BC6H/BC7 decoded on the CPU.)
 16. A pixel shader computing depth into a depth array layer or mip level
     other than 0 is refused at draw time: measured, it hangs the G45 (see
-    "Verification at M6"); the cause is not known.
+    "Verification at M6"); the cause is not known. Route: a minimal draw
+    to isolate it (3DSTATE_DEPTH_BUFFER Minimum Array Element and LOD
+    against the computed-depth path), else render such draws into a
+    temporary single-layer depth surface and copy it back.
 17. Shaders whose generated code nests IF deeper than 16 or loops deeper
     than 8 are refused (VS/FS): the EU's mask stacks hold 16 entries and
     deeper nesting needs a mask-stack overflow system routine (PRM G45
@@ -1130,3 +1137,193 @@ image format queries.
     caching deferred as a performance item).
 * Not run on hardware: as part 1, plus the 3/4 of `image.*` not selected
   (other `sample_texture` cases included).
+
+## Verification at M6
+
+Final build `g4vk-d5176330502a`. The full-coverage sweep ran on
+`g4vk-972f42fe9e4b`; three fixes found by it came after (mask-stack scan,
+cube shadow LOD, demotes inside loops; below), and the groups they reach
+were re-run on d5176330: `texture`, `glsl`, `graphicsfuzz` and
+`spirv_assembly` in full, plus every `pipeline.*.sampler.*` case. The
+reach was measured under the shim with a temporary log in the new pass:
+demotes inside loops occur only in `glsl` (30 shaders), `spirv_assembly`
+(2) and `graphicsfuzz` (112); the old scan refused shaders only in `glsl`
+and `graphicsfuzz`; the shadow change touches only cube depth compares.
+
+* Build (gate A): clean container build (`--clean`) of d5176330, 1947
+  targets; no warnings from `src/intel/vulkan_gen4` (the same 6 warnings
+  elsewhere in the Mesa tree as at M5b).
+* Shim (gate B, `libintel_noop_drm_shim.so`, g4x, deqp-runner 16 jobs) on
+  d5176330: `api`, `pipeline.monolithic`, `renderpasses`, `image`,
+  `compute`, `binding_model`, `draw` and `texture` against the part 2
+  run, plus `glsl`, `spirv_assembly` and `graphicsfuzz`.
+  * Pass -> non-Pass against part 2: 123 (89 `api.image_clearing`, 30
+    `pipeline`, 4 `draw`), the same 123 on 972f42fe and d5176330. 120
+    pass when run alone under the shim; 3 `image_clearing` cases also
+    fail alone under the shim (the read-back holds what the no-op shim
+    left in reused memory). Of the 123, the 109 inside the X200 sweep's
+    subsets pass on the X200; the other 14 are in the half of `pipeline`
+    the sweep did not select.
+  * Crashes: `pipeline.monolithic.image...r16g16b16a16_sfloat.count_1.
+    size.13x13`, as at part 2 (an occlusion query that never becomes
+    available under the shim; it passes on the X200).
+  * `glsl` and `graphicsfuzz` against the same groups on the build before
+    the demote fix: no Pass -> non-Pass apart from one shim Flake
+    (`texturequerylod.sampler2darray_floatnon_zero_base_level_fragment`,
+    Pass in every X200 run).
+* X200 hardware (gates C and D), deqp-runner `-j 1`, 120 s per-test
+  timeout, `vk-main` mustpass, one deqp-runner run per top-level group
+  (55 groups): `pipeline.*` at 1/2, every other group at 1/1. Every run
+  had the sysctl safety net, the `ulimit -v` cap and a synced `dmesg -w`;
+  the error state was read after every group.
+  * Sweep 1, start of M6 (`g4vk-d71f03d8bfb9`): 21160 s. One GPU hang
+    (`graphicsfuzz.cov-dfdx-dfdy-after-nested-loops`, artifacts kept), 257
+    `graphicsfuzz` cases not run after it; 195 crashes and 373 fails in
+    `synchronization`, 28 fails in `api`, 25 in `memory`.
+  * Final sweep on 972f42fe: 22753 s (6 h 19 min), every group complete,
+    no GPU hang, error state never set, no i915 hang lines in dmesg.
+    Re-runs on d5176330: `texture` 979 s, `glsl` 1192 s, `graphicsfuzz`
+    1748 s (complete, no hang), `spirv_assembly` 905 s,
+    `pipeline.*.sampler.*` 3515 s.
+  * Combined result (the re-runs replacing their groups): 170784 Pass,
+    915 Fail, 7 Timeout, 1 Flake, 4 QualityWarning, 0 Crash. Against
+    sweep 1: 1108 newly passing, 1 Pass -> Fail
+    (`graphicsfuzz.cov-value-tracking-selection-dag-negation-clamp-loop`,
+    refused by the mask-stack scan at if depth 17; it rendered correctly
+    before). Ruling: the refusal stays at the documented 16 IF / 8 loop
+    entries and this case stays in the baseline with that reason. Against the M5b part 2 baseline: no
+    listed test regressed; every non-Pass not in it is in a group or
+    subset that part 2 did not run, classified below.
+
+  | Group | Fraction | Pass | Fail | Other | Classification |
+  |---|---|---|---|---|---|
+  | `pipeline` | 1/2 | 28669 | 21 | | 18 `monolithic.bind_point.*write_write` and 3 (`multisample.mixed_count.4_1_unused`, `multisample_shader_builtin.write_sample_mask.1_samples`, `push_constant.graphics_pipeline.overwrite`): VS/FS storage writes, refused; the CTS checks neither `vertexPipelineStoresAndAtomics` nor `fragmentStoresAndAtomics` |
+  | `pipeline.*.sampler.*` (re-run) | 1/1 | 17017 | 0 | | every pipeline variant; includes the cube depth compares the shadow change touches |
+  | `api` | 1/1 | 55591 | 2 | 4 QualityWarning | `driver_properties.conformance_version` (not conformant, expected); `get_device_proc_addr.non_enabled` (the system loader 1.3.204 returns debug-utils entrypoints; lavapipe fails identically); 4 `object_management.alloc_callback_fail.{descriptor_set_layout,pipeline_layout}_*` QualityWarnings (created without calling the allocation callbacks) |
+  | `binding_model` | 1/1 | 14084 | 124 | 1 Flake | 124 `descriptorset_random.*`: VS/FS storage writes, refused (CTS omission as above). Flake: `shader_access...combined_image_sampler_mutable.compute.single_descriptor.cube_base_slice` (in both sweeps; passes 10 of 10 alone) |
+  | `image` | 1/1 | 13175 | 194 | | 176 `texel_view_compatible.graphic.*` and 16 `depth_stencil_descriptor.*`: FS storage writes, refused (CTS omission); 2 `sample_texture.*two_samplers_cubemap`: block-texel view of a compressed cube, refused (compressed cubes use the 2D-array layout) |
+  | `renderpasses` | 1/1 | 23301 | 8 | | 7 `renderpass{1,2}.suballocation.*` FS storage writes/atomics, refused (CTS omission); `renderpass2.suballocation.low_resolution_z.fuzz.4`: computed depth into layer 1, refused (missing item 16) |
+  | `spirv_assembly` | 1/1 | 1776 | 0 | | |
+  | `synchronization` | 1/1 | 1932 | 0 | | (sweep 1: 1364 Pass, 373 Fail, 195 Crash) |
+  | `glsl` | 1/1 | 15774 | 171 | | 98 cube `texture_gather.*` (missing item 10) and 4 integer `textureLod`/`textureGrad` of a cube in the VS (missing item 11), refused; 66 `derivate.*.texture.msaa4.*`: the 4x emulation renders a 2W x 2H surface, so derivatives span the samples of one pixel and a NEAREST texture gives dFdx 0; `crash_test.divbyzero_vert` and `logical_copy.initialized_struct`: amber VS storage writes without a feature requirement (CTS omission); `struct.uniform.struct_array_dynamic_index_fragment`: intermittent, an elk message-register hazard on m14 (below) |
+  | `texture` | 1/1 | 4769 | 260 | | all in the M5b baseline: 235 `filtering.cube.*` (cube seams), 12 `shadow.cube.linear_mipmap_linear.*` (missing item 9), 10 `explicit_lod.2d.sizes.*_repeat` (NPOT + REPEAT), 3 `mipmap.cubemap.*` |
+  | `multiview` | 1/1 | 214 | 128 | | renderpass1 and renderpass2 variants: 32 `multisample*` (standard sample locations assumed; `standardSampleLocations` is false), 96 `queries`/`non_precise_queries*` (`vkCmdWriteTimestamp` refused) |
+  | `graphicsfuzz` | 1/1 | 735 | 7 | 7 Timeout | 7 refused by the mask-stack scan (missing item 17); the 7 Timeouts are compile time (also over 300 s under the no-op shim, without GPU work: elk register allocation on fully unrolled fragment shaders, `spv-copy-object` about 21k instructions) |
+  | `memory` | 1/1 | 2612 | 0 | | (sweep 1: 25 Fail, fixed by `nir_lower_idiv`) |
+  | `ubo`, `ssbo`, `memory_model`, `query_pool`, `draw`, `wsi`, `rasterization`, `compute`, `robustness`, `clipping`, `fragment_operations`, `dynamic_state`, `info`, `subgroups`, `device_group`, `imageless_framebuffer`, `ycbcr` | 1/1 | 2141, 3242, 711, 400, 948, 100, 124, 89, 169, 56, 66, 64, 20, 10, 6, 4, 2 | 0 | | |
+  | 38 other groups (`shader_object`, `transform_feedback`, `video`, `mesh_shader`, `ray_*`, `sparse_resources`, `tessellation`, `geometry`, ...) | 1/1 | 0 | 0 | | Not supported throughout |
+
+  Per-group counts with wall times, and every non-Pass result with its
+  classification: `artifacts/m6/sweep/m6-sweep-groups.csv` and
+  `artifacts/m6/sweep/m6-sweep-failures.csv`, with each group's
+  results.csv beside them (git-ignored). The regenerated baseline
+  `driver/ci/g4vk-gm45-fails.txt` has 926 entries (part 2: 500): 31 part 2 entries now pass and are gone, 4 in the unselected half of `pipeline.*` are kept, and the new ones come from groups or subsets part 2 did not run entries (part 2: 500).
+* `textureCompressionBC` (mandatory item 15, closed in M6) on the X200,
+  from the sweep above: BC1-BC5 are sampled natively; BC6H and BC7 are
+  stored as the application wrote them and decoded on the CPU (the
+  `util/format` BPTC decoder) into a shadow the sampler reads, after
+  every write; see Formats. Results of every case
+  with a BC format in its name: `api.info.format_properties.
+  compressed_formats` Pass; `api.info` 480 Pass; `api.format_features` 16
+  Pass; `api.copy_and_blit` 5878 Pass; `texture.compressed` 96 Pass and
+  `texture.compressed_3D` 96 Pass (all BC1-BC7 cases; the ETC2/ASTC cases
+  are Not supported); `image.extended_usage_bit_compatibility` 128 Pass;
+  `pipeline.monolithic` 52 Pass; `image.texel_view_compatible` 704 Pass
+  and 176 Fail. The 176 are `graphic.basic.{2d,3d}_image.texture_read`
+  through integer views (`r16g16b16a16_{u,s}int`, `r32g32_{u,s}int`,
+  `r32g32b32a32_{u,s}int`) and fail with `VK_ERROR_FEATURE_NOT_PRESENT`
+  from `vkCreateGraphicsPipelines`; sweep 1 attributed the refusal to
+  storage writes in the FS (the CTS does not check
+  `fragmentStoresAndAtomics`). That attribution is to be re-checked
+  against the driver log (open item).
+* `glsl.struct.uniform.struct_array_dynamic_index_fragment` (FS, SIMD16;
+  failed 3 of 6 runs alone before the texture-cache fix, 1 of 6 after; in
+  the sweeps: Fail in sweep 1, the final sweep and the d5176330 re-run,
+  Pass in one intermediate re-run): the shader reads three uniform
+  buffers with uniform offsets (OWord Block Reads through m14, header
+  `mov m14, g0` + `mov m14.2, 0`) and then makes three varying-offset
+  pulls (sampler `ld`, `send(16) 13`, mlen 3: m13 header, offsets in
+  m14-m15). elk computes the second varying pull's offset straight into
+  the message register (`shl(16) m14<1>D g4<0,1,0>D 0x4`, compute-to-MRF)
+  and then schedules the third uniform-pull header (`mov(8) m14, g0`) and
+  the first two varying pulls' payload moves (`mov(16) m14, g2`,
+  `mov(16) m14, g6`) after it, so that pull is sent with the previous
+  pull's offsets. The hazard is in elk's post-register-allocation code
+  (MRF dependency tracking between compute-to-MRF and scheduling;
+  third_party, not patched). The dump is from a passing run; why the
+  same code passes in some runs and fails in others is not root-caused. It is not the "Register spilling not
+  supported with m14 used" compile failure (a FS that spills and pulls
+  uniforms fails to compile; not seen in the M6 sweeps).
+* Driver bugs found by the sweeps and fixed in M6:
+  * `vkQueueSubmit` without fences passed a stale `cliprects_ptr`, which
+    i915 rejects (EINVAL) without `I915_EXEC_FENCE_ARRAY`:
+    VK_ERROR_DEVICE_LOST in 195 `synchronization` cases.
+  * `vkCmdSetEvent`/`vkCmdResetEvent`/`vkCmdWaitEvents` were refused;
+    now CPU jobs (397 cases).
+  * Block-texel views of compressed images sampled in a VS/FS (2
+    `api.copy_and_blit...reinterpret` cases).
+  * Integer division and modulo through elk's Gen4 math box gave wrong
+    results (25 `memory.pipeline_barrier.graphics.*`; 796 div/mod cases
+    re-checked).
+  * A fragment input the VS does not write asserted in elk
+    (`glsl.linkage...vertex_declare_fragment_use`); `gl_PointCoord` needs
+    the SF kernel's point-sprite path (`glsl.builtin_var.pointcoord`; 149
+    point cases re-checked).
+  * GPU hangs: `discard` in a loop next to a returned pixel looped
+    forever (`graphicsfuzz.while-inside-switch`); 36 nested loops
+    overflowed the EU mask stack (`graphicsfuzz.
+    cov-dfdx-dfdy-after-nested-loops`, now refused); a pixel shader
+    computing depth into depth layer 1 (`renderpass2.suballocation.
+    low_resolution_z.fuzz.4`, GPU HANG ecode 4:1:fdfffffd, the
+    3DPRIMITIVE never retires; the same draw at layer 0, or without the
+    computed depth, does not hang; now refused).
+  * The texture cache is invalidated (PIPE_CONTROL) after barriers and at
+    the start of every segment: MI_FLUSH does not invalidate it on the
+    G45.
+  * Found by the final sweep and fixed in d5176330: the mask-stack scan
+    stepped 16 bytes over compacted (8-byte) G4X instructions and counted
+    every new maximum twice (`MAX2` with `++`), so it refused
+    `glsl.crash_test.divbyzero_frag` (real if depth 2) and
+    `glsl.indexing.tmp_array.float_const_write_dynamic_read_fragment`;
+    the shadow mip blend on cube maps failed 36
+    `texture.shadow.cube.{nearest,linear}_mipmap_linear.*` cases that the
+    hardware LOD passes (now 2D arrays only); demotes inside loops left
+    the EU mask stack unbalanced for later shaders (4 `glsl` FS cases
+    wrong in every sweep and right alone; found by running the failing
+    case after each predecessor in its deqp-runner group, culprits
+    `glsl.discard.dynamic_loop_{dynamic,uniform}`).
+* Applications on the X200 (`artifacts/m6/apps/`: screenshots and logs;
+  the error state read "No error state collected" after each run), on
+  d5176330:
+  * vkcube and vkcubepp, IMMEDIATE: 7000 frames in 20.14 s and 20.16 s,
+    347 fps (2.88 ms per frame); FIFO runs at the panel's 50 Hz (600
+    frames in 12.15 s). vkcube FIFO for 10 minutes: stopped by the timeout
+    at 600.01 s, no error.
+  * vkmark (xcb): score 272 (vertex 282/281, texture 318/314, shading
+    211/202/163/157, effect2d 268/98, desktop 307, cube 436, clear 503).
+  * Sascha Willems examples (10 s benchmark runs), fps: triangle 182.4,
+    texture 123.2, texturearray 157.6, pipelines 39.3, offscreen 19.2,
+    multisampling 40.1, computeparticles 12.8.
+  * zink: does not load (it requires `robustness2.nullDescriptor`,
+    VK_EXT_robustness2, which g4vk does not expose).
+  * The same set on 972f42fe (`artifacts/m6/apps/build-972f42fe9e4b/`):
+    within 5% of these figures (vkmark 271, computeparticles 13.4 fps).
+* Performance notes (`artifacts/m6/apps/perf/`, a hand benchmark):
+  * A full-window 1280x800 triangle: 3.16 ms per frame at 1 sample, 18.1
+    ms at 4 samples.
+  * Draws: about 7 us of CPU per `vkCmdDraw` to record and 7.8 us per
+    draw to submit and wait; a one-draw command buffer records in 0.23 ms
+    and submits in 0.11 ms.
+  * Compute (CPU path): the first dispatch 0.25 ms, each further dispatch
+    in the same command buffer 16-18 us.
+  * `perf` (draw loop, user time): `emit_draw` 15.8%,
+    `g4vk_queue_submit` 11.1%, `_mesa_hash_data` 9.0% (variant lookups),
+    `g4vk_cmd_buffer_reloc` 7.8%, `variant_get` 5.1%. Caching the variant
+    per pipeline state and the relocation list per segment are the first
+    candidates.
+* Laptop availability: two network outages during the sweeps, both the
+  Wi-Fi adapter's RF kill toggling (journal); no reboot (uptime
+  continuous); not driver-related.
+* Not run on hardware: the half of `pipeline.*` outside the 1/2 subset,
+  apart from `sampler.*`, which ran in full. Every other group ran in
+  full.
