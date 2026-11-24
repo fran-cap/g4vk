@@ -56,3 +56,6 @@ id_ed25519*
 .env
 .env.*
 .ssh/
+
+# Machine-specific agent notes
+CLAUDE.local.md
