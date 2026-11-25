@@ -1,0 +1,14 @@
+Fault 25: the program signature omits whether the rendering has a depth aspect.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -364,7 +364,7 @@
+    sig->depth_write = ds->depth_write;
+    sig->stencil_test = ds->stencil_test;
+    sig->stencil_write = ds->front.write_mask || ds->back.write_mask;
+-   sig->has_depth = r->has_depth;
++   (void)0; /* FAULT 25 (g4val P5): whether the rendering has a depth aspect left out of the signature. */
+    sig->has_stencil = r->has_stencil;
+ 
+    /* The render targets of color_outputs_valid, before the mask with the

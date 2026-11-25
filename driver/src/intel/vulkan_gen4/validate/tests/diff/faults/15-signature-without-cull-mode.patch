@@ -1,0 +1,14 @@
+Fault 15: the program signature omits the cull mode.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -354,7 +354,7 @@
+    /* The edge-flag VS variant and the CLIP/SF kernels. */
+    sig->reduced = ds->reduced;
+    sig->polygon_mode = ds->polygon_mode;
+-   sig->cull_mode = ds->cull_mode;
++   (void)0; /* FAULT 15 (g4val P5): the cull mode left out of the signature. */
+    sig->front_ccw = ds->front_ccw;
+    sig->flip_y = ds->viewport.height < 0.0f;
+    sig->depth_bias = ds->depth_bias;

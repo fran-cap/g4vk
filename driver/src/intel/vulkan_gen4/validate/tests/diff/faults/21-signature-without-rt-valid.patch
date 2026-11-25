@@ -1,0 +1,14 @@
+Fault 21: the program signature omits the render-target validity mask. (The loop body is left empty.)  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -373,7 +373,7 @@
+    for (uint32_t i = 0; i < MIN2(ds->rt_count, ds->fs->bind.surface_start);
+         i++) {
+       if (ds->rt_src[i] >= 0 && r->color[ds->rt_src[i]].image != NULL)
+-         sig->rt_valid |= 1u << i;
++         (void)0; /* FAULT 21 (g4val P5): the render-target validity mask left out of the signature. */
+    }
+ 
+    sig->samples = ds->samples;

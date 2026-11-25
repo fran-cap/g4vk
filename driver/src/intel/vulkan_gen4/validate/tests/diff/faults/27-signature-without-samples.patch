@@ -1,0 +1,14 @@
+Fault 27: the program signature omits the sample count.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -376,7 +376,7 @@
+          sig->rt_valid |= 1u << i;
+    }
+ 
+-   sig->samples = ds->samples;
++   (void)0; /* FAULT 27 (g4val P5): the sample count left out of the signature. */
+    sig->sample_mask = ds->sample_mask;
+    sig->alpha_to_coverage = ds->alpha_to_coverage;
+    sig->statistics = ds->statistics;

@@ -1,0 +1,14 @@
+Fault 9: the program signature omits the depth write enable.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -361,7 +361,7 @@
+ 
+    /* Depth/stencil as the hardware does it (iz_lookup). */
+    sig->depth_test = ds->depth_test;
+-   sig->depth_write = ds->depth_write;
++   (void)0; /* FAULT 9 (g4val P5): the depth write enable left out of the signature. */
+    sig->stencil_test = ds->stencil_test;
+    sig->stencil_write = ds->front.write_mask || ds->back.write_mask;
+    sig->has_depth = r->has_depth;

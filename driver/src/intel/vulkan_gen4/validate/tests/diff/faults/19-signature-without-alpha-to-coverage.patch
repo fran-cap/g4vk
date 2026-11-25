@@ -1,0 +1,14 @@
+Fault 19: the program signature omits alpha to coverage.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -378,7 +378,7 @@
+ 
+    sig->samples = ds->samples;
+    sig->sample_mask = ds->sample_mask;
+-   sig->alpha_to_coverage = ds->alpha_to_coverage;
++   (void)0; /* FAULT 19 (g4val P5): alpha to coverage left out of the signature. */
+    sig->statistics = ds->statistics;
+ 
+    /* The CLIP kernel's depth offset of unfilled triangles. */

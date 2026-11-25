@@ -1,0 +1,14 @@
+Fault 28: the program signature omits the vertex shader.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -343,7 +343,7 @@
+    const struct g4vk_rendering *r = &cmd->state.rendering;
+ 
+    memset(sig, 0, sizeof(*sig));
+-   sig->vs = ds->vs;
++   (void)0; /* FAULT 28 (g4val P5): the vertex shader left out of the signature. */
+    sig->fs = ds->fs;
+ 
+    /* texture_key(): with an internal texture, only its swizzle. */

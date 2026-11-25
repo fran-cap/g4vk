@@ -1,0 +1,14 @@
+Fault 16: the program signature omits the front face.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -355,7 +355,7 @@
+    sig->reduced = ds->reduced;
+    sig->polygon_mode = ds->polygon_mode;
+    sig->cull_mode = ds->cull_mode;
+-   sig->front_ccw = ds->front_ccw;
++   (void)0; /* FAULT 16 (g4val P5): the front face left out of the signature. */
+    sig->flip_y = ds->viewport.height < 0.0f;
+    sig->depth_bias = ds->depth_bias;
+ 

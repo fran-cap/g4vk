@@ -1,0 +1,17 @@
+Fault 12: the program signature omits the viewport size and depth range.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -389,10 +389,7 @@
+       sig->bias_constant = ds->bias_constant;
+       sig->bias_slope = ds->bias_slope;
+       sig->bias_clamp = ds->bias_clamp;
+-      sig->vp_width = ds->viewport.width;
+-      sig->vp_height = ds->viewport.height;
+-      sig->min_depth = ds->viewport.minDepth;
+-      sig->max_depth = ds->viewport.maxDepth;
++      (void)0; /* FAULT 12 (g4val P5): the viewport size and depth range left out of the signature. */
+    }
+ }
+ 

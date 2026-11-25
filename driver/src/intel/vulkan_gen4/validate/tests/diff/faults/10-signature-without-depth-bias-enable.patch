@@ -1,0 +1,14 @@
+Fault 10: the program signature omits the depth bias enable.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -357,7 +357,7 @@
+    sig->cull_mode = ds->cull_mode;
+    sig->front_ccw = ds->front_ccw;
+    sig->flip_y = ds->viewport.height < 0.0f;
+-   sig->depth_bias = ds->depth_bias;
++   (void)0; /* FAULT 10 (g4val P5): the depth bias enable left out of the signature. */
+ 
+    /* Depth/stencil as the hardware does it (iz_lookup). */
+    sig->depth_test = ds->depth_test;

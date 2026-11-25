@@ -1,0 +1,14 @@
+Fault 23: the program signature omits the swizzle of an internal texture.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -349,7 +349,7 @@
+    /* texture_key(): with an internal texture, only its swizzle. */
+    sig->internal_tex = ds->internal_tex_ss != 0;
+    if (sig->internal_tex)
+-      sig->internal_swizzle = ds->internal_swizzle;
++      (void)0; /* FAULT 23 (g4val P5): the swizzle of an internal texture left out of the signature. */
+ 
+    /* The edge-flag VS variant and the CLIP/SF kernels. */
+    sig->reduced = ds->reduced;

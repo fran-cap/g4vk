@@ -1,0 +1,16 @@
+Fault 11: the program signature omits the depth bias factors (constant, slope, clamp).  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -386,9 +386,7 @@
+                          ds->polygon_mode != VK_POLYGON_MODE_FILL;
+    if (unfilled && ds->depth_bias && r->has_depth) {
+       sig->ds_format = r->ds.format;
+-      sig->bias_constant = ds->bias_constant;
+-      sig->bias_slope = ds->bias_slope;
+-      sig->bias_clamp = ds->bias_clamp;
++      (void)0; /* FAULT 11 (g4val P5): the depth bias factors (constant, slope, clamp) left out of the signature. */
+       sig->vp_width = ds->viewport.width;
+       sig->vp_height = ds->viewport.height;
+       sig->min_depth = ds->viewport.minDepth;

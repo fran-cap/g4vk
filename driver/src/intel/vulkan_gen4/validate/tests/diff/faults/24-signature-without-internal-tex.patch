@@ -1,0 +1,16 @@
+Fault 24: the program signature omits whether the draw has an internal texture. (The swizzle is then always
+kept.)  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -347,8 +347,7 @@
+    sig->fs = ds->fs;
+ 
+    /* texture_key(): with an internal texture, only its swizzle. */
+-   sig->internal_tex = ds->internal_tex_ss != 0;
+-   if (sig->internal_tex)
++   (void)0; /* FAULT 24 (g4val P5): whether the draw has an internal texture left out of the signature. */
+       sig->internal_swizzle = ds->internal_swizzle;
+ 
+    /* The edge-flag VS variant and the CLIP/SF kernels. */

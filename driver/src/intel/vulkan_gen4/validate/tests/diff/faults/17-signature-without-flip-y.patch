@@ -1,0 +1,14 @@
+Fault 17: the program signature omits the viewport flip.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -356,7 +356,7 @@
+    sig->polygon_mode = ds->polygon_mode;
+    sig->cull_mode = ds->cull_mode;
+    sig->front_ccw = ds->front_ccw;
+-   sig->flip_y = ds->viewport.height < 0.0f;
++   (void)0; /* FAULT 17 (g4val P5): the viewport flip left out of the signature. */
+    sig->depth_bias = ds->depth_bias;
+ 
+    /* Depth/stencil as the hardware does it (iz_lookup). */

@@ -1,0 +1,14 @@
+Fault 7: the program signature omits the stencil write enable.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -363,7 +363,7 @@
+    sig->depth_test = ds->depth_test;
+    sig->depth_write = ds->depth_write;
+    sig->stencil_test = ds->stencil_test;
+-   sig->stencil_write = ds->front.write_mask || ds->back.write_mask;
++   (void)0; /* FAULT 7 (g4val P5): the stencil write enable left out of the signature. */
+    sig->has_depth = r->has_depth;
+    sig->has_stencil = r->has_stencil;
+ 

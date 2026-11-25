@@ -1,0 +1,14 @@
+Fault 18: the program signature omits the sample mask.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -377,7 +377,7 @@
+    }
+ 
+    sig->samples = ds->samples;
+-   sig->sample_mask = ds->sample_mask;
++   (void)0; /* FAULT 18 (g4val P5): the sample mask left out of the signature. */
+    sig->alpha_to_coverage = ds->alpha_to_coverage;
+    sig->statistics = ds->statistics;
+ 

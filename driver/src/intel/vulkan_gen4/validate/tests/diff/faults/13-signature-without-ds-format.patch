@@ -1,0 +1,14 @@
+Fault 13: the program signature omits the depth format.  Not for commit;
+see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -385,7 +385,7 @@
+    const bool unfilled = ds->reduced == MESA_PRIM_TRIANGLES &&
+                          ds->polygon_mode != VK_POLYGON_MODE_FILL;
+    if (unfilled && ds->depth_bias && r->has_depth) {
+-      sig->ds_format = r->ds.format;
++      (void)0; /* FAULT 13 (g4val P5): the depth format left out of the signature. */
+       sig->bias_constant = ds->bias_constant;
+       sig->bias_slope = ds->bias_slope;
+       sig->bias_clamp = ds->bias_clamp;
