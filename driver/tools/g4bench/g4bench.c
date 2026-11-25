@@ -42,10 +42,15 @@
  * Environment: G4B_WARMUP (frames before timing, default 5); G4B_LINEAR_RT=1
  * (render target with linear tiling); G4B_DUMP=<file> writes the final
  * frame of draws and fill as a binary PPM (P6, alpha dropped) for image
- * comparison between drivers or builds.
+ * comparison between drivers or builds.  G4B_RESUBMIT=1 records the command
+ * buffer once and submits it again every frame (the record time is then
+ * zero after warm-up); G4B_RESUBMIT=2 records it once with
+ * SIMULTANEOUS_USE and submits every frame without waiting, waiting only
+ * after the last (the per-frame split is then meaningless).
  * Exit 0 = ran, 2 = API error.
  */
 #define _GNU_SOURCE
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -317,6 +322,8 @@ run_frames(const char *label, int frames, record_fn rec, void *ctx,
 {
    const char *w = getenv("G4B_WARMUP");
    const int warmup = w ? atoi(w) : 5;
+   const char *rs = getenv("G4B_RESUBMIT");
+   const int resubmit = rs ? atoi(rs) : 0;
    VkCommandBuffer cmd = cmd_alloc();
    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
    VkFence fence;
@@ -330,20 +337,28 @@ run_frames(const char *label, int frames, record_fn rec, void *ctx,
          wall0 = now();
       }
       const double t0 = now();
-      VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-      CHECK(vkBeginCommandBuffer(cmd, &bi));
-      rec(cmd, ctx);
-      CHECK(vkEndCommandBuffer(cmd));
+      if (resubmit == 0 || f == -warmup) {
+         VkCommandBufferBeginInfo bi = {
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+         bi.flags = resubmit == 0 ? VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+                  : resubmit == 2 ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
+                                  : 0;
+         CHECK(vkBeginCommandBuffer(cmd, &bi));
+         rec(cmd, ctx);
+         CHECK(vkEndCommandBuffer(cmd));
+      }
       const double t1 = now();
       VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
       si.commandBufferCount = 1;
       si.pCommandBuffers = &cmd;
-      CHECK(vkQueueSubmit(queue, 1, &si, fence));
+      const bool wait = resubmit != 2 || f == frames - 1;
+      CHECK(vkQueueSubmit(queue, 1, &si, wait ? fence : VK_NULL_HANDLE));
       const double t2 = now();
-      CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+      if (wait) {
+         CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+         CHECK(vkResetFences(dev, 1, &fence));
+      }
       const double t3 = now();
-      CHECK(vkResetFences(dev, 1, &fence));
       if (f >= 0) {
          t_rec += t1 - t0;
          t_sub += t2 - t1;
