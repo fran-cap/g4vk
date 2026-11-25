@@ -1217,7 +1217,7 @@ and `graphicsfuzz`; the shadow change touches only cube depth compares.
   classification: `artifacts/m6/sweep/m6-sweep-groups.csv` and
   `artifacts/m6/sweep/m6-sweep-failures.csv`, with each group's
   results.csv beside them (git-ignored). The regenerated baseline
-  `driver/ci/g4vk-gm45-fails.txt` has 926 entries (part 2: 500): 31 part 2 entries now pass and are gone, 4 in the unselected half of `pipeline.*` are kept, and the new ones come from groups or subsets part 2 did not run entries (part 2: 500).
+  `driver/ci/g4vk-gm45-fails.txt` has 926 entries (925 after acceptance) (part 2: 500): 31 part 2 entries now pass and are gone, 4 in the unselected half of `pipeline.*` are kept, and the new ones come from groups or subsets part 2 did not run entries (part 2: 500).
 * `textureCompressionBC` (mandatory item 15, closed in M6) on the X200,
   from the sweep above: BC1-BC5 are sampled natively; BC6H and BC7 are
   stored as the application wrote them and decoded on the CPU (the
@@ -1232,10 +1232,12 @@ and `graphicsfuzz`; the shadow change touches only cube depth compares.
   and 176 Fail. The 176 are `graphic.basic.{2d,3d}_image.texture_read`
   through integer views (`r16g16b16a16_{u,s}int`, `r32g32_{u,s}int`,
   `r32g32b32a32_{u,s}int`) and fail with `VK_ERROR_FEATURE_NOT_PRESENT`
-  from `vkCreateGraphicsPipelines`; sweep 1 attributed the refusal to
-  storage writes in the FS (the CTS does not check
-  `fragmentStoresAndAtomics`). That attribution is to be re-checked
-  against the driver log (open item).
+  from `vkCreateGraphicsPipelines`: the test writes its result to a
+  storage image from the FS, which g4vk refuses (the CTS does not check
+  `fragmentStoresAndAtomics`). Checked against the driver log after
+  acceptance: 20 of the 176 (every source and view format) each log
+  "MESA_SHADER_FRAGMENT shader uses storage image writes or atomics in a
+  vertex or fragment shader, not implemented yet".
 * `glsl.struct.uniform.struct_array_dynamic_index_fragment` (FS, SIMD16):
   an elk bug, fixed after M6 acceptance by
   `driver/patches/0002-elk-compute-to-mrf-stop-at-uniform-pull.patch`
@@ -1270,7 +1272,10 @@ and `graphicsfuzz`; the shadow change touches only cube depth compares.
     `api.copy_and_blit...reinterpret` cases).
   * Integer division and modulo through elk's Gen4 math box gave wrong
     results (25 `memory.pipeline_barrier.graphics.*`; 796 div/mod cases
-    re-checked).
+    re-checked). The cause, found after acceptance: `elk_gfx4_math`
+    selects SCALAR data mode when the first operand is uniform, and the
+    per-channel second operand then gives one channel's result to every
+    channel; pow has the same defect and is now lowered too (below).
   * A fragment input the VS does not write asserted in elk
     (`glsl.linkage...vertex_declare_fragment_use`); `gl_PointCoord` needs
     the SF kernel's point-sprite path (`glsl.builtin_var.pointcoord`; 149
@@ -1285,7 +1290,9 @@ and `graphicsfuzz`; the shadow change touches only cube depth compares.
     computed depth, does not hang; now refused).
   * The texture cache is invalidated (PIPE_CONTROL) after barriers and at
     the start of every segment: MI_FLUSH does not invalidate it on the
-    G45.
+    G45. Both cases cited for it turned out to be compiler bugs (idiv and
+    the elk m14 hazard); the A/B after acceptance (below) found no test
+    that distinguishes the flush on and off. It stays as a precaution.
   * Found by the final sweep and fixed in d5176330: the mask-stack scan
     stepped 16 bytes over compacted (8-byte) G4X instructions and counted
     every new maximum twice (`MAX2` with `++`), so it refused
@@ -1333,3 +1340,71 @@ and `graphicsfuzz`; the shadow change touches only cube depth compares.
 * Not run on hardware: the half of `pipeline.*` outside the 1/2 subset,
   apart from `sampler.*`, which ran in full. Every other group ran in
   full.
+
+## After M6 acceptance
+
+Review items run on the X200 after acceptance, each on a staged build
+(never deployed until the end), with the sysctl safety net and the
+`ulimit -v` cap; the error state read "No error state collected" after
+every group, and no GPU hang was logged. Outputs: `~/g4vk-test/review/`
+on the laptop.
+
+* elk m14 hazard (`glsl.struct.uniform.struct_array_dynamic_index_fragment`):
+  fixed by `driver/patches/0002-elk-compute-to-mrf-stop-at-uniform-pull.patch`,
+  details in the M6 section. 50/50 alone with the patch, 9/20 without;
+  `glsl.struct.*` 80/80, `ubo.*` 2141 Pass / 11099 Not supported.
+* pow and the math box: a hand test (SIMD16 FS writing
+  `pow(push constant, per-pixel exponent)`, `a % push constant` and
+  `a / push constant` per pixel) on d5176330 gives 192 and 184 of 256
+  odd-x pow pixels wrong (two parameter sets), even-x pixels right; with
+  the idiv lowering switched off (experiment build) imod and idiv go
+  wrong the same way. pow is now `exp2(log2(a) * b)` (`lower_fpow` in the
+  compiler options): 0 wrong pixels for pow, imod and idiv;
+  `glsl.builtin.*`, `glsl.operator.*` and `graphicsfuzz.*` 7574 results
+  without a non-pass outside the baseline (the classified graphicsfuzz
+  compile timeouts skipped).
+* Texture-cache flush / idiv A/B on the experiment build (elk patch in,
+  both changes switchable), the 12
+  `memory.pipeline_barrier.graphics.host_write_{uniform_buffer,uniform_texel_buffer,storage_texel_buffer}.*`
+  cases: both on 12 Pass; flush off 12 Pass; idiv lowering off 12 Fail;
+  both off 12 Fail. With the flush off the struct case passes 20/20, and
+  `texture.filtering.2d`, `texture.mipmap.2d`, `texture.swizzle` and
+  `api.copy_and_blit.core.image_to_image.simple_tests` give 1487 Pass,
+  10298 Not supported, no other result. No test found distinguishes the
+  flush on and off; it is kept as a precaution (crocus emits the same
+  PIPE_CONTROL bit on G4X).
+* CPU compute use-after-free: `cs_job_run` deleted its llvmpipe sampler
+  states without unbinding them, and the next job's
+  `lp_csctx_set_sampler_state` read the freed states. It segfaulted once
+  per M6 sweep, both times as a Flake of
+  `binding_model.shader_access.primary_cmd_buf.bind.with_template.combined_image_sampler_mutable.compute.single_descriptor.cube_base_slice`
+  (dmesg at uptime 36612 s and 62002 s, same code bytes; resolved to
+  `lp_state_cs.c:1517`). The sampler states are now unbound first. A gdb
+  check over the 46-case batch around that case: 2046 reads of freed
+  sampler states on d5176330, 0 on the fix; `binding_model.shader_access.*.compute.*`
+  1770 Pass / 3610 Not supported, `compute.*` and
+  `memory_model.message_passing.*` 377 Pass, nothing outside the
+  baseline. The crash itself did not reproduce in 60 runs on d5176330.
+* M5a segfault group: the 40 segfault lines of M5a (uptime
+  29158-29183 s) are a NULL `linear_ctx` in `linear_alloc_child`
+  (canary check on address 0), most likely the 12
+  `glsl.texture_functions.query.texturesamples.sampler2dms*` cases, which
+  crashed in all four M5a `glsl_texfn` runs (12 cases in 3-4 runs, about
+  40 processes). They do not crash in any M6 run; on d5176330 the group
+  gives 16 Pass and 8 Not supported (the `*_compute` variants), 0 new
+  segfault lines. The fixing change was not identified.
+* `i915_swizzle_info`: bit6 swizzle none for X and Y tiling ("L-shaped
+  memory detected"), so the CPU tiling paths need no bit-6 swizzle.
+* Open items:
+  * driverID is `VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA` (ruling), with
+    driverName "g4vk": applications and layers that key anv workarounds
+    on the driver ID apply them to g4vk too; not audited.
+  * Perf: the CPU reads and writes of tiled images go through a fenced
+    GTT map; small UBO ranges could be pushed as constants instead of
+    pulled.
+* Deployed as current: g4vk-d02cf0c311c1 (d5176330 plus the elk patch,
+  the pow lowering and the sampler unbind). On it: the hand test 0 wrong
+  pixels; `api.smoke.*`, `glsl.struct.*` and
+  `wsi.xcb.swapchain.render.*` 95 Pass, 1 Not supported; vkcube 300
+  frames, exit 0; error state clear. The sweep figures in the M6 section
+  are from d5176330 and 972f42fe.
