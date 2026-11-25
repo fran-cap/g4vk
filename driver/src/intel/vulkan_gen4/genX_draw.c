@@ -417,6 +417,18 @@ emit_state_base_address(struct g4vk_cmd_buffer *cmd)
       sba.GeneralStateAccessUpperBound = g4vk_abs(0xfffff000);
       sba.IndirectObjectAccessUpperBoundModifyEnable = true;
    }
+   /* The sampler caches binding-table entries and SURFACE_STATEs by their
+    * offset from Surface State Base Address, and STATE_BASE_ADDRESS does
+    * not drop them (crocus flush_after_state_base_change: the texture
+    * cache invalidate is what works).  A state BO switch inside a segment
+    * puts new surfaces at offsets the old BO used: without the invalidate
+    * a draw sampled the texture of the surface that sat at the same
+    * offset in the previous state BO (measured, g4bench draws all with
+    * G4B_SETS=4 and the binding cache, whose surfaces stay at low offsets
+    * and stay cached).  Only after PIPELINE_SELECT, which
+    * emit_render_context has emitted before any of this.
+    */
+   g4vk_emit_texture_cache_invalidate(cmd);
    cmd->state.sba_valid = true;
    /* A2: PIPELINED_POINTERS and BINDING_TABLE_POINTERS follow every
     * STATE_BASE_ADDRESS.  Every place that clears sba_valid invalidates
