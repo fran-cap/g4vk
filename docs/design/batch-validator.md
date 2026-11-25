@@ -1219,6 +1219,13 @@ name and source. Where section 3.2 differs, this list holds.
   every batch (research/04, gt/gen2_engine_cs.c), so on hardware this is probably benign;
   the rule is kept as written until the owner rules between "rule too strict" and "driver
   ends every execbuf with MI_FLUSH".
+  **Ruling (P7): rule too strict.** O-15 is WARN (informational; the framework has no lower
+  level): Linux 6.8 `gt/intel_ring_submission.c` `setup_common()` sets
+  `emit_fini_breadcrumb = gen3_emit_breadcrumb` (replaced only for version 5 there and 6+
+  in `setup_rcs()`), and `gt/gen2_engine_cs.c` `__gen2_emit_breadcrumb()` writes `MI_FLUSH`
+  before the seqno, so every Gen4 request ends with a render-cache flush. The mutation test
+  stays; the comment at `g4vk_queue.c:30-34` now says that only split segments end with
+  `MI_FLUSH`.
 - O-11 did not fire on any real capture of P3 (no workload switched the state object
   inside a segment); the mid-segment switch remains the predicted case.
 - C-01: one generic check: bits that no genxml field of the command (or of a

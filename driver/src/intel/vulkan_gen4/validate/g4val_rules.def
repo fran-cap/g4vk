@@ -71,9 +71,9 @@ G4VAL_RULE(O_13, "O-13", "", WARN, G4VAL_ON_DRAW, "P3", ACTIVE,
 G4VAL_RULE(O_14, "O-14", "", UNDEFINED, G4VAL_ON_PACKET, "P3", ACTIVE,
    "batch chain: BBS reserved bits 22:11 and 6 zero, arbitration not 2, GTT memory space, 64-byte aligned target; BBE/BBS end on a QWord or before an MI_NOOP (walker: loops, truncation)",
    "PRM-G45 V1a s.6.10 L6809; V1b s.1.5 L688-875 (bit 8 reserved, need not be validated: not checked)")
-G4VAL_RULE(O_15, "O-15", "", RENDER, G4VAL_ON_EXEC_END, "P3", ACTIVE,
-   "every execbuf that rendered or blitted ends with MI_FLUSH (render cache not inhibited) after the last draw/BLT",
-   "g4vk_queue.c:30-34; STATUS Indirect draws")
+G4VAL_RULE(O_15, "O-15", "", WARN, G4VAL_ON_EXEC_END, "P3", ACTIVE,
+   "informational: an execbuf that rendered or blitted has no MI_FLUSH (render cache not inhibited) of its own after the last draw/BLT",
+   "ruling 2026-11-25: not required on Gen4, i915 ends every request with MI_FLUSH (Linux 6.8 gt/gen2_engine_cs.c __gen2_emit_breadcrumb via gen3_emit_breadcrumb, the fini breadcrumb gt/intel_ring_submission.c setup_common sets and replaces only for version 5 there and 6+ in setup_rcs); g4vk ends split segments only with a flush (g4vk_queue.c)")
 
 /* === P3: C (command contents) =========================================== */
 

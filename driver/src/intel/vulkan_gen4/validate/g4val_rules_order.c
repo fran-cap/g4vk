@@ -730,6 +730,15 @@ g4val_check_O_14(struct g4val_ctx *ctx, const struct g4val_event *ev)
 
 /* ------------------------------------------------------------------------
  * O-15: a render-cache flush after the last draw / BLT
+ *
+ * Informational (WARN).  On Gen4 the kernel ends every request with an
+ * MI_FLUSH of its own: Linux 6.8 gt/intel_ring_submission.c setup_common()
+ * sets emit_fini_breadcrumb = gen3_emit_breadcrumb (replaced only for
+ * GRAPHICS_VER 5 there and 6+ in setup_rcs()), and gt/gen2_engine_cs.c
+ * __gen2_emit_breadcrumb() emits MI_FLUSH (render cache flush not
+ * inhibited) before the seqno writes.  So an execbuf without a final
+ * flush of its own is flushed before its fence signals; the finding only
+ * records that g4vk's last batch of a command buffer relies on that.
  * ------------------------------------------------------------------------ */
 
 void
