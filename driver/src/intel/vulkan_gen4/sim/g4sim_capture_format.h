@@ -52,8 +52,14 @@
  * G4VK_CAPTURE_NOTE free text copied into the NOTE chunk,
  * G4VK_CAPTURE_MAX_BYTES the cap on VERT/SURF data per draw (default 16
  * MiB; a draw above it is written with G4C_DRAW_TRUNCATED and no VERT
- * data).  A draw the driver refuses is still written, with
- * G4C_DRAW_REFUSED and the reason in NOTE.
+ * data), G4VK_CAPTURE_RANGE "a-b", "a-" or "a": only draws numbered a to b
+ * (inclusive).  Draws are numbered per process from 0 in execution order,
+ * over the executed draws the filter selects (a command buffer submitted
+ * twice gives two numbers; an indirect draw one per command); the number
+ * is <seq> of the file name and g4c_head.seq.  A draw the driver refuses
+ * is meant to be written with G4C_DRAW_REFUSED and the reason in NOTE; the
+ * P3 writer does not do that yet (a refused draw's command buffer is never
+ * submitted).
  */
 
 #ifndef G4SIM_CAPTURE_FORMAT_H
@@ -108,7 +114,7 @@ struct g4c_head {
    uint32_t verx10;             /* 45 */
    uint32_t g4vk_debug;         /* G4VK_DEBUG bits in effect */
    uint32_t draw_flags;         /* G4C_DRAW_* */
-   uint32_t seq;                /* draw number within the process */
+   uint32_t seq;                /* draw number within the process (see above) */
    uint32_t view;               /* multiview: the view this draw renders */
    /* GNU build-id of libvulkan_intel_gen4.so (util/build_id.h), zero-padded;
     * build_id_size bytes valid.
@@ -150,9 +156,12 @@ struct g4c_kern {
     * program at prog_offset_16).
     */
    uint32_t code_offset, code_size;
-   /* The elk key as the driver passed it to elk (struct elk_vs_prog_key,
-    * elk_wm_prog_key, elk_clip_prog_key or elk_sf_prog_key bytes of the
-    * pinned commit; the reader only prints it).
+   /* The variant key the driver looked the kernel up with: for CLIP and
+    * SF the struct elk_clip_prog_key / elk_sf_prog_key bytes as passed to
+    * elk; for VS and FS the driver's struct g4vk_vs_key / g4vk_fs_key
+    * (g4vk_private.h), which begin with the struct elk_vs_prog_key /
+    * elk_fs_prog_key passed to elk, followed by the driver's own lowering
+    * state.  Pinned-commit layouts; the reader only prints it.
     */
    uint32_t key_offset, key_size;
    /* prog_data->param[], nr_params uint32 values (VS/FS). */
@@ -249,7 +258,7 @@ struct g4c_unit {
    /* WM */
    uint32_t ksp0_simd_width;    /* elk_wm_state_simd_width_for_ksp(wm, 0) */
    uint32_t depth_coef_urb_read_offset;
-   uint32_t iz_lookup;          /* elk_wm_prog_key iz_lookup bits (ELK_WM_IZ_*) */
+   uint32_t iz_lookup;          /* elk_fs_prog_key iz_lookup bits (ELK_WM_IZ_*) */
    uint32_t depth_offset_constant, depth_offset_scale; /* float bits */
    /* CLIP */
    uint32_t clip_mode;          /* ClipMode as programmed */
