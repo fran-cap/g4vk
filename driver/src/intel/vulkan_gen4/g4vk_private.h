@@ -1059,8 +1059,9 @@ struct g4vk_gfx_emitted {
 /* ---- Program signature cache (genX_draw_programs.c) ---------------------
  *
  * Every input genX(draw_get_programs) reads to choose the VS/FS variants
- * and the CLIP/SF kernels, except the descriptor contents (covered by
- * desc_serial in the entry, see below) and what is immutable for the life
+ * and the CLIP/SF kernels, except the descriptor contents (covered by the
+ * descriptor words or desc_serial in the entry, see below) and what is
+ * immutable for the life
  * of the recording (the shaders' NIR and bind maps, the variants, image
  * views and samplers referenced by bound sets).  Filled after a memset, so
  * that a memcmp compares it; fields a draw's programs do not depend on are
@@ -1090,23 +1091,40 @@ struct g4vk_prog_sig {
  */
 #define G4VK_PROG_CACHE_PROGRAMS_QWORDS 16
 
+/* Application entries, and the most descriptor words one holds (the
+ * textures and samplers of both stages, see below).
+ */
+#define G4VK_PROG_CACHE_APP_ENTRIES 8
+#define G4VK_PROG_DESC_WORDS        32
+
 struct g4vk_prog_cache_entry {
    bool valid;
-   /* The variant keys read descriptors (texture_key): the entry is valid
-    * only for the application's descriptor state at @desc_serial.
+   /* The variant keys read descriptors (texture_key).  Internal entry,
+    * and the application entry with G4VK_DEBUG=nobindcache: valid only for
+    * the application's descriptor state at @desc_serial.
     */
    bool reads_desc;
    uint64_t desc_serial;
+   /* Application entries: what texture_key() reads from descriptors, as
+    * @ndesc words (genX_draw_programs.c desc_words), and the LRU stamp.
+    */
+   uint32_t ndesc;
+   uint32_t lru;
    struct g4vk_prog_sig sig;
    uint64_t programs[G4VK_PROG_CACHE_PROGRAMS_QWORDS];
+   uint64_t desc[G4VK_PROG_DESC_WORDS];
 };
 
-/* One entry for application draws, one for internal draws (clears,
- * resolves, blits, depth/stencil copies), so that an internal draw between
- * two application draws does not evict the application's entry.
+/* Entries for application draws (the last G4VK_PROG_CACHE_APP_ENTRIES
+ * signatures, least recently used replaced; one with nobindcache), one for
+ * internal draws (clears, resolves, blits, depth/stencil copies), so that
+ * an internal draw between two application draws does not evict an
+ * application entry.
  */
 struct g4vk_prog_cache {
-   struct g4vk_prog_cache_entry app, internal;
+   uint32_t clock;
+   struct g4vk_prog_cache_entry app[G4VK_PROG_CACHE_APP_ENTRIES];
+   struct g4vk_prog_cache_entry internal;
 };
 
 /* ---- End of the program signature cache --------------------------------- */
@@ -1382,7 +1400,8 @@ g4vk_cmd_buffer_invalidate_gfx(struct g4vk_cmd_buffer *cmd)
 static inline void
 g4vk_cmd_buffer_invalidate_programs(struct g4vk_cmd_buffer *cmd)
 {
-   cmd->state.prog_cache.app.valid = false;
+   for (uint32_t i = 0; i < G4VK_PROG_CACHE_APP_ENTRIES; i++)
+      cmd->state.prog_cache.app[i].valid = false;
    cmd->state.prog_cache.internal.valid = false;
 }
 

@@ -221,7 +221,11 @@ bind_descriptor_sets(struct g4vk_cmd_buffer *cmd,
 {
    /* Descriptor contents cannot change while bound (no push descriptors;
     * updating a bound set invalidates the command buffer), so a new value
-    * marks every change of what the draws read (draw binding reuse).
+    * marks every change of what the draws read (the program signature
+    * cache with G4VK_DEBUG=nobindcache).  The binding cache identifies
+    * the contents by the bound sets and their serials instead
+    * (g4vk_descriptor_set::serial), which survive a rebind of the same
+    * sets.
     */
    cmd->state.desc_serial++;
 

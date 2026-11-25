@@ -5,8 +5,8 @@
  * The programs of a draw: the state-dependent parts of the VS and FS
  * variant keys (texture swizzles and emulation bits, depth/stencil, render
  * targets, multisampling) and the CLIP and SF kernel keys, looked up or
- * compiled through g4vk_shader.c, unless the draw's signature equals the
- * previous draw's (struct g4vk_prog_sig).
+ * compiled through g4vk_shader.c, unless the draw's signature equals that
+ * of a recent draw (struct g4vk_prog_sig, struct g4vk_prog_cache).
  */
 
 #include "genX_draw.h"
@@ -322,8 +322,9 @@ get_programs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
 }
 
 /* ------------------------------------------------------------------------
- * Signature cache: most draws of a recording need the programs of the draw
- * before, so get_programs() runs only when one of its inputs changed.
+ * Signature cache: most draws of a recording need the programs of one of
+ * the last few draws, so get_programs() runs only for a signature not
+ * seen recently.
  * ------------------------------------------------------------------------ */
 
 static_assert(sizeof(struct draw_programs) <=
@@ -414,33 +415,92 @@ shader_reads_descriptors(const struct g4vk_shader *shader)
    return false;
 }
 
-/* The programs of the last draw with an equal signature, if they are
- * still the right ones, else get_programs().
+/* The descriptor a bind-map entry refers to, or NULL, without refusing
+ * (lookup_descriptor() refuses; get_programs() then does).
+ */
+static inline const struct g4vk_descriptor *
+peek_descriptor(const struct g4vk_descriptor_state *desc,
+                const struct g4vk_bind_entry *e)
+{
+   const struct g4vk_descriptor_set *set =
+      e->set < G4VK_MAX_SETS ? desc->sets[e->set] : NULL;
+   if (set == NULL || e->binding >= set->layout->binding_count)
+      return NULL;
+   const struct g4vk_descriptor_set_binding_layout *bl =
+      &set->layout->bindings[e->binding];
+   if (e->element >= bl->descriptor_count)
+      return NULL;
+   return &set->descriptors[bl->descriptor_index + e->element];
+}
+
+/* What texture_key() reads from descriptors for both stages, as @n words
+ * in @w, in the order texture_key() reads them: per texture or input
+ * attachment slot the view's contribution by value (struct g4vk_view_key
+ * as texture_key() uses it, 0 if it adds nothing), so that views of the
+ * same format and swizzle compare equal; per sampler slot the sampler
+ * object (immutable, and its key bits with it).  Equal words and equal
+ * shaders give equal variant keys.  False: not cacheable (a descriptor is
+ * missing, which get_programs() refuses, or there are more than
+ * G4VK_PROG_DESC_WORDS).
+ */
+static bool
+desc_words(const struct draw_state *ds, uint64_t *w, uint32_t *n)
+{
+   const struct g4vk_shader *stages[2] = { ds->vs, ds->fs };
+   *n = 0;
+   for (uint32_t s = 0; s < 2; s++) {
+      const struct g4vk_bind_map *map = &stages[s]->bind;
+      const bool emu = map->flags & G4VK_SHADER_TEX_EMU;
+      for (uint32_t i = 0; i < map->surface_count; i++) {
+         const struct g4vk_bind_entry *e = &map->surfaces[i];
+         if (e->kind != G4VK_BIND_TEXTURE &&
+             e->kind != G4VK_BIND_INPUT_ATTACHMENT)
+            continue;
+         const struct g4vk_descriptor *d = peek_descriptor(ds->desc, e);
+         if (d == NULL || *n >= G4VK_PROG_DESC_WORDS)
+            return false;
+         const struct g4vk_image_view *view = d->image.image_view;
+         const uint32_t index = map->surface_start + i;
+         uint64_t word = 0;
+         if (view != NULL && index < ELK_MAX_SAMPLERS && view->key.valid) {
+            word = 1ull << 63 | (uint64_t)view->key.swizzle << 32 |
+                   (emu ? view->key.tex_emu : view->key.tex);
+         }
+         w[(*n)++] = word;
+      }
+      for (uint32_t i = 0; i < map->sampler_count && i < 32; i++) {
+         if (map->samplers[i].set == G4VK_BIND_SET_INTERNAL)
+            continue;
+         const struct g4vk_descriptor *d =
+            peek_descriptor(ds->desc, &map->samplers[i]);
+         if (d == NULL || *n >= G4VK_PROG_DESC_WORDS)
+            return false;
+         w[(*n)++] = (uint64_t)(uintptr_t)d->image.sampler;
+      }
+   }
+   return true;
+}
+
+/* The signature cache as before package D: one entry for application
+ * draws (G4VK_DEBUG=nobindcache), valid for one descriptor bind when the
+ * keys read descriptors, and the internal entry.
  *
  * Descriptor contents: they cannot change while a set is bound (no push
  * descriptors, no update-after-bind; updating a bound set invalidates the
  * command buffer), so the application's descriptor state is identified by
  * cmd->state.desc_serial, bumped at every bind.  Internal draws pass their
  * own descriptor state, whose contents are not tracked: an entry whose
- * keys read descriptors is not kept for them.  The views and samplers a
- * bound set refers to, the shaders and their variants live at least as long
- * as the recording uses them, so pointers identify them.
+ * keys read descriptors is not kept for them.
  */
-bool
-genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
-                        const struct draw_state *ds, struct draw_programs *p)
+static bool
+get_programs_serial(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                    const struct g4vk_prog_sig *sig, struct draw_programs *p)
 {
-   /* G4VK_DEBUG=noprogcache: every draw builds its keys. */
-   if (unlikely(g4vk_debug & G4VK_DEBUG_NOPROGCACHE))
-      return get_programs(cmd, ds, p);
-
    const bool app_desc = ds->desc == &cmd->state.desc;
-   struct g4vk_prog_cache_entry *e = app_desc ? &cmd->state.prog_cache.app :
+   struct g4vk_prog_cache_entry *e = app_desc ? &cmd->state.prog_cache.app[0] :
                                                 &cmd->state.prog_cache.internal;
-   struct g4vk_prog_sig sig;
-   program_signature(cmd, ds, &sig);
 
-   if (e->valid && memcmp(&e->sig, &sig, sizeof(sig)) == 0 &&
+   if (e->valid && memcmp(&e->sig, sig, sizeof(*sig)) == 0 &&
        (!e->reads_desc ||
         (app_desc && e->desc_serial == cmd->state.desc_serial))) {
       memcpy(p, e->programs, sizeof(*p));
@@ -452,16 +512,90 @@ genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
    if (!get_programs(cmd, ds, p))
       return false;
 
-   const bool reads_desc = !sig.internal_tex &&
+   const bool reads_desc = !sig->internal_tex &&
                            (shader_reads_descriptors(ds->vs) ||
                             shader_reads_descriptors(ds->fs));
    if (reads_desc && !app_desc)
       return true;
    /* memcpy, not an assignment: the padding is compared too. */
-   memcpy(&e->sig, &sig, sizeof(sig));
+   memcpy(&e->sig, sig, sizeof(*sig));
    e->reads_desc = reads_desc;
    e->desc_serial = cmd->state.desc_serial;
+   e->ndesc = 0;
    memcpy(e->programs, p, sizeof(*p));
    e->valid = true;
+   return true;
+}
+
+/* The programs of a recent draw with an equal signature, else
+ * get_programs().
+ *
+ * Application draws: the last G4VK_PROG_CACHE_APP_ENTRIES signatures
+ * (struct g4vk_prog_sig plus the descriptor words, desc_words()), the
+ * least recently used replaced, so that alternating pipelines, rebinding
+ * sets and switching between textures of one format all hit.  The words
+ * are read at every draw: a set's descriptors can only change between
+ * binds through invalid usage, but a rebind or a different set is
+ * compared by what it holds, not by when it was bound.  The views and
+ * samplers a bound set refers to, the shaders and their variants live at
+ * least as long as the recording uses them, so their key bits and
+ * pointers identify them.  Internal draws keep their one entry
+ * (get_programs_serial).
+ */
+bool
+genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
+                        const struct draw_state *ds, struct draw_programs *p)
+{
+   /* G4VK_DEBUG=noprogcache: every draw builds its keys. */
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NOPROGCACHE))
+      return get_programs(cmd, ds, p);
+
+   struct g4vk_prog_cache *pc = &cmd->state.prog_cache;
+   struct g4vk_prog_sig sig;
+   program_signature(cmd, ds, &sig);
+
+   if (ds->desc != &cmd->state.desc ||
+       unlikely(g4vk_debug & G4VK_DEBUG_NOBINDCACHE))
+      return get_programs_serial(cmd, ds, &sig, p);
+
+   /* texture_key() reads no descriptors with an internal texture. */
+   uint64_t words[G4VK_PROG_DESC_WORDS];
+   uint32_t n = 0;
+   const bool keyed = sig.internal_tex || desc_words(ds, words, &n);
+
+   /* Found, or replace an empty entry, else the least recently used. */
+   struct g4vk_prog_cache_entry *victim = NULL;
+   for (uint32_t i = 0; i < G4VK_PROG_CACHE_APP_ENTRIES; i++) {
+      struct g4vk_prog_cache_entry *e = &pc->app[i];
+      if (!e->valid) {
+         if (victim == NULL || victim->valid)
+            victim = e;
+         continue;
+      }
+      if (keyed && e->ndesc == n &&
+          memcmp(&e->sig, &sig, sizeof(sig)) == 0 &&
+          memcmp(e->desc, words, n * sizeof(words[0])) == 0) {
+         memcpy(p, e->programs, sizeof(*p));
+         e->lru = ++pc->clock;
+         g4vk_stat_cmd(cmd, signature_hits, 1);
+         return true;
+      }
+      if (victim == NULL || (victim->valid && e->lru < victim->lru))
+         victim = e;
+   }
+
+   if (!get_programs(cmd, ds, p))
+      return false;
+   if (!keyed)
+      return true;
+   /* memcpy, not an assignment: the padding is compared too. */
+   memcpy(&victim->sig, &sig, sizeof(sig));
+   victim->ndesc = n;
+   memcpy(victim->desc, words, n * sizeof(words[0]));
+   victim->reads_desc = false;
+   victim->desc_serial = 0;
+   memcpy(victim->programs, p, sizeof(*p));
+   victim->lru = ++pc->clock;
+   victim->valid = true;
    return true;
 }
