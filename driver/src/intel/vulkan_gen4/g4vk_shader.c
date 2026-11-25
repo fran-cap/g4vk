@@ -1034,8 +1034,16 @@ g4vk_get_nir_options(struct vk_physical_device *vk_pdevice,
 {
    struct g4vk_physical_device *pdevice =
       container_of(vk_pdevice, struct g4vk_physical_device, vk);
-   if (stage == MESA_SHADER_COMPUTE)
-      return g4vk_cs_nir_options(pdevice);
+   if (stage == MESA_SHADER_COMPUTE) {
+      /* If the llvmpipe screen cannot be created, spirv_to_nir still needs
+       * options (it dereferences them); elk's are used and
+       * g4vk_cs_compile refuses the shader.
+       */
+      const struct nir_shader_compiler_options *cs_options =
+         g4vk_cs_nir_options(pdevice);
+      return cs_options != NULL ? cs_options
+                                : pdevice->compiler->nir_options[stage];
+   }
    return pdevice->compiler->nir_options[stage];
 }
 

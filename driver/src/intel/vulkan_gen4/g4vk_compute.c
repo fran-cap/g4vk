@@ -776,6 +776,17 @@ g4vk_cs_compile(struct g4vk_device *device,
                 struct vk_shader **out)
 {
    nir_shader *nir = info->nir;
+
+   /* Without a screen the NIR was built with the fallback options of
+    * g4vk_get_nir_options and cannot be lowered for llvmpipe.
+    */
+   struct pipe_screen *screen = cpu_screen(device->physical);
+   if (screen == NULL) {
+      ralloc_free(nir);
+      return g4vk_loud_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
+                              "llvmpipe screen creation failed");
+   }
+
    struct g4vk_cs_shader *shader =
       vk_shader_zalloc(&device->vk, &g4vk_cs_shader_ops, MESA_SHADER_COMPUTE,
                        pAllocator, sizeof(*shader));
@@ -792,7 +803,7 @@ g4vk_cs_compile(struct g4vk_device *device,
    }
 
    const char *unsupported =
-      cs_lower(cpu_screen(device->physical), nir, info, shader);
+      cs_lower(screen, nir, info, shader);
    if (unsupported != NULL) {
       ralloc_free(nir);
       vk_shader_free(&device->vk, pAllocator, &shader->vk);
