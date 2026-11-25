@@ -495,6 +495,13 @@ emit_render_context(struct g4vk_cmd_buffer *cmd)
    cmd->state.render_ready = true;
 }
 
+void
+genX(cmd_buffer_ensure_render_context)(struct g4vk_cmd_buffer *cmd)
+{
+   if (!cmd->state.render_ready)
+      emit_render_context(cmd);
+}
+
 static void
 emit_state_base_address(struct g4vk_cmd_buffer *cmd)
 {

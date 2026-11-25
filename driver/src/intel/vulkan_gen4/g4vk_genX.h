@@ -50,6 +50,12 @@ struct g4vk_draw {
 void genX(cmd_buffer_draw)(struct g4vk_cmd_buffer *cmd,
                            const struct g4vk_draw *draw);
 
+/* MI_FLUSH + PIPELINE_SELECT(3D) and the per-command-buffer 3D state,
+ * unless already emitted in this command buffer or segment: for 3D
+ * commands recorded outside a draw (query PIPE_CONTROLs).
+ */
+void genX(cmd_buffer_ensure_render_context)(struct g4vk_cmd_buffer *cmd);
+
 /* vkCmdDraw(Indexed)Indirect(Count): @count commands (the maximum, for
  * the Count variants), @stride bytes apart, at @offset in @bo; with
  * @count_bo, only the first as many as the uint32 at @count_offset there
