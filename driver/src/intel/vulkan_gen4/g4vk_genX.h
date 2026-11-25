@@ -31,7 +31,10 @@ void genX(batch_bo_chain)(struct g4vk_cmd_buffer *cmd,
 /* Fills @map with MI_BATCH_BUFFER_END + MI_NOOP; returns the byte length. */
 uint32_t genX(emit_trivial_batch)(uint32_t *map);
 
-/* vkCmdPipelineBarrier2: a full MI_FLUSH. */
+/* vkCmdPipelineBarrier2: a full MI_FLUSH plus the texture cache
+ * invalidation; also used by the driver's own render-then-sample paths
+ * (resolves, blits, depth/stencil copies).
+ */
 void genX(cmd_buffer_emit_barrier)(struct g4vk_cmd_buffer *cmd);
 
 /* genX_draw.c */

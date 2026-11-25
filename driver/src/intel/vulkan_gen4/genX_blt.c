@@ -599,7 +599,10 @@ copy_ds_buffer_image(struct g4vk_cmd_buffer *cmd, struct g4vk_bo *buffer_bo,
             if (!copy_buffer_rect(cmd, a.cpp, &buf, &tmp, 0, 0, w,
                                   ext.height, true))
                return;
-            g4vk_emit_mi_flush(cmd, true);
+            /* The BLT result reaches memory, the texture cache forgets
+             * the temporary (MI_FLUSH alone does not on the G45).
+             */
+            genX(cmd_buffer_emit_barrier)(cmd);
             const VkRect2D rect = {
                { region->imageOffset.x + x0, region->imageOffset.y },
                { w, ext.height },
@@ -744,7 +747,8 @@ genX(cmd_buffer_copy_buffer_image)(struct g4vk_cmd_buffer *cmd,
                             to_image))
          return;
       if (too_wide && to_image) {
-         g4vk_emit_mi_flush(cmd, true);
+         /* BLT to the temporary, then sampled: barrier sequence. */
+         genX(cmd_buffer_emit_barrier)(cmd);
          if (!genX(cmd_buffer_copy_image_draw)(cmd, &temp, image, &tcopy)) {
             refuse(cmd, "an image pitch outside the BLT limits");
             return;
@@ -786,8 +790,10 @@ copy_ds_image(struct g4vk_cmd_buffer *cmd, struct g4vk_image *src,
             genX(cmd_buffer_ds_read)(cmd, src, a.raw, ssub->mipLevel,
                                      ssub->baseArrayLayer + s, from, a.mask,
                                      a.shift, &temp, a.temp_format);
-            /* Render cache to memory, sampler cache invalidated. */
-            g4vk_emit_mi_flush(cmd, true);
+            /* Render cache to memory, texture cache invalidated (MI_FLUSH
+             * plus PIPE_CONTROL: the barrier sequence).
+             */
+            genX(cmd_buffer_emit_barrier)(cmd);
             const VkRect2D rect = {
                { region->dstOffset.x + x0, region->dstOffset.y },
                { w, ext.height },
@@ -801,7 +807,10 @@ copy_ds_image(struct g4vk_cmd_buffer *cmd, struct g4vk_image *src,
                                          rect, &temp, a.raw, a.mask,
                                          a.scale, a.bitcast);
             }
-            g4vk_emit_mi_flush(cmd, true);
+            /* The next strip's read may sample what this one wrote (a
+             * copy within one image): barrier sequence.
+             */
+            genX(cmd_buffer_emit_barrier)(cmd);
             if (vk_command_buffer_has_error(&cmd->vk))
                return;
          }

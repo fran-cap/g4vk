@@ -3138,8 +3138,11 @@ genX(cmd_buffer_resolve)(struct g4vk_cmd_buffer *cmd,
    if (dst_rect.extent.width == 0 || dst_rect.extent.height == 0)
       return;
 
-   /* The rendering to the source reaches memory, the sampler sees it. */
-   g4vk_emit_mi_flush(cmd, true);
+   /* The rendering to the source reaches memory, the sampler sees it:
+    * MI_FLUSH does not invalidate the texture cache on the G45, so the
+    * barrier sequence (genX_cmd_buffer.c) is used.
+    */
+   genX(cmd_buffer_emit_barrier)(cmd);
    if (!g4vk_cmd_buffer_state_reserve(cmd, DRAW_STATE_BYTES + 1024))
       return;
    struct g4vk_image phys;
@@ -3490,8 +3493,10 @@ blit_image(struct g4vk_cmd_buffer *cmd, struct g4vk_image *src,
    const float sz = dst_3d && dof[1].z != dof[0].z ?
       (float)(so[1].z - so[0].z) / (float)(dof[1].z - dof[0].z) : 0.0f;
 
-   /* Earlier transfers and rendering reach memory first. */
-   g4vk_emit_mi_flush(cmd, true);
+   /* Earlier transfers and rendering reach memory first, and the texture
+    * cache is invalidated (barrier sequence, genX_cmd_buffer.c).
+    */
+   genX(cmd_buffer_emit_barrier)(cmd);
 
    for (uint32_t i = 0; i < count && !vk_command_buffer_has_error(&cmd->vk);
         i++) {
