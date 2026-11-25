@@ -127,7 +127,13 @@ golden_slots(const struct g4t_mutation *m, struct slot *slots)
 static void
 insert_slot(struct slot *slots, uint32_t *n, uint32_t at, struct slot s)
 {
-   memmove(&slots[at + 1], &slots[at], sizeof(*slots) * (*n - at));
+   /* Every caller's array holds G4T_PKT_COUNT + 4 slots.  (A loop, not
+    * memmove: GCC's -Warray-bounds cannot bound memmove's length here.)
+    */
+   if (at > *n || *n >= G4T_PKT_COUNT + 4)
+      return;
+   for (uint32_t i = *n; i > at; i--)
+      slots[i] = slots[i - 1];
    slots[at] = s;
    (*n)++;
 }
@@ -609,16 +615,29 @@ g4t_mutate_c05_general_base_nonzero(struct g4t_mutation *m)
             F(STATE_BASE_ADDRESS, GENERAL_BASE), 0x1000);
 }
 
-/* C-06: GS enabled (with a kernel) and CLIP disabled. */
+/* C-06: GS enabled (with a kernel) and CLIP disabled.  The GS itself is a
+ * complete unit, so that only C-06 fires: one URB-reading thread with the
+ * eight entries of two rows the golden URB_FENCE reserves for it (U-02,
+ * U-04, C-03), and no annotation, because the golden annotation has no
+ * kernel of stage GS (U-01).
+ */
 void
 g4t_mutate_c06_gs_without_clip(struct g4t_mutation *m)
 {
+   m->opts.annotate = false;
+   m->cap = g4t_build_golden(m->mem_ctx, &m->opts, &m->info);
+   if (m->cap == NULL)
+      return;
    struct g4val_capture *cap = m->cap;
    uint32_t *pp = g4t_pkt(cap, &m->info, G4T_PKT_PIPELINED_POINTERS);
    g4val_set(pp, F(3DSTATE_PIPELINED_POINTERS, GS_ENABLE), 1);
    g4val_set(pp, F(3DSTATE_PIPELINED_POINTERS, CLIP_ENABLE), 0);
    const struct g4val_field *ksp = F(GS_STATE, KSP);
    uint32_t *gs = g4t_st(cap, &m->info, G4T_ST_GS);
+   g4val_set(gs, F(GS_STATE, VUE_READ_LENGTH), 1);
+   g4val_set(gs, F(GS_STATE, URB_ENTRIES), 8);      /* NR_GS of the golden fence */
+   g4val_set(gs, F(GS_STATE, URB_ALLOC_SIZE), 2 - 1);
+   g4val_set(gs, F(GS_STATE, MAX_THREADS), 0);
    set_addr(gs, ksp, obj_gtt(m, G4T_OBJ_KERNEL_VS));
    add_reloc(cap, obj(m, G4T_OBJ_STATE), m->info.st_offset[G4T_ST_GS] + 4 * ksp->dword,
              obj(m, G4T_OBJ_KERNEL_VS), gs[ksp->dword] - (uint32_t)obj_gtt(m, G4T_OBJ_KERNEL_VS));

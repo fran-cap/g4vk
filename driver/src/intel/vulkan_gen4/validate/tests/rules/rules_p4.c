@@ -12,6 +12,8 @@
 
 #include <string.h>
 
+#include "util/ralloc.h"
+
 #include "g4t_rules.h"
 
 #define F(group, ident) G4VAL_F(m->spec, group, ident)
@@ -234,31 +236,52 @@ g4t_mutate_u15_dual_source_no_blend(struct g4t_mutation *m)
 }
 
 /* U-16: computed depth into Minimum Array Element 1 of a 2-layer depth
- * buffer.
+ * buffer.  The depth view extent equals its Depth and the render target
+ * has two layers as well, so that the geometry agrees (C-16).
  */
 void
 g4t_mutate_u16_computed_depth_layer1(struct g4t_mutation *m)
 {
    pkt_set(m, G4T_PKT_DEPTH_BUFFER, F(3DSTATE_DEPTH_BUFFER, DEPTH), 1);
+   pkt_set(m, G4T_PKT_DEPTH_BUFFER, F(3DSTATE_DEPTH_BUFFER, RT_VIEW_EXTENT), 1);
    pkt_set(m, G4T_PKT_DEPTH_BUFFER, F(3DSTATE_DEPTH_BUFFER, MIN_ARRAY_ELEMENT), 1);
+   st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, DEPTH), 1);
    st_set(m, G4T_ST_WM, F(WM_STATE, COMPUTED_DEPTH), 1);
 }
 
 /* --- S ------------------------------------------------------------------ */
 
 /* S-01: binding-table entry 1 is a copy of the texture's SURFACE_STATE at
- * a 4-byte offset in unused state memory (K-05: outside the written bytes).
+ * a 4-byte offset in unused state memory (K-05: outside the written bytes),
+ * with a relocation for the copy's Surface Base Address as the driver would
+ * record one (K-04).
  */
 void
 g4t_mutate_s01_entry_misaligned(struct g4t_mutation *m)
 {
    const uint32_t at = 0x3004;
-   uint8_t *state = g4val_capture_map_rw(m->cap, m->info.obj[G4T_OBJ_STATE]);
+   const uint32_t st = m->info.obj[G4T_OBJ_STATE];
+   uint8_t *state = g4val_capture_map_rw(m->cap, st);
    uint32_t *bt = g4t_st(m->cap, &m->info, G4T_ST_BT_PS);
    if (state == NULL || bt == NULL)
       return;
    memcpy(state + at, state + m->info.st_offset[G4T_ST_SS_TEX], 24);
    bt[1] = at;
+   const uint32_t base_dw = F(RENDER_SURFACE_STATE, BASE)->dword;
+   struct g4val_bo *b = &m->cap->bos[st];
+   for (uint32_t i = 0; i < b->reloc_count; i++) {
+      if (b->relocs[i].offset != m->info.st_offset[G4T_ST_SS_TEX] + 4 * base_dw)
+         continue;
+      struct g4val_reloc *r = ralloc_array(m->cap, struct g4val_reloc, b->reloc_count + 1);
+      if (r == NULL)
+         return;
+      memcpy(r, b->relocs, sizeof(*r) * b->reloc_count);
+      r[b->reloc_count] = b->relocs[i];
+      r[b->reloc_count].offset = at + 4 * base_dw;
+      b->relocs = r;
+      b->reloc_count++;
+      break;
+   }
    m->also[0] = "K-05";
 }
 
@@ -269,13 +292,16 @@ g4t_mutate_s03_x_pitch(struct g4t_mutation *m)
    st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, PITCH), 384 - 1);
 }
 
-/* S-04: Y-major R32G32B32A32_FLOAT render target (16 x 64, pitch 512). */
+/* S-04: Y-major R32G32B32A32_FLOAT render target (16 x 64, pitch 512),
+ * drawn with a drawing rectangle that fits it (C-12).
+ */
 void
 g4t_mutate_s04_y_128bpp(struct g4t_mutation *m)
 {
    st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, FORMAT), 0x000);
    st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, TILE_WALK), 1);
    st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, WIDTH), 16 - 1);
+   pkt_set(m, G4T_PKT_DRAWING_RECT, F(3DSTATE_DRAWING_RECTANGLE, XMAX), 16 - 1);
 }
 
 /* S-05: a cube texture with Depth 1. */
@@ -342,7 +368,8 @@ g4t_mutate_s10_sample_render_target(struct g4t_mutation *m)
 }
 
 /* S-11: a NULL render target at Minimum Array Element 0 with the depth
- * buffer at element 1 (both 64 x 64, two layers).
+ * buffer at element 1 (both 64 x 64, two layers; the depth view extent
+ * equals its Depth, C-16).
  */
 void
 g4t_mutate_s11_null_rt_element(struct g4t_mutation *m)
@@ -350,6 +377,7 @@ g4t_mutate_s11_null_rt_element(struct g4t_mutation *m)
    st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, SURFACE_TYPE), 7);
    st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, DEPTH), 1);
    pkt_set(m, G4T_PKT_DEPTH_BUFFER, F(3DSTATE_DEPTH_BUFFER, DEPTH), 1);
+   pkt_set(m, G4T_PKT_DEPTH_BUFFER, F(3DSTATE_DEPTH_BUFFER, RT_VIEW_EXTENT), 1);
    pkt_set(m, G4T_PKT_DEPTH_BUFFER, F(3DSTATE_DEPTH_BUFFER, MIN_ARRAY_ELEMENT), 1);
 }
 
@@ -465,12 +493,19 @@ g4t_mutate_b06_sample_after_blt(struct g4t_mutation *m)
    uint8_t *batch = g4val_capture_map_rw(m->cap, m->info.obj[G4T_OBJ_BATCH]);
    if (batch == NULL)
       return;
+   /* The second draw and the golden MI_FLUSH after it (the execbuf ends
+    * with a flush, O-15), then the end of the batch.
+    */
    const uint32_t at = m->info.pkt_offset[G4T_PKT_BBE];
    const uint32_t prim = m->info.pkt_offset[G4T_PKT_PRIMITIVE];
    const uint32_t n = m->info.pkt_dwords[G4T_PKT_PRIMITIVE];
+   const uint32_t flush = m->info.pkt_offset[G4T_PKT_FLUSH_DRAW];
+   const uint32_t nf = m->info.pkt_dwords[G4T_PKT_FLUSH_DRAW];
    memcpy(batch + at, batch + prim, 4 * n);
+   memcpy(batch + at + 4 * n, batch + flush, 4 * nf);
+   const uint32_t end = at + 4 * (n + nf);
    const uint32_t bbe = G4VAL_MI_BBE;
-   memcpy(batch + at + 4 * n, &bbe, 4);
-   memset(batch + at + 4 * n + 4, 0, 4);
-   m->cap->batch_len = (at + 4 * n + 4 + 7) & ~7u;
+   memcpy(batch + end, &bbe, 4);
+   memset(batch + end + 4, 0, 4);
+   m->cap->batch_len = (end + 4 + 7) & ~7u;
 }

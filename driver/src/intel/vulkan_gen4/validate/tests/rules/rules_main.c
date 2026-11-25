@@ -21,13 +21,17 @@ struct rule_test {
    const char *name;
    const char *id;
    void (*mutate)(struct g4t_mutation *m);
+   const char *also;    /* space-separated further expected ids, or NULL */
 };
 
 static const struct rule_test tests[] = {
-#define G4T_RULE_TEST(ident, rule_id) { #ident, rule_id, g4t_mutate_##ident },
+#define G4T_RULE_TEST(ident, rule_id) { #ident, rule_id, g4t_mutate_##ident, NULL },
+#define G4T_RULE_TEST_ALSO(ident, rule_id, also, reason) \
+   { #ident, rule_id, g4t_mutate_##ident, also },
 #include "rule_tests.def"
+#undef G4T_RULE_TEST_ALSO
 #undef G4T_RULE_TEST
-   { NULL, NULL, NULL },
+   { NULL, NULL, NULL, NULL },
 };
 
 static bool
@@ -71,12 +75,20 @@ run(const struct g4val_spec *spec, const struct rule_test *t)
     */
    if (!m.raw_relocs)
       g4t_sync_relocs(cap);
-   const char *ids[6] = { NULL };
+   const char *ids[10] = { NULL };
    unsigned n = 0;
    if (t->id != NULL)
       ids[n++] = t->id;
    for (unsigned i = 0; i < 4 && m.also[i] != NULL; i++)
       ids[n++] = m.also[i];
+   /* Ids declared in rule_tests.def (G4T_RULE_TEST_ALSO). */
+   char also[64] = "";
+   if (t->also != NULL)
+      snprintf(also, sizeof(also), "%s", t->also);
+   char *save = NULL;
+   for (char *id = strtok_r(also, " ", &save); id != NULL && n < 9;
+        id = strtok_r(NULL, " ", &save))
+      ids[n++] = id;
    const struct g4val_capture *caps[2] = { m.before, cap };
    const int r = m.before ? g4t_expect_rules_seq(caps, 2, ids, stderr)
                           : g4t_expect_rules(cap, ids, stderr);

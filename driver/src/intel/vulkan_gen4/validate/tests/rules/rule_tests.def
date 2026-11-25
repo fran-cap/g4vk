@@ -14,9 +14,22 @@
  *
  * (defined in rules_p3.c or rules_p4.c), and expects findings of exactly
  * "RULE-ID" (plus any WARN).  Further expected ids, for a mutation that
- * necessarily breaks two rules, go into m->also[].  A rule becomes ACTIVE
- * in g4val_rules.def only together with at least one line here.
+ * necessarily breaks two rules, go into m->also[] or, when the second
+ * rule belongs to another package, into this file:
+ *
+ *    G4T_RULE_TEST_ALSO(ident, "RULE-ID", "OTHER-ID ...", "reason")
+ *
+ * (space-separated ids, at most four, and a one-line reason why no valid
+ * stream can show the construct without them).  A mutation whose extra
+ * finding is avoidable is made valid for the other rule instead.  A rule
+ * becomes ACTIVE in g4val_rules.def only together with at least one line
+ * here.
  */
+
+#ifndef G4T_RULE_TEST_ALSO
+#define G4T_RULE_TEST_ALSO(ident, rule_id, also, reason) G4T_RULE_TEST(ident, rule_id)
+#define G4T_RULE_TEST_ALSO_DEFAULTED
+#endif
 
 /* --- P2: rules K-03, K-05, K-06 (rules_p2.c) --------------------------- */
 
@@ -35,7 +48,8 @@ G4T_RULE_TEST(o03_sba_change_without_pointers, "O-03")
 G4T_RULE_TEST(o04_fence_after_constant_buffer, "O-04")
 G4T_RULE_TEST(o05_urb_change_without_fence, "O-05")
 G4T_RULE_TEST(o06_constant_buffer_before_cs_urb, "O-06")
-G4T_RULE_TEST(o07_no_constant_buffer, "O-07")
+G4T_RULE_TEST_ALSO(o07_no_constant_buffer, "O-07", "U-05",
+                   "the VS must read at least one CURBE row (U-05), and with no CONSTANT_BUFFER every row is outside the CURBE")
 G4T_RULE_TEST(o08_no_drawing_rectangle, "O-08")
 G4T_RULE_TEST(o09_no_state_sip, "O-09")
 G4T_RULE_TEST(o10_urb_fence_crosses_line, "O-10")
@@ -117,3 +131,8 @@ G4T_RULE_TEST(b02_linear_pitch, "B-02")
 G4T_RULE_TEST(b04_overlap, "B-04")
 G4T_RULE_TEST(b05_blt_after_draw, "B-05")
 G4T_RULE_TEST(b06_sample_after_blt, "B-06")
+
+#ifdef G4T_RULE_TEST_ALSO_DEFAULTED
+#undef G4T_RULE_TEST_ALSO
+#undef G4T_RULE_TEST_ALSO_DEFAULTED
+#endif
