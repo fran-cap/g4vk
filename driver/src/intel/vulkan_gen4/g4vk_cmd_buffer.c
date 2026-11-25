@@ -286,9 +286,10 @@ g4vk_cmd_buffer_state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size,
    const uint32_t start = s != NULL ? align(s->used, alignment) : 0;
    if (s == NULL || start + size > s->bo->size) {
       /* The caller did not reserve enough: a driver bug, but never write
-       * out of bounds.
+       * out of bounds.  Recorded as a command buffer error (logged by
+       * g4vk_cmd_invalid), not an assert, so that a debugoptimized build
+       * fails the command buffer instead of aborting the process.
        */
-      assert(!"state allocation without reservation");
       g4vk_cmd_invalid(cmd);
       return NULL;
    }

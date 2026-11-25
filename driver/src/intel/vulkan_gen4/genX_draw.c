@@ -57,12 +57,50 @@
 /* Uses GFX_VER: after gen_macros.h. */
 #include "common/intel_guardband.h"
 
-/* Upper bound of indirect state one draw allocates: unit states and
- * viewports (~0.5 KiB), two binding tables with surface states (~1.6 KiB),
- * two sampler arrays with border colours (~2 KiB), CURBE (<= 32 * 64 B)
- * and the draw parameters; not counting vertex data of internal draws.
+/* Upper bound of the indirect state one draw allocates (emit_draw), not
+ * counting vertex data of internal draws, for @entries binding-table
+ * entries (render targets included) and @samplers samplers over both
+ * stages and @curbe CURBE units.  Every allocation is counted with its
+ * alignment as padding:
+ * - fixed: SF/CLIP/CC viewports 32 + 16 + 8, VS/GS/CLIP/SF/WM unit states
+ *   28 + 28 + 44 + 32 + 32, each at 32 (8 * 32 padding); COLOR_CALC_STATE
+ *   32 at 64; draw parameters 16 at 16: 252 + 256 + 64 + 16 + 16 = 604;
+ * - per binding-table entry: 4 + SURFACE_STATE 24 at 32 (isl ss.size and
+ *   ss.align on Gen4) = 60, plus 32 padding per stage's table;
+ * - per sampler: SAMPLER_BORDER_COLOR_STATE 48 at 32 + SAMPLER_STATE 16 =
+ *   96, plus 32 padding per stage's sampler array;
+ * - CURBE: 64 per unit, at 64.
  */
-#define DRAW_STATE_BYTES 8192
+#define DRAW_STATE_FIXED_BYTES                                              \
+   (4 * (GENX(SF_VIEWPORT_length) + GENX(CLIP_VIEWPORT_length) +             \
+         GENX(CC_VIEWPORT_length) + GENX(VS_STATE_length) +                  \
+         GENX(GS_STATE_length) + GENX(CLIP_STATE_length) +                   \
+         GENX(SF_STATE_length) + GENX(WM_STATE_length) +                     \
+         GENX(COLOR_CALC_STATE_length)) +                                    \
+    8 * 32 + 64 + 16 + 16)
+#define DRAW_STATE_ENTRY_BYTES (4 + 4 * GENX(RENDER_SURFACE_STATE_length) + 32)
+#define DRAW_STATE_SAMPLER_BYTES                                            \
+   (4 * (GENX(SAMPLER_BORDER_COLOR_STATE_length) +                           \
+         GENX(SAMPLER_STATE_length)) + 32)
+#define DRAW_STATE_BOUND(entries, samplers, curbe)                          \
+   (DRAW_STATE_FIXED_BYTES +                                                 \
+    2 * 32 + (entries) * DRAW_STATE_ENTRY_BYTES +                            \
+    2 * 32 + (samplers) * DRAW_STATE_SAMPLER_BYTES +                         \
+    (curbe) * 64 + 64)
+
+/* The bound at the advertised per-stage limits (g4vk_device.c): VS 40
+ * resources (12 UBOs + 4 SSBOs + 16 sampled images + 4 storage images +
+ * 4 input attachments), FS the same plus 8 render targets
+ * (maxPerStageResources 48), 16 samplers per stage, CURBE at most 32 units
+ * (emit_draw):
+ *   604 + (64 + 88 * 60) + (64 + 32 * 96) + (32 * 64 + 64)
+ *   = 604 + 5344 + 3136 + 2112 = 11196 bytes.
+ * Internal draws reserve this much (their callers allocate surface states
+ * first and rely on the same constant); application draws reserve the
+ * larger of this and their own bound (the lowering allows more binding-
+ * table entries per stage than the per-kind limits add up to).
+ */
+#define DRAW_STATE_BYTES DRAW_STATE_BOUND(40 + 8 + 40, 2 * 16, 32)
 
 struct draw_vb {
    struct g4vk_bo *bo;
@@ -1841,7 +1879,19 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    const uint32_t ind_params_bytes =
       ind != NULL && (needs_draw_params || needs_derived) ?
       16 * ind->count + 16 : 0;
-   if (!g4vk_cmd_buffer_state_reserve(cmd, DRAW_STATE_BYTES +
+   /* This draw's own bound (DRAW_STATE_BOUND), never less than the
+    * constant internal draws' callers count on.
+    */
+   const uint32_t state_bytes =
+      DRAW_STATE_BOUND(ds->vs->bind.surface_start +
+                       ds->vs->bind.surface_count +
+                       ds->fs->bind.surface_start +
+                       ds->fs->bind.surface_count,
+                       ds->vs->bind.sampler_count +
+                       ds->fs->bind.sampler_count,
+                       curbe.total);
+   if (!g4vk_cmd_buffer_state_reserve(cmd, MAX2(state_bytes,
+                                                (uint32_t)DRAW_STATE_BYTES) +
                                       ind_params_bytes))
       return;
 
