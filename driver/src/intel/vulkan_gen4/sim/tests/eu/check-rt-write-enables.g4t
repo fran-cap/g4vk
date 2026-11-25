@@ -1,0 +1,30 @@
+# Ruling D: a render-target write writes the pixels of the header's pixel
+# enables (m(n).0[15:0], the kill mask) and ignores the execution mask
+# (PRM V4 5.10.6.3, L10531-10533).  Colour data of disabled pixels is not
+# read: pixels 4-7 are killed here and their colour channels were never
+# written, so no MRF_UNINIT (before the ruling: one report, from EMask
+# 0xff).  The second write enables pixel 5 as well and is reported.
+name: eu-check-rt-write-enables
+kind: eu
+origin: PRM V4 5.10.6.3 (Pixel Enables "used to control actual writes to the color buffer"), L10531-10533 (execution mask ignored for render target messages)
+simd: 8
+end: eot
+set: g0:ud = 0x00ff000f, 0, 0, 0, 0, 0, 0, 0
+set: g1:ud = 0, 0, 0, 0, 0, 0, 0, 0
+set: g3:ud = 0x00ff002f, 0, 0, 0, 0, 0, 0, 0
+asm: |
+  mov(8)          m2<1>UD         g1<8,8,1>UD                     { align1 nomask };
+  mov(4)          m3<1>F          0x3f800000F                     { align1 nomask };
+  mov(4)          m4<1>F          0x3f800000F                     { align1 nomask };
+  mov(4)          m5<1>F          0x3f800000F                     { align1 nomask };
+  mov(4)          m6<1>F          0x3f800000F                     { align1 nomask };
+  send(8) 1       null<1>UW       g0<8,8,1>UW     0x05604c00
+                  write MsgDesc: RT write SIMD8 LastRT Surface = 0  mlen 6 rlen 0 { align1 };
+  mov(8)          m2<1>UD         g1<8,8,1>UD                     { align1 nomask };
+  mov(4)          m3<1>F          0x3f800000F                     { align1 nomask };
+  mov(4)          m4<1>F          0x3f800000F                     { align1 nomask };
+  mov(4)          m5<1>F          0x3f800000F                     { align1 nomask };
+  mov(4)          m6<1>F          0x3f800000F                     { align1 nomask };
+  send(8) 1       null<1>UW       g3<8,8,1>UW     0x85604c00
+                  write MsgDesc: RT write SIMD8 LastRT Surface = 0  mlen 6 rlen 0 { align1 EOT };
+expect: check MRF_UNINIT count=1

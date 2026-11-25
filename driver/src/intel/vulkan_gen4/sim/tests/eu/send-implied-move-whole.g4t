@@ -1,0 +1,21 @@
+# Ruling C: the implied move always moves one whole register (PRM V4 2.6.7
+# L1976-1978: "the execution size has no impact on the size of the send
+# instruction's implicit move (it is always 1 register regardless of
+# specified execution size)"), which is what elk's SIMD8 render-target
+# write relies on: "send(8) ... g0<8,8,1>UW" moves 8 words by its region,
+# yet the header's FFTID (PRM V4 5.10.6.3) lies beyond them.  The other
+# reading (14.2.44 L25833-25836: only the region of move_dest is valid) is
+# quirk implied_move_region.
+name: eu-send-implied-move-whole
+kind: eu
+origin: PRM V4 2.6.7 L1976-1978 against 14.2.44 L25830-25836; elk_fs_generator.cpp fire_fb_write (SIMD8 header from g0 as UW)
+simd: 8
+end: eot
+set: g0:ud = 0x00ff00ff, 2, 3, 4, 5, 6, 7, 8
+asm: |
+  send(8) 1       null<1>UW       g0<8,8,1>UW     0x86100000
+                  urb MsgDesc: 0 urb_write mlen 1 rlen 0          { align1 EOT };
+expect: m1:ud = 0x00ff00ff, 2, 3, 4, 5, 6, 7, 8
+expect: send[0].m0:ud = 0x00ff00ff, 2, 3, 4, 5, 6, 7, 8
+expect: no-check
+expect[+implied_move_region]: m1:ud = 0x00ff00ff, 2, 3, 4, undef*4

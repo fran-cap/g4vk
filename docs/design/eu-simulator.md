@@ -74,14 +74,17 @@ Two points of the task brief are corrected by the research:
   [SRC `driver/STATUS.md` M5b/M6 sections]. Every case that checks GPU output
   fails there; the gate catches crashes, asserts, compile failures, refusals
   and leaks only.
-* **No script for gate B is in the repository.** `toolchain/`, `scripts/` and
-  `driver/tools/` contain no deqp-runner or shim invocation [SRC, grep]. The
-  runs were made by hand in the container (`run.ps1 -Action shell`).
-  Package P9 below adds the script.
-* There is no runtime switch for the idiv or pow lowering. STATUS speaks of an
-  "experiment build"; the `G4VK_DEBUG` table has only `nostatecache`,
-  `noprogcache`, `forcereloc`, `linearscanout`, `nobindcache`
-  [SRC `g4vk_stats.c:27-31`, `g4vk_shader.c:87-92`, `:1238-1239`].
+* Gate B is one command since P4: `toolchain/shim-gate.sh`
+  (`run.ps1 -Action shim-gate`, smoke set by default, `--full` for the
+  milestone groups): vulkaninfo checks under the shim, the refusal of other
+  stub platforms, and deqp-runner over dEQP-VK groups compared per case with
+  a reference run [SRC `toolchain/shim-gate.sh`, `docs/toolchain.md`
+  section 9]. When this design was written the runs were made by hand in
+  the container (`run.ps1 -Action shell`).
+* The idiv and pow lowerings have runtime switches since P3:
+  `G4VK_DEBUG=noidivlower` and `nofpowlower` (experiment switches, latched
+  at the first parse) [SRC `g4vk_stats.h`, `driver/STATUS.md` G4VK_DEBUG
+  table]. At design time only an "experiment build" existed.
 
 ### 2.2 Mesa (pinned tree) - reused
 
@@ -1128,7 +1131,17 @@ Laptop time needed before step 4: none.
   predicate group pseudocode; accumulator contents after masked writes; math
   special cases including pow(0, 0) and division by zero; whether the mask
   stack is really reset at dispatch on the GM45 (the M6 demote observation
-  says it may not be, the PRM says DevBW/DevCL only).
+  says it may not be, the PRM says DevBW/DevCL only); the size of the
+  SEND's implied move (quirk `implied_move_region`, PRM V4 2.6.7 against
+  14.2.44: one whole register, or only the post_dest region). Indirect
+  evidence for the whole register: elk's (and crocus') SIMD8 render-target
+  write sends its header as `send(8) ... g0<8,8,1>UW`, 8 words, while the
+  header's FFTID lies beyond them. Probe: a SIMD8 FS that first writes
+  dwords 4-7 of m(n) with other values (`mov(4) m1.4<1>UD`), then sends
+  the EOT render-target write with that implied move; whole register: the
+  draw completes with the expected image; region only: the thread frees a
+  wrong FFTID (a hang or lost thread is expected, so run it with the hang
+  watchdog of `hw-group.sh`).
 * **Reconstructed tables.** Many bit layouts in this document come from
   column-scrambled text ([PRM-recon]). An implementer coding from the tag
   without re-reading the PDF page builds on sand. The cross-check for
