@@ -499,8 +499,11 @@ g4vk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    rendering_end(cmd);
    if (r.suspending || !r.active)
       return;
-   const uint32_t layers = r.view_mask ? r.view_mask :
-                           BITFIELD_MASK(MAX2(r.layer_count, 1));
+   /* Every view of the view mask, or every layer (up to 256: a 32-bit
+    * layer mask would wrap).
+    */
+   const uint32_t layer_end = r.view_mask ? util_last_bit(r.view_mask) :
+                              MAX2(r.layer_count, 1);
    for (uint32_t i = 0; i < r.color_count; i++) {
       const struct g4vk_attachment *a = &r.color[i];
       if (a->image == NULL || a->resolve_image == NULL)
@@ -510,7 +513,9 @@ g4vk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
          g4vk_cmd_invalid(cmd);
          return;
       }
-      u_foreach_bit(l, layers) {
+      for (uint32_t l = 0; l < layer_end; l++) {
+         if (r.view_mask && !(r.view_mask & BITFIELD_BIT(l)))
+            continue;
          gfx45_cmd_buffer_resolve(cmd, a->image, a->format, a->layer + l,
                                   r.area.offset, a->resolve_image,
                                   a->resolve_format, a->resolve_level,

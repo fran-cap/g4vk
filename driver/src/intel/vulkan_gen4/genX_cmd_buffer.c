@@ -118,6 +118,13 @@ void
 genX(cmd_buffer_query_write)(struct g4vk_cmd_buffer *cmd, struct g4vk_bo *bo,
                              uint32_t offset, bool depth_count, uint64_t imm)
 {
+   /* PIPE_CONTROL is a 3D command: only after PIPELINE_SELECT (see
+    * g4vk_emit_texture_cache_invalidate).  A query may be the first
+    * command of the command buffer or of a segment, and without hardware
+    * contexts the pipeline is whatever the previous client left.
+    */
+   genX(cmd_buffer_ensure_render_context)(cmd);
+
    /* crocus_emit_raw_pipe_control, GFX_VER < 6: GGTT destination. */
    g4vk_emit(cmd, GENX(PIPE_CONTROL), pc) {
       pc.PostSyncOperation = depth_count ? WritePSDepthCount :

@@ -671,14 +671,43 @@ lower_tex(nir_tex_instr *tex, struct lower_state *st)
          st->error = "a sampler that is not in the pipeline layout";
          return false;
       }
-      const int s = map_add(st, G4VK_BIND_SAMPLER, set, binding, element, 1);
-      if (s < 0)
-         return false;
-      tex->sampler_index = s;
-      st->map->samplers[s].flags |=
+      /* One SAMPLER_STATE per (sampler, dimensionality class): the cube
+       * and 1D address-mode overrides (genX_draw.c emit_samplers) apply
+       * only to the lookups of that class, so a sampler shared by a cube
+       * (or 1D) and a 2D lookup takes two entries.  Not map_add, which
+       * matches (set, binding, element) only.
+       */
+      const uint32_t used =
          tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? G4VK_SAMPLER_USED_CUBE :
          tex->sampler_dim == GLSL_SAMPLER_DIM_1D ? G4VK_SAMPLER_USED_1D :
                                                    G4VK_SAMPLER_USED_OTHER;
+      struct g4vk_bind_map *map = st->map;
+      int s = -1;
+      for (uint32_t i = 0; i < map->sampler_count; i++) {
+         const struct g4vk_bind_entry *e = &map->samplers[i];
+         if (e->kind == G4VK_BIND_SAMPLER && e->set == set &&
+             e->binding == binding && e->element == element &&
+             e->flags == used) {
+            s = i;
+            break;
+         }
+      }
+      if (s < 0) {
+         if (map->sampler_count >= G4VK_MAX_STAGE_SAMPLERS) {
+            st->error = "more than 16 (sampler, texture dimensionality) "
+                        "pairs in one stage";
+            return false;
+         }
+         s = map->sampler_count++;
+         map->samplers[s] = (struct g4vk_bind_entry) {
+            .kind = G4VK_BIND_SAMPLER,
+            .set = set,
+            .binding = binding,
+            .element = element,
+            .flags = used,
+         };
+      }
+      tex->sampler_index = s;
    }
 
    /* Remove the higher index first so the lower one stays valid. */

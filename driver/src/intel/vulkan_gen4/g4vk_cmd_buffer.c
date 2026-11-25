@@ -215,8 +215,16 @@ g4vk_cmd_buffer_reloc(struct g4vk_cmd_buffer *cmd, void *location,
       b = cmd->current;
    else if (bo_contains(cmd->state_bo, location))
       b = cmd->state_bo;
-   else
-      UNREACHABLE("relocation outside the current batch and state BOs");
+   else {
+      /* A driver bug (e.g. state packed after a later state_reserve
+       * switched BOs): without the relocation the address would be stale,
+       * so the command buffer is made unsubmittable instead (logged by
+       * g4vk_cmd_invalid; no assert, so a debugoptimized build does not
+       * abort the process).
+       */
+      g4vk_cmd_invalid(cmd);
+      return (uint32_t)target->presumed_offset + delta;
+   }
 
    struct g4vk_reloc reloc = {
       .offset = (char *)location - (char *)b->bo->map,
@@ -278,9 +286,10 @@ g4vk_cmd_buffer_state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size,
    const uint32_t start = s != NULL ? align(s->used, alignment) : 0;
    if (s == NULL || start + size > s->bo->size) {
       /* The caller did not reserve enough: a driver bug, but never write
-       * out of bounds.
+       * out of bounds.  Recorded as a command buffer error (logged by
+       * g4vk_cmd_invalid), not an assert, so that a debugoptimized build
+       * fails the command buffer instead of aborting the process.
        */
-      assert(!"state allocation without reservation");
       g4vk_cmd_invalid(cmd);
       return NULL;
    }
