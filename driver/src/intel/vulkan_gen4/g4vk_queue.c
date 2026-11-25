@@ -536,6 +536,13 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    struct g4vk_execbuf eb;
    execbuf_init(&eb, device);
 
+   /* Set once an execbuf of this submission has reached the kernel: from
+    * then on the wait semaphores are consumed and part of the work has run,
+    * so a failure cannot be reported as an out-of-memory error that leaves
+    * everything unaffected.
+    */
+   bool submitted_any = false;
+
    for (uint32_t e = 0; e < exec_count; e++) {
       const struct exec_unit *u =
          util_dynarray_element(&units, struct exec_unit, e);
@@ -607,6 +614,20 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       result = execbuf_submit(queue, &eb, cmd, first);
       if (result != VK_SUCCESS)
          break;
+      submitted_any = true;
+   }
+
+   /* A partial submission cannot be undone, and its signal semaphores and
+    * fence were never attached to an execbuf, so they would never signal.
+    * (A failure before the first execbuf leaves everything unaffected and
+    * keeps its error code.)
+    */
+   if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST &&
+       submitted_any) {
+      mesa_loge("g4vk: submission failed after partial execution (%d); "
+                "device lost", result);
+      result = vk_queue_set_lost(&queue->vk, "submission failed after "
+                                 "partial execution: %d", result);
    }
 
    execbuf_finish(&eb);
