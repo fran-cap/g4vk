@@ -64,7 +64,9 @@ tex_like(const nir_tex_instr *src, nir_shader *shader, nir_texop op,
    return t;
 }
 
-/* Size of level @lod (with the layer count of arrays). */
+/* Size of level @lod (with the layer count of arrays).  Every size query
+ * of this file goes through here.
+ */
 static nir_def *
 emit_txs(nir_builder *b, const nir_tex_instr *src, nir_def *lod)
 {
@@ -73,6 +75,15 @@ emit_txs(nir_builder *b, const nir_tex_instr *src, nir_def *lod)
    t->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
    nir_def_init(&t->instr, &t->def, tex_dims(src) + src->is_array, 32);
    nir_builder_instr_insert(b, &t->instr);
+   if (src->sampler_dim == GLSL_SAMPLER_DIM_1D && src->is_array) {
+      /* resinfo returns 0 layers for a single-layer 1D array (in .y, which
+       * elk does not clamp): as lower_tex in g4vk_nir_lower.c does for the
+       * shader's own queries.
+       */
+      return nir_vec2(b, nir_channel(b, &t->def, 0),
+                      nir_imax(b, nir_channel(b, &t->def, 1),
+                               nir_imm_int(b, 1)));
+   }
    return &t->def;
 }
 
@@ -268,14 +279,13 @@ shadow_lambda(nir_builder *b, struct tex_emu *st, nir_tex_instr *tex)
    if (b->shader->info.stage != MESA_SHADER_FRAGMENT)
       return nir_fadd_imm(b, bias, sl[0]);
 
+   /* 1D or 2D (cube maps keep the hardware LOD, lower_shadow). */
+   const uint32_t dims = tex_dims(tex);
    nir_def *coord = src_or_null(tex, nir_tex_src_coord);
-   nir_tex_instr *q = tex_like(tex, b->shader, nir_texop_txs, 1);
-   q->dest_type = nir_type_int32;
-   q->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
-   nir_def_init(&q->instr, &q->def, 2 + tex->is_array, 32);
-   nir_builder_instr_insert(b, &q->instr);
-   nir_def *s0 = nir_i2f32(b, nir_trim_vector(b, &q->def, 2));
-   nir_def *uv = nir_trim_vector(b, coord, 2);
+   nir_def *s0 = nir_i2f32(b, nir_trim_vector(b, emit_txs(b, tex,
+                                                         nir_imm_int(b, 0)),
+                                              dims));
+   nir_def *uv = nir_trim_vector(b, coord, dims);
    nir_def *rx = nir_fmul(b, nir_ddx(b, uv), s0);
    nir_def *ry = nir_fmul(b, nir_ddy(b, uv), s0);
    nir_def *rho = nir_fmax(b, nir_fsqrt(b, nir_fdot(b, rx, rx)),
