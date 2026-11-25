@@ -1530,6 +1530,37 @@ cs_job_destroy(struct g4vk_device *device, void *data)
    free(job);
 }
 
+/* The staging BO an earlier dispatch of @cmd used for (@image, @aspect), or
+ * NULL.  Reusing it is safe because its content is dead once that
+ * dispatch's job and copy-back have run, and they run before this
+ * dispatch's copy-in: every dispatch records its copy-in before its job and
+ * its copy-back right after it, jobs and segments execute strictly in
+ * recording order, and in genX(cmd_buffer_copy_buffer_image) every BLT
+ * that writes the BO follows an MI_FLUSH, so the copy-in's writes to it
+ * cannot overtake the BLT reads of an earlier copy-back in the same
+ * segment.  The BO is only accessed by the BLT and the CPU.  Without this every dispatch held a new
+ * full-image BO until the command buffer was reset.  The size check only
+ * guards against an image destroyed during recording and another one
+ * created at the same address (such a command buffer is invalid anyway).
+ */
+static struct g4vk_bo *
+cs_find_staging(struct g4vk_cmd_buffer *cmd, const struct g4vk_image *image,
+                VkImageAspectFlags aspect, uint64_t size)
+{
+   util_dynarray_foreach_reverse(&cmd->host_ops, struct g4vk_host_op, op) {
+      if (op->kind != G4VK_HOST_OP_CPU_JOB ||
+          op->job.execute != cs_job_execute)
+         continue;
+      const struct cs_job *job = op->job.data;
+      for (uint32_t i = 0; i < job->shadow_count; i++) {
+         const struct cs_shadow *o = &job->shadows[i];
+         if (o->image == image && o->aspect == aspect && o->bo->size >= size)
+            return o->bo;
+      }
+   }
+   return NULL;
+}
+
 /* Checks that @v's image view can be shadowed (its aspect's bits are a
  * pipe format llvmpipe reads; the view's format has the same blocks) and
  * gives it a shadow, recording the copy into the staging BO the first time
@@ -1611,7 +1642,9 @@ cs_add_image_view(struct g4vk_cmd_buffer *cmd, struct cs_job *job,
       size = align64(size + cs_shadow_slice_size(sh, l) *
                             cs_level_layers(image, l), 64);
    }
-   sh->bo = g4vk_cmd_buffer_temp_bo(cmd, size);
+   sh->bo = cs_find_staging(cmd, image, aspect, size);
+   if (sh->bo == NULL)
+      sh->bo = g4vk_cmd_buffer_temp_bo(cmd, size);
    if (sh->bo == NULL)
       return false;
    VkResult result = g4vk_bo_map(device, sh->bo);
