@@ -5,7 +5,8 @@
  * The programs of a draw: the state-dependent parts of the VS and FS
  * variant keys (texture swizzles and emulation bits, depth/stencil, render
  * targets, multisampling) and the CLIP and SF kernel keys, looked up or
- * compiled through g4vk_shader.c.
+ * compiled through g4vk_shader.c, unless the draw's signature equals the
+ * previous draw's (struct g4vk_prog_sig).
  */
 
 #include "genX_draw.h"
@@ -183,9 +184,9 @@ texture_key(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    return true;
 }
 
-bool
-genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
-                        const struct draw_state *ds, struct draw_programs *p)
+static bool
+get_programs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+             struct draw_programs *p)
 {
    struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
    const struct g4vk_rendering *r = &cmd->state.rendering;
@@ -400,5 +401,150 @@ genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
       return false;
    }
    p->sf_pd = p->sf->prog_data;
+   return true;
+}
+
+/* ------------------------------------------------------------------------
+ * Signature cache: most draws of a recording need the programs of the draw
+ * before, so get_programs() runs only when one of its inputs changed.
+ * ------------------------------------------------------------------------ */
+
+static_assert(sizeof(struct draw_programs) <=
+              G4VK_PROG_CACHE_PROGRAMS_QWORDS * sizeof(uint64_t),
+              "G4VK_PROG_CACHE_PROGRAMS_QWORDS too small");
+
+/* Everything get_programs() and texture_key() read, descriptors aside
+ * (struct g4vk_prog_sig).  Each field mirrors one read there; a field is
+ * left zero where get_programs() does not read the input, so that state a
+ * draw's programs do not depend on causes no miss.
+ */
+static void
+program_signature(const struct g4vk_cmd_buffer *cmd,
+                  const struct draw_state *ds, struct g4vk_prog_sig *sig)
+{
+   const struct g4vk_rendering *r = &cmd->state.rendering;
+
+   memset(sig, 0, sizeof(*sig));
+   sig->vs = ds->vs;
+   sig->fs = ds->fs;
+
+   /* texture_key(): with an internal texture, only its swizzle. */
+   sig->internal_tex = ds->internal_tex_ss != 0;
+   if (sig->internal_tex)
+      sig->internal_swizzle = ds->internal_swizzle;
+
+   /* The edge-flag VS variant and the CLIP/SF kernels. */
+   sig->reduced = ds->reduced;
+   sig->polygon_mode = ds->polygon_mode;
+   sig->cull_mode = ds->cull_mode;
+   sig->front_ccw = ds->front_ccw;
+   sig->flip_y = ds->viewport.height < 0.0f;
+   sig->depth_bias = ds->depth_bias;
+
+   /* Depth/stencil as the hardware does it (iz_lookup). */
+   sig->depth_test = ds->depth_test;
+   sig->depth_write = ds->depth_write;
+   sig->stencil_test = ds->stencil_test;
+   sig->stencil_write = ds->front.write_mask || ds->back.write_mask;
+   sig->has_depth = r->has_depth;
+   sig->has_stencil = r->has_stencil;
+
+   /* The render targets of color_outputs_valid, before the mask with the
+    * outputs the FS writes (a property of ds->fs).
+    */
+   for (uint32_t i = 0; i < MIN2(ds->rt_count, ds->fs->bind.surface_start);
+        i++) {
+      if (ds->rt_src[i] >= 0 && r->color[ds->rt_src[i]].image != NULL)
+         sig->rt_valid |= 1u << i;
+   }
+
+   sig->samples = ds->samples;
+   sig->sample_mask = ds->sample_mask;
+   sig->alpha_to_coverage = ds->alpha_to_coverage;
+   sig->statistics = ds->statistics;
+
+   /* The CLIP kernel's depth offset of unfilled triangles. */
+   const bool unfilled = ds->reduced == MESA_PRIM_TRIANGLES &&
+                         ds->polygon_mode != VK_POLYGON_MODE_FILL;
+   if (unfilled && ds->depth_bias && r->has_depth) {
+      sig->ds_format = r->ds.format;
+      sig->bias_constant = ds->bias_constant;
+      sig->bias_slope = ds->bias_slope;
+      sig->bias_clamp = ds->bias_clamp;
+      sig->vp_width = ds->viewport.width;
+      sig->vp_height = ds->viewport.height;
+      sig->min_depth = ds->viewport.minDepth;
+      sig->max_depth = ds->viewport.maxDepth;
+   }
+}
+
+/* texture_key() reads descriptors of @shader (when the draw has no
+ * internal texture).
+ */
+static bool
+shader_reads_descriptors(const struct g4vk_shader *shader)
+{
+   const struct g4vk_bind_map *map = &shader->bind;
+   for (uint32_t i = 0; i < map->surface_count; i++) {
+      if (map->surfaces[i].kind == G4VK_BIND_TEXTURE ||
+          map->surfaces[i].kind == G4VK_BIND_INPUT_ATTACHMENT)
+         return true;
+   }
+   for (uint32_t i = 0; i < map->sampler_count && i < 32; i++) {
+      if (map->samplers[i].set != G4VK_BIND_SET_INTERNAL)
+         return true;
+   }
+   return false;
+}
+
+/* The programs of the last draw with an equal signature, if they are
+ * still the right ones, else get_programs().
+ *
+ * Descriptor contents: they cannot change while a set is bound (no push
+ * descriptors, no update-after-bind; updating a bound set invalidates the
+ * command buffer), so the application's descriptor state is identified by
+ * cmd->state.desc_serial, bumped at every bind.  Internal draws pass their
+ * own descriptor state, whose contents are not tracked: an entry whose
+ * keys read descriptors is not kept for them.  The views and samplers a
+ * bound set refers to, the shaders and their variants live at least as long
+ * as the recording uses them, so pointers identify them.
+ */
+bool
+genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
+                        const struct draw_state *ds, struct draw_programs *p)
+{
+   /* G4VK_DEBUG=noprogcache: every draw builds its keys. */
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NOPROGCACHE))
+      return get_programs(cmd, ds, p);
+
+   const bool app_desc = ds->desc == &cmd->state.desc;
+   struct g4vk_prog_cache_entry *e = app_desc ? &cmd->state.prog_cache.app :
+                                                &cmd->state.prog_cache.internal;
+   struct g4vk_prog_sig sig;
+   program_signature(cmd, ds, &sig);
+
+   if (e->valid && memcmp(&e->sig, &sig, sizeof(sig)) == 0 &&
+       (!e->reads_desc ||
+        (app_desc && e->desc_serial == cmd->state.desc_serial))) {
+      memcpy(p, e->programs, sizeof(*p));
+      g4vk_stat_cmd(cmd, signature_hits, 1);
+      return true;
+   }
+
+   e->valid = false;
+   if (!get_programs(cmd, ds, p))
+      return false;
+
+   const bool reads_desc = !sig.internal_tex &&
+                           (shader_reads_descriptors(ds->vs) ||
+                            shader_reads_descriptors(ds->fs));
+   if (reads_desc && !app_desc)
+      return true;
+   /* memcpy, not an assignment: the padding is compared too. */
+   memcpy(&e->sig, &sig, sizeof(sig));
+   e->reads_desc = reads_desc;
+   e->desc_serial = cmd->state.desc_serial;
+   memcpy(e->programs, p, sizeof(*p));
+   e->valid = true;
    return true;
 }

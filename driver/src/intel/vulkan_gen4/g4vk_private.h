@@ -901,6 +901,61 @@ struct g4vk_gfx_emitted {
    bool ib_restart;
 };
 
+/* ---- Program signature cache (genX_draw_programs.c) ---------------------
+ *
+ * Every input genX(draw_get_programs) reads to choose the VS/FS variants
+ * and the CLIP/SF kernels, except the descriptor contents (covered by
+ * desc_serial in the entry, see below) and what is immutable for the life
+ * of the recording (the shaders' NIR and bind maps, the variants, image
+ * views and samplers referenced by bound sets).  Filled after a memset, so
+ * that a memcmp compares it; fields a draw's programs do not depend on are
+ * left zero (see program_signature()).
+ */
+struct g4vk_prog_sig {
+   const struct g4vk_shader *vs, *fs;
+   uint32_t reduced;              /* enum mesa_prim */
+   uint32_t polygon_mode;         /* VkPolygonMode */
+   uint32_t cull_mode;            /* VkCullModeFlags */
+   uint32_t rt_valid;             /* FS slots with a bound attachment */
+   uint32_t internal_swizzle;     /* only with internal_tex */
+   /* Only for unfilled triangles with depth bias and a depth aspect. */
+   uint32_t ds_format;            /* VkFormat */
+   float bias_constant, bias_slope, bias_clamp;
+   float vp_width, vp_height, min_depth, max_depth;
+   uint8_t internal_tex;          /* internal_tex_ss != 0 */
+   uint8_t front_ccw, flip_y;     /* flip_y: viewport height < 0 */
+   uint8_t depth_bias;
+   uint8_t depth_test, depth_write, stencil_test, stencil_write;
+   uint8_t has_depth, has_stencil;
+   uint8_t samples, sample_mask, alpha_to_coverage, statistics;
+};
+
+/* Storage for one struct draw_programs (genX_draw.h; the size is checked
+ * in genX_draw_programs.c).
+ */
+#define G4VK_PROG_CACHE_PROGRAMS_QWORDS 16
+
+struct g4vk_prog_cache_entry {
+   bool valid;
+   /* The variant keys read descriptors (texture_key): the entry is valid
+    * only for the application's descriptor state at @desc_serial.
+    */
+   bool reads_desc;
+   uint64_t desc_serial;
+   struct g4vk_prog_sig sig;
+   uint64_t programs[G4VK_PROG_CACHE_PROGRAMS_QWORDS];
+};
+
+/* One entry for application draws, one for internal draws (clears,
+ * resolves, blits, depth/stencil copies), so that an internal draw between
+ * two application draws does not evict the application's entry.
+ */
+struct g4vk_prog_cache {
+   struct g4vk_prog_cache_entry app, internal;
+};
+
+/* ---- End of the program signature cache --------------------------------- */
+
 /* Pack scratch (g4vk_cmd_buffer_state_commit): state is packed here first,
  * with the relocations of its address dwords pending in cmd->pack.relocs
  * (offsets from the start of the scratch), then committed to the state BO
@@ -973,6 +1028,11 @@ struct g4vk_cmd_buffer {
        * reset, so a value is not reused within the command buffer's life.
        */
       uint64_t desc_serial;
+
+      /* The last draws' programs by signature (genX_draw_programs.c);
+       * valid for this recording only.
+       */
+      struct g4vk_prog_cache prog_cache;
    } state;
 
    struct {
@@ -1058,6 +1118,17 @@ static inline void
 g4vk_cmd_buffer_invalidate_gfx(struct g4vk_cmd_buffer *cmd)
 {
    cmd->state.emitted.valid = 0;
+}
+
+/* Forgets the programs of earlier draws (struct g4vk_prog_cache).  Called
+ * at reset only: variants outlive the recording, and nothing a batch
+ * event does changes which variant a draw needs.
+ */
+static inline void
+g4vk_cmd_buffer_invalidate_programs(struct g4vk_cmd_buffer *cmd)
+{
+   cmd->state.prog_cache.app.valid = false;
+   cmd->state.prog_cache.internal.valid = false;
 }
 
 /* Invalid usage (or a driver bug) detected while recording: logged with
