@@ -1834,10 +1834,15 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    }
 
    /* All indirect state of this draw goes into one state BO, including
-    * the per-draw parameters of a multi-draw.
+    * the per-draw parameters of a multi-draw: 16 bytes at 16-byte
+    * alignment per command, only when the VS reads draw parameters (else
+    * none are allocated; see the indirect loop below).
     */
+   const uint32_t ind_params_bytes =
+      ind != NULL && (needs_draw_params || needs_derived) ?
+      16 * ind->count + 16 : 0;
    if (!g4vk_cmd_buffer_state_reserve(cmd, DRAW_STATE_BYTES +
-                                      (ind ? 32 * ind->count : 0)))
+                                      ind_params_bytes))
       return;
 
    if (!cmd->state.render_ready)
