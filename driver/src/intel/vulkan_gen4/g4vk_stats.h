@@ -107,6 +107,10 @@
  *                       and those with relocations where it could not be
  *                       set (a stale presumed value or an unbound target;
  *                       G4VK_DEBUG=forcereloc counts neither)
+ *   exec_moved          objects the kernel placed elsewhere than the
+ *                       execbuf said (evicted or moved since the last one)
+ *   exec_no_reloc_moved NO_RELOC execbufs in which an object moved: the
+ *                       kernel had to relocate despite the flag
  *   execbuf_ns          inside the execbuf ioctl
  *   gem_waits, gem_wait_ns
  *   cpu_job_ns          host operations run at submit time
@@ -118,6 +122,7 @@
    X(bo_cache_hits) X(bo_cache_misses) X(bo_cached_bytes)                   \
    X(execbufs) X(exec_objects) X(exec_objects_max) X(exec_relocs)           \
    X(exec_presumed_mismatch) X(exec_no_reloc) X(exec_no_reloc_refused)      \
+   X(exec_moved) X(exec_no_reloc_moved)                                     \
    X(execbuf_ns) X(gem_waits) X(gem_wait_ns) X(cpu_job_ns)
 
 /* One index space: the command-buffer counters first, at the same index in

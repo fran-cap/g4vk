@@ -542,11 +542,21 @@ execbuf_submit(struct g4vk_queue *queue, struct g4vk_execbuf *eb,
    else if (has_relocs && !(g4vk_debug & G4VK_DEBUG_FORCERELOC))
       g4vk_stat_dev(device, exec_no_reloc_refused, 1);
 
-   /* Kernel placement for the next submission's presumed offsets. */
+   /* Kernel placement for the next submission's presumed offsets.  An
+    * object placed before that the kernel put elsewhere counts as moved
+    * (with NO_RELOC set, the kernel then had to process the relocation
+    * lists after all).
+    */
+   uint64_t moved = 0;
    for (uint32_t i = 0; i < execbuf_bo_count(eb); i++) {
       struct g4vk_bo *bo = *util_dynarray_element(&eb->bos, struct g4vk_bo *, i);
-      bo->presumed_offset = execbuf_object(eb, i)->offset;
+      const uint64_t offset = execbuf_object(eb, i)->offset;
+      moved += bo->presumed_offset != 0 && bo->presumed_offset != offset;
+      bo->presumed_offset = offset;
    }
+   g4vk_stat_dev(device, exec_moved, moved);
+   if (no_reloc && moved > 0)
+      g4vk_stat_dev(device, exec_no_reloc_moved, 1);
    if (cmd != NULL)
       cmd_buffer_update_presumed(cmd, range);
 
