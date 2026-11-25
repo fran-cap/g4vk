@@ -39,24 +39,17 @@
  * kernels from the device cache (g4vk_shader.c).  No GS: Vulkan has no
  * quads or line loops, the primitives that need the Gen4 fixed-function
  * GS kernel.
+ *
+ * The programs of a draw are looked up in genX_draw_programs.c, its binding
+ * tables, surface and sampler state are packed in genX_draw_bindings.c;
+ * genX_draw.h has what the three share.
  */
 
-#include <assert.h>
-#include <math.h>
-#include <stdint.h>
-
-#include "compiler/elk/elk_compiler.h"
-#include "compiler/nir/nir.h"
-#include "isl/isl.h"
-#include "util/os_time.h"
-#include "util/u_math.h"
-#include "vk_format.h"
-#include "vk_graphics_state.h"
-
-#include "genX_emit.h"
+#include "genX_draw.h"
 
 /* Uses GFX_VER: after gen_macros.h. */
 #include "common/intel_guardband.h"
+
 
 /* Upper bound of the indirect state one draw allocates (emit_draw), not
  * counting vertex data of internal draws, for @entries binding-table
@@ -102,101 +95,6 @@
  * table entries per stage than the per-kind limits add up to).
  */
 #define DRAW_STATE_BYTES DRAW_STATE_BOUND(40 + 8 + 40, 2 * 16, 32)
-
-struct draw_vb {
-   struct g4vk_bo *bo;
-   uint64_t offset;
-   uint64_t size;
-   uint32_t stride;
-   bool per_instance;
-};
-
-struct draw_ve {
-   uint32_t binding;
-   enum isl_format format;
-   uint32_t offset;
-};
-
-struct draw_stencil {
-   VkStencilOp fail, pass, depth_fail;
-   VkCompareOp compare;
-   uint8_t compare_mask, write_mask, reference;
-};
-
-/* Everything emit_draw() needs; filled from the dynamic state for
- * application draws, synthesised for clears.
- */
-struct draw_state {
-   struct g4vk_shader *vs, *fs;
-   uint32_t topology;            /* _3DPRIM_* */
-   enum mesa_prim reduced;       /* MESA_PRIM_POINTS / LINES / TRIANGLES */
-   bool primitive_restart;
-
-   VkViewport viewport;
-   VkRect2D scissor;
-   VkCullModeFlags cull_mode;
-   bool front_ccw;
-   bool depth_clip;
-   float line_width;
-   VkPolygonMode polygon_mode;
-
-   bool depth_bias;
-   float bias_constant, bias_slope, bias_clamp;
-
-   bool depth_test, depth_write;
-   VkCompareOp depth_compare;
-   bool stencil_test;
-   struct draw_stencil front, back;
-
-   /* Render targets: FS binding-table slot i writes colour attachment
-    * rt_src[i] of the rendering (-1: none) with write_mask[i]
-    * (VkColorComponentFlags) and blend_enable[i], which Gen4 keeps in each
-    * render target's SURFACE_STATE.  The factors and functions are global
-    * (COLOR_CALC_STATE): no independentBlend.
-    */
-   uint32_t rt_count;
-   int8_t rt_src[G4VK_MAX_RTS];
-   uint8_t write_mask[G4VK_MAX_RTS];
-   bool blend_enable[G4VK_MAX_RTS];
-   VkBlendFactor src_rgb, dst_rgb, src_a, dst_a;
-   VkBlendOp op_rgb, op_a;
-   float blend_constants[4];
-   bool logic_op_enable;
-   VkLogicOp logic_op;
-
-   /* Push constants and descriptors the shaders read. */
-   const uint8_t *push;
-   const struct g4vk_descriptor_state *desc;
-   /* Internal copy draws: SURFACE_STATE offset of the one texture the FS
-    * fetches from, with a default sampler, instead of descriptors.
-    */
-   uint32_t internal_tex_ss;
-   uint32_t internal_tex_ss2;    /* the second texture, if the FS has one */
-   uint16_t internal_swizzle;    /* key swizzle (view_key_swizzle) of both */
-   bool internal_linear;         /* internal_tex_ss with a linear filter */
-
-   /* Occlusion statistics: application draws while a query is active,
-    * never the driver's clear and copy draws.
-    */
-   bool statistics;
-   /* Application draws: the multisample state for the FS variant (internal
-    * draws work on the physical pixels: 0, one sample, every bit).
-    */
-   uint8_t samples, sample_mask;
-   bool alpha_to_coverage;
-
-   uint32_t attribs_valid;       /* by location */
-   uint32_t bindings_used;       /* by binding, application VBs */
-   struct draw_ve ve[MESA_VK_MAX_VERTEX_ATTRIBUTES];
-   struct draw_vb vb[MESA_VK_MAX_VERTEX_BINDINGS];
-};
-
-static void
-refuse(struct g4vk_cmd_buffer *cmd, const char *what)
-{
-   mesa_loge("g4vk: draw refused: %s", what);
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-}
 
 /* ------------------------------------------------------------------------
  * Vulkan -> hardware enums
@@ -311,43 +209,9 @@ translate_stencil_op(VkStencilOp op)
    return op < ARRAY_SIZE(map) ? map[op] : STENCILOP_KEEP;
 }
 
-/* Sampler comparison: Vulkan returns 1 if ref <op> texel, the hardware 0
- * if texel <op> ref (crocus translate_shadow_func).
- */
-static uint32_t
-translate_shadow_func(VkCompareOp op)
-{
-   static const uint32_t map[] = {
-      [VK_COMPARE_OP_NEVER]            = PREFILTEROP_ALWAYS,
-      [VK_COMPARE_OP_LESS]             = PREFILTEROP_LEQUAL,
-      [VK_COMPARE_OP_EQUAL]            = PREFILTEROP_NOTEQUAL,
-      [VK_COMPARE_OP_LESS_OR_EQUAL]    = PREFILTEROP_LESS,
-      [VK_COMPARE_OP_GREATER]          = PREFILTEROP_GEQUAL,
-      [VK_COMPARE_OP_NOT_EQUAL]        = PREFILTEROP_EQUAL,
-      [VK_COMPARE_OP_GREATER_OR_EQUAL] = PREFILTEROP_GREATER,
-      [VK_COMPARE_OP_ALWAYS]           = PREFILTEROP_NEVER,
-   };
-   return op < ARRAY_SIZE(map) ? map[op] : PREFILTEROP_NEVER;
-}
-
-static uint32_t
-translate_wrap(VkSamplerAddressMode mode)
-{
-   switch (mode) {
-   case VK_SAMPLER_ADDRESS_MODE_REPEAT:               return TCM_WRAP;
-   case VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT:      return TCM_MIRROR;
-   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:        return TCM_CLAMP;
-   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER:      return TCM_CLAMP_BORDER;
-   case VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE: return TCM_MIRROR_ONCE;
-   default:                                           return TCM_WRAP;
-   }
-}
-
 /* ------------------------------------------------------------------------
  * URB and CURBE layout (crocus_calculate_urb_fence, calculate_curbe_offsets)
  * ------------------------------------------------------------------------ */
-
-enum { URB_VS, URB_GS, URB_CLP, URB_SF, URB_CS };
 
 static const struct {
    uint32_t min_nr_entries;
@@ -366,12 +230,6 @@ static const struct {
     */
    {  1,  8, 1, 32 },  /* sf */
    {  1,  4, 1, 32 },  /* cs */
-};
-
-struct urb_layout {
-   uint32_t nr[URB_CS + 1];
-   uint32_t vsize, sfsize, csize;
-   uint32_t vs_start, gs_start, clip_start, sf_start, cs_start, size;
 };
 
 static bool
@@ -423,10 +281,6 @@ compute_urb_layout(const struct intel_device_info *devinfo, uint32_t vsize,
  * docs/research/07 C14); elk keeps FS <= 16 and VS <= 32 registers.
  */
 #define CLIP_PLANE_COUNT 14  /* 6 fixed + 8 user planes */
-
-struct curbe_layout {
-   uint32_t wm_start, clip_start, vs_start, total;
-};
 
 static void
 compute_curbe_layout(const struct elk_vs_prog_data *vs,
@@ -607,28 +461,6 @@ emit_urb_fence(struct g4vk_cmd_buffer *cmd, const struct urb_layout *l)
  * pass.  Both are non-pipelined; the render cache is flushed first so a
  * depth buffer change never overlaps rendering to the previous one.
  */
-/* Gen4 cube-compatible images have the 3D-like layout (isl GFX4_3D; G45
- * PRM Vol. 1a 6.17.4.1: "stored in the same way as 3D surfaces ... the
- * depth is ... not reduced for each MIP"), so Minimum Array Element of a 2D
- * render target or depth buffer does not address their faces.  A face is
- * rendered through a single-image surface at its tile plus intra-tile X/Y
- * offsets, as crocus does for Gen4 cube render targets (crocus_state.c
- * emit_surface_state, adjust_surf).  Returns false for other images.
- */
-static bool
-face_image_surf(const struct isl_device *isl_dev,
-                const struct g4vk_image *image, uint32_t level,
-                uint32_t layer, struct isl_surf *surf, uint64_t *offset_B,
-                uint32_t *x_sa, uint32_t *y_sa)
-{
-   if (image->surf.dim_layout != ISL_DIM_LAYOUT_GFX4_3D ||
-       image->vk.image_type == VK_IMAGE_TYPE_3D)
-      return false;
-   isl_surf_get_image_surf(isl_dev, &image->surf, level, layer, 0, surf,
-                           offset_B, x_sa, y_sa, NULL);
-   return true;
-}
-
 static void
 emit_framebuffer(struct g4vk_cmd_buffer *cmd)
 {
@@ -723,1089 +555,10 @@ emit_framebuffer(struct g4vk_cmd_buffer *cmd)
    g4vk_stat_cmd(cmd, emit_fb, 1);
 }
 
-/* ------------------------------------------------------------------------
- * Descriptors
- * ------------------------------------------------------------------------ */
-
-/* The descriptor a bind-map entry refers to; NULL (and an error on @cmd)
- * if its set is not bound.
- */
-static const struct g4vk_descriptor *
-lookup_descriptor(struct g4vk_cmd_buffer *cmd,
-                  const struct g4vk_descriptor_state *desc,
-                  const struct g4vk_bind_entry *e,
-                  const struct g4vk_descriptor_set_binding_layout **bl_out)
-{
-   const struct g4vk_descriptor_set *set =
-      e->set < G4VK_MAX_SETS ? desc->sets[e->set] : NULL;
-   if (set == NULL || e->binding >= set->layout->binding_count) {
-      refuse(cmd, "a shader reads a descriptor set that is not bound");
-      return NULL;
-   }
-   const struct g4vk_descriptor_set_binding_layout *bl =
-      &set->layout->bindings[e->binding];
-   if (e->element >= bl->descriptor_count) {
-      refuse(cmd, "a descriptor index outside its binding");
-      return NULL;
-   }
-   if (bl_out != NULL)
-      *bl_out = bl;
-   return &set->descriptors[bl->descriptor_index + e->element];
-}
-
-static uint16_t
-swizzle_channel(VkComponentSwizzle s, uint32_t identity)
-{
-   switch (s) {
-   case VK_COMPONENT_SWIZZLE_R:    return 0;
-   case VK_COMPONENT_SWIZZLE_G:    return 1;
-   case VK_COMPONENT_SWIZZLE_B:    return 2;
-   case VK_COMPONENT_SWIZZLE_A:    return 3;
-   case VK_COMPONENT_SWIZZLE_ZERO: return 4;
-   case VK_COMPONENT_SWIZZLE_ONE:  return 5;
-   default:                        return identity;
-   }
-}
-
-/* Key swizzle of a sampled view (encoding: g4vk_shader.c
- * apply_view_swizzles).  Gen4 SURFACE_STATE has no channel select, so the
- * view's component mapping is applied in the shader.  docs/research/07
- * D3(c): `ld` returns alpha 0 for 8-bit formats without alpha, so alpha
- * reads of formats without an alpha channel are forced to one.
- */
-static uint16_t
-view_key_swizzle(const struct g4vk_image_view *view, enum isl_format format)
-{
-   uint16_t ch[4] = {
-      swizzle_channel(view->vk.swizzle.r, 0),
-      swizzle_channel(view->vk.swizzle.g, 1),
-      swizzle_channel(view->vk.swizzle.b, 2),
-      swizzle_channel(view->vk.swizzle.a, 3),
-   };
-   if (format == ISL_FORMAT_X24_TYPELESS_G8_UINT) {
-      /* The stencil byte is the G channel of this format; Vulkan returns
-       * it in R (with G = B = 0, A = 1).
-       */
-      static const uint16_t stencil[6] = { 1, 4, 4, 5, 4, 5 };
-      for (uint32_t c = 0; c < 4; c++)
-         ch[c] = stencil[ch[c]];
-      return 0x8000 | ch[0] | ch[1] << 3 | ch[2] << 6 | ch[3] << 9;
-   }
-   const uint8_t *fswz = g4vk_format_swizzle(view->vk.view_format);
-   if (fswz != NULL) {
-      for (uint32_t c = 0; c < 4; c++) {
-         if (ch[c] < 4)
-            ch[c] = fswz[ch[c]];
-      }
-   }
-   const struct isl_format_layout *fmtl = isl_format_get_layout(format);
-   if (fmtl->channels.a.bits == 0 && !vk_format_is_depth_or_stencil(view->vk.view_format)) {
-      for (uint32_t c = 0; c < 4; c++) {
-         if (ch[c] == 3)
-            ch[c] = 5;
-      }
-   }
-   if (ch[0] == 0 && ch[1] == 1 && ch[2] == 2 && ch[3] == 3)
-      return 0;
-   return 0x8000 | ch[0] | ch[1] << 3 | ch[2] << 6 | ch[3] << 9;
-}
-
-/* A cube view of an image with the 2D-array layout (not a 6-layer
- * cube-compatible one): sampled as a 2D array with the face selected in
- * the shader (g4vk_nir_tex.c, G4VK_TX_CUBE_ARRAY).
- */
-static bool
-cube_view_as_array(const struct g4vk_image_view *view)
-{
-   const struct g4vk_image *image =
-      container_of(view->vk.image, struct g4vk_image, vk);
-   return (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
-           view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) &&
-          !(image->surf.usage & ISL_SURF_USAGE_CUBE_BIT);
-}
-
-/* Fills the swizzles of @key_tex for the textures @shader samples. */
-static bool
-texture_key(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-            const struct g4vk_shader *shader,
-            struct elk_sampler_prog_key_data *key_tex,
-            struct g4vk_tex_key *gk)
-{
-   const struct g4vk_bind_map *map = &shader->bind;
-   /* Sampler state for the emulated texture operations (g4vk_nir_tex.c). */
-   const bool emu = map->flags & G4VK_SHADER_TEX_EMU;
-   if (ds->internal_tex_ss != 0) {
-      if (ds->internal_swizzle != 0 && map->surface_count > 0) {
-         for (uint32_t i = 0; i < map->surface_count; i++)
-            key_tex->swizzles[map->surface_start + i] = ds->internal_swizzle;
-      }
-      return true;
-   }
-   for (uint32_t i = 0; i < map->surface_count; i++) {
-      const struct g4vk_bind_entry *e = &map->surfaces[i];
-      if (e->kind != G4VK_BIND_TEXTURE &&
-          e->kind != G4VK_BIND_INPUT_ATTACHMENT)
-         continue;
-      const struct g4vk_descriptor *d =
-         lookup_descriptor(cmd, ds->desc, e, NULL);
-      if (d == NULL)
-         return false;
-      const struct g4vk_image_view *view = d->image.image_view;
-      const uint32_t index = map->surface_start + i;
-      const enum isl_format format = view == NULL ? ISL_FORMAT_UNSUPPORTED :
-         g4vk_get_aspect_format(view->vk.view_format, view->vk.aspects);
-      /* (An unsupported format is refused by fill_texture_surface.) */
-      if (format != ISL_FORMAT_UNSUPPORTED && index < ELK_MAX_SAMPLERS) {
-         key_tex->swizzles[index] = view_key_swizzle(view, format);
-         if (emu && cube_view_as_array(view))
-            gk->tex[index] |= G4VK_TX_CUBE_ARRAY;
-         if (isl_format_has_int_channel(format)) {
-            gk->tex[index] |=
-               G4VK_IB_TEX_INT | isl_format_get_num_channels(format)
-                                    << G4VK_IB_TEX_CHANNELS_SHIFT;
-         } else if (emu) {
-            gk->tex[index] |=
-               isl_format_get_num_channels(format) << G4VK_IB_TEX_CHANNELS_SHIFT;
-            if (vk_format_is_depth_or_stencil(view->vk.view_format))
-               gk->tex[index] |= G4VK_TX_DEPTH;
-            if (vk_format_is_depth_or_stencil(view->vk.view_format) &&
-                view->vk.view_format != VK_FORMAT_D32_SFLOAT &&
-                view->vk.view_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
-               gk->tex[index] |= G4VK_TX_DEPTH_UNORM;
-         }
-      }
-   }
-   /* Samplers with unnormalized coordinates (see g4vk_shader.c). */
-   for (uint32_t i = 0; i < map->sampler_count && i < 32; i++) {
-      if (map->samplers[i].set == G4VK_BIND_SET_INTERNAL)
-         continue;
-      const struct g4vk_descriptor *d =
-         lookup_descriptor(cmd, ds->desc, &map->samplers[i], NULL);
-      if (d == NULL)
-         return false;
-      const struct g4vk_sampler *s = d->image.sampler;
-      if (s != NULL && s->unnormalized_coordinates)
-         key_tex->gather_channel_quirk_mask |= 1u << i;
-      if (emu && s != NULL && i < ELK_MAX_SAMPLERS) {
-         uint32_t ts = G4VK_TS_VALID |
-            (s->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR ?
-             G4VK_TS_MIP_LINEAR : 0) |
-            (s->mag_filter == VK_FILTER_LINEAR ? G4VK_TS_MAG_LINEAR : 0) |
-            (s->compare_enable ? (uint32_t)s->compare_op :
-                                 VK_COMPARE_OP_ALWAYS) << G4VK_TS_CMP_OP_SHIFT |
-            (uint32_t)s->vk.address_mode_u << G4VK_TS_WRAP_SHIFT |
-            (uint32_t)s->vk.address_mode_v << (G4VK_TS_WRAP_SHIFT + 3) |
-            (uint32_t)s->vk.address_mode_w << (G4VK_TS_WRAP_SHIFT + 6);
-         gk->samp[i] |= ts;
-         if (i < G4VK_MAX_STAGE_SAMPLERS) {
-            gk->lod[i][0] = s->mip_lod_bias;
-            /* Finite (measured: a min() with an infinite maxLod returned
-             * the infinity in the Gen4 shader).
-             */
-            gk->lod[i][1] = CLAMP(s->min_lod, -1000.0f, 1000.0f);
-            gk->lod[i][2] = CLAMP(s->max_lod, -1000.0f, 1000.0f);
-         }
-      }
-      /* Border colours of integer textures are substituted in the shader:
-       * the sampler's border path is undefined for UINT/SINT surfaces (the
-       * G45 PRM allows only ld on them; measured, 8/16-bit and one- or
-       * two-channel 32-bit integer formats return zero or other dwords of
-       * the border state).
-       */
-      uint32_t axes = 0;
-      if (s != NULL) {
-         axes = (s->vk.address_mode_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) |
-                (s->vk.address_mode_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) << 1 |
-                (s->vk.address_mode_w == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) << 2;
-      }
-      if (axes != 0 && i < ELK_MAX_SAMPLERS) {
-         uint32_t kind;
-         switch (s->vk.border_color) {
-         case VK_BORDER_COLOR_INT_OPAQUE_BLACK:
-         case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK:
-            kind = 1;
-            break;
-         case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
-         case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE:
-            kind = 2;
-            break;
-         default:   /* transparent black (custom colours are not exposed) */
-            kind = 0;
-            break;
-         }
-         gk->samp[i] |=
-            G4VK_IB_SAMPLER_VALID | axes | kind << G4VK_IB_SAMPLER_KIND_SHIFT;
-      }
-   }
-   return true;
-}
-
-/* SURFACE_STATE for a sampled image view.  NULL view: a null surface.
- * @input_attachment: only the view's first level and its base layer plus
- * the multiview view being drawn.
- */
-static bool
-fill_texture_surface(struct g4vk_cmd_buffer *cmd, void *ss,
-                     const struct g4vk_image_view *view,
-                     bool input_attachment)
-{
-   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   const struct isl_device *isl_dev = &device->physical->isl_dev;
-
-   if (view == NULL) {
-      isl_null_fill_state(isl_dev, ss, .size = isl_extent3d(1, 1, 1));
-      return true;
-   }
-
-   struct g4vk_image *image = container_of(view->vk.image, struct g4vk_image, vk);
-   const enum isl_format format =
-      g4vk_get_aspect_format(view->vk.view_format, view->vk.aspects);
-   if (format == ISL_FORMAT_UNSUPPORTED || image->bo == NULL) {
-      refuse(cmd, "sampling this image view");
-      return false;
-   }
-
-   /* An uncompressed (block-texel) view of a block-compressed image: one
-    * texel per block of the stored blocks (the block store of BC6H/BC7),
-    * as a single-image surface in the view format at the level's tile and
-    * X/Y Offset (isl_surf_get_uncompressed_surf; dEQP-VK.api.
-    * copy_and_blit.reinterpret.2d.copy_bc*_sample_*).  One level and layer
-    * per view; SURFACE_STATE X/Y offsets need a tiled surface and 4/2-texel
-    * alignment.
-    */
-   if (vk_format_is_block_compressed(image->vk.format) &&
-       !vk_format_is_block_compressed(view->vk.view_format)) {
-      struct g4vk_image phys;
-      g4vk_image_physical_alias(image, &phys);
-      const bool is_3d_view = image->vk.image_type == VK_IMAGE_TYPE_3D;
-      struct isl_view bview = {
-         .format = format,
-         .base_level = view->vk.base_mip_level,
-         .levels = 1,
-         .base_array_layer = is_3d_view ? 0 : view->vk.base_array_layer,
-         .array_len = 1,
-         .swizzle = ISL_SWIZZLE_IDENTITY,
-         .usage = ISL_SURF_USAGE_TEXTURE_BIT,
-      };
-      struct isl_surf usurf;
-      struct isl_view uview;
-      uint64_t uoff = 0;
-      uint32_t ux = 0, uy = 0;
-      if (view->vk.level_count != 1 || view->vk.layer_count != 1 ||
-          is_3d_view || input_attachment ||
-          isl_format_get_layout(format)->bpb !=
-             isl_format_get_layout(phys.surf.format)->bpb ||
-          !isl_surf_get_uncompressed_surf(isl_dev, &phys.surf, &bview, &usurf,
-                                          &uview, &uoff, &ux, &uy) ||
-          ((ux != 0 || uy != 0) &&
-           (usurf.tiling == ISL_TILING_LINEAR || ux % 4 != 0 || uy % 2 != 0))) {
-         refuse(cmd, "this uncompressed view of a block-compressed image in "
-                     "a vertex or fragment shader");
-         return false;
-      }
-      const uint64_t address =
-         g4vk_cmd_buffer_reloc(cmd, (char *)ss + isl_dev->ss.addr_offset,
-                               phys.bo, phys.offset + uoff, false);
-      isl_surf_fill_state(isl_dev, ss, .surf = &usurf, .view = &uview,
-                          .address = address, .x_offset_sa = ux,
-                          .y_offset_sa = uy, .mocs = 0);
-      return true;
-   }
-
-   isl_surf_usage_flags_t usage = ISL_SURF_USAGE_TEXTURE_BIT;
-   if (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
-       view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
-      /* docs/research/07 D8: Gen4 cube maps are a 6-deep 3D-like layout
-       * and MinimumArrayElement does not work for them.  Surface Min LOD
-       * (a base mip level) selects the right level, but linear filtering
-       * across the cube edges then uses a much smaller level's texel grid
-       * (dEQP-VK.texture.mipmap.cubemap.base_level.linear_*).  Moving the
-       * base level to SAMPLER_STATE (Base Mip Level, Min/Max LOD + base,
-       * surface from level 0) is no substitute: measured, magnified pixels
-       * then sample level 0.
-       */
-      if (cube_view_as_array(view)) {
-         /* A 2D array: see cube_view_as_array. */
-      } else if (view->vk.base_array_layer != 0 || view->vk.layer_count != 6) {
-         refuse(cmd, "a cube view of part of a 6-layer cube-compatible image");
-         return false;
-      } else {
-         usage |= ISL_SURF_USAGE_CUBE_BIT;
-      }
-   }
-
-   const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
-   struct isl_view iview = {
-      .format = format,
-      .base_level = view->vk.base_mip_level,
-      .levels = view->vk.level_count,
-      .base_array_layer = is_3d ? 0 : view->vk.base_array_layer,
-      .array_len = is_3d ? image->vk.extent.depth : view->vk.layer_count,
-      .swizzle = ISL_SWIZZLE_IDENTITY,
-      .usage = usage,
-   };
-   if (input_attachment) {
-      const struct g4vk_rendering *r = &cmd->state.rendering;
-      iview.levels = 1;
-      iview.base_array_layer += r->view_mask ? r->layer_offset : 0;
-      iview.array_len = 1;
-   }
-   /* A non-cube view of a cube-layout image (face_image_surf): one face at
-    * one level is a single-image surface with X/Y Offset ([DevCTG+], tiled
-    * surfaces only).
-    */
-   struct isl_surf face;
-   uint64_t offset_B = 0;
-   uint32_t x_sa = 0, y_sa = 0;
-   bool is_face = false;
-   if (!(usage & ISL_SURF_USAGE_CUBE_BIT)) {
-      is_face = face_image_surf(isl_dev, image, iview.base_level,
-                                iview.base_array_layer, &face, &offset_B,
-                                &x_sa, &y_sa);
-      if (is_face && (iview.levels != 1 || iview.array_len != 1 ||
-                      ((x_sa != 0 || y_sa != 0) &&
-                       face.tiling == ISL_TILING_LINEAR))) {
-         refuse(cmd, "this non-cube view of a cube-compatible image");
-         return false;
-      }
-      if (is_face) {
-         iview.base_level = 0;
-         iview.base_array_layer = 0;
-      }
-   }
-   const uint64_t address =
-      g4vk_cmd_buffer_reloc(cmd, (char *)ss + isl_dev->ss.addr_offset,
-                            image->bo, image->offset + offset_B, false);
-   isl_surf_fill_state(isl_dev, ss,
-                       .surf = is_face ? &face : &image->surf,
-                       .view = &iview,
-                       .address = address,
-                       .x_offset_sa = x_sa,
-                       .y_offset_sa = y_sa,
-                       .mocs = 0);
-   return true;
-}
-
-/* SURFACE_STATE for a uniform texel buffer view (NULL: a null surface,
- * whose ld returns zero).
- */
-static bool
-fill_texel_buffer_surface(struct g4vk_cmd_buffer *cmd, void *ss,
-                          const struct g4vk_buffer_view *view)
-{
-   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   const struct isl_device *isl_dev = &device->physical->isl_dev;
-
-   if (view == NULL) {
-      isl_null_fill_state(isl_dev, ss, .size = isl_extent3d(1, 1, 1));
-      return true;
-   }
-   const struct g4vk_buffer *buffer =
-      container_of(view->vk.buffer, struct g4vk_buffer, vk);
-   const enum isl_format format = g4vk_get_surface_format(view->vk.format);
-   if (buffer->bo == NULL || format == ISL_FORMAT_UNSUPPORTED) {
-      refuse(cmd, "this texel buffer view");
-      return false;
-   }
-   const uint32_t stride = isl_format_get_layout(format)->bpb / 8;
-   const uint64_t address =
-      g4vk_cmd_buffer_reloc(cmd, (char *)ss + isl_dev->ss.addr_offset,
-                            buffer->bo, buffer->offset + view->vk.offset,
-                            false);
-   isl_buffer_fill_state(isl_dev, ss,
-                         .address = address,
-                         .size_B = (uint64_t)view->vk.elements * stride,
-                         .format = format,
-                         .swizzle = ISL_SWIZZLE_IDENTITY,
-                         .stride_B = stride,
-                         .mocs = 0);
-   return true;
-}
-
-/* SURFACE_STATE for a UBO, or a storage buffer read as one: an
- * R32G32B32A32_FLOAT buffer with stride 1, as crocus emit_ubo_buffer() (elk
- * pull-constant loads address it in bytes; the sampler ld of the FS and the
- * data-port read of the VS return the bits unchanged, see g4vk_nir_lower.c).
- * *size: the bytes the shader may read (OpArrayLength).
- */
-static bool
-fill_ubo_surface(struct g4vk_cmd_buffer *cmd, void *ss,
-                 const struct g4vk_descriptor *d,
-                 const struct g4vk_descriptor_set_binding_layout *bl,
-                 const struct g4vk_bind_entry *e,
-                 const struct g4vk_descriptor_state *desc, uint32_t *size)
-{
-   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   const struct isl_device *isl_dev = &device->physical->isl_dev;
-   const struct g4vk_buffer *buffer = d->buffer.buffer;
-
-   *size = 0;
-   if (buffer == NULL || buffer->bo == NULL) {
-      isl_null_fill_state(isl_dev, ss, .size = isl_extent3d(1, 1, 1));
-      return true;
-   }
-
-   uint64_t offset = d->buffer.offset;
-   if (bl->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
-       bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
-      const uint32_t dyn = bl->dynamic_index + e->element;
-      if (dyn >= G4VK_MAX_DYNAMIC_BUFFERS) {
-         refuse(cmd, "too many dynamic buffers in one set");
-         return false;
-      }
-      offset += desc->dynamic_offsets[e->set][dyn];
-   }
-   uint64_t range = vk_buffer_range(&buffer->vk, d->buffer.offset,
-                                    d->buffer.range);
-   range = MIN2(range, buffer->vk.size > offset ? buffer->vk.size - offset : 0);
-   if (range == 0) {
-      isl_null_fill_state(isl_dev, ss, .size = isl_extent3d(1, 1, 1));
-      return true;
-   }
-   *size = (uint32_t)MIN2(range, UINT32_MAX);
-
-   const uint64_t address =
-      g4vk_cmd_buffer_reloc(cmd, (char *)ss + isl_dev->ss.addr_offset,
-                            buffer->bo, buffer->offset + offset, false);
-   isl_buffer_fill_state(isl_dev, ss,
-                         .address = address,
-                         .size_B = range,
-                         .format = ISL_FORMAT_R32G32B32A32_FLOAT,
-                         .swizzle = ISL_SWIZZLE_IDENTITY,
-                         .stride_B = 1,
-                         .mocs = 0);
-   return true;
-}
-
-/* Builds the binding table of one stage: [RT 0 (FS only)] + the shader's
- * surfaces.  @rt_ss is the render-target surface state offset (FS).
- */
-static bool
-emit_binding_table(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-                   const struct g4vk_shader *shader, const uint32_t *rt_ss,
-                   uint32_t *bt_off, uint32_t *entries, uint32_t *sizes)
-{
-   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   const struct isl_device *isl_dev = &device->physical->isl_dev;
-   const struct g4vk_bind_map *map = &shader->bind;
-   const uint32_t count = map->surface_start + map->surface_count;
-
-   *entries = count;
-   *bt_off = 0;
-   if (count == 0)
-      return true;
-
-   uint32_t *bt = g4vk_cmd_buffer_state_alloc(cmd, count * 4, 32, bt_off);
-   if (bt == NULL)
-      return false;
-   /* FS: the render-target slots (surface_start of them). */
-   for (uint32_t i = 0; rt_ss != NULL && i < map->surface_start; i++)
-      bt[i] = rt_ss[i];
-
-   for (uint32_t i = 0; i < map->surface_count; i++) {
-      const struct g4vk_bind_entry *e = &map->surfaces[i];
-      if (ds->internal_tex_ss != 0) {
-         bt[map->surface_start + i] = i == 1 && ds->internal_tex_ss2 ?
-                                      ds->internal_tex_ss2 :
-                                      ds->internal_tex_ss;
-         continue;
-      }
-      const struct g4vk_descriptor_set_binding_layout *bl;
-      const struct g4vk_descriptor *d =
-         lookup_descriptor(cmd, ds->desc, e, &bl);
-      if (d == NULL)
-         return false;
-
-      uint32_t ss_off;
-      void *ss = g4vk_cmd_buffer_state_alloc(cmd, isl_dev->ss.size,
-                                             isl_dev->ss.align, &ss_off);
-      if (ss == NULL)
-         return false;
-      g4vk_stat_cmd(cmd, surface_states, 1);
-
-      bool ok;
-      if (e->kind == G4VK_BIND_TEXTURE ||
-          e->kind == G4VK_BIND_INPUT_ATTACHMENT)
-         ok = fill_texture_surface(cmd, ss, d->image.image_view,
-                                   e->kind == G4VK_BIND_INPUT_ATTACHMENT);
-      else if (e->kind == G4VK_BIND_TEXEL_BUFFER) {
-         ok = fill_texel_buffer_surface(cmd, ss, d->buffer_view);
-         sizes[i] = d->buffer_view != NULL ? d->buffer_view->vk.elements : 0;
-      }
-      else
-         ok = fill_ubo_surface(cmd, ss, d, bl, e, ds->desc, &sizes[i]);
-      if (!ok)
-         return false;
-      bt[map->surface_start + i] = ss_off;
-   }
-   return true;
-}
-
-/* SAMPLER_STATE array of one stage, each with its border colour
- * (crocus_upload_sampler_state, GFX_VER < 6 branch).
- */
-static bool
-emit_samplers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-              const struct g4vk_shader *shader, uint32_t *off)
-{
-   const struct g4vk_bind_map *map = &shader->bind;
-   *off = 0;
-   if (map->sampler_count == 0)
-      return true;
-
-   /* Cube views sampled as 2D arrays (cube_view_as_array) need CLAMP, not
-    * the CUBE address mode; a shader with one uses CLAMP for all its cube
-    * samplers (the sampler and texture of a lookup are not paired here).
-    */
-   bool cube_as_array = false;
-   if ((map->flags & G4VK_SHADER_TEX_EMU) && ds->internal_tex_ss == 0) {
-      for (uint32_t i = 0; i < map->surface_count; i++) {
-         if (map->surfaces[i].kind != G4VK_BIND_TEXTURE)
-            continue;
-         const struct g4vk_descriptor *d =
-            lookup_descriptor(cmd, ds->desc, &map->surfaces[i], NULL);
-         if (d != NULL && d->image.image_view != NULL &&
-             cube_view_as_array(d->image.image_view))
-            cube_as_array = true;
-      }
-   }
-
-   struct {
-      uint32_t bc_off;
-      const struct g4vk_sampler *s;
-   } samplers[G4VK_MAX_STAGE_SAMPLERS];
-
-   /* Internal copies only fetch texels (txf); any valid sampler does. */
-   static const struct g4vk_sampler internal_sampler = {
-      .vk = {
-         .address_mode_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-         .address_mode_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-         .address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-      },
-      .mag_filter = VK_FILTER_NEAREST,
-      .min_filter = VK_FILTER_NEAREST,
-   };
-
-   /* Blits with VK_FILTER_LINEAR. */
-   static const struct g4vk_sampler internal_linear_sampler = {
-      .vk = {
-         .address_mode_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-         .address_mode_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-         .address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-      },
-      .mag_filter = VK_FILTER_LINEAR,
-      .min_filter = VK_FILTER_LINEAR,
-   };
-
-   for (uint32_t i = 0; i < map->sampler_count; i++) {
-      const struct g4vk_sampler *sampler = ds->internal_linear ?
-         &internal_linear_sampler : &internal_sampler;
-      if (ds->internal_tex_ss == 0 &&
-          map->samplers[i].set != G4VK_BIND_SET_INTERNAL) {
-         const struct g4vk_descriptor *d =
-            lookup_descriptor(cmd, ds->desc, &map->samplers[i], NULL);
-         if (d == NULL)
-            return false;
-         sampler = d->image.sampler;
-      }
-      samplers[i].s = sampler;
-      /* Unnormalized coordinates are divided by the size in the shader
-       * (texture_key, g4vk_shader.c apply_unnormalized).
-       */
-
-      /* G45 border colour: four floats; integer surfaces return the bits
-       * as they are (measured: INT_OPAQUE_WHITE as 1.0f read back
-       * 0x3f800000), so integer border colours are stored as raw bits.
-       */
-      float border[4] = { 0, 0, 0, 0 };
-      if (sampler != NULL) {
-         const VkClearColorValue *bc = &sampler->vk.border_color_value;
-         const bool is_int =
-            sampler->vk.border_color == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK ||
-            sampler->vk.border_color == VK_BORDER_COLOR_INT_OPAQUE_BLACK ||
-            sampler->vk.border_color == VK_BORDER_COLOR_INT_OPAQUE_WHITE ||
-            sampler->vk.border_color == VK_BORDER_COLOR_INT_CUSTOM_EXT;
-         for (uint32_t c = 0; c < 4; c++)
-            border[c] = is_int ? uif(bc->uint32[c]) : bc->float32[c];
-      }
-      g4vk_state(cmd, GENX(SAMPLER_BORDER_COLOR_STATE), 32,
-                 &samplers[i].bc_off, bcs) {
-         bcs.BorderColorRed = border[0];
-         bcs.BorderColorGreen = border[1];
-         bcs.BorderColorBlue = border[2];
-         bcs.BorderColorAlpha = border[3];
-      }
-   }
-
-   uint32_t *dw = g4vk_cmd_buffer_state_alloc(
-      cmd, map->sampler_count * GENX(SAMPLER_STATE_length) * 4, 32, off);
-   if (dw == NULL)
-      return false;
-   g4vk_stat_cmd(cmd, sampler_states, map->sampler_count);
-
-   for (uint32_t i = 0; i < map->sampler_count; i++) {
-      const struct g4vk_sampler *s = samplers[i].s;
-      g4vk_pack(cmd, GENX(SAMPLER_STATE),
-                dw + i * GENX(SAMPLER_STATE_length), samp) {
-         samp.BorderColorPointer = g4vk_state_addr(cmd, samplers[i].bc_off);
-         if (s == NULL) {
-            samp.SamplerDisable = true;
-            continue;
-         }
-         const bool min_linear = s->min_filter == VK_FILTER_LINEAR;
-         const bool mag_linear = s->mag_filter == VK_FILTER_LINEAR;
-         samp.MinModeFilter = min_linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST;
-         samp.MagModeFilter = mag_linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST;
-         samp.MaximumAnisotropy = RATIO21;
-         if (s->anisotropy_enable && s->max_anisotropy >= 2.0f) {
-            /* crocus_upload_sampler_state(). */
-            if (min_linear)
-               samp.MinModeFilter = MAPFILTER_ANISOTROPIC;
-            if (mag_linear)
-               samp.MagModeFilter = MAPFILTER_ANISOTROPIC;
-            samp.MaximumAnisotropy =
-               MIN2(((uint32_t)s->max_anisotropy - 2) / 2, RATIO161);
-         }
-         samp.MipModeFilter =
-            s->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? MIPFILTER_LINEAR
-                                                            : MIPFILTER_NEAREST;
-         samp.TCXAddressControlMode = translate_wrap(s->vk.address_mode_u);
-         samp.TCYAddressControlMode = translate_wrap(s->vk.address_mode_v);
-         samp.TCZAddressControlMode = translate_wrap(s->vk.address_mode_w);
-         const uint32_t used = map->samplers[i].flags;
-         if (used & G4VK_SAMPLER_USED_CUBE) {
-            /* Vulkan cube sampling is seamless and ignores the address
-             * modes; before Haswell only CUBE and CLAMP are valid for cube
-             * maps, the same on all three coordinates (crocus
-             * SAMP_CUBE_CUBE / SAMP_CUBE_CLAMP).  Measured on G45: REPEAT
-             * on a cube hangs, and so does CUBE with a shadow compare
-             * (artifacts/m5a/hangs/shadow-cube-d24s8), so compare samplers
-             * use CLAMP: no filtering across faces for those.
-             */
-            const uint32_t mode = s->compare_enable || cube_as_array ?
-                                  TCM_CLAMP : TCM_CUBE;
-            samp.TCXAddressControlMode = mode;
-            samp.TCYAddressControlMode = mode;
-            samp.TCZAddressControlMode = mode;
-         } else if (s->vk.address_mode_w ==
-                       VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&
-                    s->vk.address_mode_u !=
-                       VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&
-                    s->vk.address_mode_v !=
-                       VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
-            /* Measured on G45: a 3D lookup with only R clamping to the
-             * border returns wrong texels for 14 of 30 formats
-             * (dEQP-VK.pipeline.monolithic.sampler.view_type.3d.*
-             * clamp_to_border with U/V not border).  R clamps to the edge
-             * and the shader blends the border in (g4vk_nir_tex.c); 2D
-             * lookups ignore R.
-             */
-            samp.TCZAddressControlMode = TCM_CLAMP;
-         } else if (used & G4VK_SAMPLER_USED_1D) {
-            /* crocus SAMP_T_WRAP: T of a 1D texture wraps, so that no
-             * border texels float in.
-             */
-            samp.TCYAddressControlMode = TCM_WRAP;
-         }
-         if (min_linear) {
-            samp.UAddressMinFilterRoundingEnable = true;
-            samp.VAddressMinFilterRoundingEnable = true;
-            samp.RAddressMinFilterRoundingEnable = true;
-         }
-         if (mag_linear) {
-            samp.UAddressMagFilterRoundingEnable = true;
-            samp.VAddressMagFilterRoundingEnable = true;
-            samp.RAddressMagFilterRoundingEnable = true;
-         }
-         if (s->compare_enable)
-            samp.ShadowFunction = translate_shadow_func(s->compare_op);
-         samp.LODPreClampEnable = true;
-         samp.MinLOD = CLAMP(s->min_lod, 0.0f, 13.0f);
-         samp.MaxLOD = CLAMP(s->max_lod, 0.0f, 13.0f);
-         samp.TextureLODBias = CLAMP(s->mip_lod_bias, -16.0f, 15.0f);
-      }
-   }
-   return true;
-}
-
-/* ------------------------------------------------------------------------
- * Programs
- * ------------------------------------------------------------------------ */
-
-struct draw_programs {
-   struct g4vk_variant *vs, *fs, *clip, *sf;
-   const struct elk_vs_prog_data *vs_pd;
-   const struct elk_fs_prog_data *fs_pd;
-   const struct elk_clip_prog_data *clip_pd;
-   const struct elk_sf_prog_data *sf_pd;
-   uint32_t color_outputs;   /* render targets the FS variant writes */
-   bool depth_test, depth_write, stencil_test, stencil_write;
-};
-
-static bool
-get_programs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-             struct draw_programs *p)
-{
-   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   const struct g4vk_rendering *r = &cmd->state.rendering;
-
-   /* VS key: only the texture swizzles depend on state (no user clip
-    * planes, no point-size clamp, no attribute workaround formats).
-    */
-   struct g4vk_vs_key vs_key;
-   memset(&vs_key, 0, sizeof(vs_key));
-   if (!texture_key(cmd, ds, ds->vs, &vs_key.elk.base.tex, &vs_key.tex))
-      return false;
-   /* Polygon mode LINE/POINT: the CLIP kernel draws the polygon edges or
-    * vertices and needs an edge flag in the VUE (elk_clip_unfilled.c
-    * asserts VARYING_SLOT_EDGE); the VS variant writes 1.0, every edge
-    * drawn (crocus_lower_default_edgeflags, g4vk_shader.c).
-    */
-   const bool unfilled = ds->reduced == MESA_PRIM_TRIANGLES &&
-                         ds->polygon_mode != VK_POLYGON_MODE_FILL;
-   vs_key.elk.copy_edgeflag = unfilled;
-   p->vs = g4vk_shader_get_vs(device, ds->vs, &vs_key);
-   if (p->vs == NULL) {
-      refuse(cmd, "the vertex shader does not compile");
-      return false;
-   }
-   p->vs_pd = p->vs->prog_data;
-   const struct intel_vue_map *vue_map = &p->vs_pd->base.vue_map;
-
-   /* Depth/stencil as the hardware will do it (no test without the
-    * aspect).
-    */
-   p->depth_test = ds->depth_test && r->has_depth;
-   p->depth_write = p->depth_test && ds->depth_write;
-   p->stencil_test = ds->stencil_test && r->has_stencil;
-   p->stencil_write = p->stencil_test &&
-                      (ds->front.write_mask || ds->back.write_mask);
-
-   /* WM key with the state-dependent fields of crocus_populate_fs_key()
-    * for Gen4.
-    */
-   const nir_shader *fs_nir = ds->fs->nir;
-   struct g4vk_fs_key g4_key;
-   memset(&g4_key, 0, sizeof(g4_key));
-   struct elk_fs_prog_key fs_key;
-   memset(&fs_key, 0, sizeof(fs_key));
-   if (!texture_key(cmd, ds, ds->fs, &fs_key.base.tex, &g4_key.tex))
-      return false;
-   fs_key.input_slots_valid = vue_map->slots_valid;
-   /* Render targets the FS writes and the rendering has. */
-   for (uint32_t i = 0; i < MIN2(ds->rt_count, ds->fs->bind.surface_start);
-        i++) {
-      if (ds->rt_src[i] >= 0 && r->color[ds->rt_src[i]].image != NULL &&
-          (fs_nir->info.outputs_written &
-           BITFIELD64_BIT(FRAG_RESULT_DATA0 + i)))
-         fs_key.color_outputs_valid |= 1u << i;
-   }
-   fs_key.nr_color_regions = util_last_bit(fs_key.color_outputs_valid);
-   p->color_outputs = fs_key.color_outputs_valid;
-   if (fs_nir->info.fs.uses_discard)
-      fs_key.iz_lookup |= ELK_WM_IZ_PS_KILL_ALPHATEST_BIT;
-   /* docs/research/07 B3: the windower workaround while depth statistics
-    * are on.
-    */
-   fs_key.stats_wm = ds->statistics;
-   if (fs_nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH))
-      fs_key.iz_lookup |= ELK_WM_IZ_PS_COMPUTES_DEPTH_BIT;
-   if (p->depth_test) {
-      fs_key.iz_lookup |= ELK_WM_IZ_DEPTH_TEST_ENABLE_BIT;
-      if (p->depth_write)
-         fs_key.iz_lookup |= ELK_WM_IZ_DEPTH_WRITE_ENABLE_BIT;
-   }
-   if (p->stencil_test) {
-      fs_key.iz_lookup |= ELK_WM_IZ_STENCIL_TEST_ENABLE_BIT;
-      if (p->stencil_write)
-         fs_key.iz_lookup |= ELK_WM_IZ_STENCIL_WRITE_ENABLE_BIT;
-   }
-
-   /* Multisampling, sample masks and alpha-to-coverage (g4vk_nir_msaa.c);
-    * the last two discard, as gl_SampleMask does.
-    */
-   g4_key.samples = ds->samples == 4 ? 4 : 1;
-   g4_key.sample_mask = ds->samples ? ds->sample_mask & 0xf : 0xf;
-   g4_key.alpha_to_coverage = ds->alpha_to_coverage;
-   g4_key.per_sample = (ds->fs->bind.flags & G4VK_SHADER_SAMPLE_SHADING) ||
-                       fs_nir->info.fs.uses_sample_shading;
-   const uint32_t all = (1u << g4_key.samples) - 1;
-   if (g4_key.alpha_to_coverage || (g4_key.sample_mask & all) != all ||
-       (fs_nir->info.outputs_written &
-        BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
-      fs_key.iz_lookup |= ELK_WM_IZ_PS_KILL_ALPHATEST_BIT;
-   g4_key.elk = fs_key;
-   p->fs = g4vk_shader_get_fs(device, ds->fs, &g4_key, vue_map);
-   if (p->fs == NULL) {
-      refuse(cmd, "the fragment shader does not compile");
-      return false;
-   }
-   p->fs_pd = p->fs->prog_data;
-
-   /* CLIP kernel key (crocus_update_compiled_clip, Gen4 branch), with one
-    * user plane so that the plane equations come from CURBE (see the
-    * header comment: Vulkan's z >= 0 near plane).
-    */
-   struct elk_clip_prog_key clip_key;
-   memset(&clip_key, 0, sizeof(clip_key));
-   clip_key.contains_flat_varying = p->fs_pd->contains_flat_varying;
-   clip_key.contains_noperspective_varying =
-      p->fs_pd->contains_noperspective_varying;
-   memcpy(clip_key.interp_mode, p->fs_pd->interp_mode,
-          sizeof(clip_key.interp_mode));
-   clip_key.primitive = ds->reduced;
-   clip_key.attrs = vue_map->slots_valid;
-   clip_key.pv_first = true;
-   /* At least one user plane (see the header: the near plane), one per
-    * gl_ClipDistance element otherwise.
-    */
-   clip_key.nr_userclip =
-      MAX2(util_last_bit(p->vs_pd->base.clip_distance_mask), 1);
-   clip_key.clip_mode = ELK_CLIP_MODE_NORMAL;
-   if (ds->reduced == MESA_PRIM_TRIANGLES &&
-       (ds->cull_mode & VK_CULL_MODE_FRONT_AND_BACK) ==
-       VK_CULL_MODE_FRONT_AND_BACK) {
-      clip_key.clip_mode = ELK_CLIP_MODE_REJECT_ALL;
-   } else if (unfilled) {
-      /* crocus_update_compiled_clip: every triangle goes through the
-       * kernel, which culls by winding and emits lines or points.  elk's
-       * "ccw" is a non-negative NDC cross product (dir.z >= 0,
-       * elk_clip_unfilled.c compute_tri_direction), which is Vulkan's
-       * clockwise when the viewport keeps the NDC y direction (positive
-       * height) and counter-clockwise when a negative height flips it.
-       */
-      const enum elk_clip_fill_mode fill =
-         ds->polygon_mode == VK_POLYGON_MODE_LINE ? ELK_CLIP_FILL_MODE_LINE :
-                                                    ELK_CLIP_FILL_MODE_POINT;
-      const enum elk_clip_fill_mode front =
-         (ds->cull_mode & VK_CULL_MODE_FRONT_BIT) ? ELK_CLIP_FILL_MODE_CULL :
-                                                    fill;
-      const enum elk_clip_fill_mode back =
-         (ds->cull_mode & VK_CULL_MODE_BACK_BIT) ? ELK_CLIP_FILL_MODE_CULL :
-                                                   fill;
-      const bool front_is_elk_ccw =
-         ds->front_ccw == (ds->viewport.height < 0.0f);
-      clip_key.do_unfilled = true;
-      clip_key.clip_mode = ELK_CLIP_MODE_CLIP_NON_REJECTED;
-      clip_key.fill_ccw = front_is_elk_ccw ? front : back;
-      clip_key.fill_cw = front_is_elk_ccw ? back : front;
-      /* Depth bias of the edges/vertices: the WM global depth offset does
-       * not reach the lines and points the kernel emits (measured, m5ahand
-       * "line mode"), so the kernel adds it to NDC z (elk_clip_unfilled.c
-       * compute_offset/apply_one_offset):
-       *    off = max(|dz/dx|, |dz/dy|) (NDC) * factor + units, clamped.
-       * Window z = z_ndc (maxDepth - minDepth) + minDepth and window x/y =
-       * NDC * size / 2, so units = constant * r / (maxDepth - minDepth) and
-       * factor = slope * 2 / size; with a non-square viewport the smaller
-       * side is used (the kernel takes the maximum of both slopes before
-       * scaling), which overestimates m along the longer side.  r is
-       * 2^-16 for D16 and 2^-24 otherwise: exact for D24, and for
-       * D32_SFLOAT the value for depths in [0.5, 1) (smaller depths would
-       * need a smaller r; the kernel cannot take the exponent of each
-       * primitive's depth).
-       */
-      const float range = ds->viewport.maxDepth - ds->viewport.minDepth;
-      if (ds->depth_bias && r->has_depth && range != 0.0f) {
-         const VkFormat zf = r->ds.format;
-         const float mrd = zf == VK_FORMAT_D16_UNORM ? 1.0f / 65536.0f :
-                                                       1.0f / 16777216.0f;
-         const float size = MIN2(fabsf(ds->viewport.width),
-                                 fabsf(ds->viewport.height));
-         clip_key.offset_ccw = clip_key.fill_ccw != ELK_CLIP_FILL_MODE_CULL;
-         clip_key.offset_cw = clip_key.fill_cw != ELK_CLIP_FILL_MODE_CULL;
-         clip_key.offset_units = ds->bias_constant * mrd / range;
-         clip_key.offset_factor = size > 0.0f ?
-                                  ds->bias_slope * 2.0f / size : 0.0f;
-         clip_key.offset_clamp = ds->bias_clamp / range;
-      }
-   }
-
-   p->clip = g4vk_get_clip_kernel(device, &clip_key, vue_map);
-   if (p->clip == NULL) {
-      refuse(cmd, "the CLIP kernel does not compile");
-      return false;
-   }
-   p->clip_pd = p->clip->prog_data;
-
-   /* SF kernel key (crocus_update_compiled_sf): unfilled triangles when
-    * the VUE has the edge flag (polygon mode LINE/POINT), no two-sided
-    * colour.  Points are sprites with an upper-left origin and no texture
-    * coordinate replacement; the kernel computes gl_PointCoord (PNTC) when
-    * the FS reads it (since M6: without it the FS read an URB slot nobody
-    * set up, dEQP-VK.glsl.builtin_var.simple.pointcoord).
-    */
-   struct elk_sf_prog_key sf_key;
-   memset(&sf_key, 0, sizeof(sf_key));
-   sf_key.attrs = vue_map->slots_valid;
-   switch (ds->reduced) {
-   case MESA_PRIM_POINTS: sf_key.primitive = ELK_SF_PRIM_POINTS; break;
-   case MESA_PRIM_LINES:  sf_key.primitive = ELK_SF_PRIM_LINES; break;
-   default:
-      sf_key.primitive = unfilled ? ELK_SF_PRIM_UNFILLED_TRIS :
-                                    ELK_SF_PRIM_TRIANGLES;
-      break;
-   }
-   if (sf_key.primitive == ELK_SF_PRIM_POINTS) {
-      sf_key.do_point_sprite = true;
-      sf_key.do_point_coord = p->fs_pd->urb_setup[VARYING_SLOT_PNTC] != -1;
-   }
-   sf_key.contains_flat_varying = p->fs_pd->contains_flat_varying;
-   memcpy(sf_key.interp_mode, p->fs_pd->interp_mode,
-          sizeof(sf_key.interp_mode));
-
-   p->sf = g4vk_get_sf_kernel(device, &sf_key, vue_map);
-   if (p->sf == NULL) {
-      refuse(cmd, "the SF kernel does not compile");
-      return false;
-   }
-   p->sf_pd = p->sf->prog_data;
-   return true;
-}
-
 static uint32_t
 scratch_encoding(const struct g4vk_variant *v)
 {
    return v->scratch_bo != NULL ? util_logbase2(v->scratch_per_thread) - 10 : 0;
-}
-
-/* SURFACE_STATE Color Buffer Component Write Disables: A = 8, R = 4,
- * G = 2, B = 1 (gen45.xml WRITEDISABLE_*, crocus_state.c), not the
- * VkColorComponentFlags order.
- */
-static uint32_t
-write_disables(VkColorComponentFlags mask)
-{
-   return (mask & VK_COLOR_COMPONENT_R_BIT ? 0 : 0x4) |
-          (mask & VK_COLOR_COMPONENT_G_BIT ? 0 : 0x2) |
-          (mask & VK_COLOR_COMPONENT_B_BIT ? 0 : 0x1) |
-          (mask & VK_COLOR_COMPONENT_A_BIT ? 0 : 0x8);
-}
-
-/* Render-target SURFACE_STATEs of FS binding-table slots 0 .. @count-1
- * (null surfaces where nothing is rendered to).
- */
-static bool
-emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-                 uint32_t count, bool dual_src, uint32_t *ss_off)
-{
-   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   const struct isl_device *isl_dev = &device->physical->isl_dev;
-   const struct g4vk_rendering *r = &cmd->state.rendering;
-
-   uint32_t null_ss = 0;
-   for (uint32_t i = 0; i < count; i++) {
-      const struct g4vk_attachment *rt =
-         i < ds->rt_count && ds->rt_src[i] >= 0 &&
-         r->color[ds->rt_src[i]].image != NULL ? &r->color[ds->rt_src[i]]
-                                               : NULL;
-      if (rt == NULL && null_ss != 0) {
-         ss_off[i] = null_ss;
-         continue;
-      }
-
-      void *ss = g4vk_cmd_buffer_state_alloc(cmd, isl_dev->ss.size,
-                                             isl_dev->ss.align, &ss_off[i]);
-      if (ss == NULL)
-         return false;
-      g4vk_stat_cmd(cmd, surface_states, 1);
-
-      if (rt == NULL) {
-         /* With a depth buffer: its level-0 size, LOD and Minimum Array
-          * Element, as crocus emit_null_fb_surface().  A null render
-          * target at array element 0 with depth at a later layer hangs
-          * G45 in a depth-only draw (measured; artifacts/m5a/hangs).
-          */
-         const struct g4vk_image *dsi = r->ds.image;
-         struct isl_surf face;
-         uint64_t face_off;
-         uint32_t fx, fy;
-         if (dsi != NULL &&
-             face_image_surf(isl_dev, dsi, r->ds.level,
-                             r->ds.layer + r->layer_offset, &face,
-                             &face_off, &fx, &fy)) {
-            /* Depth on a cube face: a single-image 2D depth buffer (grown
-             * by the drawing rectangle origin, if any).
-             */
-            isl_null_fill_state(isl_dev, ss,
-                                .size = isl_extent3d(
-                                   face.logical_level0_px.width + r->origin_x,
-                                   face.logical_level0_px.height + r->origin_y,
-                                   1));
-         } else {
-            isl_null_fill_state(isl_dev, ss,
-                                .size = dsi ?
-                                   isl_extent3d(
-                                      dsi->surf.logical_level0_px.width,
-                                      dsi->surf.logical_level0_px.height, 1) :
-                                   isl_extent3d(MAX2(r->width, 1) *
-                                                g4vk_rendering_scale(r),
-                                                MAX2(r->height, 1) *
-                                                g4vk_rendering_scale(r), 1),
-                                .levels = dsi ? r->ds.level : 0,
-                                .minimum_array_element = dsi ?
-                                   r->ds.layer + r->layer_offset : 0);
-         }
-         null_ss = ss_off[i];
-         continue;
-      }
-
-      struct g4vk_image *image = rt->image;
-      const enum isl_format format = g4vk_get_surface_format(rt->format);
-      struct isl_view view = {
-         .format = format,
-         .base_level = rt->level,
-         .levels = 1,
-         .base_array_layer = rt->layer + r->layer_offset,
-         .array_len = 1,
-         .swizzle = ISL_SWIZZLE_IDENTITY,
-         .usage = ISL_SURF_USAGE_RENDER_TARGET_BIT,
-      };
-      struct isl_surf face;
-      uint64_t offset_B = 0;
-      uint32_t x_sa = 0, y_sa = 0;
-      const bool is_face = face_image_surf(isl_dev, image, view.base_level,
-                                           view.base_array_layer, &face,
-                                           &offset_B, &x_sa, &y_sa);
-      if (is_face) {
-         /* SURFACE_STATE X/Y Offset: tiled surfaces only (isl). */
-         if ((x_sa != 0 || y_sa != 0) && face.tiling == ISL_TILING_LINEAR) {
-            refuse(cmd, "rendering to a face of a linear cube image");
-            return false;
-         }
-         view.base_level = 0;
-         view.base_array_layer = 0;
-      }
-      const uint64_t address =
-         g4vk_cmd_buffer_reloc(cmd, (char *)ss + isl_dev->ss.addr_offset,
-                               image->bo, image->offset + offset_B, true);
-      /* The colour write mask and blend enable live in SURFACE_STATE on
-       * Gen4.  Integer formats are never blended (Vulkan ignores blending
-       * for them); a logic op replaces blending.
-       */
-      /* A dual-source FS always blends RT 0 (see dummy_blend). */
-      const bool blend = (ds->blend_enable[i] || (dual_src && i == 0)) &&
-                         !ds->logic_op_enable &&
-                         !isl_format_has_int_channel(format);
-      /* Logic ops hang or misrender on anything but UNORM (G45 PRM Vol. 2
-       * 9.1.11); the feature is not claimed, internal use only.
-       */
-      if (ds->logic_op_enable &&
-          (isl_format_get_layout(format)->channels.r.type != ISL_UNORM ||
-           isl_format_is_srgb(format))) {
-         refuse(cmd, "logic ops on non-UNORM render targets");
-         return false;
-      }
-      isl_surf_fill_state(isl_dev, ss,
-                          .surf = is_face ? &face : &image->surf,
-                          .view = &view,
-                          .address = address,
-                          .mocs = 0,
-                          .x_offset_sa = x_sa,
-                          .y_offset_sa = y_sa,
-                          .write_disables = write_disables(ds->write_mask[i]),
-                          .blend_enable = blend);
-   }
-   return true;
 }
 
 /* ------------------------------------------------------------------------
@@ -1824,68 +577,104 @@ struct draw_indirect {
    uint64_t count_offset;
 };
 
-static void
-emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-               const struct g4vk_draw *draw, const struct draw_indirect *ind)
+/* What a draw has packed into the state BO, by offset. */
+struct draw_units {
+   uint32_t sf_vp, clip_vp, cc_vp;
+   uint32_t vs, gs, clip, sf, wm, cc;
+   uint32_t curbe;
+   /* Draw parameters on VB params_vb (16), or params_vb UINT32_MAX. */
+   uint32_t params;
+   uint32_t params_vb;
+};
+
+/* Unit state the WM, CC and command stages share. */
+struct draw_derived {
+   bool writes_color;
+   bool blend;
+   bool dummy_blend;
+   bool writes_depth;
+   bool depth_bias;
+};
+
+/* System values the VS reads through vertex elements. */
+static bool
+vs_needs_sgvs(const struct elk_vs_prog_data *vs_pd)
 {
-   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   const struct intel_device_info *devinfo = &device->physical->info;
-   const struct g4vk_rendering *r = &cmd->state.rendering;
+   return vs_pd->uses_vertexid || vs_pd->uses_instanceid ||
+          vs_pd->uses_firstvertex || vs_pd->uses_baseinstance;
+}
 
-   /* A 4-sample rendering runs at twice the size: everything in pixels
-    * is scaled (the depth-bias slope too: a physical pixel is half a
-    * logical one).
-    */
+static bool
+vs_needs_draw_params(const struct elk_vs_prog_data *vs_pd)
+{
+   return vs_pd->uses_firstvertex || vs_pd->uses_baseinstance;
+}
+
+static bool
+vs_needs_derived(const struct elk_vs_prog_data *vs_pd)
+{
+   return vs_pd->uses_drawid || vs_pd->uses_is_indexed_draw;
+}
+
+/* A 4-sample rendering runs at twice the size: everything in pixels is
+ * scaled (the depth-bias slope too: a physical pixel is half a logical
+ * one).  Returns @ds, or @scaled holding the scaled copy.
+ */
+static const struct draw_state *
+scale_draw_state(const struct g4vk_rendering *r, const struct draw_state *ds,
+                 struct draw_state *scaled)
+{
    const uint32_t sc = g4vk_rendering_scale(r);
-   struct draw_state scaled;
-   if (sc != 1) {
-      scaled = *ds;
-      scaled.viewport.x *= sc;
-      scaled.viewport.y *= sc;
-      scaled.viewport.width *= sc;
-      scaled.viewport.height *= sc;
-      scaled.scissor.offset.x *= sc;
-      scaled.scissor.offset.y *= sc;
-      scaled.scissor.extent.width *= sc;
-      scaled.scissor.extent.height *= sc;
-      scaled.line_width *= sc;
-      scaled.bias_slope *= sc;
-      ds = &scaled;
-   }
+   if (sc == 1)
+      return ds;
+   *scaled = *ds;
+   scaled->viewport.x *= sc;
+   scaled->viewport.y *= sc;
+   scaled->viewport.width *= sc;
+   scaled->viewport.height *= sc;
+   scaled->scissor.offset.x *= sc;
+   scaled->scissor.offset.y *= sc;
+   scaled->scissor.extent.width *= sc;
+   scaled->scissor.extent.height *= sc;
+   scaled->line_width *= sc;
+   scaled->bias_slope *= sc;
+   return scaled;
+}
 
-   struct draw_programs p;
-   g4vk_stat_cmd(cmd, get_programs, 1);
-   if (!get_programs(cmd, ds, &p))
-      return;
+static bool
+compute_layouts(struct g4vk_cmd_buffer *cmd, const struct draw_programs *p,
+                struct urb_layout *urb, struct curbe_layout *curbe)
+{
+   const struct intel_device_info *devinfo =
+      &g4vk_cmd_buffer_device(cmd)->physical->info;
 
-   const struct elk_vs_prog_data *vs_pd = p.vs_pd;
-   const bool needs_sgvs = vs_pd->uses_vertexid || vs_pd->uses_instanceid ||
-                           vs_pd->uses_firstvertex || vs_pd->uses_baseinstance;
-   const bool needs_draw_params = vs_pd->uses_firstvertex ||
-                                  vs_pd->uses_baseinstance;
-   const bool needs_derived = vs_pd->uses_drawid ||
-                              vs_pd->uses_is_indexed_draw;
-
-   struct urb_layout urb;
-   struct curbe_layout curbe;
-   compute_curbe_layout(p.vs_pd, p.fs_pd, p.clip_pd, &curbe);
-   if (curbe.total > 32 ||
-       !compute_urb_layout(devinfo, p.vs_pd->base.urb_entry_size,
-                           p.sf_pd->urb_entry_size, curbe.total, &urb)) {
+   compute_curbe_layout(p->vs_pd, p->fs_pd, p->clip_pd, curbe);
+   if (curbe->total > 32 ||
+       !compute_urb_layout(devinfo, p->vs_pd->base.urb_entry_size,
+                           p->sf_pd->urb_entry_size, curbe->total, urb)) {
       mesa_loge("g4vk: URB: VS entry %u, SF entry %u, CURBE %u units",
-                p.vs_pd->base.urb_entry_size, p.sf_pd->urb_entry_size,
-                curbe.total);
+                p->vs_pd->base.urb_entry_size, p->sf_pd->urb_entry_size,
+                curbe->total);
       refuse(cmd, "the VUE or the constants do not fit in the URB");
-      return;
+      return false;
    }
+   return true;
+}
 
-   /* All indirect state of this draw goes into one state BO, including
-    * the per-draw parameters of a multi-draw: 16 bytes at 16-byte
-    * alignment per command, only when the VS reads draw parameters (else
-    * none are allocated; see the indirect loop below).
-    */
+/* All indirect state of this draw goes into one state BO, including the
+ * per-draw parameters of a multi-draw: 16 bytes at 16-byte alignment per
+ * command, only when the VS reads draw parameters (else none are
+ * allocated; see emit_indirect_primitives).
+ */
+static bool
+reserve_draw_state(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                   const struct draw_programs *p,
+                   const struct curbe_layout *curbe,
+                   const struct draw_indirect *ind)
+{
    const uint32_t ind_params_bytes =
-      ind != NULL && (needs_draw_params || needs_derived) ?
+      ind != NULL && (vs_needs_draw_params(p->vs_pd) ||
+                      vs_needs_derived(p->vs_pd)) ?
       16 * ind->count + 16 : 0;
    /* This draw's own bound (DRAW_STATE_BOUND), never less than the
     * constant internal draws' callers count on.
@@ -1897,27 +686,39 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                        ds->fs->bind.surface_count,
                        ds->vs->bind.sampler_count +
                        ds->fs->bind.sampler_count,
-                       curbe.total);
-   if (!g4vk_cmd_buffer_state_reserve(cmd, MAX2(state_bytes,
-                                                (uint32_t)DRAW_STATE_BYTES) +
-                                      ind_params_bytes))
-      return;
+                       curbe->total);
+   return g4vk_cmd_buffer_state_reserve(cmd, MAX2(state_bytes,
+                                                  (uint32_t)DRAW_STATE_BYTES) +
+                                        ind_params_bytes);
+}
 
+/* The per-command-buffer, per-state-BO and per-rendering state, when it is
+ * not in the batch yet.
+ */
+static void
+emit_draw_prologue(struct g4vk_cmd_buffer *cmd)
+{
    if (!cmd->state.render_ready)
       emit_render_context(cmd);
    if (!cmd->state.sba_valid)
       emit_state_base_address(cmd);
    if (!cmd->state.fb_emitted)
       emit_framebuffer(cmd);
+}
 
+/* Viewports (crocus SF_CL_VIEWPORT / CC_VIEWPORT, Gen4 split form). */
+static void
+emit_viewports(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+               struct draw_units *u)
+{
+   const struct g4vk_rendering *r = &cmd->state.rendering;
+   const uint32_t sc = g4vk_rendering_scale(r);
    const float fb_w = r->width * sc, fb_h = r->height * sc;
    const VkViewport *vp = &ds->viewport;
    const float m00 = vp->width / 2.0f, m30 = vp->x + vp->width / 2.0f;
    const float m11 = vp->height / 2.0f, m31 = vp->y + vp->height / 2.0f;
 
-   /* Viewports (crocus SF_CL_VIEWPORT / CC_VIEWPORT, Gen4 split form). */
-   uint32_t sf_vp, clip_vp, cc_vp;
-   g4vk_state(cmd, GENX(SF_VIEWPORT), 32, &sf_vp, v) {
+   g4vk_state(cmd, GENX(SF_VIEWPORT), 32, &u->sf_vp, v) {
       v.ViewportMatrixElementm00 = m00;
       v.ViewportMatrixElementm11 = m11;
       v.ViewportMatrixElementm22 = vp->maxDepth - vp->minDepth;
@@ -1952,103 +753,101 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    float gb_xmin, gb_xmax, gb_ymin, gb_ymax;
    intel_calculate_guardband_size(0, fb_w, 0, fb_h, m00, m11, m30, m31,
                                   &gb_xmin, &gb_xmax, &gb_ymin, &gb_ymax);
-   g4vk_state(cmd, GENX(CLIP_VIEWPORT), 32, &clip_vp, v) {
+   g4vk_state(cmd, GENX(CLIP_VIEWPORT), 32, &u->clip_vp, v) {
       v.XMinClipGuardband = gb_xmin;
       v.XMaxClipGuardband = gb_xmax;
       v.YMinClipGuardband = gb_ymin;
       v.YMaxClipGuardband = gb_ymax;
    }
 
-   g4vk_state(cmd, GENX(CC_VIEWPORT), 32, &cc_vp, v) {
+   g4vk_state(cmd, GENX(CC_VIEWPORT), 32, &u->cc_vp, v) {
       v.MinimumDepth = MIN2(vp->minDepth, vp->maxDepth);
       v.MaximumDepth = MAX2(vp->minDepth, vp->maxDepth);
    }
    g4vk_stat_cmd(cmd, emit_viewports, 1);
+}
 
-   /* Binding tables and samplers. */
-   uint32_t rt_ss[G4VK_MAX_RTS];
-   assert(ds->fs->bind.surface_start <= G4VK_MAX_RTS);
-   if (!emit_rt_surfaces(cmd, ds, ds->fs->bind.surface_start,
-                         p.fs_pd->dual_src_blend, rt_ss))
-      return;
-   uint32_t vs_bt, vs_bt_count, fs_bt, fs_bt_count;
-   uint32_t vs_samp, fs_samp;
-   uint32_t vs_sizes[G4VK_MAX_STAGE_SURFACES] = { 0 };
-   uint32_t fs_sizes[G4VK_MAX_STAGE_SURFACES] = { 0 };
-   if (!emit_binding_table(cmd, ds, ds->vs, NULL, &vs_bt, &vs_bt_count,
-                           vs_sizes) ||
-       !emit_binding_table(cmd, ds, ds->fs, rt_ss, &fs_bt, &fs_bt_count,
-                           fs_sizes) ||
-       !emit_samplers(cmd, ds, ds->vs, &vs_samp) ||
-       !emit_samplers(cmd, ds, ds->fs, &fs_samp))
-      return;
+/* VS_STATE (crocus INIT_THREAD_DISPATCH_FIELDS + GFX_VER < 6). */
+static void
+emit_vs_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+             const struct draw_programs *p, const struct urb_layout *urb,
+             const struct curbe_layout *curbe,
+             const struct draw_bindings *b, struct draw_units *u)
+{
+   const struct intel_device_info *devinfo =
+      &g4vk_cmd_buffer_device(cmd)->physical->info;
+   const struct elk_vue_prog_data *vue = &p->vs_pd->base;
 
-   /* VS_STATE (crocus INIT_THREAD_DISPATCH_FIELDS + GFX_VER < 6). */
-   const struct elk_vue_prog_data *vue = &p.vs_pd->base;
-   uint32_t vs_off;
-   g4vk_state(cmd, GENX(VS_STATE), 32, &vs_off, vs) {
-      vs.KernelStartPointer = g4vk_ro(p.vs->bo, 0);
+   g4vk_state(cmd, GENX(VS_STATE), 32, &u->vs, vs) {
+      vs.KernelStartPointer = g4vk_ro(p->vs->bo, 0);
       vs.GRFRegisterCount = DIV_ROUND_UP(vue->total_grf, 16) - 1;
       vs.FloatingPointMode = vue->base.use_alt_mode;
-      vs.BindingTableEntryCount = MIN2(vs_bt_count, 255);
-      if (p.vs->scratch_bo != NULL) {
-         vs.PerThreadScratchSpace = scratch_encoding(p.vs);
-         vs.ScratchSpaceBasePointer = g4vk_rw(p.vs->scratch_bo, 0);
+      vs.BindingTableEntryCount = MIN2(b->vs_bt_count, 255);
+      if (p->vs->scratch_bo != NULL) {
+         vs.PerThreadScratchSpace = scratch_encoding(p->vs);
+         vs.ScratchSpaceBasePointer = g4vk_rw(p->vs->scratch_bo, 0);
       }
       vs.DispatchGRFStartRegisterForURBData = vue->base.dispatch_grf_start_reg;
       vs.VertexURBEntryReadLength = vue->urb_read_length;
       vs.VertexURBEntryReadOffset = 0;
       vs.ConstantURBEntryReadLength = vue->base.curb_read_length;
-      vs.ConstantURBEntryReadOffset = curbe.vs_start * 2;
-      vs.NumberofURBEntries = urb.nr[URB_VS];
-      vs.URBEntryAllocationSize = urb.vsize - 1;
+      vs.ConstantURBEntryReadOffset = curbe->vs_start * 2;
+      vs.NumberofURBEntries = urb->nr[URB_VS];
+      vs.URBEntryAllocationSize = urb->vsize - 1;
       vs.MaximumNumberofThreads =
-         CLAMP(urb.nr[URB_VS] / 2, 1, devinfo->max_vs_threads) - 1;
+         CLAMP(urb->nr[URB_VS] / 2, 1, devinfo->max_vs_threads) - 1;
       vs.StatisticsEnable = false;
       /* No VS sampler prefetch: crocus leaves SamplerCount 0 on Gen4 and
        * calls 0 a "hardware requirement" on Ironlake.
        */
       vs.SamplerCount = 0;
       if (ds->vs->bind.sampler_count > 0)
-         vs.SamplerStatePointer = g4vk_state_addr(cmd, vs_samp);
+         vs.SamplerStatePointer = g4vk_state_addr(cmd, b->vs_samp);
       vs.Enable = true;
    }
    g4vk_stat_cmd(cmd, emit_vs, 1);
+}
 
-   /* GS_STATE, disabled (no ff_gs kernel is needed for Vulkan topologies). */
-   uint32_t gs_off;
-   g4vk_state(cmd, GENX(GS_STATE), 32, &gs_off, gs) {
+/* GS_STATE, disabled (no ff_gs kernel is needed for Vulkan topologies). */
+static void
+emit_gs_unit(struct g4vk_cmd_buffer *cmd, struct draw_units *u)
+{
+   g4vk_state(cmd, GENX(GS_STATE), 32, &u->gs, gs) {
       gs.DispatchGRFStartRegisterForURBData = 1;
       gs.MaximumVPIndex = 0;
    }
    g4vk_stat_cmd(cmd, emit_gs, 1);
+}
 
-   /* CLIP_STATE. */
-   uint32_t clip_off;
-   g4vk_state(cmd, GENX(CLIP_STATE), 32, &clip_off, clip) {
-      clip.KernelStartPointer = g4vk_ro(p.clip->bo, 0);
+static void
+emit_clip_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+               const struct draw_programs *p, const struct urb_layout *urb,
+               const struct curbe_layout *curbe, struct draw_units *u)
+{
+   g4vk_state(cmd, GENX(CLIP_STATE), 32, &u->clip, clip) {
+      clip.KernelStartPointer = g4vk_ro(p->clip->bo, 0);
       clip.FloatingPointMode = FLOATING_POINT_MODE_Alternate;
       clip.SingleProgramFlow = true;
-      clip.GRFRegisterCount = DIV_ROUND_UP(p.clip_pd->total_grf, 16) - 1;
-      clip.VertexURBEntryReadLength = p.clip_pd->urb_read_length;
-      clip.ConstantURBEntryReadLength = p.clip_pd->curb_read_length;
+      clip.GRFRegisterCount = DIV_ROUND_UP(p->clip_pd->total_grf, 16) - 1;
+      clip.VertexURBEntryReadLength = p->clip_pd->urb_read_length;
+      clip.ConstantURBEntryReadLength = p->clip_pd->curb_read_length;
       clip.DispatchGRFStartRegisterForURBData = 1;
       clip.VertexURBEntryReadOffset = 0;
-      clip.ConstantURBEntryReadOffset = curbe.clip_start * 2;
-      clip.NumberofURBEntries = urb.nr[URB_CLP];
-      clip.URBEntryAllocationSize = urb.vsize - 1;
-      if (urb.nr[URB_CLP] >= 10) {
+      clip.ConstantURBEntryReadOffset = curbe->clip_start * 2;
+      clip.NumberofURBEntries = urb->nr[URB_CLP];
+      clip.URBEntryAllocationSize = urb->vsize - 1;
+      if (urb->nr[URB_CLP] >= 10) {
          /* Half of the entries go to each of the two threads. */
-         assert(urb.nr[URB_CLP] % 2 == 0);
+         assert(urb->nr[URB_CLP] % 2 == 0);
          clip.MaximumNumberofThreads = 2 - 1;
       } else {
-         assert(urb.nr[URB_CLP] >= 5);
+         assert(urb->nr[URB_CLP] >= 5);
          clip.MaximumNumberofThreads = 1 - 1;
       }
       clip.VertexPositionSpace = VPOS_NDCSPACE;
       clip.UserClipFlagsMustClipEnable = true;
       clip.GuardbandClipTestEnable = true;
-      clip.ClipperViewportStatePointer = g4vk_state_addr(cmd, clip_vp);
+      clip.ClipperViewportStatePointer = g4vk_state_addr(cmd, u->clip_vp);
       clip.ScreenSpaceViewportXMin = -1.0f;
       clip.ScreenSpaceViewportXMax = 1.0f;
       clip.ScreenSpaceViewportYMin = -1.0f;
@@ -2060,33 +859,39 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
        * never selected.
        */
       clip.UserClipDistanceClipTestEnableBitmask =
-         p.vs_pd->base.clip_distance_mask & 0xff;
+         p->vs_pd->base.clip_distance_mask & 0xff;
       /* Vulkan clip-space Z in [0, 1]: z < 0 must-clip, and the CLIP
        * kernel clips against the CURBE near plane z >= 0.
        */
       clip.APIMode = APIMODE_D3D;
-      clip.ClipMode = p.clip_pd->clip_mode;
+      clip.ClipMode = p->clip_pd->clip_mode;
       clip.NegativeWClipTestEnable = true;
    }
    g4vk_stat_cmd(cmd, emit_clip, 1);
+}
 
-   /* SF_STATE. */
-   uint32_t sf_off;
-   g4vk_state(cmd, GENX(SF_STATE), 32, &sf_off, sf) {
-      sf.KernelStartPointer = g4vk_ro(p.sf->bo, 0);
+static void
+emit_sf_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+             const struct draw_programs *p, const struct urb_layout *urb,
+             struct draw_units *u)
+{
+   const uint32_t sc = g4vk_rendering_scale(&cmd->state.rendering);
+
+   g4vk_state(cmd, GENX(SF_STATE), 32, &u->sf, sf) {
+      sf.KernelStartPointer = g4vk_ro(p->sf->bo, 0);
       sf.FloatingPointMode = FLOATING_POINT_MODE_Alternate;
-      sf.GRFRegisterCount = DIV_ROUND_UP(p.sf_pd->total_grf, 16) - 1;
+      sf.GRFRegisterCount = DIV_ROUND_UP(p->sf_pd->total_grf, 16) - 1;
       sf.DispatchGRFStartRegisterForURBData = 3;
       sf.VertexURBEntryReadOffset = ELK_SF_URB_ENTRY_READ_OFFSET;
-      sf.VertexURBEntryReadLength = p.sf_pd->urb_read_length;
-      sf.URBEntryAllocationSize = urb.sfsize - 1;
-      sf.NumberofURBEntries = urb.nr[URB_SF];
+      sf.VertexURBEntryReadLength = p->sf_pd->urb_read_length;
+      sf.URBEntryAllocationSize = urb->sfsize - 1;
+      sf.NumberofURBEntries = urb->nr[URB_SF];
       /* Upper-left origin, no Y flip: hasvk's Vulkan value (crocus uses
        * UPPER_RIGHT for GL's flipped window coordinates).
        */
       sf.PointRasterizationRule = RASTRULE_UPPER_LEFT;
-      sf.SetupViewportStateOffset = g4vk_state_addr(cmd, sf_vp);
-      sf.MaximumNumberofThreads = MIN2(24, urb.nr[URB_SF]) - 1;
+      sf.SetupViewportStateOffset = g4vk_state_addr(cmd, u->sf_vp);
+      sf.MaximumNumberofThreads = MIN2(24, urb->nr[URB_SF]) - 1;
       sf.SpritePointEnable = false;
       sf.DestinationOriginHorizontalBias = 0.5f;
       sf.DestinationOriginVerticalBias = 0.5f;
@@ -2107,22 +912,37 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       sf.LineStripListProvokingVertexSelect = 0;
    }
    g4vk_stat_cmd(cmd, emit_sf, 1);
+}
 
-   /* WM_STATE. */
-   const struct elk_fs_prog_data *fs = p.fs_pd;
-   bool writes_color = false;
-   bool blend = false;
-   u_foreach_bit(i, p.color_outputs) {
-      writes_color |= ds->write_mask[i] != 0;
-      blend |= ds->blend_enable[i];
+static void
+compute_derived(const struct draw_state *ds, const struct draw_programs *p,
+                struct draw_derived *d)
+{
+   d->writes_color = false;
+   d->blend = false;
+   u_foreach_bit(i, p->color_outputs) {
+      d->writes_color |= ds->write_mask[i] != 0;
+      d->blend |= ds->blend_enable[i];
    }
-   blend &= !ds->logic_op_enable;
-   const bool dummy_blend = !blend && p.fs_pd->dual_src_blend;
-   const bool writes_depth = fs->computed_depth_mode != ELK_PSCDEPTH_OFF;
+   d->blend &= !ds->logic_op_enable;
+   d->dummy_blend = !d->blend && p->fs_pd->dual_src_blend;
+   d->writes_depth = p->fs_pd->computed_depth_mode != ELK_PSCDEPTH_OFF;
    /* (Polygon mode LINE/POINT: the CLIP kernel applies the bias.) */
-   const bool depth_bias = ds->depth_bias &&
-                           ds->reduced == MESA_PRIM_TRIANGLES &&
-                           ds->polygon_mode == VK_POLYGON_MODE_FILL;
+   d->depth_bias = ds->depth_bias &&
+                   ds->reduced == MESA_PRIM_TRIANGLES &&
+                   ds->polygon_mode == VK_POLYGON_MODE_FILL;
+}
+
+static bool
+emit_wm_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+             const struct draw_programs *p, const struct curbe_layout *curbe,
+             const struct draw_bindings *b, const struct draw_derived *d,
+             struct draw_units *u)
+{
+   const struct intel_device_info *devinfo =
+      &g4vk_cmd_buffer_device(cmd)->physical->info;
+   const struct elk_fs_prog_data *fs = p->fs_pd;
+
    /* Measured: an application pixel shader computing depth (gl_FragDepth
     * plus a colour output) into Minimum Array Element 1 of a 1024x1024x3
     * D24S8 image hangs the G45 (GPU HANG ecode 4:1:fdfffffd, the
@@ -2138,38 +958,37 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
     * is refused there; the internal depth upload (ds_write) keeps Minimum
     * Array Element, as the copy tests have run it.  Root cause unknown.
     */
-   if (writes_depth && cmd->state.rendering.ds_native_select &&
+   if (d->writes_depth && cmd->state.rendering.ds_native_select &&
        cmd->state.rendering.has_depth &&
        ds->fs != g4vk_cmd_buffer_device(cmd)->copy.depth_fs) {
       refuse(cmd, "a pixel shader computing depth into a depth array "
                   "layer or mip level other than 0 (hangs the G45)");
-      return;
+      return false;
    }
-   uint32_t wm_off;
-   g4vk_state(cmd, GENX(WM_STATE), 32, &wm_off, wm) {
+   g4vk_state(cmd, GENX(WM_STATE), 32, &u->wm, wm) {
       wm._8PixelDispatchEnable = fs->dispatch_8;
       wm._16PixelDispatchEnable = fs->dispatch_16;
       wm._32PixelDispatchEnable = fs->dispatch_32;
       /* Gen4: one kernel only (A12). */
       if (elk_wm_state_has_ksp(wm, 0)) {
-         wm.KernelStartPointer0 = g4vk_ro(p.fs->bo, 0);
+         wm.KernelStartPointer0 = g4vk_ro(p->fs->bo, 0);
          wm.GRFRegisterCount0 = elk_fs_prog_data_reg_blocks(fs, wm, 0);
          wm.DispatchGRFStartRegisterForConstantSetupData0 =
             fs->base.dispatch_grf_start_reg;
       }
-      if (p.fs->scratch_bo != NULL) {
-         wm.PerThreadScratchSpace = scratch_encoding(p.fs);
-         wm.ScratchSpaceBasePointer = g4vk_rw(p.fs->scratch_bo, 0);
+      if (p->fs->scratch_bo != NULL) {
+         wm.PerThreadScratchSpace = scratch_encoding(p->fs);
+         wm.ScratchSpaceBasePointer = g4vk_rw(p->fs->scratch_bo, 0);
       }
       wm.ConstantURBEntryReadLength = fs->base.curb_read_length;
-      wm.ConstantURBEntryReadOffset = curbe.wm_start * 2;
+      wm.ConstantURBEntryReadOffset = curbe->wm_start * 2;
       wm.SetupURBEntryReadLength = fs->num_varying_inputs * 2;
       wm.SetupURBEntryReadOffset = 0;
       wm.EarlyDepthTestEnable = true;
       wm.LineAntialiasingRegionWidth = _05pixels;
       wm.LineEndCapAntialiasingRegionWidth = _10pixels;
       wm.DepthCoefficientURBReadOffset = 1;
-      if (depth_bias) {
+      if (d->depth_bias) {
          /* Bias = Constant * r + Scale * MaxDepthSlope with r the format's
           * minimum resolvable difference, as Vulkan defines it: the factor
           * goes in unscaled (anv, hasvk).  crocus doubles it for GL; doubled,
@@ -2184,31 +1003,38 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       wm.StatisticsEnable = ds->statistics;
       if (fs->base.use_alt_mode)
          wm.FloatingPointMode = FLOATING_POINT_MODE_Alternate;
-      wm.BindingTableEntryCount = MIN2(fs_bt_count, 255);
+      wm.BindingTableEntryCount = MIN2(b->fs_bt_count, 255);
       if (ds->fs->bind.sampler_count > 0) {
          wm.SamplerCount = DIV_ROUND_UP(ds->fs->bind.sampler_count, 4);
-         wm.SamplerStatePointer = g4vk_state_addr(cmd, fs_samp);
+         wm.SamplerStatePointer = g4vk_state_addr(cmd, b->fs_samp);
       }
       wm.MaximumNumberofThreads = devinfo->max_wm_threads - 1;
       wm.PixelShaderUsesSourceDepth = fs->uses_src_depth;
       wm.PixelShaderKillsPixel = fs->uses_kill;
-      wm.ThreadDispatchEnable = writes_color || writes_depth || fs->uses_kill;
-      wm.PixelShaderComputedDepth = writes_depth;
+      wm.ThreadDispatchEnable = d->writes_color || d->writes_depth ||
+                                fs->uses_kill;
+      wm.PixelShaderComputedDepth = d->writes_depth;
    }
    g4vk_stat_cmd(cmd, emit_wm, 1);
+   return true;
+}
 
-   /* COLOR_CALC_STATE: depth, stencil, one blend state for RT 0 (crocus
-    * set_blend_entry_bits / set_depth_stencil_bits).
-    */
+/* COLOR_CALC_STATE: depth, stencil, one blend state for RT 0 (crocus
+ * set_blend_entry_bits / set_depth_stencil_bits).
+ */
+static bool
+emit_cc_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+             const struct draw_programs *p, const struct draw_derived *d,
+             struct draw_units *u)
+{
    uint32_t rgb_op = BLENDFUNCTION_ADD, a_op = BLENDFUNCTION_ADD;
-   if (blend &&
+   if (d->blend &&
        (!translate_blend_op(ds->op_rgb, &rgb_op) ||
         !translate_blend_op(ds->op_a, &a_op))) {
       refuse(cmd, "advanced blend operations");
-      return;
+      return false;
    }
-   uint32_t cc_off;
-   g4vk_state(cmd, GENX(COLOR_CALC_STATE), 64, &cc_off, cc) {
+   g4vk_state(cmd, GENX(COLOR_CALC_STATE), 64, &u->cc, cc) {
       cc.AlphaTestFormat = ALPHATEST_FLOAT32;
       /* Vulkan clamps the source colour of fixed-point attachments before
        * blending (and the result after): RTFORMAT clamps UNORM to [0, 1],
@@ -2222,7 +1048,7 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          cc.LogicOpEnable = true;
          cc.LogicOpFunction = translate_logic_op(ds->logic_op);
       }
-      if (dummy_blend) {
+      if (d->dummy_blend) {
          /* crocus set_blend_entry_bits: Gen4/GM45 cannot run a dual-source
           * FS with ColorBufferBlendEnable 0; blend src * 1 + dst * 0.
           */
@@ -2233,7 +1059,7 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          cc.DestinationBlendFactor = BLENDFACTOR_ZERO;
          cc.SourceAlphaBlendFactor = BLENDFACTOR_ONE;
          cc.DestinationAlphaBlendFactor = BLENDFACTOR_ZERO;
-      } else if (blend) {
+      } else if (d->blend) {
          uint32_t src_rgb = translate_blend_factor(ds->src_rgb);
          uint32_t dst_rgb = translate_blend_factor(ds->dst_rgb);
          uint32_t src_a = translate_blend_factor(ds->src_a);
@@ -2255,14 +1081,14 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
             rgb_op != a_op || src_rgb != src_a || dst_rgb != dst_a;
       }
 
-      if (p.depth_test) {
+      if (p->depth_test) {
          cc.DepthTestEnable = true;
          cc.DepthTestFunction = translate_compare(ds->depth_compare);
-         cc.DepthBufferWriteEnable = p.depth_write;
+         cc.DepthBufferWriteEnable = p->depth_write;
       }
-      if (p.stencil_test) {
+      if (p->stencil_test) {
          cc.StencilTestEnable = true;
-         cc.StencilBufferWriteEnable = p.stencil_write;
+         cc.StencilBufferWriteEnable = p->stencil_write;
          cc.StencilTestFunction = translate_compare(ds->front.compare);
          cc.StencilFailOp = translate_stencil_op(ds->front.fail);
          cc.StencilPassDepthFailOp = translate_stencil_op(ds->front.depth_fail);
@@ -2281,81 +1107,122 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          cc.BackfaceStencilWriteMask = ds->back.write_mask;
       }
       cc.StatisticsEnable = ds->statistics;
-      cc.CCViewportStatePointer = g4vk_state_addr(cmd, cc_vp);
+      cc.CCViewportStatePointer = g4vk_state_addr(cmd, u->cc_vp);
    }
    g4vk_stat_cmd(cmd, emit_cc, 1);
+   return true;
+}
 
-   /* CURBE: FS parameters, clip planes, VS parameters. */
-   uint32_t curbe_off;
-   uint32_t *curbe_map = g4vk_cmd_buffer_state_alloc(cmd, curbe.total * 64, 64,
-                                                     &curbe_off);
+/* The six unit states, in this order (VS, GS, CLIP, SF, WM, CC). */
+static bool
+emit_units(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+           const struct draw_programs *p, const struct urb_layout *urb,
+           const struct curbe_layout *curbe, const struct draw_bindings *b,
+           const struct draw_derived *d, struct draw_units *u)
+{
+   emit_vs_unit(cmd, ds, p, urb, curbe, b, u);
+   emit_gs_unit(cmd, u);
+   emit_clip_unit(cmd, ds, p, urb, curbe, u);
+   emit_sf_unit(cmd, ds, p, urb, u);
+   return emit_wm_unit(cmd, ds, p, curbe, b, d, u) &&
+          emit_cc_unit(cmd, ds, p, d, u);
+}
+
+/* CURBE: FS parameters, clip planes, VS parameters. */
+static bool
+emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+           const struct draw_programs *p, const struct curbe_layout *curbe,
+           const struct draw_bindings *b, struct draw_units *u)
+{
+   const struct g4vk_rendering *r = &cmd->state.rendering;
+   uint32_t *curbe_map = g4vk_cmd_buffer_state_alloc(cmd, curbe->total * 64,
+                                                     64, &u->curbe);
    if (curbe_map == NULL)
-      return;
+      return false;
    const uint32_t view_index = r->view_mask ? r->layer_offset : 0;
-   fill_params(curbe_map + curbe.wm_start * 16, p.fs->param,
-               fs->base.nr_params, ds->push, view_index, fs_sizes);
-   if (p.clip_pd->curb_read_length > 0) {
+   fill_params(curbe_map + curbe->wm_start * 16, p->fs->param,
+               p->fs_pd->base.nr_params, ds->push, view_index, b->fs_sizes);
+   if (p->clip_pd->curb_read_length > 0) {
       /* 6 + nr_userclip planes, as much as the kernel's CURBE area holds. */
-      memcpy(curbe_map + curbe.clip_start * 16, clip_planes,
+      memcpy(curbe_map + curbe->clip_start * 16, clip_planes,
              MIN2(sizeof(clip_planes),
-                  (curbe.vs_start - curbe.clip_start) * 64));
+                  (curbe->vs_start - curbe->clip_start) * 64));
    }
-   fill_params(curbe_map + curbe.vs_start * 16, p.vs->param,
-               vue->base.nr_params, ds->push, view_index, vs_sizes);
+   fill_params(curbe_map + curbe->vs_start * 16, p->vs->param,
+               p->vs_pd->base.base.nr_params, ds->push, view_index,
+               b->vs_sizes);
    g4vk_stat_cmd(cmd, emit_curbe, 1);
+   return true;
+}
 
-   /* Draw parameters: (first vertex, base instance, draw id, is indexed),
-    * read by the SGVS elements as two R32G32_UINT (crocus draw_params and
-    * derived_draw_params) from a pitch-0 buffer.
+/* Draw parameters: (first vertex, base instance, draw id, is indexed),
+ * read by the SGVS elements as two R32G32_UINT (crocus draw_params and
+ * derived_draw_params) from a pitch-0 buffer.
+ */
+static bool
+alloc_draw_params(struct g4vk_cmd_buffer *cmd, const struct g4vk_draw *draw,
+                  const struct draw_programs *p, struct draw_units *u)
+{
+   u->params = 0;
+   u->params_vb = UINT32_MAX;
+   if (!vs_needs_draw_params(p->vs_pd) && !vs_needs_derived(p->vs_pd))
+      return true;
+   int32_t *params = g4vk_cmd_buffer_state_alloc(cmd, 16, 16, &u->params);
+   if (params == NULL)
+      return false;
+   params[0] = draw->indexed ? draw->vertex_offset : (int32_t)draw->first;
+   params[1] = draw->first_instance;
+   params[2] = 0;
+   params[3] = draw->indexed ? -1 : 0;
+   /* VB 16: the hardware has 17 (PRM V2 VERTEX_BUFFER_STATE "Range:
+    * [0,16]"), Vulkan bindings use 0-15 (maxVertexInputBindings 16).
     */
-   uint32_t params_off = 0;
-   uint32_t params_vb = UINT32_MAX;
-   if (needs_draw_params || needs_derived) {
-      int32_t *params = g4vk_cmd_buffer_state_alloc(cmd, 16, 16, &params_off);
-      if (params == NULL)
-         return;
-      params[0] = draw->indexed ? draw->vertex_offset : (int32_t)draw->first;
-      params[1] = draw->first_instance;
-      params[2] = 0;
-      params[3] = draw->indexed ? -1 : 0;
-      /* VB 16: the hardware has 17 (PRM V2 VERTEX_BUFFER_STATE "Range:
-       * [0,16]"), Vulkan bindings use 0-15 (maxVertexInputBindings 16).
-       */
-      params_vb = 16;
-   }
+   u->params_vb = 16;
+   return true;
+}
 
-   /* ---- Commands ---- */
-
+/* PIPELINED_POINTERS, BINDING_TABLE_POINTERS, then URB_FENCE,
+ * CS_URB_STATE and CONSTANT_BUFFER.
+ */
+static void
+emit_pointers(struct g4vk_cmd_buffer *cmd, const struct urb_layout *urb,
+              const struct curbe_layout *curbe,
+              const struct draw_bindings *b, const struct draw_units *u)
+{
    g4vk_emit(cmd, GENX(3DSTATE_PIPELINED_POINTERS), pp) {
-      pp.PointertoVSState = g4vk_state_addr(cmd, vs_off);
+      pp.PointertoVSState = g4vk_state_addr(cmd, u->vs);
       pp.GSEnable = false;
-      pp.PointertoGSState = g4vk_state_addr(cmd, gs_off);
+      pp.PointertoGSState = g4vk_state_addr(cmd, u->gs);
       pp.ClipEnable = true;
-      pp.PointertoCLIPState = g4vk_state_addr(cmd, clip_off);
-      pp.PointertoSFState = g4vk_state_addr(cmd, sf_off);
-      pp.PointertoWMState = g4vk_state_addr(cmd, wm_off);
-      pp.PointertoColorCalcState = g4vk_state_addr(cmd, cc_off);
+      pp.PointertoCLIPState = g4vk_state_addr(cmd, u->clip);
+      pp.PointertoSFState = g4vk_state_addr(cmd, u->sf);
+      pp.PointertoWMState = g4vk_state_addr(cmd, u->wm);
+      pp.PointertoColorCalcState = g4vk_state_addr(cmd, u->cc);
    }
 
    g4vk_emit(cmd, GENX(3DSTATE_BINDING_TABLE_POINTERS), btp) {
-      btp.PointertoVSBindingTable = vs_bt;
-      btp.PointertoPSBindingTable = fs_bt;
+      btp.PointertoVSBindingTable = b->vs_bt;
+      btp.PointertoPSBindingTable = b->fs_bt;
    }
    g4vk_stat_cmd(cmd, emit_btp, 1);
 
-   emit_urb_fence(cmd, &urb);
+   emit_urb_fence(cmd, urb);
    g4vk_emit(cmd, GENX(CS_URB_STATE), cs) {
-      cs.NumberofURBEntries = urb.nr[URB_CS];
-      cs.URBEntryAllocationSize = urb.csize - 1;
+      cs.NumberofURBEntries = urb->nr[URB_CS];
+      cs.URBEntryAllocationSize = urb->csize - 1;
    }
    /* After URB_FENCE (A3) and in every batch (E3). */
    g4vk_emit(cmd, GENX(CONSTANT_BUFFER), cb) {
       cb.Valid = true;
-      cb.BufferLength = curbe.total - 1;
-      cb.BufferStartingAddress = g4vk_state_addr(cmd, curbe_off);
+      cb.BufferLength = curbe->total - 1;
+      cb.BufferStartingAddress = g4vk_state_addr(cmd, u->curbe);
    }
    g4vk_stat_cmd(cmd, emit_psp, 1);
+}
 
+static void
+emit_constant_color(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds)
+{
    g4vk_emit(cmd, GENX(3DSTATE_CONSTANT_COLOR), cc) {
       cc.BlendConstantColorRed = ds->blend_constants[0];
       cc.BlendConstantColorGreen = ds->blend_constants[1];
@@ -2363,31 +1230,48 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       cc.BlendConstantColorAlpha = ds->blend_constants[3];
    }
    g4vk_stat_cmd(cmd, emit_cc_color, 1);
+}
 
-   if (depth_bias) {
+static void
+emit_depth_offset_clamp(struct g4vk_cmd_buffer *cmd,
+                        const struct draw_state *ds,
+                        const struct draw_derived *d)
+{
+   if (d->depth_bias) {
       g4vk_emit(cmd, GENX(3DSTATE_GLOBAL_DEPTH_OFFSET_CLAMP), clamp) {
          clamp.GlobalDepthOffsetClamp = ds->bias_clamp;
       }
       g4vk_stat_cmd(cmd, emit_bias_clamp, 1);
    }
+}
 
-   /* Vertex elements, in location order: the VS reads its inputs from
-    * consecutive VUE slots in that order (elk_nir_lower_vs_inputs);
-    * DestinationElementOffset = i * 4 (A11).  The VS always reads at least
-    * one slot, so an empty input gets one constant element (crocus).  Then
-    * the SGVS element (base vertex, base instance, VertexID, InstanceID) and
-    * the derived one (draw id, is indexed), as crocus for GFX_VER < 8.
-    */
+/* Vertex elements, in location order: the VS reads its inputs from
+ * consecutive VUE slots in that order (elk_nir_lower_vs_inputs);
+ * DestinationElementOffset = i * 4 (A11).  The VS always reads at least
+ * one slot, so an empty input gets one constant element (crocus).  Then
+ * the SGVS element (base vertex, base instance, VertexID, InstanceID) and
+ * the derived one (draw id, is indexed), as crocus for GFX_VER < 8.
+ * *used_bindings: the vertex buffers the elements read.
+ */
+static bool
+emit_vertex_elements(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                     const struct draw_programs *p,
+                     const struct draw_units *u, uint32_t *used_bindings)
+{
+   const struct elk_vs_prog_data *vs_pd = p->vs_pd;
+   const bool needs_sgvs = vs_needs_sgvs(vs_pd);
+   const bool needs_draw_params = vs_needs_draw_params(vs_pd);
+   const bool needs_derived = vs_needs_derived(vs_pd);
    const uint64_t inputs = vs_pd->inputs_read >> VERT_ATTRIB_GENERIC0;
    const uint32_t ve_count =
       util_bitcount64(inputs) + needs_sgvs + needs_derived;
    const uint32_t ve_emitted = MAX2(ve_count, 1);
-   uint32_t used_bindings = 0;
+   *used_bindings = 0;
 
    uint32_t *ve = g4vk_cmd_buffer_emit_dwords(
       cmd, 1 + GENX(VERTEX_ELEMENT_STATE_length) * ve_emitted);
    if (ve == NULL)
-      return;
+      return false;
    {
       struct GENX(3DSTATE_VERTEX_ELEMENTS) h = {
          GENX(3DSTATE_VERTEX_ELEMENTS_header),
@@ -2412,12 +1296,12 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       if (!(ds->attribs_valid & BITFIELD_BIT(loc))) {
          refuse(cmd, "the vertex shader reads an attribute with no "
                      "vertex input description");
-         return;
+         return false;
       }
       const struct draw_ve *a = &ds->ve[loc];
       if (ds->vb[a->binding].bo == NULL) {
          refuse(cmd, "an attribute reads an unbound vertex buffer");
-         return;
+         return false;
       }
       const struct isl_format_layout *fmtl =
          isl_format_get_layout(a->format);
@@ -2434,7 +1318,7 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       }
       if (fmtl->channels.r.bits > 32) {
          refuse(cmd, "64-bit vertex attributes");
-         return;
+         return false;
       }
       struct GENX(VERTEX_ELEMENT_STATE) e = {
          .VertexBufferIndex = a->binding,
@@ -2450,13 +1334,13 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       GENX(VERTEX_ELEMENT_STATE_pack)(cmd, ve, &e);
       ve += GENX(VERTEX_ELEMENT_STATE_length);
       ve_index++;
-      used_bindings |= BITFIELD_BIT(a->binding);
+      *used_bindings |= BITFIELD_BIT(a->binding);
    }
    if (needs_sgvs) {
       const uint32_t base_ctrl =
          needs_draw_params ? VFCOMP_STORE_SRC : VFCOMP_STORE_0;
       struct GENX(VERTEX_ELEMENT_STATE) e = {
-         .VertexBufferIndex = needs_draw_params ? params_vb : 0,
+         .VertexBufferIndex = needs_draw_params ? u->params_vb : 0,
          .Valid = true,
          .SourceElementFormat = ISL_FORMAT_R32G32_UINT,
          .SourceElementOffset = 0,
@@ -2474,7 +1358,7 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    }
    if (needs_derived) {
       struct GENX(VERTEX_ELEMENT_STATE) e = {
-         .VertexBufferIndex = params_vb,
+         .VertexBufferIndex = u->params_vb,
          .Valid = true,
          .SourceElementFormat = ISL_FORMAT_R32G32_UINT,
          .SourceElementOffset = 8,
@@ -2487,110 +1371,136 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       GENX(VERTEX_ELEMENT_STATE_pack)(cmd, ve, &e);
    }
    g4vk_stat_cmd(cmd, emit_ve, 1);
+   return true;
+}
 
+static bool
+emit_vertex_buffers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                    uint32_t used_bindings, const struct draw_units *u)
+{
    const uint32_t vb_count = util_bitcount(used_bindings) +
-                             (params_vb != UINT32_MAX);
-   if (vb_count > 0) {
-      uint32_t *vbs = g4vk_cmd_buffer_emit_dwords(
-         cmd, 1 + GENX(VERTEX_BUFFER_STATE_length) * vb_count);
-      if (vbs == NULL)
-         return;
-      struct GENX(3DSTATE_VERTEX_BUFFERS) h = {
-         GENX(3DSTATE_VERTEX_BUFFERS_header),
+                             (u->params_vb != UINT32_MAX);
+   if (vb_count == 0)
+      return true;
+
+   uint32_t *vbs = g4vk_cmd_buffer_emit_dwords(
+      cmd, 1 + GENX(VERTEX_BUFFER_STATE_length) * vb_count);
+   if (vbs == NULL)
+      return false;
+   struct GENX(3DSTATE_VERTEX_BUFFERS) h = {
+      GENX(3DSTATE_VERTEX_BUFFERS_header),
+   };
+   h.DWordLength = 1 + GENX(VERTEX_BUFFER_STATE_length) * vb_count - 2;
+   GENX(3DSTATE_VERTEX_BUFFERS_pack)(cmd, vbs, &h);
+   vbs++;
+
+   u_foreach_bit(b, used_bindings) {
+      const struct draw_vb *vb = &ds->vb[b];
+      if (vb->stride > 2047) {
+         /* BufferPitch is U11 (PRM V2 VERTEX_BUFFER_STATE). */
+         refuse(cmd, "a vertex binding stride above 2047 bytes");
+         return false;
+      }
+      /* MaxIndex: 0 disables bounds checking; otherwise the last valid
+       * index (inclusive), an index whose every attribute of this
+       * binding lies inside the buffer (robustBufferAccess).  The
+       * smallest checkable buffer has two entries (PRM V2), so
+       * one-entry buffers are unchecked.
+       */
+      uint32_t attr_end = 0;
+      u_foreach_bit(a, ds->attribs_valid) {
+         if (ds->ve[a].binding == b) {
+            attr_end = MAX2(attr_end, ds->ve[a].offset +
+                            isl_format_get_layout(ds->ve[a].format)->bpb / 8);
+         }
+      }
+      uint32_t max_index = 0;
+      if (vb->stride > 0 && vb->size >= MAX2(attr_end, vb->stride)) {
+         const uint64_t n =
+            (vb->size - MAX2(attr_end, vb->stride)) / vb->stride + 1;
+         if (n >= 2)
+            max_index = MIN2(n - 1, UINT32_MAX);
+      }
+      struct GENX(VERTEX_BUFFER_STATE) s = {
+         .VertexBufferIndex = b,
+         .BufferAccessType = vb->per_instance ? INSTANCEDATA : VERTEXDATA,
+         .BufferPitch = vb->stride,
+         .BufferStartingAddress = g4vk_ro(vb->bo, vb->offset),
+         .MaxIndex = max_index,
+         .InstanceDataStepRate = vb->per_instance ? 1 : 0,
       };
-      h.DWordLength = 1 + GENX(VERTEX_BUFFER_STATE_length) * vb_count - 2;
-      GENX(3DSTATE_VERTEX_BUFFERS_pack)(cmd, vbs, &h);
-      vbs++;
-
-      u_foreach_bit(b, used_bindings) {
-         const struct draw_vb *vb = &ds->vb[b];
-         if (vb->stride > 2047) {
-            /* BufferPitch is U11 (PRM V2 VERTEX_BUFFER_STATE). */
-            refuse(cmd, "a vertex binding stride above 2047 bytes");
-            return;
-         }
-         /* MaxIndex: 0 disables bounds checking; otherwise the last valid
-          * index (inclusive), an index whose every attribute of this
-          * binding lies inside the buffer (robustBufferAccess).  The
-          * smallest checkable buffer has two entries (PRM V2), so
-          * one-entry buffers are unchecked.
-          */
-         uint32_t attr_end = 0;
-         u_foreach_bit(a, ds->attribs_valid) {
-            if (ds->ve[a].binding == b) {
-               attr_end = MAX2(attr_end, ds->ve[a].offset +
-                               isl_format_get_layout(ds->ve[a].format)->bpb / 8);
-            }
-         }
-         uint32_t max_index = 0;
-         if (vb->stride > 0 && vb->size >= MAX2(attr_end, vb->stride)) {
-            const uint64_t n =
-               (vb->size - MAX2(attr_end, vb->stride)) / vb->stride + 1;
-            if (n >= 2)
-               max_index = MIN2(n - 1, UINT32_MAX);
-         }
-         struct GENX(VERTEX_BUFFER_STATE) s = {
-            .VertexBufferIndex = b,
-            .BufferAccessType = vb->per_instance ? INSTANCEDATA : VERTEXDATA,
-            .BufferPitch = vb->stride,
-            .BufferStartingAddress = g4vk_ro(vb->bo, vb->offset),
-            .MaxIndex = max_index,
-            .InstanceDataStepRate = vb->per_instance ? 1 : 0,
-         };
-         GENX(VERTEX_BUFFER_STATE_pack)(cmd, vbs, &s);
-         vbs += GENX(VERTEX_BUFFER_STATE_length);
-      }
-      if (params_vb != UINT32_MAX) {
-         struct GENX(VERTEX_BUFFER_STATE) s = {
-            .VertexBufferIndex = params_vb,
-            .BufferAccessType = VERTEXDATA,
-            .BufferPitch = 0,
-            .BufferStartingAddress = g4vk_state_addr(cmd, params_off),
-            .MaxIndex = 0,
-         };
-         GENX(VERTEX_BUFFER_STATE_pack)(cmd, vbs, &s);
-      }
-      g4vk_stat_cmd(cmd, emit_vb, 1);
+      GENX(VERTEX_BUFFER_STATE_pack)(cmd, vbs, &s);
+      vbs += GENX(VERTEX_BUFFER_STATE_length);
    }
-
-   if (draw->indexed) {
-      const struct g4vk_ib_binding *ib = &cmd->state.ib;
-      if (ib->bo == NULL || ib->size == 0) {
-         refuse(cmd, "an indexed draw without an index buffer");
-         return;
-      }
-      g4vk_emit(cmd, GENX(3DSTATE_INDEX_BUFFER), ibs) {
-         ibs.CutIndexEnable = ds->primitive_restart;
-         ibs.IndexFormat = ib->type == VK_INDEX_TYPE_UINT8_KHR ? INDEX_BYTE :
-                           ib->type == VK_INDEX_TYPE_UINT16 ? INDEX_WORD :
-                                                              INDEX_DWORD;
-         ibs.BufferStartingAddress = g4vk_ro(ib->bo, ib->offset);
-         ibs.BufferEndingAddress = g4vk_ro(ib->bo, ib->offset + ib->size - 1);
-      }
-      g4vk_stat_cmd(cmd, emit_ib, 1);
+   if (u->params_vb != UINT32_MAX) {
+      struct GENX(VERTEX_BUFFER_STATE) s = {
+         .VertexBufferIndex = u->params_vb,
+         .BufferAccessType = VERTEXDATA,
+         .BufferPitch = 0,
+         .BufferStartingAddress = g4vk_state_addr(cmd, u->params),
+         .MaxIndex = 0,
+      };
+      GENX(VERTEX_BUFFER_STATE_pack)(cmd, vbs, &s);
    }
+   g4vk_stat_cmd(cmd, emit_vb, 1);
+   return true;
+}
 
-   if (ind == NULL) {
-      g4vk_emit(cmd, GENX(3DPRIMITIVE), prim) {
-         prim.VertexAccessType = draw->indexed ? RANDOM : SEQUENTIAL;
-         prim.PrimitiveTopologyType = ds->topology;
-         prim.VertexCountPerInstance = draw->vertex_count;
-         prim.StartVertexLocation = draw->first;
-         prim.InstanceCount = draw->instance_count;
-         prim.StartInstanceLocation = draw->first_instance;
-         prim.BaseVertexLocation = draw->indexed ? draw->vertex_offset : 0;
-      }
-      return;
+static bool
+emit_index_buffer(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                  const struct g4vk_draw *draw)
+{
+   if (!draw->indexed)
+      return true;
+
+   const struct g4vk_ib_binding *ib = &cmd->state.ib;
+   if (ib->bo == NULL || ib->size == 0) {
+      refuse(cmd, "an indexed draw without an index buffer");
+      return false;
    }
+   g4vk_emit(cmd, GENX(3DSTATE_INDEX_BUFFER), ibs) {
+      ibs.CutIndexEnable = ds->primitive_restart;
+      ibs.IndexFormat = ib->type == VK_INDEX_TYPE_UINT8_KHR ? INDEX_BYTE :
+                        ib->type == VK_INDEX_TYPE_UINT16 ? INDEX_WORD :
+                                                           INDEX_DWORD;
+      ibs.BufferStartingAddress = g4vk_ro(ib->bo, ib->offset);
+      ibs.BufferEndingAddress = g4vk_ro(ib->bo, ib->offset + ib->size - 1);
+   }
+   g4vk_stat_cmd(cmd, emit_ib, 1);
+   return true;
+}
 
-   /* Indirect: one placeholder 3DPRIMITIVE (MI_NOOPs until the host
-    * operation writes it) per command, each with its own draw parameters
-    * (draw id i) on VB 16; those of command 0 are bound above.
-    */
+static void
+emit_primitive(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+               const struct g4vk_draw *draw)
+{
+   g4vk_emit(cmd, GENX(3DPRIMITIVE), prim) {
+      prim.VertexAccessType = draw->indexed ? RANDOM : SEQUENTIAL;
+      prim.PrimitiveTopologyType = ds->topology;
+      prim.VertexCountPerInstance = draw->vertex_count;
+      prim.StartVertexLocation = draw->first;
+      prim.InstanceCount = draw->instance_count;
+      prim.StartInstanceLocation = draw->first_instance;
+      prim.BaseVertexLocation = draw->indexed ? draw->vertex_offset : 0;
+   }
+}
+
+/* Indirect: one placeholder 3DPRIMITIVE (MI_NOOPs until the host
+ * operation writes it) per command, each with its own draw parameters
+ * (draw id i) on VB 16; those of command 0 are bound by
+ * emit_vertex_buffers.
+ */
+static void
+emit_indirect_primitives(struct g4vk_cmd_buffer *cmd,
+                         const struct draw_state *ds,
+                         const struct g4vk_draw *draw,
+                         const struct draw_indirect *ind,
+                         const struct draw_units *u)
+{
    for (uint32_t i = 0; i < ind->count; i++) {
       struct g4vk_batch_bo *params_state = NULL;
-      uint32_t off = params_off;
-      if (params_vb != UINT32_MAX) {
+      uint32_t off = u->params;
+      if (u->params_vb != UINT32_MAX) {
          if (i > 0) {
             int32_t *params = g4vk_cmd_buffer_state_alloc(cmd, 16, 16, &off);
             if (params == NULL)
@@ -2607,7 +1517,7 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
             h.DWordLength = 1 + GENX(VERTEX_BUFFER_STATE_length) - 2;
             GENX(3DSTATE_VERTEX_BUFFERS_pack)(cmd, vbs, &h);
             struct GENX(VERTEX_BUFFER_STATE) s = {
-               .VertexBufferIndex = params_vb,
+               .VertexBufferIndex = u->params_vb,
                .BufferAccessType = VERTEXDATA,
                .BufferPitch = 0,
                .BufferStartingAddress = g4vk_state_addr(cmd, off),
@@ -2644,6 +1554,60 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       if (!g4vk_cmd_buffer_add_host_op(cmd, &op))
          return;
    }
+}
+
+/* One draw: programs, layouts, indirect state, then the commands.  Every
+ * stage that fails has recorded the error on @cmd.
+ */
+static void
+emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+               const struct g4vk_draw *draw, const struct draw_indirect *ind)
+{
+   struct draw_state scaled;
+   ds = scale_draw_state(&cmd->state.rendering, ds, &scaled);
+
+   struct draw_programs p;
+   g4vk_stat_cmd(cmd, get_programs, 1);
+   if (!genX(draw_get_programs)(cmd, ds, &p))
+      return;
+
+   struct urb_layout urb;
+   struct curbe_layout curbe;
+   if (!compute_layouts(cmd, &p, &urb, &curbe) ||
+       !reserve_draw_state(cmd, ds, &p, &curbe, ind))
+      return;
+   emit_draw_prologue(cmd);
+
+   struct draw_units u = { 0 };
+   emit_viewports(cmd, ds, &u);
+
+   struct draw_bindings b;
+   if (!genX(draw_emit_bindings)(cmd, ds, &p, &b))
+      return;
+
+   struct draw_derived d;
+   compute_derived(ds, &p, &d);
+   if (!emit_units(cmd, ds, &p, &urb, &curbe, &b, &d, &u) ||
+       !emit_curbe(cmd, ds, &p, &curbe, &b, &u) ||
+       !alloc_draw_params(cmd, draw, &p, &u))
+      return;
+
+   /* ---- Commands ---- */
+
+   emit_pointers(cmd, &urb, &curbe, &b, &u);
+   emit_constant_color(cmd, ds);
+   emit_depth_offset_clamp(cmd, ds, &d);
+
+   uint32_t used_bindings;
+   if (!emit_vertex_elements(cmd, ds, &p, &u, &used_bindings) ||
+       !emit_vertex_buffers(cmd, ds, used_bindings, &u) ||
+       !emit_index_buffer(cmd, ds, draw))
+      return;
+
+   if (ind == NULL)
+      emit_primitive(cmd, ds, draw);
+   else
+      emit_indirect_primitives(cmd, ds, draw, ind, &u);
 }
 
 static void
