@@ -78,10 +78,16 @@ g4vk_physical_device_init_compiler(struct g4vk_physical_device *pdevice)
    /* As crocus: no NIR constant data (there is no buffer to put it in). */
    pdevice->compiler->supports_shader_constants = false;
    pdevice->compiler->constant_buffer_0_is_relative = true;
-   /* No CBIT on Gen4: bit_count is lowered (g4vk_preprocess_nir). */
+   /* No CBIT on Gen4: bit_count is lowered (g4vk_preprocess_nir).  pow is
+    * exp2(log2(a) * b): elk's Gen4 two-operand POW is wrong with a uniform
+    * first operand (see the nir_lower_idiv comment in g4vk_preprocess_nir),
+    * and lower_fpow also keeps nir_opt_algebraic from forming fpow again.
+    */
    for (unsigned i = 0; i < MESA_ALL_SHADER_STAGES; i++) {
-      if (pdevice->compiler->nir_options[i] != NULL)
+      if (pdevice->compiler->nir_options[i] != NULL) {
          pdevice->compiler->nir_options[i]->lower_bit_count = true;
+         pdevice->compiler->nir_options[i]->lower_fpow = true;
+      }
    }
    return VK_SUCCESS;
 }
@@ -1169,13 +1175,16 @@ g4vk_preprocess_nir(struct vk_physical_device *vk_pdevice, nir_shader *nir,
     */
    NIR_PASS(_, nir, nir_lower_alu);
    NIR_PASS(_, nir, g4vk_nir_lower_half_floats);
-   /* Integer division and modulo become ALU code (nir_lower_idiv) instead
-    * of elk's Gen4 math-box INT_QUOTIENT/INT_REMAINDER sends.  Measured
-    * wrong: `value % pushC.bufferSize` in a SIMD16 FS loop, where the
-    * generated send carries the uniform divisor as the first operand and
-    * the per-pixel value in m3 (every odd-x pixel wrong,
-    * dEQP-VK.memory.pipeline_barrier.graphics.host_write_uniform_buffer.*,
-    * host_write_{uniform,storage}_texel_buffer.* and all.1024_*).
+   /* Integer division and modulo become ALU code (nir_lower_idiv), and
+    * pow becomes exp2/log2 (lower_fpow, set with the compiler options),
+    * instead of elk's Gen4
+    * two-operand math-box sends (INT_QUOTIENT/INT_REMAINDER, POW):
+    * elk_gfx4_math selects SCALAR data mode when the first operand is
+    * uniform, and the per-channel second operand then yields one channel's
+    * result for every channel.  Measured on the GM45: every odd-x pixel
+    * holds its even-x neighbour's result (hand test with a push-constant
+    * first operand; `value % pushC.bufferSize` in
+    * dEQP-VK.memory.pipeline_barrier.graphics.host_write_*.*).
     */
    const nir_lower_idiv_options idiv_opts = { 0 };
    NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
