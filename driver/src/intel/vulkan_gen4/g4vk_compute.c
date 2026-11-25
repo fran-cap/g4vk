@@ -1587,6 +1587,29 @@ cs_add_image_view(struct g4vk_cmd_buffer *cmd, struct cs_job *job,
                       !util_format_is_compressed(vf) &&
                       util_format_get_blocksize(vf) ==
                          util_format_get_blocksize(pf);
+
+   /* Per view: also for the second and later views of a shadowed (image,
+    * aspect).
+    */
+   struct pipe_screen *screen = device->physical->cpu_screen;
+   const unsigned bind = storage ? PIPE_BIND_SHADER_IMAGE
+                                 : PIPE_BIND_SAMPLER_VIEW;
+   if (pf == PIPE_FORMAT_NONE || vf == PIPE_FORMAT_NONE ||
+       image->vk.mip_levels > CS_MAX_LEVELS ||
+       util_format_get_blocksize(vf) != util_format_get_blocksize(pf) ||
+       (!block &&
+        (util_format_get_blockwidth(vf) != util_format_get_blockwidth(pf) ||
+         util_format_get_blockheight(vf) != util_format_get_blockheight(pf))) ||
+       (block && iview->vk.level_count != 1) ||
+       (image->vk.image_type == VK_IMAGE_TYPE_3D &&
+        iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D) ||
+       !screen->is_format_supported(screen, vf,
+                                    cs_view_target(iview->vk.view_type),
+                                    0, 0, bind)) {
+      cmd_refuse_cs(cmd, "this image view format in a compute shader");
+      return false;
+   }
+
    for (uint32_t i = 0; i < job->shadow_count; i++) {
       const struct cs_shadow *o = &job->shadows[i];
       if (o->image != image || o->aspect != aspect)
@@ -1605,23 +1628,21 @@ cs_add_image_view(struct g4vk_cmd_buffer *cmd, struct cs_job *job,
       return true;
    }
 
+   /* The shadow resource itself (cs_shadow_create) is in @bf, which is not
+    * the view format for a mutable-format image: refuse it at record time
+    * instead of reaching llvmpipe with a format it does not handle at
+    * submit time.  llvmpipe's resource_create checks neither the format
+    * nor the bind flags; sampler-view support is what it needs to store
+    * and fetch texels of the resource format.
+    */
    const enum pipe_format bf = block ? vf : pf;
-   struct pipe_screen *screen = device->physical->cpu_screen;
-   const unsigned bind = storage ? PIPE_BIND_SHADER_IMAGE
-                                 : PIPE_BIND_SAMPLER_VIEW;
-   if (pf == PIPE_FORMAT_NONE || vf == PIPE_FORMAT_NONE ||
-       image->vk.mip_levels > CS_MAX_LEVELS ||
-       util_format_get_blocksize(vf) != util_format_get_blocksize(pf) ||
-       (!block &&
-        (util_format_get_blockwidth(vf) != util_format_get_blockwidth(pf) ||
-         util_format_get_blockheight(vf) != util_format_get_blockheight(pf))) ||
-       (block && iview->vk.level_count != 1) ||
-       (image->vk.image_type == VK_IMAGE_TYPE_3D &&
-        iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D) ||
-       !screen->is_format_supported(screen, vf,
-                                    cs_view_target(iview->vk.view_type),
-                                    0, 0, bind)) {
-      cmd_refuse_cs(cmd, "this image view format in a compute shader");
+   const enum pipe_texture_target res_target =
+      image->vk.image_type == VK_IMAGE_TYPE_1D ? PIPE_TEXTURE_1D_ARRAY :
+      image->vk.image_type == VK_IMAGE_TYPE_2D ? PIPE_TEXTURE_2D_ARRAY :
+                                                 PIPE_TEXTURE_3D;
+   if (!screen->is_format_supported(screen, bf, res_target, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW)) {
+      cmd_refuse_cs(cmd, "this image format in a compute shader");
       return false;
    }
 
