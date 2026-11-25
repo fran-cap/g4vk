@@ -217,9 +217,11 @@ enum g4vk_bind_kind {
  */
 #define G4VK_BIND_SET_INTERNAL 0xff
 
-/* g4vk_bind_entry::flags of samplers: the texture dimensionalities they
- * are used with, for the Gen4 address-mode rules (genX_draw.c
- * emit_samplers).
+/* g4vk_bind_entry::flags of samplers: the texture dimensionality class of
+ * the lookups that use the entry, for the Gen4 address-mode rules
+ * (genX_draw.c emit_samplers).  Exactly one per entry: a sampler used with
+ * several classes has one entry per class (g4vk_nir_lower.c lower_tex).
+ * The driver's internal sampler (G4VK_BIND_SET_INTERNAL) has none.
  */
 #define G4VK_SAMPLER_USED_CUBE   (1u << 0)
 #define G4VK_SAMPLER_USED_1D     (1u << 1)
