@@ -43,6 +43,9 @@ G4SIM_QUIRK(maskstack_persist, false, MEASURED, MODEL,
 G4SIM_QUIRK(flag_write_all, false, PRM_CONFLICT, MODEL, "PRM V4 11.3.4.6 L15896-15899 against 14.2.6 L22868-22941",
             "a conditional modifier writes the flag bits of disabled channels too (cmp pseudocode) instead of the enabled channels only")
             /* P1, g4sim_mask.c */
+G4SIM_QUIRK(implied_move_region, false, PRM_CONFLICT, MODEL, "PRM V4 14.2.44 L25830-25836 against 2.6.7 L1976-1978",
+            "the implied move of a SEND writes only the region of move_dest (8 words for send(8) with a UW post_dest), the rest of m(n) undefined, instead of one whole register")
+            /* P1, g4sim_exec.c implied_move(); off: whole register, what elk's SIMD8 render-target header (FFTID in g0) relies on; hardware probe in driver/STATUS.md "g4sim" */
 G4SIM_QUIRK(fp_round_toward_zero, false, PRM, MODEL, "PRM V4 10.3.1 L14337-14751",
             "float arithmetic rounds toward zero (fesetround(FE_TOWARDZERO)) as the IEEE-mode text says, instead of the host's round to nearest")
             /* P1, g4sim_alu.c */

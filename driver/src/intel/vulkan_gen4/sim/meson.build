@@ -175,6 +175,7 @@ g4sim_p1_eu_tests = files(
   'tests/eu/sechalf.g4t',
   'tests/eu/sel.g4t',
   'tests/eu/send-implied-move-emask.g4t',
+  'tests/eu/send-implied-move-whole.g4t',
   'tests/eu/send-implied-move.g4t',
   'tests/eu/simd16-compr.g4t',
   'tests/eu/unimplemented.g4t',

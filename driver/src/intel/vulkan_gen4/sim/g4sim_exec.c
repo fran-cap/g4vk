@@ -297,6 +297,49 @@ sfid_fn(const struct g4_env *env, unsigned sfid)
    }
 }
 
+/* True if the implied move of in, read with its region, is a plain copy of
+ * the bytes of src0's register in order: align1, direct, subregister 0, a
+ * contiguous region (hstride 1, vstride = width) or the whole register,
+ * and a destination with hstride 1 at subregister 0.  Swizzled or strided
+ * moves (the math sends' operand selection) are not.
+ */
+static bool
+implied_move_is_copy(const struct g4_insn *in)
+{
+   const struct g4_operand *s = &in->src[0], *d = &in->dst;
+   return in->access_mode == ELK_ALIGN_1 && !s->indirect && s->subnr == 0 &&
+          !s->negate && !s->abs && s->hstride == 1 && s->vstride == s->width &&
+          d->subnr == 0 && d->hstride == 1;
+}
+
+/* The implied move of one whole register (PRM V4 2.6.7 L1976-1978: "the
+ * execution size has no impact on the size of the send instruction's
+ * implicit move (it is always 1 register regardless of specified execution
+ * size)"): the 32 bytes of src0's register with their definedness, poison
+ * and cmp taint.  Bytes undefined in the GRF stay undefined in the MRF, so
+ * a message that reads them is reported there (MRF_UNINIT).
+ */
+static enum g4_status
+implied_move_whole(struct g4_thread *t, const struct g4_insn *in)
+{
+   const unsigned nr = in->src[0].nr, m = in->send_mrf;
+   if (nr >= G4_NUM_GRF || m >= G4_NUM_MRF)
+      return g4_unimplemented(t, in, "implied move outside the register files");
+   const uint32_t def = t->grf_def[nr];
+   unsigned flags = G4_WR_IMPLIED | G4_WR_RAWMOVE;
+   if (nr == 0)
+      flags |= G4_WR_R0COPY;
+   if (g4_chk_write(t, in, ELK_MESSAGE_REGISTER_FILE, m, 0xffffffffu,
+                    t->grf_poison[nr] & def, t->grf_cmp_taint[nr] & def, flags))
+      return G4_ERR_CHECK;
+   t->mrf[m] = t->grf[nr];
+   /* g4_chk_write marked all 32 bytes defined; the copy carries the GRF's
+    * definedness instead.
+    */
+   t->mrf_def[m] = def;
+   return G4_OK;
+}
+
 /* The implied move: "mov (exec_size) m(n)<post_dest region>:<post_dest
  * type> src0", every write enable on (PRM V4 14.2.44 L25828-25835).
  *
@@ -304,6 +347,12 @@ sfid_fn(const struct g4_env *env, unsigned sfid)
  * function uses the enabled channels only (PRM V4 2.6.7 L1980-1983), so the
  * read check covers the channels of check_mask (the SEND's EMask for this
  * half) and not the disabled ones.
+ *
+ * Size (ruling C): a plain copy moves one whole register (PRM V4 2.6.7)
+ * unless quirk implied_move_region selects the 14.2.44 reading, where only
+ * the region of move_dest is valid.  elk's SIMD8 render-target write,
+ * "send(8) ... g0<8,8,1>UW", relies on the whole register: its header's
+ * FFTID (PRM V4 5.10.6.3) lies beyond the 8 words of the region.
  */
 static enum g4_status
 implied_move(struct g4_thread *t, const struct g4_insn *in, unsigned half,
@@ -344,6 +393,9 @@ implied_move(struct g4_thread *t, const struct g4_insn *in, unsigned half,
    struct g4_vals a, b, r;
    memset(&b, 0, sizeof(b));
    enum g4_status st = g4_fetch_src(t, &mv, 0, half, check_mask & all, &a);
+   if (st == G4_OK && in->compression != ELK_COMPRESSION_COMPRESSED &&
+       !t->env->quirks.implied_move_region && implied_move_is_copy(in))
+      return implied_move_whole(t, in);
    if (st == G4_OK)
       st = g4_exec_alu(t, &mv, half, &a, &b, &r);
    if (st == G4_OK)
