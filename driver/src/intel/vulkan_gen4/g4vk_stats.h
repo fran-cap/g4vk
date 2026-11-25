@@ -33,6 +33,25 @@
  *                 cache keeps one application entry valid for one descriptor
  *                 bind (desc_serial).  nostatecache also empties the binding
  *                 cache before every draw (one invalidation for both).
+ *   capture       write one .g4c draw capture per executed draw for the
+ *                 g4sim simulator (g4vk_capture.c; the environment variables
+ *                 G4VK_CAPTURE_* are listed in sim/g4sim_capture_format.h).
+ *                 Every captured draw ends its batch (a CPU job reads the
+ *                 vertex data at submit time), so the batch counters differ
+ *                 from a run without it.
+ *   noidivlower   experiment switch: skip nir_lower_idiv (g4vk_shader.c and
+ *                 g4vk_nir_tex.c), so integer division and modulo reach
+ *                 elk's Gen4 math-box path, which is wrong for a uniform
+ *                 first operand (STATUS.md).  Not for real use.
+ *   nofpowlower   experiment switch: leave the compiler option lower_fpow
+ *                 false, so pow reaches elk's Gen4 POW message (same defect).
+ *                 Not for real use.
+ *
+ * noidivlower and nofpowlower change the compiled code, so they are taken
+ * from the first parse in the process (the first physical device, before
+ * its compiler is set up) and never change afterwards; they are part of
+ * the pipeline cache UUID (g4vk_device.c), so a VkPipelineCache saved
+ * with other values is rejected instead of supplying stale shaders.
  */
 
 #ifndef G4VK_STATS_H
@@ -166,6 +185,11 @@ extern uint32_t g4vk_debug;
 #define G4VK_DEBUG_FORCERELOC   (1u << 2)
 #define G4VK_DEBUG_NOBINDCACHE  (1u << 3)
 #define G4VK_DEBUG_LINEARSCANOUT (1u << 8)
+#define G4VK_DEBUG_CAPTURE      (1u << 9)
+#define G4VK_DEBUG_NOIDIVLOWER  (1u << 10)
+#define G4VK_DEBUG_NOFPOWLOWER  (1u << 11)
+/* The bits fixed at the first parse (see above). */
+#define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 
 struct g4vk_cmd_stats {
    uint64_t v[G4VK_STAT_CMD_COUNT];
@@ -198,7 +222,9 @@ struct g4vk_device_stats {
 struct g4vk_device;
 struct g4vk_cmd_buffer;
 
-/* Reads G4VK_PERF and G4VK_DEBUG (g4vk_CreateDevice). */
+/* Reads G4VK_PERF and G4VK_DEBUG (physical device creation, before the
+ * compiler, and g4vk_CreateDevice).
+ */
 void g4vk_stats_parse_env(void);
 void g4vk_stats_device_init(struct g4vk_device *device);
 /* Prints the totals (G4VK_PERF set). */

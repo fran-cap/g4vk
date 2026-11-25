@@ -769,9 +769,11 @@ g4vk_nir_lower_tex_emu(nir_shader *nir,
    /* wrap() (REPEAT, MIRRORED_REPEAT) and the cube-array layer count
     * create imod and udiv after g4vk_preprocess_nir ran nir_lower_idiv,
     * which keeps them off elk's Gen4 math-box path (wrong for a uniform
-    * first operand); lower them the same way.
+    * first operand); lower them the same way (and skip it the same way
+    * with G4VK_DEBUG=noidivlower).
     */
-   if (progress && st.error == NULL) {
+   if (progress && st.error == NULL &&
+       likely(!(g4vk_debug & G4VK_DEBUG_NOIDIVLOWER))) {
       const nir_lower_idiv_options idiv_opts = { 0 };
       NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
    }
