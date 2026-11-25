@@ -1515,7 +1515,8 @@ emit_depth_offset_clamp(struct g4vk_cmd_buffer *cmd,
  * one slot, so an empty input gets one constant element (crocus).  Then
  * the SGVS element (base vertex, base instance, VertexID, InstanceID) and
  * the derived one (draw id, is indexed), as crocus for GFX_VER < 8.
- * *used_bindings: the vertex buffers the elements read.
+ * *used_bindings: the vertex buffers the elements read.  Packed on the
+ * stack and emitted only when it differs from the packet in the batch.
  */
 static bool
 emit_vertex_elements(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
@@ -1532,10 +1533,18 @@ emit_vertex_elements(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    const uint32_t ve_emitted = MAX2(ve_count, 1);
    *used_bindings = 0;
 
-   uint32_t *ve = g4vk_cmd_buffer_emit_dwords(
-      cmd, 1 + GENX(VERTEX_ELEMENT_STATE_length) * ve_emitted);
-   if (ve == NULL)
+   struct g4vk_gfx_emitted *em = &cmd->state.emitted;
+   const uint32_t len = 1 + GENX(VERTEX_ELEMENT_STATE_length) * ve_emitted;
+   uint32_t packed[ARRAY_SIZE(em->ve_dw)];
+   STATIC_ASSERT(ARRAY_SIZE(em->ve_dw) >=
+                 1 + GENX(VERTEX_ELEMENT_STATE_length) *
+                     (MESA_VK_MAX_VERTEX_ATTRIBUTES + 2));
+   if (len > ARRAY_SIZE(packed)) {
+      /* Not reachable: at most 32 generic inputs plus two elements. */
+      refuse(cmd, "more vertex elements than vertex attributes");
       return false;
+   }
+   uint32_t *ve = packed;
    {
       struct GENX(3DSTATE_VERTEX_ELEMENTS) h = {
          GENX(3DSTATE_VERTEX_ELEMENTS_header),
@@ -1634,29 +1643,77 @@ emit_vertex_elements(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       };
       GENX(VERTEX_ELEMENT_STATE_pack)(cmd, ve, &e);
    }
+
+   if ((em->valid & G4VK_EMIT_VE) && em->ve_len == len &&
+       memcmp(em->ve_dw, packed, len * 4) == 0) {
+      g4vk_stat_cmd(cmd, skip_ve, 1);
+      return true;
+   }
+   uint32_t *dw = g4vk_cmd_buffer_emit_dwords(cmd, len);
+   if (dw == NULL)
+      return false;
+   memcpy(dw, packed, len * 4);
+   memcpy(em->ve_dw, packed, len * 4);
+   em->ve_len = len;
+   em->valid |= G4VK_EMIT_VE;
    g4vk_stat_cmd(cmd, emit_ve, 1);
    return true;
 }
 
+/* A 3DSTATE_VERTEX_BUFFERS of the draw-parameter buffer alone: 16 bytes
+ * at @offset in the current state BO on VB @index, pitch 0.
+ */
 static bool
-emit_vertex_buffers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-                    uint32_t used_bindings, const struct draw_units *u)
+emit_params_vb(struct g4vk_cmd_buffer *cmd, uint32_t index, uint32_t offset)
 {
-   const uint32_t vb_count = util_bitcount(used_bindings) +
-                             (u->params_vb != UINT32_MAX);
-   if (vb_count == 0)
-      return true;
-
    uint32_t *vbs = g4vk_cmd_buffer_emit_dwords(
-      cmd, 1 + GENX(VERTEX_BUFFER_STATE_length) * vb_count);
+      cmd, 1 + GENX(VERTEX_BUFFER_STATE_length));
    if (vbs == NULL)
       return false;
    struct GENX(3DSTATE_VERTEX_BUFFERS) h = {
       GENX(3DSTATE_VERTEX_BUFFERS_header),
    };
-   h.DWordLength = 1 + GENX(VERTEX_BUFFER_STATE_length) * vb_count - 2;
+   h.DWordLength = 1 + GENX(VERTEX_BUFFER_STATE_length) - 2;
    GENX(3DSTATE_VERTEX_BUFFERS_pack)(cmd, vbs, &h);
-   vbs++;
+   struct GENX(VERTEX_BUFFER_STATE) s = {
+      .VertexBufferIndex = index,
+      .BufferAccessType = VERTEXDATA,
+      .BufferPitch = 0,
+      .BufferStartingAddress = g4vk_state_addr(cmd, offset),
+      .MaxIndex = 0,
+   };
+   GENX(VERTEX_BUFFER_STATE_pack)(cmd, vbs + 1, &s);
+   g4vk_stat_cmd(cmd, emit_vb, 1);
+   return true;
+}
+
+static bool
+vb_key_equal(const struct g4vk_vb_key *a, const struct g4vk_vb_key *b)
+{
+   return a->bo == b->bo && a->offset == b->offset && a->pitch == b->pitch &&
+          a->max_index == b->max_index && a->inst == b->inst;
+}
+
+/* The application vertex buffers the elements read, plus the draw
+ * parameters (VB 16).  The key of each binding is everything its
+ * VERTEX_BUFFER_STATE encodes (BO, offset, pitch, MaxIndex, which covers
+ * size and attribute extent, and the access type with its step rate).
+ * When every used binding equals what the batch holds, only the draw
+ * parameters (new every draw) are sent, in a packet of their own as the
+ * indirect loop does.  A skipped binding relies on the earlier packet's
+ * relocation, which the kernel applies in the same execbuf (BOs do not
+ * move during one; the cache does not survive a split).
+ */
+static bool
+emit_vertex_buffers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                    uint32_t used_bindings, const struct draw_units *u)
+{
+   struct g4vk_gfx_emitted *em = &cmd->state.emitted;
+   struct g4vk_vb_key keys[ARRAY_SIZE(em->vb)];
+   STATIC_ASSERT(ARRAY_SIZE(em->vb) >= MESA_VK_MAX_VERTEX_BINDINGS);
+   STATIC_ASSERT(ARRAY_SIZE(em->vb) <= 32);   /* vb_mask */
+   bool known = (em->valid & G4VK_EMIT_VB) &&
+                (used_bindings & ~em->vb_mask) == 0;
 
    u_foreach_bit(b, used_bindings) {
       const struct draw_vb *vb = &ds->vb[b];
@@ -1685,18 +1742,56 @@ emit_vertex_buffers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          if (n >= 2)
             max_index = MIN2(n - 1, UINT32_MAX);
       }
+      keys[b] = (struct g4vk_vb_key) {
+         .bo = vb->bo,
+         .offset = vb->offset,
+         .pitch = vb->stride,
+         .max_index = max_index,
+         .inst = vb->per_instance,
+      };
+      known &= vb_key_equal(&keys[b], &em->vb[b]);
+   }
+
+   const bool params = u->params_vb != UINT32_MAX;
+   if (used_bindings != 0 && known) {
+      g4vk_stat_cmd(cmd, skip_vb, 1);
+      return !params || emit_params_vb(cmd, u->params_vb, u->params);
+   }
+
+   const uint32_t vb_count = util_bitcount(used_bindings) + params;
+   if (vb_count == 0)
+      return true;
+
+   uint32_t *vbs = g4vk_cmd_buffer_emit_dwords(
+      cmd, 1 + GENX(VERTEX_BUFFER_STATE_length) * vb_count);
+   if (vbs == NULL)
+      return false;
+   struct GENX(3DSTATE_VERTEX_BUFFERS) h = {
+      GENX(3DSTATE_VERTEX_BUFFERS_header),
+   };
+   h.DWordLength = 1 + GENX(VERTEX_BUFFER_STATE_length) * vb_count - 2;
+   GENX(3DSTATE_VERTEX_BUFFERS_pack)(cmd, vbs, &h);
+   vbs++;
+
+   if (!(em->valid & G4VK_EMIT_VB))
+      em->vb_mask = 0;
+   u_foreach_bit(b, used_bindings) {
+      const struct g4vk_vb_key *k = &keys[b];
       struct GENX(VERTEX_BUFFER_STATE) s = {
          .VertexBufferIndex = b,
-         .BufferAccessType = vb->per_instance ? INSTANCEDATA : VERTEXDATA,
-         .BufferPitch = vb->stride,
-         .BufferStartingAddress = g4vk_ro(vb->bo, vb->offset),
-         .MaxIndex = max_index,
-         .InstanceDataStepRate = vb->per_instance ? 1 : 0,
+         .BufferAccessType = k->inst ? INSTANCEDATA : VERTEXDATA,
+         .BufferPitch = k->pitch,
+         .BufferStartingAddress = g4vk_ro(k->bo, k->offset),
+         .MaxIndex = k->max_index,
+         .InstanceDataStepRate = k->inst ? 1 : 0,
       };
       GENX(VERTEX_BUFFER_STATE_pack)(cmd, vbs, &s);
       vbs += GENX(VERTEX_BUFFER_STATE_length);
+      em->vb[b] = *k;
    }
-   if (u->params_vb != UINT32_MAX) {
+   em->vb_mask |= used_bindings;
+   em->valid |= G4VK_EMIT_VB;
+   if (params) {
       struct GENX(VERTEX_BUFFER_STATE) s = {
          .VertexBufferIndex = u->params_vb,
          .BufferAccessType = VERTEXDATA,
@@ -1710,6 +1805,10 @@ emit_vertex_buffers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    return true;
 }
 
+/* 3DSTATE_INDEX_BUFFER on its own compare: BO, offset, size (the ending
+ * address), index type and the cut-index enable.  Non-indexed draws leave
+ * it alone.
+ */
 static bool
 emit_index_buffer(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                   const struct g4vk_draw *draw)
@@ -1722,6 +1821,13 @@ emit_index_buffer(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       refuse(cmd, "an indexed draw without an index buffer");
       return false;
    }
+   struct g4vk_gfx_emitted *em = &cmd->state.emitted;
+   if ((em->valid & G4VK_EMIT_IB) && em->ib.bo == ib->bo &&
+       em->ib.offset == ib->offset && em->ib.size == ib->size &&
+       em->ib.type == ib->type && em->ib_restart == ds->primitive_restart) {
+      g4vk_stat_cmd(cmd, skip_ib, 1);
+      return true;
+   }
    g4vk_emit(cmd, GENX(3DSTATE_INDEX_BUFFER), ibs) {
       ibs.CutIndexEnable = ds->primitive_restart;
       ibs.IndexFormat = ib->type == VK_INDEX_TYPE_UINT8_KHR ? INDEX_BYTE :
@@ -1730,6 +1836,9 @@ emit_index_buffer(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       ibs.BufferStartingAddress = g4vk_ro(ib->bo, ib->offset);
       ibs.BufferEndingAddress = g4vk_ro(ib->bo, ib->offset + ib->size - 1);
    }
+   em->ib = *ib;
+   em->ib_restart = ds->primitive_restart;
+   em->valid |= G4VK_EMIT_IB;
    g4vk_stat_cmd(cmd, emit_ib, 1);
    return true;
 }
@@ -1771,24 +1880,9 @@ emit_indirect_primitives(struct g4vk_cmd_buffer *cmd,
                return;
             params[2] = i;
             params[3] = draw->indexed ? -1 : 0;
-            uint32_t *vbs = g4vk_cmd_buffer_emit_dwords(
-               cmd, 1 + GENX(VERTEX_BUFFER_STATE_length));
-            if (vbs == NULL)
+            /* VB 16 is not in the draw state cache: nothing to update. */
+            if (!emit_params_vb(cmd, u->params_vb, off))
                return;
-            struct GENX(3DSTATE_VERTEX_BUFFERS) h = {
-               GENX(3DSTATE_VERTEX_BUFFERS_header),
-            };
-            h.DWordLength = 1 + GENX(VERTEX_BUFFER_STATE_length) - 2;
-            GENX(3DSTATE_VERTEX_BUFFERS_pack)(cmd, vbs, &h);
-            struct GENX(VERTEX_BUFFER_STATE) s = {
-               .VertexBufferIndex = u->params_vb,
-               .BufferAccessType = VERTEXDATA,
-               .BufferPitch = 0,
-               .BufferStartingAddress = g4vk_state_addr(cmd, off),
-               .MaxIndex = 0,
-            };
-            GENX(VERTEX_BUFFER_STATE_pack)(cmd, vbs + 1, &s);
-            g4vk_stat_cmd(cmd, emit_vb, 1);
          }
          params_state = cmd->state_bo;
       }
