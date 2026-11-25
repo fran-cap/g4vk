@@ -1431,7 +1431,17 @@ cs_job_run(struct pipe_context *ctx, struct cs_job *job,
          result = VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 #if defined(__i386__) || defined(__x86_64__)
-   /* The BO maps are write-combined. */
+   /* The BO maps are write-combined, and write-combining buffers are per
+    * core.  This sfence covers the stores made on this thread: the
+    * write-back memcpy into the staging BOs above, and the shader's own
+    * stores when llvmpipe runs the grid on the calling thread
+    * (LP_NUM_THREADS=0).  The shader's stores to SSBOs and storage texel
+    * buffers made on llvmpipe's compute pool threads are not fenced here:
+    * each worker takes the pool mutex (a LOCK-prefixed instruction, which
+    * evicts that core's WC buffers) after its last iteration and before
+    * lp_cs_tpool_wait_for_task can return, which orders them before the
+    * next execbuf.
+    */
    __builtin_ia32_sfence();
 #endif
 
