@@ -138,6 +138,17 @@ insert_slot(struct slot *slots, uint32_t *n, uint32_t at, struct slot s)
    (*n)++;
 }
 
+/* Removes slot @at and returns it (a loop, as in insert_slot). */
+static struct slot
+remove_slot(struct slot *slots, uint32_t *n, uint32_t at)
+{
+   const struct slot s = slots[at];
+   for (uint32_t i = at; i + 1 < *n && i + 1 < G4T_PKT_COUNT + 4; i++)
+      slots[i] = slots[i + 1];
+   (*n)--;
+   return s;
+}
+
 /* Index of the slot holding golden packet @p. */
 static uint32_t
 find_slot(const struct g4t_mutation *m, const struct slot *slots, uint32_t n,
@@ -458,10 +469,7 @@ g4t_mutate_o06_constant_buffer_before_cs_urb(struct g4t_mutation *m)
 {
    struct slot slots[G4T_PKT_COUNT + 4];
    uint32_t n = golden_slots(m, slots);
-   const uint32_t cs = find_slot(m, slots, n, G4T_PKT_CS_URB);
-   const struct slot s = slots[cs];
-   memmove(&slots[cs], &slots[cs + 1], sizeof(*slots) * (n - cs - 1));
-   n--;
+   const struct slot s = remove_slot(slots, &n, find_slot(m, slots, n, G4T_PKT_CS_URB));
    insert_slot(slots, &n, find_slot(m, slots, n, G4T_PKT_CONSTANT_BUFFER) + 1, s);
    relayout(m, slots, n, false);
 }
@@ -530,10 +538,7 @@ g4t_mutate_o13_depth_after_pointers(struct g4t_mutation *m)
 {
    struct slot slots[G4T_PKT_COUNT + 4];
    uint32_t n = golden_slots(m, slots);
-   const uint32_t d = find_slot(m, slots, n, G4T_PKT_DEPTH_BUFFER);
-   const struct slot s = slots[d];
-   memmove(&slots[d], &slots[d + 1], sizeof(*slots) * (n - d - 1));
-   n--;
+   const struct slot s = remove_slot(slots, &n, find_slot(m, slots, n, G4T_PKT_DEPTH_BUFFER));
    insert_slot(slots, &n, find_slot(m, slots, n, G4T_PKT_BTP) + 1, s);
    relayout(m, slots, n, false);
 }
