@@ -177,5 +177,27 @@ if with_tests
     gnu_symbol_visibility : 'hidden',
   )
 
-  # P5 (record/diff) adds its tests here.
+  # P5: canonical records and the differential mode on the golden execbuf
+  # (tests/diff/test_diff.c), and the tool on two records of the golden
+  # file (equal: exit 0).
+  test('g4val-diff', executable(
+         'g4val-test-diff',
+         files('tests/diff/test_diff.c'),
+         include_directories : [inc_include, inc_src, inc_intel],
+         c_args : g4val_c_args,
+         dependencies : [idep_g4val_test],
+       ),
+       workdir : meson.current_build_dir(),
+       suite : ['g4val'])
+  g4val_golden_g4rec = custom_target(
+    'g4val-golden.g4rec',
+    output : 'g4val-golden.g4rec',
+    input : g4val_golden_g4x,
+    command : [g4vk_batchcheck, 'record', '@OUTPUT@', '@INPUT@'],
+    build_by_default : true,
+  )
+  test('g4val-diff-golden', g4vk_batchcheck,
+       args : ['diff', g4val_golden_g4rec, g4val_golden_g4rec],
+       depends : g4val_golden_g4rec,
+       suite : ['g4val'])
 endif
