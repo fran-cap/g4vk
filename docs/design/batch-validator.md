@@ -1573,6 +1573,16 @@ draws without a dispatched WM); compare messages were seen on 2D surfaces only a
 dual-source writes in the dual_source tests (16 draws). The g4bench captures (first 20
 execbufs per run) hold uploads and copies only.
 
+Cause (P7): the P4 collection kept only the first 20 captures per process (a capture
+limit such as `G4VAL_CAPTURE_MAX=20`; the exact command was not recorded), and
+g4bench submits 31 execbufs during setup (uploads, layout transitions, the pipeline
+and descriptor set-up, each followed by a wait) before its first frame: `draws 64 same
+2` with `G4B_WARMUP=0` is 33 execbufs, of which the last 2 hold the 130 draws (the
+default 5 warm-up frames add 5 more). `validate.sh` captures every execbuf (no
+`G4VAL_CAPTURE_MAX`), runs g4bench with `G4B_WARMUP=0`, and reports a g4bench workload
+that captured no draw as a setup error; in the quick tier every `draws` variant and
+every toggle class captures its draws (e.g. `toggle all`: 86 execbufs, 250 draws).
+
 Only U-16 fires: 255 occurrences (21 distinct sites), all on the internal depth upload
 (`genX_draw.c` ds_write, the exception the driver makes in `emit_wm_unit`):
 api.image_clearing clear_depth_stencil_image writes Minimum Array Element 1..15 with a

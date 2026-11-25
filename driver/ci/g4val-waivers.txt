@@ -25,3 +25,5 @@
 U-16 draw:internal internal depth write (ds_write), hardware-checked in every sweep (STATUS open item 16)
 U-16 case:dEQP-VK.api.image_clearing.*clear_depth_stencil_image* internal ds_write at layers 1-15; M7 sweep: 70 multi-layer cases pass, no GPU hang (STATUS open item 16)
 U-16 case:dEQP-VK.texture.shadow.* internal ds_write upload of depth mip levels 1-6; M7 sweep: 372 mipmap cases pass, no GPU hang (STATUS open item 16)
+U-16 case:dEQP-VK.glsl.texture_gather.*depth* internal ds_write upload of depth mip levels 1+; M6/M7 sweeps: 269 texture_gather depth cases ran (238 Pass, 31 expected failures), no GPU hang (STATUS open item 16)
+U-16 case:dEQP-VK.glsl.texture_functions.*shadow* internal ds_write upload of depth mip levels 1+; M6/M7 sweeps: 280 Pass results of texture_functions shadow cases, no GPU hang (STATUS open item 16)

@@ -1,0 +1,10 @@
+# Known crashes and timeouts of dEQP-VK under the modelling drm-shim
+# (toolchain/validate.sh).  One entry per line: "REGEX REASON", REGEX a
+# Python regular expression searched in the case name.  A crash or timeout
+# that matches is reported as known and does not fail the run; every other
+# one does (exit bit 4).  The shim executes nothing, so a case that waits
+# for GPU results can end in a device loss; these are the classes recorded
+# for the no-op shim in driver/STATUS.md and toolchain/shim-gate.sh.
+^dEQP-VK\.query_pool\.occlusion_query\..*wait occlusion queries never become available under a shim; the WAIT cases end in VK_ERROR_DEVICE_LOST after the 10 s bound (STATUS M5b)
+^dEQP-VK\.pipeline\.monolithic\.image\..*r16g16b16a16_sfloat\.count_1\.size\.13x13$ device lost left by an earlier occlusion query of the process (STATUS M5b part 2)
+^dEQP-VK\.renderpass2\..*mixed_sample_count_subpasses the CTS calls vkCreateRenderPass2 without the extension, a NULL entry point (STATUS M5b part 2)

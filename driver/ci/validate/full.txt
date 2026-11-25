@@ -1,0 +1,85 @@
+# g4val full tier (toolchain/validate.sh --tier full): at most 60 minutes in
+# the toolchain container with 2 jobs, modes A, B and E.  Format:
+# toolchain/validate/make_config.py.  The areas of the quick tier with
+# denser sampling, plus the groups the quick tier leaves out.
+
+deqp smoke      dEQP-VK\.api\.smoke\..*
+deqp copy       dEQP-VK\.api\.copy_and_blit\.core\..*                 8
+deqp clear      dEQP-VK\.api\.image_clearing\.core\..*                2
+deqp bufview    dEQP-VK\.api\.buffer_view\..*
+deqp fill       dEQP-VK\.api\.fill_and_update_buffer\..*
+deqp blend      dEQP-VK\.pipeline\.monolithic\.blend\..*              4
+deqp depth      dEQP-VK\.pipeline\.monolithic\.depth\..*              2
+deqp stencil    dEQP-VK\.pipeline\.monolithic\.stencil\..*            2
+deqp ia         dEQP-VK\.pipeline\.monolithic\.input_assembly\..*
+deqp vi         dEQP-VK\.pipeline\.monolithic\.vertex_input\..*       8
+deqp sampler    dEQP-VK\.pipeline\.monolithic\.sampler\..*            8
+deqp pimage     dEQP-VK\.pipeline\.monolithic\.image\..*              8
+deqp ms         dEQP-VK\.pipeline\.monolithic\.multisample\..*        8
+deqp pc         dEQP-VK\.pipeline\.monolithic\.push_constant\..*
+deqp rti        dEQP-VK\.pipeline\.monolithic\.render_to_image\..*
+deqp ptimest    dEQP-VK\.pipeline\.monolithic\.timestamp\..*          4
+deqp dyn        dEQP-VK\.dynamic_state\..*
+deqp draw       dEQP-VK\.draw\.renderpass\..*                         2
+deqp rp1        dEQP-VK\.renderpasses\.renderpass1\..*                8
+deqp rp2        dEQP-VK\.renderpasses\.renderpass2\..*                8
+deqp tex        dEQP-VK\.texture\..*                                  4
+deqp glsl       dEQP-VK\.glsl\..*                                     8
+deqp spirv      dEQP-VK\.spirv_assembly\.instruction\.graphics\..*    40
+deqp raster     dEQP-VK\.rasterization\..*                            4
+deqp query      dEQP-VK\.query_pool\..*                               4
+deqp sync       dEQP-VK\.synchronization\..*                          40
+deqp ubo        dEQP-VK\.ubo\..*                                      8
+deqp binding    dEQP-VK\.binding_model\..*                            40
+deqp image      dEQP-VK\.image\..*                                    40
+deqp memory     dEQP-VK\.memory\..*                                   8
+deqp fuzz       dEQP-VK\.graphicsfuzz\..*
+
+# g4bench: every draws variant and every toggle class (as the quick tier).
+g4bench draws-64-same       draws 64 same 2
+g4bench draws-64-pc         draws 64 pc 2
+g4bench draws-64-ubo        draws 64 ubo 2
+g4bench draws-64-vb         draws 64 vb 2
+g4bench draws-64-pipe       draws 64 pipe 2
+g4bench draws-64-tex        draws 64 tex 2
+g4bench draws-64-texsame    draws 64 texsame 2
+g4bench draws-64-all        draws 64 all 2
+g4bench draws-64-rebind     draws 64 rebind 2
+g4bench draws-64-ubo-sets4  G4B_SETS=4 draws 64 ubo 2
+g4bench draws-64-tex-sets16 G4B_SETS=16 draws 64 tex 2
+g4bench draws-4096-pc       draws 4096 pc 1
+g4bench draws-4096-all-sets16 G4B_SETS=16 draws 4096 all 1
+g4bench toggle-viewport     toggle viewport 1
+g4bench toggle-scissor      toggle scissor 1
+g4bench toggle-blendconst   toggle blendconst 1
+g4bench toggle-bias         toggle bias 1
+g4bench toggle-pc           toggle pc 1
+g4bench toggle-vb           toggle vb 1
+g4bench toggle-ib           toggle ib 1
+g4bench toggle-desc         toggle desc 1
+g4bench toggle-pipe         toggle pipe 1
+g4bench toggle-stencil      toggle stencil 1
+g4bench toggle-cull         toggle cull 1
+g4bench toggle-clear        toggle clear 1
+g4bench toggle-indirect     toggle indirect 1
+g4bench toggle-descalt      toggle descalt 1
+g4bench toggle-descupd      toggle descupd 1
+g4bench toggle-stenciltest  toggle stenciltest 1
+g4bench toggle-depthtest    toggle depthtest 1
+g4bench toggle-biasline     toggle biasline 1
+g4bench toggle-polymode     toggle polymode 1
+g4bench toggle-cullfb       toggle cullfb 1
+g4bench toggle-cullline     toggle cullline 1
+g4bench toggle-flipline     toggle flipline 1
+g4bench toggle-samplemask   toggle samplemask 1
+g4bench toggle-stats        toggle stats 1
+g4bench toggle-prim         toggle prim 1
+g4bench toggle-fsswap       toggle fsswap 1
+g4bench toggle-vsswap       toggle vsswap 1
+g4bench toggle-subpass      toggle subpass 1
+g4bench toggle-blitswz      toggle blitswz 1
+g4bench toggle-statskill    toggle statskill 1
+g4bench toggle-rtunused     toggle rtunused 1
+g4bench toggle-msmask       toggle msmask 1
+g4bench toggle-all          toggle all 1
+g4bench toggle-progs        toggle progs 1

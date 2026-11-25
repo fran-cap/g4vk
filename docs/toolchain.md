@@ -492,9 +492,9 @@ memory limit of half the host RAM (16 GB), cold ccache.
 
 Replace this table with measured numbers after the first successful run.
 
-## 9. Host test actions: `simtest` and `shim-gate`
+## 9. Host test actions: `simtest`, `shim-gate` and `validate`
 
-Both run in the build container against what the last `-Action mesa` left in
+`simtest` and `shim-gate` run in the build container against what the last `-Action mesa` left in
 the shared volume, after checking that it was built from the same checkout
 (the volume is shared by every worktree; a mismatch stops the action with a
 message instead of testing another tree). One container at a time, as for
@@ -594,6 +594,91 @@ Default groups: `info`, `api.version_check`, `api.device_init`, `api.smoke`,
 M6 groups. Results: `artifacts\shim-gate\g4vk-<hash>\<UTC time>\`
 (`summary.txt`, `VERDICT`, vulkaninfo logs, per group `results.csv`); the raw
 deqp-runner output of the last run stays in `/work/shim-gate/last/`.
+
+The gate still uses the no-op shim. The modelling shim
+(`libg4vk_val_drm_shim.so`, with `G4VAL_MOVE=evict:7`) gave the same status
+for all 620 cases of the smoke set (2026-11-25); the `--full` groups have not
+been compared, so the switch waits for that comparison.
+
+### Command-stream validation: `validate` (`toolchain/validate.sh`)
+
+The host form of the g4val validator (design `docs/design/batch-validator.md`).
+It builds the tree with `--tests` into `/work/build/mesa-<march>-g4val` (skip
+with `--no-build`), then runs every workload of a case list under the
+modelling drm-shim `libg4vk_val_drm_shim.so`, which models the i915 contract of
+a GM45 (GTT placement, relocations, `NO_RELOC`) and keeps every execbuf as a
+`.g4x` capture. Each workload runs in three modes:
+
+| Mode | Environment | Checks |
+|---|---|---|
+| A | caches on, `G4VAL_MOVE=none` | rules over every capture; record |
+| B | `G4VK_DEBUG=nostatecache,noprogcache,forcereloc,nobindcache`, `G4VAL_MOVE=none` | rules over every capture; record, compared with A (`g4vk-batchcheck diff`) |
+| E | caches on, `G4VAL_MOVE=evict:7` (objects move between execbufs) | rules over every capture |
+
+A workload whose A and B records differ runs in mode A once more: if A and A2
+differ as well, the workload is not deterministic and is reported as
+`UNSTABLE` (not counted) instead of `DIFF`.
+
+```
+.\toolchain\run.ps1 -Action validate -Memory 4g                          # quick tier, builds first
+.\toolchain\run.ps1 -Action validate -Memory 4g -ScriptArgs '--tier','full'
+.\toolchain\run.ps1 -Action validate -Memory 4g -ScriptArgs '--no-build','--only','g4bench'
+```
+
+- Case lists: `driver/ci/validate/quick.txt` and `full.txt`, format in
+  `toolchain/validate/make_config.py` (`deqp NAME REGEX [EVERY]` over the
+  vk-main mustpass, in chunks of `--chunk` cases per process; `g4bench NAME
+  [VAR=VALUE...] ARGS`, with `G4B_WARMUP=0`).
+- Runner: `toolchain/validate/run_caselist.py` runs `deqp-vk` itself (no
+  deqp-runner) with `--deqp-caselist-file`. The shim prints `g4val-shim:
+  capture <file>` on stdout after each capture (`G4VAL_CAPTURE_LOG=1`),
+  between deqp-vk's `Test case '...'..` lines, so every execbuf and every
+  finding is attributed to the case that submitted it. The captures of one
+  process are checked once, in submission order (`check --every`), so that
+  state carried between execbufs (O-12) is seen. A process that crashes or
+  prints nothing for `--timeout` seconds is restarted after the running case.
+- Baselines: `driver/ci/g4val-waivers.txt` (rule, selector, reason; the
+  `case:` selector applies to the attributed case) and
+  `driver/ci/g4val-shim-crashes.txt` (crashes and timeouts known under a
+  shim). Waived findings are listed with their reason in `summary.txt`.
+- Results: `artifacts\validate\g4vk-<hash>\<UTC time>\`: `summary.txt`,
+  `VERDICT`, `findings.jsonl` (one line per finding occurrence with its case,
+  mode and capture), `diff.jsonl`, `crashes.jsonl`, `workloads.jsonl`,
+  `findings\` (the captures of the first 40 unwaived findings, for
+  `g4vk-batchcheck check` or `print`), `diff\` (diff reports).
+- Exit status: 0 clean; otherwise the sum of 1 (findings above WARN outside
+  the waivers), 2 (A/B differential DIFF), 4 (crash or timeout outside the
+  baseline); 8 alone for a setup error (build, missing deqp-vk, a g4bench
+  workload that captured no draw, a checker error).
+
+The test verdicts of the cases are not judged: the shim executes nothing, so
+most cases that check GPU output fail. `shim-gate` covers API behaviour.
+
+A/B differences that are only in the contents of the same objects (same
+object, offset and layout, other bytes) are reported as `DATA` and not
+counted: the command streams agree, and the bytes are ones the shim never
+wrote (a recycled buffer object holds what an earlier case left in it; on
+hardware the GPU overwrites them). A2, the second mode-A run of a workload
+with a DIFF, tells a workload that is not deterministic (`UNSTABLE`, not
+counted) from a cache bug.
+
+Timing (2026-11-25, 4 GiB cap, 2 jobs): a calibration sample of 1162 cases
+from nine areas ran in 11 s for all three modes (about 100 cases/s per job
+and mode; most cases of a sampled group are NotSupported on the GM45 and
+cost a few milliseconds, compile-heavy `glsl` about 35 cases/s). The quick
+tier was sized from that: 33154 dEQP-VK cases from 26 areas (each line of
+`quick.txt` names its area and sampling) plus 47 g4bench runs (every
+`draws` variant, every toggle class), 279 workloads, about 35600 execbufs
+and 117000 draws per mode, in 489 s for the workloads plus the build
+(incremental: 24 s). `full.txt` samples the same areas 2 to 10 times
+more densely and adds `spirv_assembly` graphics, all of `synchronization`,
+`binding_model`, `image`, `memory`, `query_pool` and `graphicsfuzz`.
+
+Acceptance (2026-11-25): faults 1, 20, 21 and 27 (cache faults) give exit 2
+(fault 1 also 1: O-04 in modes A and E), fault 29 exit 1 (S-11), fault 30
+exit 4; the clean tree on the g4bench workloads and on the `clear` and
+`depth` areas exit 0; the whole quick tier exit 1 on the current driver,
+for the open findings listed in its `summary.txt`.
 
 ### `build-mesa.sh` options for the simulator
 

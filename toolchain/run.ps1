@@ -23,6 +23,9 @@
     simtest       g4sim tests against the last mesa build (toolchain/simtest.sh)
     shim-gate     gate B: vulkaninfo and dEQP-VK on the no-op drm-shim
                   (toolchain/shim-gate.sh)
+    validate      g4val command-stream validation under the modelling
+                  drm-shim: rules, differential and movement modes over
+                  dEQP-VK case lists and g4bench (toolchain/validate.sh)
     shell         interactive shell in the container; with -ScriptArgs, runs
                   them as one non-interactive bash -c command instead
 
@@ -49,6 +52,8 @@
 .EXAMPLE
     .\toolchain\run.ps1 -Action shim-gate -ScriptArgs '--full'
 .EXAMPLE
+    .\toolchain\run.ps1 -Action validate -Memory 4g -ScriptArgs '--tier','quick'
+.EXAMPLE
     .\toolchain\run.ps1 -Action shell -ScriptArgs 'ls /work/build'
 
 .NOTES
@@ -60,7 +65,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('check', 'image', 'mesa', 'cts', 'vulkan-tools', 'all', 'simtest', 'shim-gate', 'shell')]
+    [ValidateSet('check', 'image', 'mesa', 'cts', 'vulkan-tools', 'all', 'simtest', 'shim-gate', 'validate', 'shell')]
     [string]$Action = 'check',
     [string]$March = 'core2',
     [int]$Jobs = 0,
@@ -246,9 +251,11 @@ switch ($Action) {
     'mesa'         { Invoke-BuildScript 'build-mesa.sh' }
     'cts'          { Invoke-BuildScript 'build-cts.sh' }
     'vulkan-tools' { Invoke-BuildScript 'build-vulkan-tools.sh' }
-    { $_ -in 'simtest', 'shim-gate' } {
-        # Test actions: pass the script's exit status through (0 pass,
-        # 1 fail, 2 setup error) instead of a terminating error.
+    { $_ -in 'simtest', 'shim-gate', 'validate' } {
+        # Test actions: pass the script's exit status through (simtest and
+        # shim-gate: 0 pass, 1 fail, 2 setup error; validate: 0 clean, sum
+        # of 1 findings, 2 diff, 4 crash, 8 setup error) instead of a
+        # terminating error.
         try {
             Invoke-BuildScript "$Action.sh"
         } catch {
