@@ -17,6 +17,8 @@
 
 #include "g4vk_private.h"
 
+#include <inttypes.h>
+
 #include "util/format/u_format.h"
 #include "util/macros.h"
 #include "util/streaming-load-memcpy.h"
@@ -51,6 +53,15 @@ g4vk_CreateImage(VkDevice _device,
       return wsi_common_create_swapchain_image(&pdevice->wsi_device,
                                                pCreateInfo, pImage);
    }
+
+   /* No sparse or protected memory (the features are not advertised), as
+    * in g4vk_CreateBuffer.
+    */
+   if (pCreateInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                             VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+                             VK_IMAGE_CREATE_PROTECTED_BIT))
+      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
 
    /* Only single-sampled images are reported (sampleCounts is 1 for
     * every format, an under-claim recorded in STATUS.md), so anything else
@@ -188,6 +199,22 @@ g4vk_CreateImage(VkDevice _device,
       image->bc_emulated = true;
       image->block_offset =
          align64(image->surf.size_B, MAX2(image->block_surf.alignment_B, 64));
+   }
+
+   /* Nothing larger than one allocation (maxMemoryAllocationSize, 1 GiB,
+    * g4vk_AllocateMemory) can ever be bound, so such an image fails here as
+    * buffers do.  maxResourceSize cannot say so: the spec requires it to be
+    * at least 2^31.  "This failure may occur even when all image creation
+    * parameters satisfy their valid usage requirements."  The size includes
+    * the decoded shadow of emulated BC6H/BC7 images.
+    */
+   const uint64_t total_size = image->bc_emulated ?
+      image->block_offset + image->block_surf.size_B : image->surf.size_B;
+   if (total_size > (1ull << 30)) {
+      vk_image_destroy(&device->vk, pAllocator, &image->vk);
+      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "g4vk: image of %" PRIu64 " bytes exceeds the 1 GiB "
+                       "allocation limit", total_size);
    }
 
    *pImage = g4vk_image_to_handle(image);

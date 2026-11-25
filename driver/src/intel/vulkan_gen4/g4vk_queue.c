@@ -38,7 +38,7 @@
  * address its dword holds (g4vk_reloc::presumed): the kernel skips the
  * rewrite when that matches the target's placement, so it must describe the
  * memory, not the target's latest known offset.  It is refreshed after
- * every successful execbuf.
+ * every successful execbuf and invalidated after a failed one.
  */
 
 #include "g4vk_private.h"
@@ -223,6 +223,20 @@ cmd_buffer_update_presumed(struct g4vk_cmd_buffer *cmd)
    }
 }
 
+/* After a failed execbuf the kernel may already have rewritten some of the
+ * relocated dwords, so no presumed value is known to match memory.
+ * UINT64_MAX is no 32-bit GTT address: the next execbuf of this command
+ * buffer rewrites every entry.
+ */
+static void
+cmd_buffer_invalidate_presumed(struct g4vk_cmd_buffer *cmd)
+{
+   cmd_foreach_reloc_bo(cmd, b) {
+      util_dynarray_foreach(&(*b)->relocs, struct g4vk_reloc, r)
+         r->presumed = UINT64_MAX;
+   }
+}
+
 /* ------------------------------------------------------------------------
  * INTEL_DEBUG=bat
  * ------------------------------------------------------------------------ */
@@ -389,6 +403,8 @@ execbuf_submit(struct g4vk_queue *queue, struct g4vk_execbuf *eb,
                                     &execbuf);
    if (ret != 0) {
       const int err = errno;
+      if (cmd != NULL)
+         cmd_buffer_invalidate_presumed(cmd);
       if (err == ENOMEM || err == ENOSPC) {
          return g4vk_loud_errorf(queue, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                                  "execbuf failed: %s", strerror(err));
@@ -520,6 +536,13 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    struct g4vk_execbuf eb;
    execbuf_init(&eb, device);
 
+   /* Set once an execbuf of this submission has reached the kernel: from
+    * then on the wait semaphores are consumed and part of the work has run,
+    * so a failure cannot be reported as an out-of-memory error that leaves
+    * everything unaffected.
+    */
+   bool submitted_any = false;
+
    for (uint32_t e = 0; e < exec_count; e++) {
       const struct exec_unit *u =
          util_dynarray_element(&units, struct exec_unit, e);
@@ -591,6 +614,20 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       result = execbuf_submit(queue, &eb, cmd, first);
       if (result != VK_SUCCESS)
          break;
+      submitted_any = true;
+   }
+
+   /* A partial submission cannot be undone, and its signal semaphores and
+    * fence were never attached to an execbuf, so they would never signal.
+    * (A failure before the first execbuf leaves everything unaffected and
+    * keeps its error code.)
+    */
+   if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST &&
+       submitted_any) {
+      mesa_loge("g4vk: submission failed after partial execution (%d); "
+                "device lost", result);
+      result = vk_queue_set_lost(&queue->vk, "submission failed after "
+                                 "partial execution: %d", result);
    }
 
    execbuf_finish(&eb);
