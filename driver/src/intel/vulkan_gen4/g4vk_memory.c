@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <xf86drm.h>
 
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "vk_util.h"
 
@@ -34,6 +35,22 @@ g4vk_AllocateMemory(VkDevice _device,
    if (pAllocateInfo->allocationSize > (1ull << 30))
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
+   /* GEM_CREATE is lazy and never fails for lack of memory, so the heap is
+    * accounted here (as anv_AllocateMemory does): without it an
+    * application that allocates past the heap gets SIGBUS, an OOM kill or a
+    * failed execbuf instead of an error.  Counted in BO pages, the size
+    * g4vk_bo_create() rounds to.  A cheap early check first, the
+    * authoritative one after the BO exists.
+    */
+   const uint32_t heap_index =
+      pdevice->memory.types[pAllocateInfo->memoryTypeIndex].heap_index;
+   uint64_t *heap_used = &pdevice->memory.heap_used[heap_index];
+   const uint64_t heap_size = pdevice->memory.heaps[heap_index].size;
+   const uint64_t bo_size = align64(MAX2(pAllocateInfo->allocationSize, 1),
+                                    4096);
+   if (p_atomic_read(heap_used) + bo_size > heap_size)
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
    struct g4vk_device_memory *mem =
       vk_device_memory_create(&device->vk, pAllocateInfo, pAllocator,
                               sizeof(*mem));
@@ -52,6 +69,13 @@ g4vk_AllocateMemory(VkDevice _device,
    if (result != VK_SUCCESS) {
       vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
       return result;
+   }
+
+   if (p_atomic_add_return(heap_used, mem->bo->size) > heap_size) {
+      p_atomic_add(heap_used, -mem->bo->size);
+      g4vk_bo_unref(device, mem->bo);
+      vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
 
    *pMem = g4vk_device_memory_to_handle(mem);
@@ -91,6 +115,11 @@ g4vk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
 
    if (mem == NULL)
       return;
+
+   struct g4vk_physical_device *pdevice = device->physical;
+   const uint32_t heap_index =
+      pdevice->memory.types[mem->vk.memory_type_index].heap_index;
+   p_atomic_add(&pdevice->memory.heap_used[heap_index], -mem->bo->size);
 
    g4vk_bo_unref(device, mem->bo);
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);

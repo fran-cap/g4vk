@@ -109,6 +109,10 @@ struct g4vk_physical_device {
       struct g4vk_memory_type types[G4VK_MAX_MEMORY_TYPES];
       uint32_t heap_count;
       VkMemoryHeap heaps[G4VK_MAX_MEMORY_HEAPS];
+      /* Bytes of BO memory allocated from each heap by every VkDevice of
+       * this physical device (g4vk_AllocateMemory); atomic.
+       */
+      uint64_t heap_used[G4VK_MAX_MEMORY_HEAPS];
    } memory;
 
    uint8_t pipeline_cache_uuid[VK_UUID_SIZE];
