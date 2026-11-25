@@ -17,18 +17,34 @@
  *        g4val_walk(ctx), g4val_record_exec_end(), then reports the result.
  *    P2  g4val_walk(): dispatches EXEC_BEGIN; walks the batch; for every
  *        command (MI_NOOP excepted) appends a g4val_packet_info to
- *        ctx->packets, dispatches PACKET *before* applying the command to
- *        ctx->state (rules see the state in force when the command
- *        arrives), then applies it.  At 3DPRIMITIVE (and annotated
- *        placeholders) it resolves ctx->draw (g4val_resolve_draw),
- *        dispatches DRAW, then SURFACE per reachable binding-table entry,
- *        SAMPLER per sampler entry, then g4val_record_draw() if recording
- *        (ctx->v->record != NULL).  At XY_*_BLT, after PACKET and the state
- *        update, it resolves and dispatches BLT, then g4val_record_blt();
- *        at a PIPE_CONTROL with a post-sync operation it calls
- *        g4val_record_postsync().  Every pointer it follows goes through
- *        g4val_deref(), which dispatches DEREF.  At the end (normal or
- *        aborted walk) it dispatches EXEC_END and sets ctx->walk_complete.
+ *        ctx->packets, computes the state after the command into a copy
+ *        (ctx->next), dispatches PACKET with ctx->state still the state in
+ *        force when the command arrives, then:
+ *          3DPRIMITIVE (and annotated placeholders): resolves ctx->draw
+ *            (g4val_resolve_draw), dispatches DRAW, then SURFACE per
+ *            reachable binding-table entry, SAMPLER per sampler entry;
+ *          XY_*_BLT: resolves and dispatches BLT;
+ *        both still with ctx->state = before and ctx->next = after the
+ *        command (so B-05 sees the engine of the previous command), and
+ *        only then commits ctx->next into ctx->state.  After the commit it
+ *        calls g4val_record_draw() / g4val_record_blt() if recording
+ *        (ctx->v->record != NULL), and g4val_record_postsync() at a
+ *        PIPE_CONTROL with a post-sync operation.  Every pointer it follows
+ *        goes through g4val_deref(), which dispatches DEREF.  At the end
+ *        (normal or aborted walk) it sets ctx->walk_complete and
+ *        ctx->walk_end, then dispatches EXEC_END.
+ *
+ *        Structural findings are raised by the walker itself, whatever the
+ *        rule's STUB/ACTIVE status (a rule cannot see what the walk could
+ *        not decode): C-01 for a header that does not decode (walk stops),
+ *        a genxml command outside the whitelist or a DWord Length that
+ *        differs from the fixed genxml length (walk continues with the
+ *        header's length); O-14 for a chain loop, a batch that runs off the
+ *        end of its object without MI_BATCH_BUFFER_END (truncated), a
+ *        chained object without stored contents, and a runaway walk.  An
+ *        unresolved MI_BATCH_BUFFER_START target is K-03 through DEREF.
+ *        P3's C-01 and O-14 checks must not report these again; they own
+ *        the rest (reserved bits, padding, BBS bits and alignment).
  *    P3/P4  check functions g4val_check_<ident>() named by g4val_rules.def,
  *        reading ctx->state / the event and calling g4val_finding().
  *        They never modify ctx->state, the capture or ctx->draw.
@@ -215,8 +231,12 @@ struct g4val_sampler_use {
 
 /* Resolved state of one draw (design section 2.5). */
 struct g4val_draw {
-   uint32_t ordinal;           /* draw ordinal in the execbuf */
-   const struct g4val_packet *prim;   /* the 3DPRIMITIVE (or placeholder) */
+   uint32_t ordinal;           /* draw ordinal in the execbuf, from 0 */
+   /* The 3DPRIMITIVE, or for a skipped placeholder a packet with cmd
+    * MI_NOOP, seq G4VAL_NONE and dw the NOOP dwords: rules that read the
+    * 3DPRIMITIVE fields check `skipped` first.
+    */
+   const struct g4val_packet *prim;
    bool skipped;               /* annotated placeholder still MI_NOOP */
    uint32_t ann_draw;          /* annotation draw index, or NONE */
 
@@ -292,7 +312,9 @@ struct g4val_state {
    uint32_t last_isc_invalidate_seq;   /* MI_FLUSH with State/Instruction
                                         * Cache Invalidate */
    uint32_t last_tex_invalidate_seq;   /* PIPE_CONTROL Texture Cache Flush */
-   uint32_t last_3d_seq;           /* last 3D-pipeline command */
+   uint32_t last_3d_seq;           /* last command of type 3 other than
+                                    * PIPELINE_SELECT (PIPE_CONTROL, SBA,
+                                    * URB_FENCE, CONSTANT_BUFFER included) */
    enum g4val_cmd prev_cmd;        /* previous dispatched command */
 
    /* STATE_BASE_ADDRESS (absolute values; bounds 0 = none) */
@@ -316,6 +338,14 @@ struct g4val_state {
    uint32_t realloc_mask;          /* the six reallocation bits, VS = bit 0 */
    bool urb_stale;                 /* O-05: a PP after the fence changed URB
                                     * entries/sizes/threads; set by P2 */
+   /* URB fields (Number of URB Entries, URB Entry Allocation Size,
+    * Maximum Number of Threads) of VS, GS, CLIP, SF as in force at the
+    * last URB_FENCE: read from the unit states the PIPELINED_POINTERS of
+    * that time named, or from the first PIPELINED_POINTERS after the fence
+    * when none had been sent (P2, for urb_stale).
+    */
+   bool urb_snapshot_valid;
+   uint32_t urb_snapshot[4][3];
    struct g4val_tracked cs_urb;
    uint32_t cs_entries, cs_alloc_size;
 
@@ -325,7 +355,8 @@ struct g4val_state {
    uint64_t curbe_addr;
    uint32_t curbe_length;          /* Buffer Length field (units - 1) */
    uint32_t curbe_since_fence;     /* seq of the first CONSTANT_BUFFER after
-                                    * the last URB_FENCE, or NONE */
+                                    * the last URB_FENCE, or NONE (also
+                                    * NONE while no URB_FENCE was sent) */
 
    /* framebuffer */
    struct g4val_tracked depth;
@@ -356,11 +387,15 @@ struct g4val_state {
    uint32_t render_flush_seq;      /* last MI_FLUSH without Render Cache
                                     * Flush Inhibit */
 
-   /* engine */
+   /* engine: last_engine is the engine of the last 3DPRIMITIVE or BLT;
+    * flush_since_engine_switch is true when an MI_FLUSH came after it.
+    */
    enum g4val_engine last_engine;
    bool flush_since_engine_switch;
 
-   /* counters */
+   /* counters (at DRAW/BLT the current command is not counted yet; draws
+    * count annotated placeholders too)
+    */
    uint32_t packets, noops, draws, blts, postsyncs;
    uint32_t last_draw_seq, last_blt_seq;
 };
@@ -436,7 +471,29 @@ struct g4val {
    bool only_set;
 
    uint64_t execbufs, packets, draws;
+
+   /* P2: optional observer, called by the walker for every event after
+    * the rules (also with G4VAL_OPT_NO_RULES).  For tests and tracing;
+    * NULL normally.
+    */
+   void (*observer)(struct g4val_ctx *ctx, const struct g4val_event *ev,
+                    void *data);
+   void *observer_data;
 };
+
+/* Why the walk ended (struct g4val_ctx::walk_end). */
+enum g4val_walk_end {
+   G4VAL_WALK_RUNNING = 0,
+   G4VAL_WALK_BBE,             /* MI_BATCH_BUFFER_END reached */
+   G4VAL_WALK_TRUNCATED,       /* ran off the end of an object (O-14) */
+   G4VAL_WALK_UNKNOWN_CMD,     /* undecodable header (C-01) */
+   G4VAL_WALK_LOOP,            /* chain into walked bytes (O-14) */
+   G4VAL_WALK_BBS_UNRESOLVED,  /* BBS target in no object (K-03) */
+   G4VAL_WALK_NO_CONTENTS,     /* chained object without contents (O-14) */
+   G4VAL_WALK_RUNAWAY,         /* packet limit reached (O-14) */
+};
+
+struct g4val_ann_index;         /* P2 private (g4val_walk.c) */
 
 struct g4val_ctx {
    struct g4val *v;
@@ -452,6 +509,13 @@ struct g4val_ctx {
 
    bool walk_complete;               /* set by P2 */
    uint32_t walk_abort_seq;          /* packet that stopped the walk, NONE */
+
+   /* P2: during PACKET, DRAW, SURFACE, SAMPLER and BLT the state after the
+    * current command (ctx->state is the state before it); NULL otherwise.
+    */
+   const struct g4val_state *next;
+   enum g4val_walk_end walk_end;     /* set by P2 before EXEC_END */
+   struct g4val_ann_index *ann_index;   /* P2: annotation lookups */
 
    uint64_t rule_scratch[G4VAL_RULE_COUNT][G4VAL_RULE_SCRATCH_WORDS];
 
@@ -475,6 +539,53 @@ int g4val_resolve_draw(struct g4val_ctx *ctx, struct g4val_draw *draw);
  * d->ref and d->reloc, dispatches DEREF.  True when d->ref.ok.
  */
 bool g4val_deref(struct g4val_ctx *ctx, struct g4val_deref *d);
+
+/* P2 (g4val_walk.c): annotation lookups of the current execbuf, G4VAL_NONE
+ * when not annotated or not found.  Indices into ctx->cap->ann->allocs /
+ * kernels / draws / hostops / packets.
+ *    alloc_at   the allocation of object @bo that contains byte @offset
+ *    kernel_at  the kernel that starts at @offset of @bo
+ *    draw_at    the draw annotation of the 3DPRIMITIVE at @offset of @bo
+ *    hostop_at  the host-op range that starts at @offset of @bo
+ *    packet_at  the packet annotation that starts at @offset of @bo
+ */
+uint32_t g4val_ann_alloc_at(const struct g4val_ctx *ctx, uint32_t bo,
+                            uint64_t offset);
+uint32_t g4val_ann_kernel_at(const struct g4val_ctx *ctx, uint32_t bo,
+                             uint64_t offset);
+uint32_t g4val_ann_draw_at(const struct g4val_ctx *ctx, uint32_t bo,
+                           uint64_t offset);
+uint32_t g4val_ann_hostop_at(const struct g4val_ctx *ctx, uint32_t bo,
+                             uint64_t offset);
+uint32_t g4val_ann_packet_at(const struct g4val_ctx *ctx, uint32_t bo,
+                             uint64_t offset);
+/* True when the annotation lists allocations in object @bo. */
+bool g4val_ann_has_allocs(const struct g4val_ctx *ctx, uint32_t bo);
+
+/* P2 (g4val_walk.c): index into ctx->cap->bos[@bo].relocs of the entry for
+ * the dword at byte @offset, or G4VAL_NONE (sorted lookup, built per
+ * object on first use).
+ */
+uint32_t g4val_reloc_at(const struct g4val_ctx *ctx, uint32_t bo,
+                        uint64_t offset);
+
+/* P2 (g4val_resolve.c): fills @blt for the XY_*_BLT @pkt (dereferences
+ * destination and source, dispatching DEREF).
+ */
+int g4val_resolve_blt(struct g4val_ctx *ctx, const struct g4val_packet *pkt,
+                      struct g4val_blt *blt);
+
+/* P2 (g4val_walk.c): dispatches @ev to the enabled ACTIVE rules (unless
+ * G4VAL_OPT_NO_RULES) and to the session observer.
+ */
+void g4val_emit_event(struct g4val_ctx *ctx, const struct g4val_event *ev);
+
+/* P2: packet info of packet @seq of the current execbuf, or NULL. */
+const struct g4val_packet_info *g4val_packet_info_get(const struct g4val_ctx *ctx,
+                                                      uint32_t seq);
+
+/* P2: name of a dereference kind ("unit state", ...). */
+const char *g4val_deref_kind_name(enum g4val_deref_kind kind);
 
 /* P0 (g4val_report.c): records a finding of @rule at packet @at (NULL: the
  * current packet), with @conflict_seq the packet that set the conflicting

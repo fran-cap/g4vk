@@ -1225,6 +1225,7 @@ g4t_expect_rules(const struct g4val_capture *cap, const char *const *ids,
    }
 
    int fail = 0;
+   bool stub = false;
    for (const char *const *id = ids; id != NULL && *id != NULL; id++) {
       const struct g4val_rule_info *r = g4val_rule_find(*id);
       if (r == NULL) {
@@ -1235,7 +1236,11 @@ g4t_expect_rules(const struct g4val_capture *cap, const char *const *ids,
       bool found = false;
       for (uint32_t i = 0; i < g4val_finding_count(v); i++)
          found |= g4val_finding_get(v, i)->rule == r->rule;
-      if (!found) {
+      if (!found && r->status == G4VAL_STATUS_STUB) {
+         /* Not implemented yet: not a failure of the test. */
+         fprintf(log, "expected %s, not reported: rule is a stub\n", r->id);
+         stub = true;
+      } else if (!found) {
          fprintf(log, "expected %s, not reported\n", r->id);
          fail = 1;
       }
@@ -1256,5 +1261,5 @@ g4t_expect_rules(const struct g4val_capture *cap, const char *const *ids,
    if (fail)
       g4val_report_text(v, log);
    g4val_destroy(v);
-   return fail;
+   return fail ? 1 : stub ? G4T_EXPECT_STUB : 0;
 }

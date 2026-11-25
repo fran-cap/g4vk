@@ -1153,6 +1153,36 @@ depth buffer has the depth buffer's Width, Height, LOD and Minimum Array Element
 - `DRIVER_SHA` in `build-mesa.sh` hashes all of `driver/`, so a validator-only change
   renames the tarball although the driver is unchanged (open, section 9).
 
+### 8.6 Walker, tracker and resolver (P2)
+
+- Event order per command: PACKET with `ctx->state` the state before and `ctx->next` the
+  state after the command; then DRAW (+ SURFACE, SAMPLER) or BLT, still before the commit;
+  then the commit, then the record calls. The earlier text had BLT after the state update.
+- Structural findings come from the walker, whatever the rule's STUB/ACTIVE status: C-01
+  for an undecodable header (walk stops), a non-whitelisted genxml command or a DWord
+  Length other than the fixed genxml length (walk continues with the header's length);
+  O-14 for a chain loop (a jump into bytes already walked), a batch that runs off its
+  object, a chained object without contents, a runaway walk. An unresolved
+  MI_BATCH_BUFFER_START target is K-03 through DEREF. P3's C-01/O-14 do not repeat these.
+- The walked extent of each batch object is dereferenced (kind BATCH) when the object is
+  left through BBE or BBS, so K-05 reports commands beyond `used`; a truncated walk reports
+  O-14 only.
+- Annotated 3DPRIMITIVE placeholders that are still MI_NOOP give a DRAW with `skipped`, a
+  `prim` of cmd MI_NOOP and seq G4VAL_NONE, and count in `draws`.
+- Sampler-table extent without annotation: (Sampler Count - 1) x 4 + 1 entries (the lower
+  bound), not Sampler Count x 4, so that trailing slots of the last group are not decoded.
+- Kernel extent without annotation: up to the first SEND with End Of Thread.
+- Real g4vk execbufs before P1: `tests/g4t_execdump.c` (`libg4val_execdump.so`, built with
+  `--tests`, not installed) interposes `ioctl` in front of the no-op drm-shim
+  (`LD_PRELOAD=libg4val_execdump.so:libintel_noop_drm_shim.so`,
+  `G4T_EXECDUMP_DIR=<dir>`, optional `G4T_EXECDUMP_MAX=<n>`, default 64) and writes each
+  execbuf as `.g4x`: object sizes from GEM_CREATE, contents through the shim's GEM_MMAP,
+  fixed addresses from 0x00100000, every relocation applied to the copy, no annotation.
+  `g4vk-batchcheck check <dir>/*.g4x` then walks them. Not a kernel model (that is P1).
+- `g4val_priv.h` additions: `ctx->next`, `ctx->walk_end`, the session observer, the
+  annotation and relocation lookups, `g4val_resolve_blt`, `g4val_emit_event`, the URB
+  snapshot in `struct g4val_state`.
+
 ## 9. Open points (after P0)
 
 - U-08: the valid WM dispatch combinations on CTG (PRM table damaged in the extraction).

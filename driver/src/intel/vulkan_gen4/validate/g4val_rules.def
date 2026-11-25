@@ -132,16 +132,16 @@ G4VAL_RULE(K_01, "K-01", "K-RELOC-VALUE", ABI, G4VAL_ON_EXEC_BEGIN, "P3", STUB,
 G4VAL_RULE(K_02, "K-02", "K-NORELOC", ABI, G4VAL_ON_EXEC_BEGIN, "P3", STUB,
    "with NO_RELOC every presumed_offset equalled its target's exec_object.offset and no target was passed with offset 0",
    "crocus_batch.c:841-852; g4vk_queue.c:228-235")
-G4VAL_RULE(K_03, "K-03", "K-PTR-RESOLVES", HANG, G4VAL_ON_DEREF, "P2", STUB,
+G4VAL_RULE(K_03, "K-03", "K-PTR-RESOLVES", HANG, G4VAL_ON_DEREF, "P2", ACTIVE,
    "every pointer the walker or resolver follows lands in an object of this execbuf",
    "artifacts/perf/design.md s.1.3")
 G4VAL_RULE(K_04, "K-04", "K-PTR-HAS-RELOC", ABI, G4VAL_ON_DEREF, "P3", STUB,
    "every followed pointer dword is covered by a relocation targeting the object it resolves into",
    "artifacts/perf/design.md s.1.3; visible with movement (G4VAL_MOVE)")
-G4VAL_RULE(K_05, "K-05", "K-PTR-EXTENT", RENDER, G4VAL_ON_DEREF, "P2", STUB,
+G4VAL_RULE(K_05, "K-05", "K-PTR-EXTENT", RENDER, G4VAL_ON_DEREF, "P2", ACTIVE,
    "the pointed-at extent is inside the object, inside `used`, and (annotated) exactly one state allocation (K-STATE-WRITTEN)",
    "g4vk_cmd_buffer.c:66-69")
-G4VAL_RULE(K_06, "K-06", "K-ONE-STATE-BO", RENDER, G4VAL_ON_DEREF, "P2", STUB,
+G4VAL_RULE(K_06, "K-06", "K-ONE-STATE-BO", RENDER, G4VAL_ON_DEREF, "P2", ACTIVE,
    "between two SBAs every surface-relative offset and unit/viewport/sampler/CURBE pointer resolves into the Surface State Base object",
    "g4vk_queue.c:171-174")
 G4VAL_RULE(K_07, "K-07", "K-NO-REWRITE", HANG, G4VAL_ON_DRAW, "P3", STUB,

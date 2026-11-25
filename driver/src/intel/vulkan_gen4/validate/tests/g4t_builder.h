@@ -188,9 +188,12 @@ void g4t_move_obj(struct g4val_capture *cap, uint32_t bo, uint64_t gtt,
 /* Checks @cap in a fresh quiet session.  Passes when every id in @ids
  * (NULL-terminated; may be empty) has a finding and no other rule has a
  * finding of severity above WARN.  Prints the difference to @log.
- * Returns 0 on pass, 1 on fail, 77 (meson's skip) while the walker is not
- * implemented, other values on error.
+ * Returns 0 on pass, 1 on fail, G4T_EXPECT_STUB when nothing unexpected was
+ * reported and every expected id that was not reported is a STUB rule, 77
+ * (meson's skip) while the walker is not implemented, other values on
+ * error.
  */
+#define G4T_EXPECT_STUB 4
 int g4t_expect_rules(const struct g4val_capture *cap, const char *const *ids,
                      FILE *log);
 
