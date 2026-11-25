@@ -25,7 +25,13 @@
 #include "util/u_atomic.h"
 #include "vk_query_pool.h"
 
-#define QUERY_SLOT_SIZE 32
+/* 64-bit, so that slot offsets and sizes are computed without wrapping. */
+#define QUERY_SLOT_SIZE ((uint64_t)32)
+
+/* Larger pools are refused: 32 MiB of slots, far beyond any real use, and
+ * every slot offset fits the 32-bit offsets of the PIPE_CONTROL writes.
+ */
+#define MAX_QUERY_COUNT (1u << 20)
 
 static uint64_t *
 query_slot(const struct g4vk_query_pool *pool, uint32_t query)
@@ -40,6 +46,12 @@ g4vk_CreateQueryPool(VkDevice _device,
                      VkQueryPool *pQueryPool)
 {
    VK_FROM_HANDLE(g4vk_device, device, _device);
+
+   if (pCreateInfo->queryCount > MAX_QUERY_COUNT) {
+      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "g4vk: query pool of %u queries exceeds the limit "
+                       "of %u", pCreateInfo->queryCount, MAX_QUERY_COUNT);
+   }
 
    struct g4vk_query_pool *pool =
       vk_query_pool_create(&device->vk, pCreateInfo, pAllocator, sizeof(*pool));
