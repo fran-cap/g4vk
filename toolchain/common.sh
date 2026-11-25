@@ -63,6 +63,16 @@ default_jobs() {
   local per_job_gb="${1:-2}" cpus mem_kb by_mem
   cpus="$(nproc)"
   mem_kb="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+  # A container memory cap (docker --memory, run.ps1 -Memory) is not visible
+  # in /proc/meminfo: take the cgroup limit when it is lower.
+  local cg
+  for cg in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+    if [ -r "$cg" ] && [ "$(cat "$cg")" != "max" ]; then
+      local cg_kb=$(( $(cat "$cg") / 1024 ))
+      if [ -n "$mem_kb" ] && [ "$cg_kb" -gt 0 ] && [ "$cg_kb" -lt "$mem_kb" ]; then mem_kb="$cg_kb"; fi
+      break
+    fi
+  done
   if [ -z "$mem_kb" ] || [ "$mem_kb" -le 0 ]; then echo "$cpus"; return; fi
   by_mem=$(( mem_kb / 1024 / 1024 / per_job_gb ))
   if [ "$by_mem" -lt 1 ]; then by_mem=1; fi
