@@ -605,9 +605,14 @@ g4vk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd_buffer_reset_state(cmd);
 
    /* Secondaries record into the runtime's vk_cmd_queue instead (see
-    * g4vk_CreateDevice) and never write their batch BO; it is allocated
-    * anyway so that every command buffer has one.
+    * g4vk_CreateDevice): every vkCmd* entrypoint enqueues for them, so no
+    * driver command function runs on one, and they get no batch BO
+    * (current stays NULL, which g4vk_EndCommandBuffer handles).  They are
+    * never submitted themselves, only replayed into a primary.
     */
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+      return vk_command_buffer_get_record_result(&cmd->vk);
+
    VkResult result = cmd_buffer_add_batch_bo(cmd, G4VK_BATCH_BO_FIRST_SIZE);
    if (result != VK_SUCCESS)
       return vk_command_buffer_set_error(&cmd->vk, result);
