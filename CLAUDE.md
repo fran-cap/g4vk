@@ -79,9 +79,14 @@ pre-check only.
   claimed but not working, it is listed in `driver/STATUS.md`.
 - When the hardware hangs on a construct, refuse or lower it; do not leave a hang reachable.
 - Update `driver/STATUS.md` and the baseline in the same change that alters behaviour.
-- Mesa upstream does not accept AI-authored merge requests or issues, and the kernel requires
-  disclosure plus a human sign-off. Nothing is posted upstream from here; candidates are
+- Upstream policy (`third_party/mesa/AGENTS.md`, `docs/submittingpatches.rst`): agents do not
+  create merge requests or post comments on Mesa's GitLab; a human submits and takes
+  responsibility; AI-written code carries the trailer `Generated-by: LLM` (or `Assisted-by: LLM`);
+  commit messages and code comments sent upstream are to be written by the human. The kernel
+  requires disclosure plus a human sign-off. Nothing is posted upstream from here; candidates are
   collected in `docs/research/08-upstream-bug-candidates.md` for the owner to evaluate.
+- Patches under `driver/patches/` keep the `Generated-by: LLM` trailer in the patch header. This
+  is separate from the no-attribution rule for this repository's own commit messages.
 
 ## Hardware facts that keep mattering
 
