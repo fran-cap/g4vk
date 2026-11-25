@@ -1,0 +1,19 @@
+Fault 6: the program signature omits the depth test (an input of the
+WM key, iz_lookup) and the depth-bias enable that accompanies it in
+g4bench toggle bias, so the depth-tested pipeline reuses the WM program
+of the pipeline without depth test.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -357,10 +357,9 @@
+    sig->cull_mode = ds->cull_mode;
+    sig->front_ccw = ds->front_ccw;
+    sig->flip_y = ds->viewport.height < 0.0f;
+-   sig->depth_bias = ds->depth_bias;
++   /* FAULT 6 (g4val P5): depth bias and depth test left out. */
+ 
+    /* Depth/stencil as the hardware does it (iz_lookup). */
+-   sig->depth_test = ds->depth_test;
+    sig->depth_write = ds->depth_write;
+    sig->stencil_test = ds->stencil_test;
+    sig->stencil_write = ds->front.write_mask || ds->back.write_mask;

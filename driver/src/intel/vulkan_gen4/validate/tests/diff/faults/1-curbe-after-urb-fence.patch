@@ -1,0 +1,19 @@
+Fault 1: skip the CONSTANT_BUFFER re-emit after URB_FENCE when the CURBE
+contents are unchanged.  Not for commit; see README.
+
+--- a/src/intel/vulkan_gen4/genX_draw.c
++++ b/src/intel/vulkan_gen4/genX_draw.c
+@@ -1461,8 +1461,11 @@
+          cs.NumberofURBEntries = urb->nr[URB_CS];
+          cs.URBEntryAllocationSize = urb->csize - 1;
+       }
+-      /* After URB_FENCE (A3) and in every batch (E3). */
+-      emit_constant_buffer(cmd, curbe, u);
++      /* FAULT 1 (g4val P5): CONSTANT_BUFFER after URB_FENCE only when
++       * the CURBE moved, against docs/research/07 A3.
++       */
++      if (u->curbe_changed)
++         emit_constant_buffer(cmd, curbe, u);
+       e->urb = key;
+       e->valid |= G4VK_EMIT_PSP;
+       g4vk_stat_cmd(cmd, emit_psp, 1);

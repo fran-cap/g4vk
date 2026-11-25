@@ -1,0 +1,16 @@
+Fault 2 (part 1 of 2): a state-BO switch forgets the emitted packets but
+not the binding cache, so binding tables and surface states of the old
+state BO are referenced by offset in the new one.
+
+--- a/src/intel/vulkan_gen4/g4vk_cmd_buffer.c
++++ b/src/intel/vulkan_gen4/g4vk_cmd_buffer.c
+@@ -321,7 +321,8 @@
+    /* The emitted offsets belong to the old BO, and the pointers have to
+     * follow the new STATE_BASE_ADDRESS (docs/research/07 A2).
+     */
+-   g4vk_cmd_buffer_invalidate_gfx(cmd);
++   /* FAULT 2 (g4val P5): the bind cache epoch survives the switch. */
++   cmd->state.emitted.valid = 0;
+    g4vk_stat_cmd(cmd, state_bos, 1);
+    return true;
+ }

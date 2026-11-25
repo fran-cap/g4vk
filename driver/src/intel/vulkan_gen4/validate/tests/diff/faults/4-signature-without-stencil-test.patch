@@ -1,0 +1,15 @@
+Fault 4: the program signature omits the stencil test, an input of the
+WM key (iz_lookup), so a draw after a pipeline switch that changes only
+the stencil test reuses the previous WM program.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -362,7 +362,7 @@
+    /* Depth/stencil as the hardware does it (iz_lookup). */
+    sig->depth_test = ds->depth_test;
+    sig->depth_write = ds->depth_write;
+-   sig->stencil_test = ds->stencil_test;
++   /* FAULT 4 (g4val P5): stencil_test left out of the signature. */
+    sig->stencil_write = ds->front.write_mask || ds->back.write_mask;
+    sig->has_depth = r->has_depth;
+    sig->has_stencil = r->has_stencil;
