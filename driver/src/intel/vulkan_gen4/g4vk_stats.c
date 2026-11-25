@@ -28,6 +28,7 @@ static const struct debug_control debug_control[] = {
    { "noprogcache", G4VK_DEBUG_NOPROGCACHE },
    { "forcereloc", G4VK_DEBUG_FORCERELOC },
    { "linearscanout", G4VK_DEBUG_LINEARSCANOUT },
+   { "nobindcache", G4VK_DEBUG_NOBINDCACHE },
    { NULL, 0 },
 };
 

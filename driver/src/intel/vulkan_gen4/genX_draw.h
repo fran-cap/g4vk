@@ -102,7 +102,8 @@ struct draw_state {
     */
    uint32_t internal_tex_ss;
    uint32_t internal_tex_ss2;    /* the second texture, if the FS has one */
-   uint16_t internal_swizzle;    /* key swizzle (view_key_swizzle) of both */
+   uint16_t internal_swizzle;    /* key swizzle (g4vk_image.c
+                                  * view_key_swizzle) of both */
    bool internal_linear;         /* internal_tex_ss with a linear filter */
 
    /* Occlusion statistics: application draws while a query is active,
@@ -143,27 +144,9 @@ struct curbe_layout {
    uint32_t wm_start, clip_start, vs_start, total;
 };
 
-/* Gen4 cube-compatible images have the 3D-like layout (isl GFX4_3D; G45
- * PRM Vol. 1a 6.17.4.1: "stored in the same way as 3D surfaces ... the
- * depth is ... not reduced for each MIP"), so Minimum Array Element of a 2D
- * render target or depth buffer does not address their faces.  A face is
- * rendered through a single-image surface at its tile plus intra-tile X/Y
- * offsets, as crocus does for Gen4 cube render targets (crocus_state.c
- * emit_surface_state, adjust_surf).  Returns false for other images.
+/* (face_image_surf and cube_view_as_array are in g4vk_private.h: view
+ * creation uses them too.)
  */
-static inline bool
-face_image_surf(const struct isl_device *isl_dev,
-                const struct g4vk_image *image, uint32_t level,
-                uint32_t layer, struct isl_surf *surf, uint64_t *offset_B,
-                uint32_t *x_sa, uint32_t *y_sa)
-{
-   if (image->surf.dim_layout != ISL_DIM_LAYOUT_GFX4_3D ||
-       image->vk.image_type == VK_IMAGE_TYPE_3D)
-      return false;
-   isl_surf_get_image_surf(isl_dev, &image->surf, level, layer, 0, surf,
-                           offset_B, x_sa, y_sa, NULL);
-   return true;
-}
 
 /* The descriptor a bind-map entry refers to; NULL (and an error on @cmd)
  * if its set is not bound.
@@ -189,20 +172,6 @@ lookup_descriptor(struct g4vk_cmd_buffer *cmd,
    if (bl_out != NULL)
       *bl_out = bl;
    return &set->descriptors[bl->descriptor_index + e->element];
-}
-
-/* A cube view of an image with the 2D-array layout (not a 6-layer
- * cube-compatible one): sampled as a 2D array with the face selected in
- * the shader (g4vk_nir_tex.c, G4VK_TX_CUBE_ARRAY).
- */
-static inline bool
-cube_view_as_array(const struct g4vk_image_view *view)
-{
-   const struct g4vk_image *image =
-      container_of(view->vk.image, struct g4vk_image, vk);
-   return (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
-           view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) &&
-          !(image->surf.usage & ISL_SURF_USAGE_CUBE_BIT);
 }
 
 /* The programs of a draw (genX_draw_programs.c). */

@@ -14,6 +14,7 @@
 #include "g4vk_private.h"
 
 #include "util/mesa-blake3.h"
+#include "util/u_atomic.h"
 #include "vk_alloc.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_util.h"
@@ -136,6 +137,18 @@ g4vk_GetDescriptorSetLayoutSupport(VkDevice _device,
  * Pools and sets
  * ------------------------------------------------------------------------ */
 
+/* g4vk_descriptor_set::serial: a value no set ever had, process-wide (a
+ * set freed and another allocated at the same address must not compare
+ * equal; sets of different devices never meet in one command buffer, so
+ * one counter for all of them is enough).
+ */
+static uint64_t
+descriptor_set_new_serial(void)
+{
+   static uint64_t serial;
+   return p_atomic_inc_return(&serial);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 g4vk_CreateDescriptorPool(VkDevice _device,
                           const VkDescriptorPoolCreateInfo *pCreateInfo,
@@ -233,6 +246,7 @@ descriptor_set_create(struct g4vk_device *device,
    set->layout = layout;
    set->pool = pool;
    set->descriptor_count = layout->descriptor_count;
+   set->serial = descriptor_set_new_serial();
 
    for (uint32_t b = 0; b < layout->binding_count; b++) {
       const struct g4vk_descriptor_set_binding_layout *bl = &layout->bindings[b];
@@ -386,9 +400,16 @@ g4vk_UpdateDescriptorSets(VkDevice _device,
                           uint32_t descriptorCopyCount,
                           const VkCopyDescriptorSet *pDescriptorCopies)
 {
+   /* Every write and copy gives the destination set a new serial: draws
+    * recorded later see different contents (genX_draw_bindings.c).  A set
+    * bound in a command buffer that is recording may not be updated (the
+    * command buffer becomes invalid), but the serial makes such an update
+    * behave as without the binding cache anyway.
+    */
    for (uint32_t w = 0; w < descriptorWriteCount; w++) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[w];
       VK_FROM_HANDLE(g4vk_descriptor_set, set, write->dstSet);
+      set->serial = descriptor_set_new_serial();
 
       for (uint32_t i = 0; i < write->descriptorCount; i++) {
          const struct g4vk_descriptor_set_binding_layout *bl;
@@ -407,6 +428,7 @@ g4vk_UpdateDescriptorSets(VkDevice _device,
       const VkCopyDescriptorSet *copy = &pDescriptorCopies[c];
       VK_FROM_HANDLE(g4vk_descriptor_set, src, copy->srcSet);
       VK_FROM_HANDLE(g4vk_descriptor_set, dst, copy->dstSet);
+      dst->serial = descriptor_set_new_serial();
 
       for (uint32_t i = 0; i < copy->descriptorCount; i++) {
          const struct g4vk_descriptor *s =
@@ -429,6 +451,7 @@ g4vk_UpdateDescriptorSetWithTemplate(VkDevice _device,
    VK_FROM_HANDLE(g4vk_descriptor_set, set, descriptorSet);
    VK_FROM_HANDLE(vk_descriptor_update_template, template,
                   descriptorUpdateTemplate);
+   set->serial = descriptor_set_new_serial();
 
    for (uint32_t e = 0; e < template->entry_count; e++) {
       const struct vk_descriptor_template_entry *entry = &template->entries[e];

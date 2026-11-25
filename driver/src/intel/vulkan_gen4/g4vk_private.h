@@ -492,8 +492,40 @@ struct g4vk_buffer {
 VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_buffer, vk.base, VkBuffer,
                                VK_OBJECT_TYPE_BUFFER)
 
+/* ---- Pre-packed SURFACE_STATE (package D) --------------------------------
+ *
+ * The SURFACE_STATE a view always gets when a draw reads it, packed when
+ * the view is created (the image or buffer is bound by then: valid usage
+ * of vkCreateImageView / vkCreateBufferView for non-sparse resources), with
+ * the address dword holding @delta alone.  A draw copies it and adds the
+ * relocation of @bo + @delta (genX_draw_bindings.c).  NONE: packed at draw
+ * time as before (the view has no usage that reaches the 3D sampler, its
+ * memory is not bound, or isl would not take the format); REFUSED: every
+ * draw reading the view is refused with @refusal, as the draw-time packing
+ * would.
+ */
+enum g4vk_template_state {
+   G4VK_TEMPLATE_NONE = 0,
+   G4VK_TEMPLATE_PACKED,
+   G4VK_TEMPLATE_REFUSED,
+};
+
+#define G4VK_TEMPLATE_DWORDS 8      /* isl ss.size is 24 bytes on Gen4 */
+
+struct g4vk_surface_template {
+   uint32_t dw[G4VK_TEMPLATE_DWORDS];
+   struct g4vk_bo *bo;
+   uint32_t delta;
+   uint8_t state;                   /* enum g4vk_template_state */
+   const char *refusal;
+};
+
+/* ---- End of pre-packed SURFACE_STATE ------------------------------------ */
+
 struct g4vk_buffer_view {
    struct vk_buffer_view vk;
+   /* As a uniform texel buffer (G4VK_BIND_TEXEL_BUFFER). */
+   struct g4vk_surface_template ss;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_buffer_view, vk.base, VkBufferView,
@@ -545,12 +577,103 @@ g4vk_image_physical_alias(const struct g4vk_image *in, struct g4vk_image *out)
    }
 }
 
+/* What a sampled view contributes to a VS/FS variant key
+ * (genX_draw_programs.c texture_key), computed when the view is created
+ * (g4vk_image_view_compute_key): the key swizzle and the G4VK_IB_TEX_* /
+ * G4VK_TX_* bits, @tex for shaders without and @tex_emu for shaders with
+ * G4VK_SHADER_TEX_EMU.  !valid: the view's format has no ISL format, and
+ * the view adds nothing to the key.
+ */
+struct g4vk_view_key {
+   uint32_t tex, tex_emu;
+   uint16_t swizzle;
+   bool valid;
+};
+
 struct g4vk_image_view {
    struct vk_image_view vk;
+   /* Sampled (G4VK_BIND_TEXTURE) and as an input attachment without
+    * multiview (G4VK_BIND_INPUT_ATTACHMENT; under multiview the layer
+    * depends on the view being drawn and the surface is packed per draw).
+    */
+   struct g4vk_surface_template tex_ss, ia_ss;
+   struct g4vk_view_key key;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_image_view, vk.base, VkImageView,
                                VK_OBJECT_TYPE_IMAGE_VIEW)
+
+/* Gen4 cube-compatible images have the 3D-like layout (isl GFX4_3D; G45
+ * PRM Vol. 1a 6.17.4.1: "stored in the same way as 3D surfaces ... the
+ * depth is ... not reduced for each MIP"), so Minimum Array Element of a 2D
+ * render target or depth buffer does not address their faces.  A face is
+ * rendered through a single-image surface at its tile plus intra-tile X/Y
+ * offsets, as crocus does for Gen4 cube render targets (crocus_state.c
+ * emit_surface_state, adjust_surf).  Returns false for other images.
+ */
+static inline bool
+face_image_surf(const struct isl_device *isl_dev,
+                const struct g4vk_image *image, uint32_t level,
+                uint32_t layer, struct isl_surf *surf, uint64_t *offset_B,
+                uint32_t *x_sa, uint32_t *y_sa)
+{
+   if (image->surf.dim_layout != ISL_DIM_LAYOUT_GFX4_3D ||
+       image->vk.image_type == VK_IMAGE_TYPE_3D)
+      return false;
+   isl_surf_get_image_surf(isl_dev, &image->surf, level, layer, 0, surf,
+                           offset_B, x_sa, y_sa, NULL);
+   return true;
+}
+
+/* A cube view of an image with the 2D-array layout (not a 6-layer
+ * cube-compatible one): sampled as a 2D array with the face selected in
+ * the shader (g4vk_nir_tex.c, G4VK_TX_CUBE_ARRAY).
+ */
+static inline bool
+cube_view_as_array(const struct g4vk_image_view *view)
+{
+   const struct g4vk_image *image =
+      container_of(view->vk.image, struct g4vk_image, vk);
+   return (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+           view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) &&
+          !(image->surf.usage & ISL_SURF_USAGE_CUBE_BIT);
+}
+
+/* g4vk_image.c: the SURFACE_STATE of @view sampled or, @input_attachment,
+ * read as an input attachment (its first level, its base layer plus
+ * @layer), packed into @ss with the address dword holding *@delta; the
+ * caller adds the relocation of *@bo + *@delta.  NULL, or what is refused
+ * (nothing packed then).  The same code packs the templates at view
+ * creation and the surfaces packed per draw.
+ */
+const char *g4vk_image_view_fill_surface(const struct isl_device *isl_dev,
+                                         void *ss,
+                                         const struct g4vk_image_view *view,
+                                         bool input_attachment, uint32_t layer,
+                                         struct g4vk_bo **bo, uint32_t *delta);
+void g4vk_image_view_compute_key(const struct g4vk_image_view *view,
+                                 struct g4vk_view_key *key);
+
+/* g4vk_memory.c: as g4vk_image_view_fill_surface, for a uniform texel
+ * buffer view.
+ */
+const char *g4vk_buffer_view_fill_surface(const struct isl_device *isl_dev,
+                                          void *ss,
+                                          const struct g4vk_buffer_view *view,
+                                          struct g4vk_bo **bo,
+                                          uint32_t *delta);
+
+/* What a sampler contributes to a VS/FS variant key (texture_key),
+ * computed when the sampler is created (g4vk_sampler_compute_key):
+ * @ts the G4VK_TS_* bits and @lod the mipLodBias, minLod, maxLod of shaders
+ * with G4VK_SHADER_TEX_EMU, @ib the G4VK_IB_SAMPLER_* bits (0 without a
+ * CLAMP_TO_BORDER axis).
+ */
+struct g4vk_sampler_key {
+   uint32_t ts, ib;
+   float lod[3];
+   bool unnormalized;
+};
 
 struct g4vk_sampler {
    struct vk_sampler vk;
@@ -563,7 +686,12 @@ struct g4vk_sampler {
    bool compare_enable;
    VkCompareOp compare_op;
    bool unnormalized_coordinates;
+   struct g4vk_sampler_key key;
 };
+
+/* g4vk_objects.c */
+void g4vk_sampler_compute_key(const struct g4vk_sampler *sampler,
+                              struct g4vk_sampler_key *key);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_sampler, vk.base, VkSampler,
                                VK_OBJECT_TYPE_SAMPLER)
@@ -641,6 +769,12 @@ struct g4vk_descriptor_set {
    struct g4vk_descriptor_pool *pool;
    struct list_head pool_link;
    uint32_t descriptor_count;
+   /* A new process-wide unique value at allocation and at every write or
+    * copy into the set (g4vk_descriptor_set.c): equal (set, serial) means
+    * equal contents, also across a free and an allocation at the same
+    * address (the binding cache, genX_draw_bindings.c).
+    */
+   uint64_t serial;
    struct g4vk_descriptor descriptors[];
 };
 
@@ -951,8 +1085,9 @@ struct g4vk_gfx_emitted {
 /* ---- Program signature cache (genX_draw_programs.c) ---------------------
  *
  * Every input genX(draw_get_programs) reads to choose the VS/FS variants
- * and the CLIP/SF kernels, except the descriptor contents (covered by
- * desc_serial in the entry, see below) and what is immutable for the life
+ * and the CLIP/SF kernels, except the descriptor contents (covered by the
+ * descriptor words or desc_serial in the entry, see below) and what is
+ * immutable for the life
  * of the recording (the shaders' NIR and bind maps, the variants, image
  * views and samplers referenced by bound sets).  Filled after a memset, so
  * that a memcmp compares it; fields a draw's programs do not depend on are
@@ -982,26 +1117,134 @@ struct g4vk_prog_sig {
  */
 #define G4VK_PROG_CACHE_PROGRAMS_QWORDS 16
 
+/* Application entries, and the most descriptor words one holds (the
+ * textures and samplers of both stages, see below).
+ */
+#define G4VK_PROG_CACHE_APP_ENTRIES 8
+#define G4VK_PROG_DESC_WORDS        32
+
 struct g4vk_prog_cache_entry {
    bool valid;
-   /* The variant keys read descriptors (texture_key): the entry is valid
-    * only for the application's descriptor state at @desc_serial.
+   /* The variant keys read descriptors (texture_key).  Internal entry,
+    * and the application entry with G4VK_DEBUG=nobindcache: valid only for
+    * the application's descriptor state at @desc_serial.
     */
    bool reads_desc;
    uint64_t desc_serial;
+   /* Application entries: what texture_key() reads from descriptors, as
+    * @ndesc words (genX_draw_programs.c desc_words), and the LRU stamp.
+    */
+   uint32_t ndesc;
+   uint32_t lru;
    struct g4vk_prog_sig sig;
    uint64_t programs[G4VK_PROG_CACHE_PROGRAMS_QWORDS];
+   uint64_t desc[G4VK_PROG_DESC_WORDS];
 };
 
-/* One entry for application draws, one for internal draws (clears,
- * resolves, blits, depth/stencil copies), so that an internal draw between
- * two application draws does not evict the application's entry.
+/* Entries for application draws (the last G4VK_PROG_CACHE_APP_ENTRIES
+ * signatures, least recently used replaced; one with nobindcache), one for
+ * internal draws (clears, resolves, blits, depth/stencil copies), so that
+ * an internal draw between two application draws does not evict an
+ * application entry.
  */
 struct g4vk_prog_cache {
-   struct g4vk_prog_cache_entry app, internal;
+   uint32_t clock;
+   struct g4vk_prog_cache_entry app[G4VK_PROG_CACHE_APP_ENTRIES];
+   struct g4vk_prog_cache_entry internal;
 };
 
 /* ---- End of the program signature cache --------------------------------- */
+
+/* ---- Binding cache (genX_draw_bindings.c, package D) ---------------------
+ *
+ * The binding tables, resource SURFACE_STATEs and sampler arrays of recent
+ * application draws, per stage, and their render-target SURFACE_STATEs.
+ * Everything they point at lives in the current state BO of the current
+ * execbuf: an entry is valid only while its @epoch equals the cache's,
+ * which g4vk_cmd_buffer_invalidate_gfx() bumps (reset, split, state-BO
+ * switch, render context, STATE_BASE_ADDRESS, framebuffer emission).
+ * Internal draws (clears, resolves, blits, depth/stencil copies) neither
+ * look up nor store entries.
+ */
+#define G4VK_BIND_CACHE_ENTRIES 8     /* per stage */
+#define G4VK_BIND_CACHE_TABLES  2     /* FS binding tables per entry */
+#define G4VK_RT_CACHE_ENTRIES   4
+/* Stages with more surfaces, or whose sets have more dynamic offsets, are
+ * not cached (every command buffer carries the cache, also secondaries:
+ * kept small).
+ */
+#define G4VK_BIND_CACHE_SURFACES 16
+#define G4VK_BIND_CACHE_DYN      16
+
+/* Everything a stage's resource SURFACE_STATEs and sampler array are made
+ * from, besides immutable objects: the shader (its bind map), the bound
+ * sets the bind map refers to with their serials (contents) and dynamic
+ * offsets, and the layer of input attachments under multiview (layer
+ * offset + 1, else 0).  Built after a memset of everything before @dyn;
+ * @dyn holds @ndyn offsets, the used sets' in set order.
+ */
+struct g4vk_bind_key {
+   const struct g4vk_shader *shader;
+   uint32_t layer;
+   uint32_t ndyn;
+   struct {
+      const struct g4vk_descriptor_set *set;
+      uint64_t serial;
+   } sets[G4VK_MAX_SETS];
+   uint32_t dyn[G4VK_BIND_CACHE_DYN];
+};
+
+struct g4vk_bind_cache_entry {
+   uint64_t epoch;                  /* 0: never filled */
+   uint32_t lru;
+   struct g4vk_bind_key key;
+   /* Offsets in the state BO: SURFACE_STATE by surface slot, the sampler
+    * array (0: none); buffer sizes by surface slot.
+    */
+   uint32_t ss[G4VK_BIND_CACHE_SURFACES];
+   uint32_t sizes[G4VK_BIND_CACHE_SURFACES];
+   uint32_t samp;
+   /* Binding tables written with these surfaces, most recent first: for
+    * the FS with the render-target surfaces of rt_id (0: no render-target
+    * slots, and the VS).  bt 0: none.
+    */
+   struct {
+      uint64_t rt_id;
+      uint32_t bt;
+   } tables[G4VK_BIND_CACHE_TABLES];
+};
+
+/* Everything emit_rt_surfaces() reads.  Filled after a memset (memcmp). */
+struct g4vk_rt_key {
+   struct {
+      const struct g4vk_image *image;   /* NULL: a null surface */
+      uint32_t format, level, layer;
+      uint8_t write_mask, blend_enable;
+      uint8_t pad[2];
+   } rt[G4VK_MAX_RTS];
+   const struct g4vk_image *ds_image;
+   uint32_t ds_level, ds_layer;
+   uint32_t layer_offset, origin_x, origin_y, width, height, samples;
+   uint8_t count, dual_src, logic_op;
+};
+
+struct g4vk_rt_cache_entry {
+   uint64_t epoch;
+   uint64_t id;                     /* unique within the command buffer */
+   uint32_t lru;
+   struct g4vk_rt_key key;
+   uint32_t ss[G4VK_MAX_RTS];
+};
+
+struct g4vk_bind_cache {
+   uint64_t epoch;
+   uint64_t rt_ids;                 /* the last id handed out */
+   uint32_t clock;                  /* LRU stamps */
+   struct g4vk_bind_cache_entry stage[2][G4VK_BIND_CACHE_ENTRIES];
+   struct g4vk_rt_cache_entry rt[G4VK_RT_CACHE_ENTRIES];
+};
+
+/* ---- End of the binding cache ------------------------------------------- */
 
 /* Pack scratch (g4vk_cmd_buffer_state_commit): state is packed here first,
  * with the relocations of its address dwords pending in cmd->pack.relocs
@@ -1080,6 +1323,11 @@ struct g4vk_cmd_buffer {
        * valid for this recording only.
        */
       struct g4vk_prog_cache prog_cache;
+
+      /* Binding tables, surfaces and samplers of recent draws
+       * (genX_draw_bindings.c); valid within one epoch.
+       */
+      struct g4vk_bind_cache bind_cache;
    } state;
 
    struct {
@@ -1165,6 +1413,10 @@ static inline void
 g4vk_cmd_buffer_invalidate_gfx(struct g4vk_cmd_buffer *cmd)
 {
    cmd->state.emitted.valid = 0;
+   /* The binding cache's offsets point into the same state BO and execbuf
+    * (struct g4vk_bind_cache).
+    */
+   cmd->state.bind_cache.epoch++;
 }
 
 /* Forgets the programs of earlier draws (struct g4vk_prog_cache).  Called
@@ -1174,7 +1426,8 @@ g4vk_cmd_buffer_invalidate_gfx(struct g4vk_cmd_buffer *cmd)
 static inline void
 g4vk_cmd_buffer_invalidate_programs(struct g4vk_cmd_buffer *cmd)
 {
-   cmd->state.prog_cache.app.valid = false;
+   for (uint32_t i = 0; i < G4VK_PROG_CACHE_APP_ENTRIES; i++)
+      cmd->state.prog_cache.app[i].valid = false;
    cmd->state.prog_cache.internal.valid = false;
 }
 
