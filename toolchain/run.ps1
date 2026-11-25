@@ -20,7 +20,12 @@
     cts           build Vulkan CTS      (toolchain/build-cts.sh)
     vulkan-tools  build vkcube etc.     (toolchain/build-vulkan-tools.sh)
     all           image + mesa + vulkan-tools + cts
-    shell         interactive shell in the container
+    shell         interactive shell in the container; with -ScriptArgs, runs
+                  them as one non-interactive bash -c command instead
+
+.PARAMETER Memory
+    Memory cap of the container (docker --memory and --memory-swap, default
+    6g). An uncapped build has hung the whole WSL VM before. Empty: no cap.
 
 .PARAMETER March
     Value for -march/-mtune (default core2; "penryn" enables SSE4.1 codegen,
@@ -36,6 +41,15 @@
     .\toolchain\run.ps1 -Action mesa -March core2
 .EXAMPLE
     .\toolchain\run.ps1 -Action mesa -ScriptArgs '--tests'
+.EXAMPLE
+    .\toolchain\run.ps1 -Action shell -ScriptArgs 'ls /work/build'
+
+.NOTES
+    The mounts follow the location of this script: run from a git worktree,
+    the worktree's toolchain\ and driver\ are mounted and its artifacts\
+    receives the tarball, while the Mesa source, build directory and ccache
+    in the named volume are shared with every other checkout. Only one
+    container runs at a time (check "docker ps" first).
 #>
 [CmdletBinding()]
 param(
@@ -43,6 +57,7 @@ param(
     [string]$Action = 'check',
     [string]$March = 'core2',
     [int]$Jobs = 0,
+    [string]$Memory = '6g',
     [string]$Image = 'x200-toolchain:jammy',
     [string]$Volume = 'x200-work',
     [switch]$NoCache,
@@ -174,6 +189,7 @@ function Initialize-Volume {
 function Get-RunArguments([switch]$Interactive) {
     $a = @('run', '--rm')
     if ($Interactive) { $a += '-it' }
+    if ($Memory) { $a += @('--memory', $Memory, '--memory-swap', $Memory) }
     $a += @(
         '-v', "${Volume}:/work",
         '-v', "${ToolchainDir}:/toolchain:ro",
@@ -232,7 +248,11 @@ switch ($Action) {
     'shell' {
         if (-not (Test-Image)) { Build-Image }
         Initialize-Volume
-        Invoke-Native docker ((Get-RunArguments -Interactive) + @('bash'))
+        if ($ScriptArgs.Count -gt 0) {
+            Invoke-Native docker ((Get-RunArguments) + @('bash', '-c', ($ScriptArgs -join ' ')))
+        } else {
+            Invoke-Native docker ((Get-RunArguments -Interactive) + @('bash'))
+        }
     }
 }
 
