@@ -38,7 +38,7 @@
  * address its dword holds (g4vk_reloc::presumed): the kernel skips the
  * rewrite when that matches the target's placement, so it must describe the
  * memory, not the target's latest known offset.  It is refreshed after
- * every successful execbuf.
+ * every successful execbuf and invalidated after a failed one.
  */
 
 #include "g4vk_private.h"
@@ -223,6 +223,20 @@ cmd_buffer_update_presumed(struct g4vk_cmd_buffer *cmd)
    }
 }
 
+/* After a failed execbuf the kernel may already have rewritten some of the
+ * relocated dwords, so no presumed value is known to match memory.
+ * UINT64_MAX is no 32-bit GTT address: the next execbuf of this command
+ * buffer rewrites every entry.
+ */
+static void
+cmd_buffer_invalidate_presumed(struct g4vk_cmd_buffer *cmd)
+{
+   cmd_foreach_reloc_bo(cmd, b) {
+      util_dynarray_foreach(&(*b)->relocs, struct g4vk_reloc, r)
+         r->presumed = UINT64_MAX;
+   }
+}
+
 /* ------------------------------------------------------------------------
  * INTEL_DEBUG=bat
  * ------------------------------------------------------------------------ */
@@ -389,6 +403,8 @@ execbuf_submit(struct g4vk_queue *queue, struct g4vk_execbuf *eb,
                                     &execbuf);
    if (ret != 0) {
       const int err = errno;
+      if (cmd != NULL)
+         cmd_buffer_invalidate_presumed(cmd);
       if (err == ENOMEM || err == ENOSPC) {
          return g4vk_loud_errorf(queue, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                                  "execbuf failed: %s", strerror(err));
