@@ -60,13 +60,26 @@ run(const struct g4val_spec *spec, const struct rule_test *t)
    }
    if (t->mutate != NULL)
       t->mutate(&m);
+   struct g4val_capture *cap = m.replace ? m.replace : m.cap;
+   if (cap == NULL) {
+      fprintf(stderr, "%s: mutation left no capture\n", t->name);
+      ralloc_free(ctx);
+      return 2;
+   }
+   /* A mutated pointer dword keeps its relocation consistent (K-01) unless
+    * the test is about the relocation itself.
+    */
+   if (!m.raw_relocs)
+      g4t_sync_relocs(cap);
    const char *ids[6] = { NULL };
    unsigned n = 0;
    if (t->id != NULL)
       ids[n++] = t->id;
    for (unsigned i = 0; i < 4 && m.also[i] != NULL; i++)
       ids[n++] = m.also[i];
-   const int r = g4t_expect_rules(m.replace ? m.replace : m.cap, ids, stderr);
+   const struct g4val_capture *caps[2] = { m.before, cap };
+   const int r = m.before ? g4t_expect_rules_seq(caps, 2, ids, stderr)
+                          : g4t_expect_rules(cap, ids, stderr);
    ralloc_free(ctx);
    return r;
 }

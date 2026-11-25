@@ -1197,13 +1197,58 @@ g4t_move_obj(struct g4val_capture *cap, uint32_t target, uint64_t gtt,
  * Running the validator
  * ------------------------------------------------------------------------ */
 
+void
+g4t_sync_relocs(struct g4val_capture *cap)
+{
+   for (uint32_t b = 0; b < cap->bo_count; b++) {
+      struct g4val_bo *bo = &cap->bos[b];
+      if (bo->map == NULL || bo->reloc_count == 0)
+         continue;
+      struct g4val_reloc *relocs = NULL;
+      for (uint32_t i = 0; i < bo->reloc_count; i++) {
+         const struct g4val_reloc *r = &bo->relocs[i];
+         if (r->target_index >= cap->bo_count || r->offset + 4ull > bo->size)
+            continue;
+         uint32_t v;
+         memcpy(&v, bo->map + r->offset, 4);
+         if (v == (uint32_t)(cap->bos[r->target_index].gtt + r->delta))
+            continue;
+         if (relocs == NULL) {
+            relocs = ralloc_array(cap, struct g4val_reloc, bo->reloc_count);
+            if (relocs == NULL)
+               return;
+            memcpy(relocs, bo->relocs, sizeof(*relocs) * bo->reloc_count);
+         }
+         struct g4val_reloc *w = &relocs[i];
+         uint64_t off;
+         const uint32_t into = g4val_capture_find_addr(cap, v, &off);
+         if (into != G4VAL_NONE && into != w->target_index) {
+            w->target_index = into;
+            w->presumed_in = cap->bos[into].offset_in;
+         }
+         w->delta = v - (uint32_t)cap->bos[w->target_index].gtt;
+      }
+      if (relocs != NULL)
+         bo->relocs = relocs;
+   }
+}
+
 int
 g4t_expect_rules(const struct g4val_capture *cap, const char *const *ids,
                  FILE *log)
 {
+   return g4t_expect_rules_seq(&cap, 1, ids, log);
+}
+
+int
+g4t_expect_rules_seq(const struct g4val_capture *const *caps, uint32_t count,
+                     const char *const *ids, FILE *log)
+{
+   if (count == 0)
+      return 2;
    struct g4val_options opts;
    g4val_options_init(&opts);
-   opts.pci_id = cap->pci_id;
+   opts.pci_id = caps[0]->pci_id;
    opts.flags = G4VAL_OPT_QUIET;
    char err[256];
    struct g4val *v = g4val_create(&opts, err, sizeof(err));
@@ -1211,17 +1256,19 @@ g4t_expect_rules(const struct g4val_capture *cap, const char *const *ids,
       fprintf(log, "g4val_create: %s\n", err);
       return 2;
    }
-   struct g4val_exec_result res;
-   const int ret = g4val_check_execbuf(v, cap, &res);
-   if (ret == G4VAL_ERR_NOT_IMPLEMENTED) {
-      fprintf(log, "walker not implemented yet (P2): skipped\n");
-      g4val_destroy(v);
-      return 77;
-   }
-   if (ret != G4VAL_OK) {
-      fprintf(log, "g4val_check_execbuf: %s\n", g4val_status_string(ret));
-      g4val_destroy(v);
-      return 2;
+   for (uint32_t c = 0; c < count; c++) {
+      struct g4val_exec_result res;
+      const int ret = g4val_check_execbuf(v, caps[c], &res);
+      if (ret == G4VAL_ERR_NOT_IMPLEMENTED) {
+         fprintf(log, "walker not implemented yet (P2): skipped\n");
+         g4val_destroy(v);
+         return 77;
+      }
+      if (ret != G4VAL_OK) {
+         fprintf(log, "g4val_check_execbuf: %s\n", g4val_status_string(ret));
+         g4val_destroy(v);
+         return 2;
+      }
    }
 
    int fail = 0;

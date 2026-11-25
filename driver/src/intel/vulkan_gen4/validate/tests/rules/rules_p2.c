@@ -89,6 +89,9 @@ g4t_mutate_k06_unit_in_second_state_bo(struct g4t_mutation *m)
       return;
    cap->bos[copy].role = G4VAL_ROLE_STATE;
    g4val_capture_set_contents(cap, copy, cap->bos[state].map, size);
+   /* Its pointers carry relocations like the original's (else K-04). */
+   g4val_capture_set_relocs(cap, copy, cap->bos[state].relocs,
+                            cap->bos[state].reloc_count);
    set_addr(g4t_pkt(cap, &m->info, G4T_PKT_PIPELINED_POINTERS),
             F(3DSTATE_PIPELINED_POINTERS, SF),
             gtt + m->info.st_offset[G4T_ST_SF]);
