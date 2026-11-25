@@ -645,6 +645,8 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
    v->key = ralloc_memdup(v, key, key_bytes);
    if (v->prog_data == NULL || v->key == NULL ||
        _mesa_hash_table_insert(cache->table, v->key, v) == NULL) {
+      if (v->scratch_bo != NULL)
+         g4vk_bo_unref(device, v->scratch_bo);
       g4vk_bo_unref(device, bo);
       ralloc_free(v);
       v = NULL;
