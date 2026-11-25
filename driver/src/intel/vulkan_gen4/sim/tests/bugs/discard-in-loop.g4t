@@ -1,0 +1,29 @@
+# Shader form of discard-in-loop-hang: a loop that only discard leaves,
+# in subspans that also hold a returned pixel.  The driver turns
+# terminate into demote plus structured returns (g4vk_shader.c), so the
+# loop is left through a break and the draw completes.  The stored
+# capture of the unlowered kernel is discard-in-loop-hang.
+name: discard-in-loop
+kind: shader
+origin: driver/STATUS.md "Verification at M6", GPU hangs: discard in a loop next to a returned pixel (dEQP-VK.graphicsfuzz.while-inside-switch)
+target: 16x16 r32g32b32a32_sfloat
+vs: fullscreen
+push: i32 1
+fs: |
+  #version 450
+  layout(push_constant) uniform P { int n; } pc;
+  layout(location = 0) out vec4 o;
+  void main()
+  {
+     o = vec4(0.0, 1.0, 0.0, 1.0);
+     if ((int(gl_FragCoord.x) & 1) == 0)
+        return;
+     int i = 0;
+     while (i < pc.n) {
+        if (pc.n > 0)
+           discard;
+        i += 0;
+     }
+     o = vec4(1.0, 0.0, 0.0, 1.0);
+  }
+expect: pass

@@ -1,0 +1,28 @@
+# Shader form of demote-in-loop-maskstack: demote inside a loop, taken
+# by whole subspans in the second iteration.  The driver collects demotes
+# inside loops into a flag applied after all control flow
+# (g4vk_nir_defer_loop_demotes), so no HALT leaves the loop and the mask
+# stacks are empty at EOT.  The stored capture of the unlowered kernel is
+# demote-in-loop-maskstack.
+name: demote-in-loop
+kind: shader
+origin: driver/STATUS.md "Verification at M6", demotes inside loops left the EU mask stack unbalanced (dEQP-VK.glsl.discard.dynamic_loop_{dynamic,uniform})
+target: 16x16 r32g32b32a32_sfloat
+vs: fullscreen
+push: i32 4
+fs: |
+  #version 450
+  #extension GL_EXT_demote_to_helper_invocation : require
+  layout(push_constant) uniform P { int n; } pc;
+  layout(location = 0) out vec4 o;
+  void main()
+  {
+     float s = 0.0;
+     for (int i = 0; i < pc.n; i++) {
+        if (i == 1 && gl_FragCoord.x < 8.0)
+           demote;
+        s += 0.25;
+     }
+     o = vec4(s, gl_FragCoord.x, 0.0, 1.0);
+  }
+expect: pass

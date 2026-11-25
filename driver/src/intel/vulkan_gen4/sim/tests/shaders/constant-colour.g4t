@@ -1,0 +1,23 @@
+# A constant colour over the whole target (P5 acceptance, design 7.5): the
+# render-target write, the subspan grouping and the coverage of the two
+# full-screen triangles.  The base run uses the SIMD16 program (Gen4 keeps
+# one kernel, the widest that compiles); the INTEL_SIMD_DEBUG=fs8 run makes
+# elk emit the SIMD8 program instead.
+name: constant-colour
+kind: shader
+origin: docs/design/eu-simulator.md section 7.5, P5 acceptance
+target: 32x32 r32g32b32a32_sfloat
+vs: fullscreen
+fs: |
+  #version 450
+  layout(location = 0) out vec4 o;
+  void main()
+  {
+     o = vec4(0.25, -1.5, 1024.0, 1.0);
+  }
+tolerance: exact
+probe: 0,0 = 0.25,-1.5,1024.0,1.0
+probe: 31,31 = 0.25,-1.5,1024.0,1.0
+probe: 16,15 = 0.25,-1.5,1024.0,1.0
+expect: pass
+expect-with: INTEL_SIMD_DEBUG=fs8 -> pass

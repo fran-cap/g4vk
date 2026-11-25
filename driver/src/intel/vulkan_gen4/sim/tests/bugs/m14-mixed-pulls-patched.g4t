@@ -1,0 +1,14 @@
+# Counterpart of m14-mixed-pulls (first-acceptance item 2): the same
+# shader from the normal build, with driver/patches/0002 applied.  The
+# varying-pull offset is computed after the uniform pull's header, and the
+# tier-0 scan reports nothing.
+name: m14-mixed-pulls-patched
+kind: capture
+origin: driver/STATUS.md "Verification at M6", glsl.struct.uniform.struct_array_dynamic_index_fragment; driver/patches/0002-elk-compute-to-mrf-stop-at-uniform-pull.patch
+capture: m14-mixed-pulls-patched.g4c
+lint-only: yes
+built-from: Mesa bb986060e010, x200-mesa-27.0.0-devel-bb986060e010-g4vk-380af3dd7d79-core2 (normal build, driver/patches/0002 applied), G4VK_DEBUG=capture, deqp-vk 1.4.7.1 --deqp-case=dEQP-VK.glsl.struct.uniform.struct_array_dynamic_index_fragment under libintel_noop_drm_shim (g4x), 2026-11-25
+regenerate: |
+  As m14-mixed-pulls, from the normal build directory
+  /work/build/mesa-core2.
+expect: pass

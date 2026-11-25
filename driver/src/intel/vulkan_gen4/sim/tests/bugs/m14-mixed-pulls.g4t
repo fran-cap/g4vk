@@ -1,63 +1,35 @@
-# Example of kind: capture with an assembly fixture (P0, grammar of
-# tests/README.md section 5) and first-acceptance item 2 of the design
-# (P6).  SIMD16 program of the fragment shader of
+# First-acceptance item 2 of the design (P6).  SIMD16 program of the
+# fragment shader of
 # dEQP-VK.glsl.struct.uniform.struct_array_dynamic_index_fragment from a
 # build without driver/patches/0002: compute-to-MRF moved the varying-pull
-# offset "shl(16) m14" above the uniform pull, whose header fix-up
-# "mov(8) m14, g0" then overwrites it before the sampler ld reads it.
-# The tier-0 scan must report MRF_CLOBBER at that mov (the third
-# "mov(8) m14", the ninth instruction: ip 0x80 when nothing before it is
-# compacted, as in this listing) and nothing at the other header fix-ups.
+# offset "shl(16) m14" (ip 0x70) above the uniform pull, whose header
+# fix-up "mov(8) m14, g0" (ip 0x80) then overwrites it before the sampler
+# ld reads it.  The tier-0 scan reports MRF_CLOBBER at that mov and
+# nothing at the other header fix-ups.  The capture's disassembly ("g4sim
+# info") is the listing of artifacts/m6/m14/fs-before-8b1886f1efd5.txt
+# lines 103-136.
 #
-# Skipped until the round trip is shown (README section 5): the listing
-# below is elk's INTEL_DEBUG=fs output, not yet re-assembled and compared
-# with captured bytes.  If it does not round-trip, the fixture becomes a
-# .g4c capture.
+# Stored as a .g4c (README section 5): the elk_asm listing does not
+# round-trip to the captured bytes, so an asm fixture would not be the
+# kernel that ran.  The replay needs the
+# uniform and varying pulls (data port and sampler reads, tier 2, P7),
+# hence lint only.  The same shader from the normal build:
+# m14-mixed-pulls-patched.
 name: m14-mixed-pulls
 kind: capture
 origin: docs/research/08 (m14 compute-to-MRF); driver/STATUS.md "Verification at M6"; artifacts/m6/m14/fs-before-8b1886f1efd5.txt lines 103-136
-skip: round trip of the listing not verified yet (P6)
+capture: m14-mixed-pulls.g4c
 lint-only: yes
-built-from: Mesa bb986060e010 + driver overlay without driver/patches/0002 (the M6 experiment build), under the no-op shim, INTEL_DEBUG=fs; dEQP-VK.glsl.struct.uniform.struct_array_dynamic_index_fragment
-round-trip: not done
+built-from: Mesa bb986060e010, x200-mesa-27.0.0-devel-bb986060e010-g4vk-380af3dd7d79-EXPERIMENT-nopatches-core2 (toolchain/build-mesa.sh --skip-patches: without driver/patches/0002), G4VK_DEBUG=capture, deqp-vk 1.4.7.1 --deqp-case=dEQP-VK.glsl.struct.uniform.struct_array_dynamic_index_fragment under libintel_noop_drm_shim (g4x), 2026-11-25
 regenerate: |
-  Build without the elk patch into its own build directory (P4's
-  build-mesa.sh --skip-patches --build /work/build/mesa-core2-nopatch),
-  run the dEQP case under the shim with INTEL_DEBUG=fs (or
-  G4VK_DEBUG=capture), take the SIMD16 listing, check the round trip.
-fs16-asm: |
-  mov(8)          m14<1>UD        g0<8,8,1>UD                     { align1 nomask };
-  mov(1)          m14.2<1>UD      0x00000000UD                    { align1 nomask };
-  send(16) 14     g126<1>UW       null<8,8,1>F    0x04120301
-                  read MsgDesc: OWord Block Read MsgCtrl = 0x3 Surface = 1  mlen 1 rlen 2 { align1 nomask };
-  shl(16)         g2<1>D          g126<0,1,0>D    0x00000004UD    { align1 compr };
-  mov(8)          m14<1>UD        g0<8,8,1>UD                     { align1 nomask };
-  mov(1)          m14.2<1>UD      0x00000000UD                    { align1 nomask };
-  send(16) 14     g4<1>UW         null<8,8,1>F    0x04120303
-                  read MsgDesc: OWord Block Read MsgCtrl = 0x3 Surface = 3  mlen 1 rlen 2 { align1 nomask };
-  shl(16)         m14<1>D         g4<0,1,0>D      0x00000004UD    { align1 compr };
-  mov(8)          m14<1>UD        g0<8,8,1>UD                     { align1 nomask };
-  mov(1)          m14.2<1>UD      0x00000000UD                    { align1 nomask };
-  send(16) 14     g4<1>UW         null<8,8,1>F    0x04120304
-                  read MsgDesc: OWord Block Read MsgCtrl = 0x3 Surface = 4  mlen 1 rlen 2 { align1 nomask };
-  shl(16)         g6<1>D          g4<0,1,0>D      0x00000004UD    { align1 compr };
-  send(16) 13     g8<1>UW         g0<8,8,1>F      0x02383002
-                  sampler MsgDesc: (bti 2, sampler 0, msg_type 3, )  mlen 3 rlen 8 { align1 };
-  mov(16)         m4<1>F          g8<8,8,1>F                      { align1 compr4 };
-  mov(16)         m14<1>UD        g2<8,8,1>UD                     { align1 compr compacted };
-  nenop                                                           ;
-  send(16) 13     g16<1>UW        g0<8,8,1>F      0x02383002
-                  sampler MsgDesc: (bti 2, sampler 0, msg_type 3, )  mlen 3 rlen 8 { align1 };
-  add(16)         g2<1>D          g18<8,8,1>D     -g10<8,8,1>D    { align1 compr };
-  mov(16)         m3<1>F          g16<8,8,1>F                     { align1 compr4 };
-  mov(16)         m14<1>UD        g6<8,8,1>UD                     { align1 compr compacted };
-  nenop                                                           ;
-  send(16) 13     g4<1>UW         g0<8,8,1>F      0x02383002
-                  sampler MsgDesc: (bti 2, sampler 0, msg_type 3, )  mlen 3 rlen 8 { align1 };
-  add(16)         g12<1>D         g2<8,8,1>D      g6<8,8,1>D      { align1 compr };
-  mov(16)         m5<1>F          g4<8,8,1>F                      { align1 compr4 };
-  mov(16)         m6<1>F          g12<8,8,1>D                     { align1 compr4 };
-  mov(8)          m2<1>UD         g1<8,8,1>UD                     { align1 nomask };
-  send(16) 1      null<1>UW       g0<8,8,1>UW     0x85a04800
-                  write MsgDesc: RT write SIMD16 LastRT Surface = 0  mlen 10 rlen 0 { align1 EOT };
+  Experiment build, then the case under the shim with capture:
+    bash /toolchain/build-mesa.sh --skip-patches
+    cd /work/stage/cts-core2
+    LD_PRELOAD=/work/build/mesa-core2-nopatches/src/intel/tools/libintel_noop_drm_shim.so \
+    INTEL_STUB_GPU_PLATFORM=g4x VK_DRIVER_FILES=<icd.json naming
+    /work/build/mesa-core2-nopatches/src/intel/vulkan_gen4/libvulkan_intel_gen4.so> \
+    G4VK_DEBUG=capture G4VK_CAPTURE_DIR=<dir> G4VK_CAPTURE_FILTER=app \
+    ./deqp-vk --deqp-case=dEQP-VK.glsl.struct.uniform.struct_array_dynamic_index_fragment
+  Then a normal build (bash /toolchain/build-mesa.sh), which applies
+  patch 0002 again.
 expect: check MRF_CLOBBER@ip=0x80 count=1

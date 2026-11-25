@@ -1,0 +1,19 @@
+# First-acceptance item 1 of the design (P6), integer remainder: as
+# math-scalar-idiv with the remainder function of the math box.
+name: math-scalar-imod
+kind: shader
+origin: driver/STATUS.md "Verification at M6", integer division and modulo through elk's Gen4 math box; docs/research/08 #1
+target: 32x32 r32g32b32a32_sint
+vs: fullscreen
+push: i32 5
+fs: |
+  #version 450
+  layout(push_constant) uniform P { int d; } pc;
+  layout(location = 0) out ivec4 o;
+  void main()
+  {
+     int a = int(gl_FragCoord.x) * 7 + int(gl_FragCoord.y);
+     o = ivec4(a % pc.d, a, 0, 1);
+  }
+expect: pass
+expect-with: G4VK_DEBUG=noidivlower -> check MATH_SCALAR_NONUNIFORM

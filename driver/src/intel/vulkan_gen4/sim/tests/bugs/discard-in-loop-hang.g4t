@@ -1,0 +1,26 @@
+# First-acceptance item 3 of the design (P6): the kernel of the
+# discard-in-loop shader without the driver's terminate lowering.  elk's
+# Gen4 discard clears the pixel's bit in the kill mask and leaves the
+# channel running; its HALT (any4h) jumps only when the whole subspan is
+# dead, and the subspans here also hold a returned pixel, so the loop
+# never ends: on the X200 a GPU hang (dEQP-VK.graphicsfuzz.
+# while-inside-switch), here HANG.  F01_USED (warnings, one per executed
+# discard) is allowed to keep the log short.
+name: discard-in-loop-hang
+kind: capture
+origin: driver/STATUS.md "Verification at M6", GPU hangs: discard in a loop next to a returned pixel looped forever
+capture: discard-in-loop-hang.g4c
+allow: F01_USED
+built-from: Mesa bb986060e010, x200-mesa-27.0.0-devel-bb986060e010-g4vk-10a6b31a7929-EXPERIMENT-nopatches-core2: build-mesa.sh --skip-patches --driver <copy of driver/> with the FS terminate/demote block of g4vk_shader.c disabled and the mask-stack refusal disabled; G4VK_DEBUG=capture; tests/bugs/discard-in-loop.g4t through g4sim_vkrun under libintel_noop_drm_shim (g4x), 2026-11-25
+regenerate: |
+  cp -r /driver /work/drv-exp, then in
+  /work/drv-exp/src/intel/vulkan_gen4/g4vk_shader.c:
+    "if (deep != NULL) {"  ->  "if (deep != NULL && 0) {"
+    "if (nir->info.stage == MESA_SHADER_FRAGMENT) {" (the block with
+      nir_lower_terminate_to_demote)  ->  "if (0 && nir->info.stage == ...) {"
+  bash /toolchain/build-mesa.sh --skip-patches --driver /work/drv-exp
+  python3 sim/run-corpus.py --build /work/build/mesa-core2-nopatches --keep
+    --filter '^discard-in-loop$' --out <dir> sim/tests/bugs
+  The capture is <dir>/work/discard-in-loop/capture/*.g4c.  Then a
+  normal build (bash /toolchain/build-mesa.sh).
+expect: check HANG

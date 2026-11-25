@@ -1700,3 +1700,59 @@ the before-D run of the D session, on the S build.
 * Deployed as current: g4vk-10953065dd2c (main at `g4vk: invalidate the
   texture cache after STATE_BASE_ADDRESS`), vkcube 300 frames, error
   state clear.
+
+## g4sim (host EU simulator), tier 1
+
+`g4sim` (`src/intel/vulkan_gen4/sim/`, design `docs/design/eu-simulator.md`)
+replays a draw captured with `G4VK_DEBUG=capture` on the host: VS threads,
+setup and rasterisation in C, FS threads, render-target writes, with the
+checkers of design section 5. It is not part of the driver library and
+changes no driver behaviour. Run by `toolchain\run.ps1 -Action simtest`.
+
+* Tier 1 replays triangle lists, strips and fans without clipping into
+  colour attachments without blending, depth/stencil tests, logic ops or
+  multisampling; anything else is reported as unsupported with a reason.
+  Data port reads other than scratch, samplers, the SF/CLIP kernels and
+  the fixed-function clipper are later tiers.
+* First acceptance (design 7.5), on the host, build g4vk-380af3dd7d79:
+  1. `math-scalar-{pow,idiv,imod}` (`tests/bugs/`): with
+     `G4VK_DEBUG=nofpowlower` / `noidivlower` elk emits the math message
+     with the scalar Source Structure, the replay reports
+     `MATH_SCALAR_NONUNIFORM`, and with the checker allowed the image
+     differs from lavapipe on 512 of 1024 pixels for pow (all at odd x),
+     597 for idiv and 768 for imod (every non-upper-left pixel of a
+     subspan whose value differs from the upper-left one). Both switches
+     change the emitted code (checked in the captures' disassembly). With
+     the lowerings on, pow and imod pass; idiv ends in Check
+     `CMP_HIGH_BITS`, a simulator false positive (baseline cause A).
+  2. `m14-mixed-pulls` (`.g4c` from `build-mesa.sh --skip-patches`):
+     `g4sim lint` reports `MRF_CLOBBER` at ip 0x80, the `mov(8) m14, g0`
+     after `shl(16) m14`; `m14-mixed-pulls-patched` (normal build, patch
+     0002 applied again by the following normal build): no report.
+  3. Stored captures from an experiment build with the FS terminate and
+     demote lowering and the mask-stack refusal disabled:
+     `discard-in-loop-hang` HANG, `demote-in-loop-maskstack`
+     `MASKSTACK_AT_EOT`, `nested-loops-36` `MASKSTACK_WRAP` (lint). The
+     shader forms `discard-in-loop` and `demote-in-loop` on the normal
+     build render as lavapipe.
+  4. Corpus (825 generated cases plus `tests/bugs` and `tests/shaders`):
+     846 results in 26 s with 12 jobs, 724 Pass, 122 Check, all of them
+     listed in `driver/ci/g4sim-fails.txt`, none an image mismatch.
+  5. Not done yet: one corpus shader on the X200 compared with the
+     simulator's image.
+* The 122 baseline entries are checker reports of the interpreter and
+  checker packages, not of the replay (causes A-D in the baseline file):
+  the cmp taint survives "and ..., 1"; the implied move of a math SEND is
+  checked in disabled channels; the SIMD8 render-target header copy is 8
+  words in the model where PRM Vol. 4 2.6.7 says a whole register (PRM
+  conflict, needs a ruling); render-target data is checked in discarded
+  lanes.
+* Model choices of the replay that the PRM does not settle (no hardware
+  measurement yet): pixel (x, y) is sampled at the integer point after
+  the destination origin bias of 0.5; 8 subpixel bits, round to nearest;
+  V0 of the setup is the top-most, then left-most vertex, V1 the next
+  clockwise; the third dword of each setup coefficient group is 0; the
+  RT write with write-commit returns no data; unwritten scratch reads
+  back undefined; the r1.6 depth/stencil/AA presence bits are 0;
+  back-facing follows the pipeline's front face; integer targets clamp
+  and UNORM rounds to nearest even on conversion.

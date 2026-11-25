@@ -1,0 +1,24 @@
+# First-acceptance item 1 of the design (P6), integer divide.  A per-pixel
+# dividend and a uniform divisor: without the driver's nir_lower_idiv,
+# elk's Gen4 INT DIV message carries the divisor as the SEND source
+# (the "first operand" of the message, as the PRM orders them) and
+# elk_gfx4_math selects the scalar Source Structure from its <0;1,0>
+# region, so the math box gives the first channel's quotient to the other
+# channels of its group (docs/research/08 #1).
+name: math-scalar-idiv
+kind: shader
+origin: driver/STATUS.md "Verification at M6", integer division and modulo through elk's Gen4 math box; docs/research/08 #1
+target: 32x32 r32g32b32a32_sint
+vs: fullscreen
+push: i32 3
+fs: |
+  #version 450
+  layout(push_constant) uniform P { int d; } pc;
+  layout(location = 0) out ivec4 o;
+  void main()
+  {
+     int a = int(gl_FragCoord.x) * 7 + int(gl_FragCoord.y);
+     o = ivec4(a / pc.d, a, 0, 1);
+  }
+expect: pass
+expect-with: G4VK_DEBUG=noidivlower -> check MATH_SCALAR_NONUNIFORM

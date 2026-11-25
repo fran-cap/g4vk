@@ -1,0 +1,32 @@
+# Perspective-correct interpolation (smooth input, clip w from 1 to 1.5
+# across the target) next to a noperspective one.  The SF kernel's 1/w
+# multiply and the FS's division differ in rounding from lavapipe's, so
+# the comparison takes a relative tolerance.
+name: varying-persp
+kind: shader
+origin: docs/design/eu-simulator.md section 7.3 step 4 (setup of SMOOTH slots)
+target: 32x32 r32g32b32a32_sfloat
+vs: |
+  #version 450
+  layout(location = 0) in vec4 g4_position;
+  layout(location = 0) out vec2 v_uv;
+  layout(location = 1) noperspective out vec2 v_np;
+  void main()
+  {
+     float w = 1.0 + 0.25 * (g4_position.x + 1.0);
+     v_uv = g4_position.xy * 0.5 + 0.5;
+     v_np = v_uv;
+     gl_Position = vec4(g4_position.xyz * w, w);
+  }
+fs: |
+  #version 450
+  layout(location = 0) in vec2 v_uv;
+  layout(location = 1) noperspective in vec2 v_np;
+  layout(location = 0) out vec4 o;
+  void main()
+  {
+     o = vec4(v_uv, v_np);
+  }
+tolerance: rel 1e-5
+expect: pass
+expect-with: INTEL_SIMD_DEBUG=fs8 -> pass
