@@ -1,0 +1,16 @@
+# First-acceptance item 3 of the design (P6): the kernel of the
+# demote-in-loop shader without the driver's deferral of demotes inside
+# loops.  elk follows the demote with a HALT that leaves the loop once the
+# whole subspan is demoted; the loop's entries stay on the EU mask stack,
+# which on the X200 broke later shaders on the same EU (4 glsl FS cases
+# after dEQP-VK.glsl.discard.dynamic_loop_{dynamic,uniform}).  Here
+# MASKSTACK_AT_EOT for the threads whose subspans all take the HALT.
+name: demote-in-loop-maskstack
+kind: capture
+origin: driver/STATUS.md "Verification at M6", demotes inside loops left the EU mask stack unbalanced for later shaders
+capture: demote-in-loop-maskstack.g4c
+allow: F01_USED
+built-from: Mesa bb986060e010, x200-mesa-27.0.0-devel-bb986060e010-g4vk-10a6b31a7929-EXPERIMENT-nopatches-core2 (as discard-in-loop-hang: FS terminate/demote block of g4vk_shader.c and the mask-stack refusal disabled); G4VK_DEBUG=capture; tests/bugs/demote-in-loop.g4t through g4sim_vkrun under libintel_noop_drm_shim (g4x), 2026-11-25
+regenerate: |
+  As discard-in-loop-hang, with --filter '^demote-in-loop$'.
+expect: check MASKSTACK_AT_EOT
