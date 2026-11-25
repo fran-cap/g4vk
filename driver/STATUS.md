@@ -1514,3 +1514,78 @@ kill toggling at 00:27, journal) interrupted nothing.
   `Merge review fixes: shaders and compute`): hand tests above, `api.smoke`
   triangles and `wsi.xcb.swapchain.render.basic` pass, vkcube 300 frames,
   error state clear.
+
+## Performance milestone (packages R0, A, E1, C, B)
+
+The CPU cost per draw and per submission was the bottleneck (baseline
+report and design in `artifacts/perf/`, git-ignored). The work landed as
+R0 (counters behind `G4VK_PERF`, the hand benchmark `driver/tools/g4bench`,
+the split of `genX_draw.c` and unused scaffolding) and four packages
+merged in this order, each built warning-free and run on the X200 before
+the next: A (device-level BO cache, `Merge perf package A`), E1 (program
+signature cache), C (draw state cache), B (submission: per-segment
+object lists, `I915_EXEC_NO_RELOC`). No package needed a revert or a
+build fix. A/B switches: `G4VK_DEBUG=nostatecache`, `noprogcache`,
+`forcereloc`; with each, every g4bench image is identical to the run
+without it and to R0 (`run-perf.sh`, `run-toggle.sh` 14 classes).
+
+g4bench, counters off, 100 frames, median of three runs, ms per frame
+(record / submit / wait); vkmark 800x600 and vkcube IMMEDIATE:
+
+| Step | build | draws 1000 same | draws 10 same | draws 1000 all | GEM creates per frame | vkmark | vkcube 500x500 / 1280x800 |
+|---|---|---|---|---|---|---|---|
+| baseline | 731d514262c5 | 14.4 (8.7 / 1.6 / 4.1) | 0.60 | 19.3 | 18 | 197 | 335 / 100 fps |
+| R0 | 216d734278df | 14.40 (8.69 / 1.64 / 4.07) | 0.600 | 19.14 | 18 | 196 | 335 / 101 |
+| + A | 21f6dd8083c5 | 11.19 (5.99 / 1.13 / 4.07) | 0.305 | 15.24 | 0 (setup only) | 196 | 336 / 101 |
+| + E1 | 396d33e43eb4 | 9.22 (4.02 / 1.16 / 4.07) | 0.286 | 15.48 | 0 | 196 | 335 / 101 |
+| + C | 9567c31250aa | 3.65 (2.92 / 0.12 / 0.61) | 0.246 | 14.54 (10.87 / 1.02 / 2.64) | 0 | 196 | 336 / 101 |
+| + B, final | a729f43b76da | 3.85 (3.17 / 0.07 / 0.61) | 0.241 | 13.33 (10.37 / 0.31 / 2.65) | 0 | 197 | 335 / 101 |
+
+* 1000 identical draws: 14.4 to 3.85 ms per frame (3.7x). The GPU time
+  falls with the CPU time (wait 4.07 to 0.61 ms) because the GPU no longer
+  re-reads unchanged state. 10 draws: 0.60 to 0.24 ms.
+* `draws 1000 all` (texture, uniform and pipeline changes on every draw)
+  gains less (19.3 to 13.3 ms): binding tables and samplers are still
+  written per draw, and the program signature never hits there (E1 costs
+  about 1.5 % on this case).
+* vkmark and vkcube do not move: vkcube is GPU-bound on its linear
+  swapchain images (design2, package S, still open) and draws once per
+  render pass, after which the draw state cache re-emits everything.
+* B makes `draws 1000 same` 0.2 ms slower in record time although it does
+  not touch recording: perf stat shows the same instruction count with
+  8 % more cycles and 37 % more L1 instruction-cache misses, a code layout
+  effect of the larger `g4vk_queue.c` on the Core 2.
+* Counters: the BO cache serves every batch, state and temporary BO after
+  warm-up and stays under 6 MB of GEM objects system-wide in 600-frame
+  runs (cap 16 MiB); `signature_hits` is N-1 per frame for unchanged
+  programs; the `skip_*` counters show each group re-emitted only on
+  change; `exec_no_reloc` covers every execbuf with relocations after the
+  first four, with no presumed-offset mismatch; a command buffer with 768
+  segments passes 15 objects per execbuf at most instead of 143.
+* NO_RELOC fallback (K1): `i915_gem_drop_caches` does not unbind objects
+  on this machine, so eviction could not be provoked; `driver/tools/k1test`
+  forces a target to a new placement under NO_RELOC instead (8 of 8 rounds
+  relocated, kernel 6.8). Resubmission and SIMULTANEOUS_USE resubmission
+  (`G4B_RESUBMIT=1/2`) give the image of the re-recording run.
+* CTS against `driver/ci/g4vk-gm45-fails.txt` on the final build, no
+  unexpected result: `api.smoke` 8 Pass; `wsi.xcb.swapchain.*` 26 Pass
+  (`render.*` 7); `draw.*` 948; `dynamic_state.*` 64;
+  `fragment_operations.*` 66; `api.command_buffers.*` 51;
+  `api.object_management.*` 404, 4 Warn (as in M6); `query_pool.*` 400;
+  `multiview.*` (1/3) 79, 53 expected; `rasterization.*` (1/2) 56;
+  `compute.*` (1/3) 31; `memory.*` 3323; `synchronization.*` (1/2) 967;
+  `api.copy_and_blit.*` (1/4) 8499; `api.image_clearing.*` 13404;
+  `renderpasses.*` (1/4) 5775, 1 expected; `binding_model.*` (1/2) 6951,
+  61 expected; `texture.*` 4769, 260 expected;
+  `pipeline.monolithic.{depth,stencil,multisample,sampler}.*` (1/2)
+  17918, 1 expected; `glsl.{loops,discard,functions}.*` (1/2) 509;
+  `graphicsfuzz.*` (1/5) 152, 2 expected. Per package, the groups closest
+  to its change ran on its own build (draw.* also with `forcereloc`,
+  identical results). Error state clear after every group and run; no GPU
+  hang or segfault logged (dmesg counts 10 and 26 unchanged, all older).
+  Baseline unchanged.
+* Not run: a full sweep; the two-thread record-and-free and the
+  heap-near-full hand tests of the BO cache; `INTEL_DEBUG=bat` on a split
+  command buffer.
+* Deployed as current: g4vk-a729f43b76da (main at `g4vk: k1test, the
+  kernel check behind NO_RELOC`), vkcube 300 frames, error state clear.
