@@ -63,14 +63,14 @@ Hardware manuals quoted: `reference/intel-prm-g45/Vol_4_G45_subsystem.pdf`
 | 6 | No texture-cache invalidation on G4X/ILK for render-to-texture and texture barriers (PIPE_CONTROL with Write Cache Flush only) | crocus (Gen4.5/5); related comment in i915 | PLAUSIBLE: source + g4vk measurement of a different path | medium-low | only with a GL reproducer |
 | 7 | Shadow compare (`sample_c`) on array surfaces is emitted unguarded on Gen4; on GM45 it hangs the GPU | elk / crocus (Gen4) | PLAUSIBLE: source + g4vk hang; GL reachability via EXT_texture_array UNVERIFIED | medium | yes, if `shadow2DArray` hangs crocus on GM45 |
 | 8 | `textureSize` single-layer fix-up clamps only component 2; a 1D array with one layer reports 0 layers | elk (Gen4-6) | PLAUSIBLE: source + g4vk measurement on Gen4.5; GL-visible only on Gen6 | low-medium | needs Sandybridge hardware |
-| 9 | FS with a pull-constant load cannot spill: "Register spilling not supported with m14 used" | elk (Gen4/5) | KNOWN upstream limitation (fdo #86469, #90631, #91259 are the Gen6 relatives); lead "m14 scheduling bug" itself UNVERIFIED | high (limitation), n/a (bug) | no (known); possible improvement patch |
+| 9 | compute-to-MRF hoists a varying-pull offset into m14 above a uniform pull that reuses m14 (uniform pull gets its MRF only after the pass has run): one pull goes out with another pull's offsets | elk (Gen4-6 FS) | CONFIRMED in source; clobber visible in a GM45 `INTEL_DEBUG=fs` dump; intermittency of the test unexplained | medium-high | yes, once a GL shader_test on crocus shows it |
 | 10 | `*ERROR* failed to set rcs0 head to zero` logged on every hang reset on GM45 | i915 ring submission | CONFIRMED in a g4vk hang log on 6.8.12; code changed in mainline since | low | re-test on a current kernel first |
 | 11 | crocus G41 CI expectations (`vertex.texturecubelod`, cube mipmap/filtering) match g4vk hardware measurements | crocus / hardware | KNOWN, root cause unknown | n/a | no patch; supporting data only |
 | - | Leads 4, 5, 6, 8, logic op, cube REPEAT, `cliprects_ptr`, elk asserts on Gen7-only opcodes | various | NOT A BUG / OURS | high | no |
 | - | Hard machine freeze during `draw.renderpass.*` | i915 / platform | UNVERIFIED, no concrete lead | - | no |
 
 Mapping from the ten leads handed over: lead 1 -> #2, lead 2 -> #1, lead 3 ->
-#9, lead 4/5/6/8 -> "Not a bug / ours", lead 7 -> #6, lead 9 -> #7 (shadow) and
+#9 (root-caused from the driver agent's dump), lead 4/5/6/8 -> "Not a bug / ours", lead 7 -> #6, lead 9 -> #7 (shadow) and
 "ours" (logic op), lead 10 -> #10 and "ours" (cliprects). Candidates #3, #4,
 #5, #8 and #11 are additional findings.
 
@@ -488,41 +488,95 @@ SNB. Not testable on the X200s through GL.
 
 ---
 
-## 9. elk Gen4/5: spilling is impossible in a shader that pulls constants (lead "m14")
+## 9. elk Gen4-6 FS: compute-to-MRF moves a varying-pull offset into m14 across a uniform pull that reuses m14 (lead "m14")
 
-**Status: the limitation is real and KNOWN upstream; the "intermittent
-register-scheduling bug involving m14" as handed over could not be found in
-STATUS, the docs, the driver or the artifacts and is UNVERIFIED.**
+**Status: CONFIRMED in source; the generated code captured on GM45 shows the
+clobbered payload. Not a scheduler defect. The pass/fail variation of the test
+is not explained.**
 
-What the source shows:
+### Observation (driver agent, GM45, `INTEL_DEBUG=fs`; recorded in STATUS "Verification at M6", no dump stored)
 
-* A uniform pull-constant load uses `m14` on Gen4/5
-  (`elk_lower_logical_sends.cpp:1940-1947`, `FIRST_PULL_LOAD_MRF` 13 at
-  `elk_eu.h:1914`); the varying form writes `m13..m15`
-  (`elk_lower_logical_sends.cpp:1529-1543`).
-* SIMD8 spills need `m14..m15`, SIMD16 `m13..m15`
-  (`elk_fs_reg_allocate.cpp:463-467`).
-* Before the first spill the allocator refuses if any spill MRF is used
-  anywhere in the program: `fs->fail("Register spilling not supported with
-  m%d used", i)` (`elk_fs_reg_allocate.cpp:963-975`).
-* The comment at `elk_lower_logical_sends.cpp:1941-1945` argues the pull-load
-  MRF is safe to share with spills ("generates and uses its MRF within a
-  single IR instruction"), but `get_used_mrfs()`
-  (`elk_fs_reg_allocate.cpp:398-424`) does not exempt it, so the compile
-  fails instead.
+`dEQP-VK.glsl.struct.uniform.struct_array_dynamic_index_fragment`, SIMD16 FS
+with three constant-offset UBO pulls and three varying-offset pulls:
 
-Consequence: on Gen4/5 a fragment shader that reads any UBO through a pull
-load and also needs to spill does not compile. The same message is in old
-reports for Sandybridge (fdo #86469, #90631, #91259).
+* each uniform pull builds its header in m14 (`mov(8) m14, g0`,
+  `mov(1) m14.2, 0`, `send(16) 14`);
+* one varying pull's offset is computed straight into the message register
+  (`shl(16) m14<1>D g4<0,1,0>D 0x4 {compr}`), and the next uniform pull's
+  header then overwrites m14;
+* that varying pull's `send(16) 13` (m13 header, offsets in m14-m15) goes out
+  with whatever a later pull left in m14.
 
-A possible improvement patch: exempt single-instruction MRF users (uniform
-pull loads) from `get_used_mrfs()`. The varying form writes `m14` with a
-separate MOV and must stay excluded.
+### Cause in source
 
-Human steps: provide the original observation for the lead (test name, error
-string or miscompile). If it is this compile failure, it is a known limit
-that g4vk hits harder than crocus because every UBO is pulled (see Part A
-item 6).
+* A Gen4-6 varying pull uses m13..m15: header at `FIRST_PULL_LOAD_MRF`
+  (13 on Gen4/5, `elk_eu.h:1914`), offset written by a separate
+  `MOV m14, offset` (`elk_lower_logical_sends.cpp:1529-1543`). That lowering
+  happens in `lower_logical_sends` (`elk_fs.cpp:5620`).
+* A uniform pull gets its MRF only in `lower_uniform_pull_constant_loads()`:
+  `inst->base_mrf = FIRST_PULL_LOAD_MRF(devinfo->ver) + 1; inst->mlen = 1;`
+  (`elk_lower_logical_sends.cpp:1940-1947`), called at `elk_fs.cpp:5694`. The
+  comment there says: "We know it's safe to use this MRF because nothing else
+  does except for register spill/unspill". On Gen4-6 that is false: it is the
+  varying pull's first offset register.
+* `compute_to_mrf()` runs at `elk_fs.cpp:5604`, `:5646` and `:5663`, all
+  **before** `:5694`. While it scans backwards from `MOV m14, vgrf` for the
+  instruction that produced the vgrf, the only thing that stops it at a
+  message-register user is `scan_inst->mlen > 0 && scan_inst->base_mrf != -1`
+  (`elk_fs.cpp:2742-2751`). A not-yet-lowered
+  `ELK_FS_OPCODE_UNIFORM_PULL_CONSTANT_LOAD` has `mlen == 0` and
+  `base_mrf == -1`, so the pass walks past it and rewrites the producing
+  `SHL` to write m14 directly - above a uniform pull that will clobber m14 in
+  the generator.
+* The schedulers see consistent dependencies for the already-broken order
+  (the uniform pull is by then a known m14 writer), which is why the result
+  looks like a scheduling problem.
+
+Scope: every `devinfo->ver < 7` FS that has a constant-offset pull between the
+computation of a varying-pull offset and that pull's send (Gen6 uses m16/m17
+the same way). In GL this needs a fragment shader with both kinds of pull,
+i.e. uniform or UBO data outside the pushed ranges read at a constant offset
+and a dynamically indexed read.
+
+Not explained: the same code was captured from a passing run, and the test
+failed 3 of 6 and later 1 of 6 runs. The generated code is deterministic, so
+the variation must come from the data in m14 or from the comparison; that
+needs to be understood before anything is claimed upstream.
+
+### Fix sketch
+
+Any of: assign `base_mrf`/`mlen` to the uniform pull when it is emitted on
+`ver < 7` (so `compute_to_mrf`, `remove_duplicate_mrf_writes` and the
+schedulers all see it); or make the `compute_to_mrf` scan stop at
+`ELK_FS_OPCODE_UNIFORM_PULL_CONSTANT_LOAD` when the destination overlaps
+`FIRST_PULL_LOAD_MRF + 1`; or move `lower_uniform_pull_constant_loads` ahead
+of the first `compute_to_mrf`. The first is the most robust. The stale
+comment should go in the same change.
+
+### Reproducer without g4vk
+
+piglit shader_test on crocus GM45/ILK/SNB: a fragment shader with a uniform
+array large enough not to be pushed (or a UBO beyond the four pushed ranges),
+reading three elements at constant indices and three at indices taken from
+`uniform int`s, interleaved as in the CTS case; compare against the same
+values passed as plain uniforms. `INTEL_DEBUG=fs` shows the `shl ... m14`
+followed by `mov(8) m14, g0` if the pattern is hit. Whether crocus' push
+layout lets both pull kinds occur in one shader on Gen4 is UNVERIFIED.
+
+### Existing reports
+
+None found. The old "Register spilling not supported with m14 used" reports
+(fdo #86469, #90631, #91259) are a different m14 conflict: a shader that pulls
+constants cannot spill because `get_used_mrfs()`
+(`elk_fs_reg_allocate.cpp:398-424`, check at `:963-975`) counts the pull's
+m14. That is a known limitation, not seen in the M6 sweeps, and relevant to
+g4vk only because every UBO is a pull (Part A item 6).
+
+### What a human has to do
+
+Save the `INTEL_DEBUG=fs` dump of the CTS case under `artifacts/`, explain the
+intermittency, build the GL shader_test and confirm the miscompile on stock
+crocus, then write the elk patch and test personally.
 
 ---
 
@@ -618,8 +672,14 @@ Bounded review; not an audit. Most severe first.
    `glsl.struct.uniform.struct_array_dynamic_index_fragment` alone. The
    comment "crocus uses PIPE_CONTROL's Texture Cache Flush Enable on G4X" is
    stronger than the source: crocus requests that bit only for CPU-written
-   buffers and one blit path, never for render-to-texture (candidate 6). An
-   A/B run (each fix alone) would settle both.
+   buffers and one blit path, never for render-to-texture (candidate 6). The
+   second witness, `struct_array_dynamic_index_fragment`, is now known to be
+   miscompiled by elk (candidate 9: one varying pull is sent with another
+   pull's offsets) and still fails 1 run in 6 with the cache flush in place.
+   So neither cited test isolates the sampler cache: each has an independent
+   compiler explanation. The texture-cache flush may still be right, but its
+   evidence is currently confounded. An A/B run (each fix alone, on a shader
+   that has neither a uniform divisor nor mixed pulls) would settle it.
 
 3. **"L-shaped memory" is probably the wrong explanation for the detiling
    failure.** `g4vk_compute.c:868-871` and STATUS ("Image shadows") say the
@@ -655,11 +715,18 @@ Bounded review; not an audit. Most severe first.
 
 6. **Every UBO is a pull load, so any fragment shader that needs to spill and
    reads a UBO fails to compile** ("Register spilling not supported with m14
-   used", candidate 9). Variants are compiled at draw time, so this surfaces
+   used", see the end of candidate 9). The same design choice is what makes
+   the candidate 9 miscompile reachable: constant-offset and dynamic UBO reads
+   in one fragment shader always mix both pull kinds. Until elk is fixed, a
+   driver-side guard is possible without touching `third_party`: emit
+   constant-offset loads through the varying path (make the offset opaque to
+   elk) whenever the shader also has a dynamic load, or push the first ranges. Variants are compiled at draw time, so this surfaces
    as a draw-time refusal rather than at pipeline creation. Pushing the first
    UBO ranges (elk supports four, crocus does it) would remove most cases.
 
-7. **STATUS.md consistency.** The introduction has a dangling sentence
+7. **STATUS.md consistency (as read at the start of this review; a
+   "Verification at M6" section has reportedly been added since).** The
+   introduction has a dangling sentence
    ("Pipeline statistics and" before "M6 claims"), and four places refer to a
    "Verification at M6" section that the file does not contain. The M6 claims
    (sampler-cache behaviour, the depth-layer hang, the idiv measurement) have
@@ -690,5 +757,6 @@ cacheline exceeds 52), `genX(host_op_indirect_draw)` (`genX_draw.c:2564-2617`).
 | #5 | crocus, VS reading `s[i].b` from a struct-array UBO with a uniform index (if UBOs are exposed on GM45) | reads `s[i].a` |
 | #6 / Part A 2 | (a) g4vk A/B: barrier with MI_FLUSH only vs. with the PIPE_CONTROL, idiv lowering on/off, on the two cited tests; (b) crocus piglit FBO render-then-sample tests | (a) which fix each test needs; (b) stale texels |
 | #7 | crocus piglit `ext_texture_array` shadow tests with the hang watchdog | "GPU HANG" in dmesg |
+| #9 | (a) save the `INTEL_DEBUG=fs` dump of `struct_array_dynamic_index_fragment` under `artifacts/`; run it 20 times and log the failing pixels and the index values to explain the intermittency; (b) crocus shader_test with constant-index and dynamic-index reads of a non-pushed uniform array | (a) failures only where the clobbered pull's index differs from the one whose offsets it inherits; (b) wrong element read, `shl ... m14` followed by `mov(8) m14, g0` in the dump |
 | #10 | current mainline kernel, one provoked hang | error-level message still printed |
 | Part A 4 | re-run `glsl.texture_functions.query.texturesamples.*` on the current build, check dmesg | segfault IP inside the driver or not |
