@@ -263,6 +263,8 @@ g4val_shim_config_from_env(struct g4val_shim_config *cfg)
       cfg->capture_dir = s;
    if ((s = getenv("G4VAL_CAPTURE_ALL")) != NULL && *s)
       cfg->capture_all = strcmp(s, "0") != 0;
+   if ((s = getenv("G4VAL_CAPTURE_LOG")) != NULL && *s)
+      cfg->capture_log = strcmp(s, "0") != 0;
    if ((s = getenv("G4VAL_CAPTURE_MAXBO")) != NULL && *s) {
       if (parse_u64(s, &v) && v <= UINT64_MAX / 1024)
          cfg->capture_maxbo = v * 1024;
@@ -1060,6 +1062,14 @@ capture_finish(struct g4val_capture *cap)
          warned = true;
       }
       return;
+   }
+   if (g.cfg.capture_log) {
+      /* stdout, not stderr: the same stdio stream as the test program's
+       * own progress lines, so the order between them is kept.
+       */
+      const char *name = strrchr(path, '/');
+      printf("g4val-shim: capture %s\n", name != NULL ? name + 1 : path);
+      fflush(stdout);
    }
    if (g.cfg.check_path == NULL)
       return;

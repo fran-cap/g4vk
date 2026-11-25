@@ -39,6 +39,11 @@
  *                  every other object up to this size; larger objects are
  *                  metadata only.  0: contents of every object.
  *    G4VAL_CAPTURE_MAX    stop writing after this many files (0: no limit)
+ *    G4VAL_CAPTURE_LOG=1  after each capture file, the line
+ *                  "g4val-shim: capture <file name>" on the process's
+ *                  stdout, flushed: in the order of the test program's own
+ *                  stdout lines, so that a runner attributes each execbuf
+ *                  to the test case running (toolchain/validate)
  *    G4VAL_ONLY    "stream:seq" or "stream:seq-seq": capture only these
  *    G4VAL_CHECK   path of g4vk-batchcheck: run "check FILE" on every
  *                  capture written (synchronously, LD_PRELOAD removed); its
@@ -81,6 +86,7 @@ struct g4val_shim_config {
    uint32_t busy;
    const char *capture_dir;
    bool capture_all;
+   bool capture_log;         /* G4VAL_CAPTURE_LOG */
    uint64_t capture_maxbo;   /* bytes; 0: no limit */
    uint64_t capture_max;     /* files; 0: no limit */
    bool only;                /* G4VAL_ONLY given */
