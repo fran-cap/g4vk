@@ -35,6 +35,7 @@ libg4val_files = files(
   'g4val_rules_unit.c',
   'g4val_rules_surf.c',
   'g4val_rules_blt.c',
+  'g4val_rules_p4.h',
   # P5
   'g4val_record.c',
   'g4val_record.h',
