@@ -385,6 +385,9 @@ struct g4vk_device {
     */
    struct g4vk_bo *trivial_batch_bo;
 
+   /* Batch, state and temporary BOs of command buffers (g4vk_bo.h). */
+   struct g4vk_bo_cache bo_cache;
+
    /* Bumped for every execbuf; see g4vk_bo::exec_serial. */
    uint64_t exec_serial;
 

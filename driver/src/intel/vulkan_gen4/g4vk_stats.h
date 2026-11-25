@@ -17,7 +17,7 @@
  * Off, each hook is one predictable branch on a global.
  *
  * Counters whose feature does not exist yet (state-cache skips, signature
- * hits, the BO cache, NO_RELOC) are listed so that the later work only has
+ * hits, NO_RELOC) are listed so that the later work only has
  * to increment them; until then they stay zero and are not printed.
  *
  * G4VK_DEBUG is a comma-separated list:
@@ -86,8 +86,10 @@
  *   variant_lookups     VS/FS/CLIP/SF variant hash lookups
  *   variant_compiles, compile_ns
  *   gem_creates, gem_create_bytes, mmaps
- *   bo_cache_hits, bo_cache_misses, bo_cached_bytes   (zero until there
- *                       is a BO cache)
+ *   bo_cache_hits, bo_cache_misses   g4vk_bo_cache_get calls served from
+ *                       the device's BO cache, and those that created a BO
+ *   bo_cached_bytes     bytes handed out from the cache (GEM_CREATE bytes
+ *                       saved), not the bytes currently cached
  *   execbufs
  *   exec_objects        validation-list entries, summed;
  *   exec_objects_max    the largest list (a maximum: the delta line shows

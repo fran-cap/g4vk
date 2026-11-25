@@ -3,19 +3,22 @@
  * SPDX-License-Identifier: MIT
  *
  * GEM buffer objects.  Modelled on crocus_bufmgr.c (GEM_CREATE, GEM_CLOSE,
- * GEM_MMAP_OFFSET with I915_MMAP_OFFSET_WC) and hasvk anv_gem.c, minus the
- * BO cache and every LLC / softpin / local-memory path.
+ * GEM_MMAP_OFFSET with I915_MMAP_OFFSET_WC, the bucketed BO cache with its
+ * busy check and idle-time cleanup) and hasvk anv_gem.c, minus MADV and
+ * every LLC / softpin / local-memory path.
  */
 
 #include "g4vk_bo.h"
 #include "g4vk_private.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <string.h>
 #include <sys/mman.h>
 
 #include "drm-uapi/i915_drm.h"
 #include "common/intel_gem.h"
+#include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
 
@@ -72,30 +75,66 @@ gem_mmap_wc(int fd, uint32_t handle, uint64_t size, int *err,
    return map;
 }
 
-VkResult
-g4vk_bo_create(struct g4vk_device *device, uint64_t size,
-               struct g4vk_bo **bo_out)
+/* A new BO of @size bytes (page-aligned), mapped write-combined if @map.
+ * Logs nothing: on failure *step names what failed and *err holds the
+ * negative errno.
+ */
+static VkResult
+bo_alloc(struct g4vk_device *device, uint64_t size, bool map,
+         struct g4vk_bo **bo_out, const char **step, int *err)
 {
+   *step = "host allocation";
+   *err = -ENOMEM;
    struct g4vk_bo *bo = vk_zalloc(&device->vk.alloc, sizeof(*bo), 8,
                                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    if (bo == NULL)
-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   size = align64(size, 4096);
-
-   int ret = gem_create(device->fd, size, &bo->gem_handle);
-   if (ret) {
+   *step = "GEM_CREATE";
+   *err = gem_create(device->fd, size, &bo->gem_handle);
+   if (*err) {
       vk_free(&device->vk.alloc, bo);
-      return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                       "GEM_CREATE of %" PRIu64 " bytes failed: %s",
-                       size, strerror(-ret));
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
-
    bo->size = size;
    bo->refcount = 1;
    g4vk_stat_dev(device, gem_creates, 1);
    g4vk_stat_dev(device, gem_create_bytes, size);
+
+   if (map) {
+      void *m = gem_mmap_wc(device->fd, bo->gem_handle, size, err, step);
+      if (m == MAP_FAILED) {
+         gem_close(device->fd, bo->gem_handle);
+         vk_free(&device->vk.alloc, bo);
+         /* Driver-internal memory: out of device memory, not a map
+          * failure, as far as the application is concerned.
+          */
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
+      g4vk_stat_dev(device, mmaps, 1);
+      VG(VALGRIND_MALLOCLIKE_BLOCK(m, size, 0, 1));
+      bo->map = m;
+   }
+
    *bo_out = bo;
+   return VK_SUCCESS;
+}
+
+VkResult
+g4vk_bo_create(struct g4vk_device *device, uint64_t size,
+               struct g4vk_bo **bo_out)
+{
+   size = align64(size, 4096);
+
+   const char *step;
+   int err;
+   VkResult result = bo_alloc(device, size, false, bo_out, &step, &err);
+   if (result == VK_ERROR_OUT_OF_HOST_MEMORY)
+      return vk_error(device, result);
+   if (result != VK_SUCCESS) {
+      return vk_errorf(device, result, "%s of %" PRIu64 " bytes failed: %s",
+                       step, size, strerror(-err));
+   }
    return VK_SUCCESS;
 }
 
@@ -150,6 +189,235 @@ g4vk_bo_map(struct g4vk_device *device, struct g4vk_bo *bo)
 
    VG(VALGRIND_MALLOCLIKE_BLOCK(map, bo->size, 0, 1));
    return VK_SUCCESS;
+}
+
+/* ------------------------------------------------------------------------
+ * BO cache (see g4vk_bo.h)
+ *
+ * Why a cached BO is never handed out while the GPU may still use it: a
+ * BO is put only by the owner of its last reference, i.e. when the command
+ * buffer that used it is reset or freed, which Vulkan allows only once the
+ * command buffer is no longer pending.  The CPU jobs of a submission
+ * (compute dispatches reading and writing temporaries through their maps)
+ * run inside vkQueueSubmit, so they are over by then too.  In addition
+ * g4vk_bo_cache_get asks the kernel (GEM_BUSY) and skips a BO that any
+ * request still uses, which covers command buffers freed while pending (an
+ * application bug) and the device-lost paths that return before the GPU
+ * finished, at one ioctl per hit.  Nothing can submit a cached BO meanwhile
+ * (no reference to it is left), so it stays idle once it is idle.  GPU
+ * caches holding the old contents at the same GTT address are the
+ * consumer's concern: every segment starts with the state and instruction
+ * cache invalidation of emit_render_context, and temporaries are sampled
+ * only after a barrier that invalidates the texture cache.
+ * ------------------------------------------------------------------------ */
+
+/* Busy entries looked at per get before a new BO is created instead: the
+ * list is most-recent-first, so behind a busy entry the next one is likely
+ * busy too.
+ */
+#define G4VK_BO_CACHE_BUSY_TRIES 4
+
+static uint64_t
+bucket_size(uint32_t i)
+{
+   if (i < 2)
+      return (8 + 4 * i) * 1024;
+   if (i == G4VK_BO_CACHE_BUCKETS - 1)
+      return 4 * 1024 * 1024;
+   const uint64_t base = 16384ull << ((i - 2) / 4);
+   return base + base / 4 * ((i - 2) % 4);
+}
+
+/* The smallest bucket that holds @size bytes, or -1 if none does. */
+static int
+bucket_index(uint64_t size)
+{
+   for (uint32_t i = 0; i < G4VK_BO_CACHE_BUCKETS; i++) {
+      if (bucket_size(i) >= size)
+         return i;
+   }
+   return -1;
+}
+
+static bool
+bo_busy(struct g4vk_device *device, struct g4vk_bo *bo)
+{
+   struct drm_i915_gem_busy busy = { .handle = bo->gem_handle };
+   /* A failed query counts as busy: the BO then ages out of the cache. */
+   if (intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_BUSY, &busy))
+      return true;
+   return busy.busy != 0;
+}
+
+/* Under the lock: takes @bo out of the cache. */
+static void
+cache_unlink(struct g4vk_bo_cache *cache, struct g4vk_bo *bo)
+{
+   list_del(&bo->cache_link);
+   list_del(&bo->cache_lru);
+   cache->bytes -= bo->size;
+}
+
+/* Under the lock: moves the BOs to free onto @freed (through cache_lru),
+ * from the oldest: all of them if @all, else those idle in the cache for
+ * longer than G4VK_BO_CACHE_IDLE_NS and the oldest beyond
+ * G4VK_BO_CACHE_MAX_BYTES.  The caller frees them after unlocking.
+ */
+static void
+cache_trim(struct g4vk_bo_cache *cache, int64_t now, bool all,
+           struct list_head *freed)
+{
+   while (!list_is_empty(&cache->lru)) {
+      struct g4vk_bo *bo =
+         list_last_entry(&cache->lru, struct g4vk_bo, cache_lru);
+      if (!all && cache->bytes <= G4VK_BO_CACHE_MAX_BYTES &&
+          now - bo->cache_time_ns <= G4VK_BO_CACHE_IDLE_NS)
+         break;
+      cache_unlink(cache, bo);
+      list_addtail(&bo->cache_lru, freed);
+   }
+}
+
+/* Closes the BOs cache_trim collected (each holds its last reference; a BO
+ * the GPU still uses is kept alive by the kernel until it is idle).
+ */
+static void
+free_list(struct g4vk_device *device, struct list_head *freed)
+{
+   list_for_each_entry_safe(struct g4vk_bo, bo, freed, cache_lru) {
+      list_del(&bo->cache_lru);
+      g4vk_bo_unref(device, bo);
+   }
+}
+
+/* Empties the cache; returns whether it held anything. */
+static bool
+cache_drain(struct g4vk_device *device)
+{
+   struct g4vk_bo_cache *cache = &device->bo_cache;
+   struct list_head freed;
+   list_inithead(&freed);
+
+   simple_mtx_lock(&cache->lock);
+   cache_trim(cache, 0, true, &freed);
+   simple_mtx_unlock(&cache->lock);
+
+   const bool any = !list_is_empty(&freed);
+   free_list(device, &freed);
+   return any;
+}
+
+void
+g4vk_bo_cache_init(struct g4vk_device *device)
+{
+   struct g4vk_bo_cache *cache = &device->bo_cache;
+   simple_mtx_init(&cache->lock, mtx_plain);
+   cache->bytes = 0;
+   list_inithead(&cache->lru);
+   for (uint32_t i = 0; i < G4VK_BO_CACHE_BUCKETS; i++)
+      list_inithead(&cache->buckets[i]);
+}
+
+void
+g4vk_bo_cache_finish(struct g4vk_device *device)
+{
+   cache_drain(device);
+   simple_mtx_destroy(&device->bo_cache.lock);
+}
+
+/* An idle cached BO of bucket @b, or NULL. */
+static struct g4vk_bo *
+cache_take(struct g4vk_device *device, int b)
+{
+   struct g4vk_bo_cache *cache = &device->bo_cache;
+   struct g4vk_bo *found = NULL;
+   uint32_t tries = 0;
+
+   simple_mtx_lock(&cache->lock);
+   list_for_each_entry(struct g4vk_bo, bo, &cache->buckets[b], cache_link) {
+      if (!bo_busy(device, bo)) {
+         found = bo;
+         break;
+      }
+      if (++tries == G4VK_BO_CACHE_BUSY_TRIES)
+         break;
+   }
+   if (found != NULL)
+      cache_unlink(cache, found);
+   simple_mtx_unlock(&cache->lock);
+   return found;
+}
+
+VkResult
+g4vk_bo_cache_get(struct g4vk_device *device, uint64_t size, bool map,
+                  struct g4vk_bo **bo_out)
+{
+   size = align64(MAX2(size, 1), 4096);
+   const int b = bucket_index(size);
+   if (b >= 0) {
+      size = bucket_size(b);
+      struct g4vk_bo *bo = cache_take(device, b);
+      if (bo != NULL && (!map || g4vk_bo_map(device, bo) == VK_SUCCESS)) {
+         assert(bo->size == size && bo->refcount == 1);
+         g4vk_stat_dev(device, bo_cache_hits, 1);
+         g4vk_stat_dev(device, bo_cached_bytes, size);
+         *bo_out = bo;
+         return VK_SUCCESS;
+      }
+      /* (A cached BO that cannot be mapped is closed; a new one is tried.) */
+      g4vk_bo_unref(device, bo);
+   }
+   g4vk_stat_dev(device, bo_cache_misses, 1);
+
+   const char *step;
+   int err;
+   VkResult result = bo_alloc(device, size, map, bo_out, &step, &err);
+   /* Out of memory, address space or GTT: give the cached BOs back to the
+    * kernel and try once more.
+    */
+   if (result != VK_SUCCESS && cache_drain(device))
+      result = bo_alloc(device, size, map, bo_out, &step, &err);
+
+   if (result == VK_ERROR_OUT_OF_HOST_MEMORY)
+      return vk_error(device, result);
+   if (result != VK_SUCCESS) {
+      return vk_errorf(device, result, "%s of %" PRIu64 " bytes failed: %s",
+                       step, size, strerror(-err));
+   }
+   return VK_SUCCESS;
+}
+
+void
+g4vk_bo_cache_put(struct g4vk_device *device, struct g4vk_bo *bo)
+{
+   if (bo == NULL)
+      return;
+
+   /* Another reference (a CPU job, say) may outlive the caller's: the BO
+    * then goes back to the kernel with the last unref instead.
+    */
+   const int b = bucket_index(bo->size);
+   if (b < 0 || bucket_size(b) != bo->size ||
+       p_atomic_read(&bo->refcount) != 1) {
+      g4vk_bo_unref(device, bo);
+      return;
+   }
+
+   struct g4vk_bo_cache *cache = &device->bo_cache;
+   struct list_head freed;
+   list_inithead(&freed);
+   const int64_t now = os_time_get_nano();
+
+   simple_mtx_lock(&cache->lock);
+   bo->cache_time_ns = now;
+   list_add(&bo->cache_link, &cache->buckets[b]);
+   list_add(&bo->cache_lru, &cache->lru);
+   cache->bytes += bo->size;
+   /* @bo itself is the newest and at most 4 MiB: it is never trimmed. */
+   cache_trim(cache, now, false, &freed);
+   simple_mtx_unlock(&cache->lock);
+
+   free_list(device, &freed);
 }
 
 VkResult

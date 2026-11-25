@@ -4,18 +4,25 @@
  *
  * Command buffers on top of the common vk_command_pool/vk_command_buffer.
  * Commands are written directly into write-combined batch BOs.  A command
- * buffer starts with one 8 KiB batch BO and chains to batch BOs twice as
- * large (up to 1 MiB each) with MI_BATCH_BUFFER_START when it runs out of
- * space, as hasvk does on its relocation path (anv_batch_chain.c), instead
- * of crocus's grow-and-copy.  Relocations are recorded per batch BO with a
+ * buffer starts with one 32 KiB batch BO (each later segment of a split
+ * one with an 8 KiB one) and chains to batch BOs twice as large (up to
+ * 1 MiB each) with MI_BATCH_BUFFER_START when it runs out of space, as
+ * hasvk does on its relocation path (anv_batch_chain.c), instead of
+ * crocus's grow-and-copy.  Relocations are recorded per batch BO with a
  * pointer to the target BO; the validation-list indices are only known at
  * submit time (g4vk_queue.c).
  *
  * Indirect state (unit state, viewports, binding tables, surface state,
  * CURBE, vertex data of internal draws, vkCmdUpdateBuffer data) goes into a
- * second stream of 64 KiB state BOs with their own relocation lists.  The
+ * second stream of 256 KiB state BOs with their own relocation lists.  The
  * current state BO is the Surface State Base Address; moving to a new one
- * invalidates STATE_BASE_ADDRESS (re-emitted by the next draw).
+ * invalidates STATE_BASE_ADDRESS and every emitted state pointer
+ * (re-emitted by the next draw).
+ *
+ * Batch, state and temporary BOs come from the device's BO cache
+ * (g4vk_bo_cache_get) and go back to it at reset and free, so the sizes
+ * cost memory only once per concurrently recorded command buffer, not per
+ * recording.
  */
 
 #include "g4vk_private.h"
@@ -25,9 +32,18 @@
 #include "vk_command_pool.h"
 #include "vk_util.h"
 
-#define G4VK_BATCH_BO_FIRST_SIZE (8 * 1024)
-#define G4VK_BATCH_BO_MAX_SIZE   (1024 * 1024)
-#define G4VK_STATE_BO_SIZE       (64 * 1024)
+#define G4VK_BATCH_BO_FIRST_SIZE   (32 * 1024)
+/* A segment after a split usually holds the commands of one host
+ * operation (an indirect draw); a command buffer with hundreds of indirect
+ * draws would otherwise hold hundreds of 32 KiB BOs.
+ */
+#define G4VK_BATCH_BO_SEGMENT_SIZE (8 * 1024)
+#define G4VK_BATCH_BO_MAX_SIZE     (1024 * 1024)
+/* Larger than the ~11 KiB DRAW_STATE_BOUND of one draw by far, so that
+ * the switch to a new state BO (STATE_BASE_ADDRESS and a full re-emit of
+ * the pointers) is rare and the space left unused at a switch is small.
+ */
+#define G4VK_STATE_BO_SIZE         (256 * 1024)
 
 static struct g4vk_device *
 cmd_device(struct g4vk_cmd_buffer *cmd)
@@ -47,30 +63,29 @@ batch_bo_create(struct g4vk_cmd_buffer *cmd, uint32_t size,
    if (batch == NULL)
       return vk_error(cmd, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   VkResult result = g4vk_bo_create(device, size, &batch->bo);
-   if (result != VK_SUCCESS)
-      goto fail_alloc;
-
-   result = g4vk_bo_map(device, batch->bo);
-   if (result != VK_SUCCESS)
-      goto fail_bo;
+   /* From the device's BO cache: stale contents do not matter, a batch is
+    * executed up to @used and state is only reached through pointers
+    * written in this recording.
+    */
+   VkResult result = g4vk_bo_cache_get(device, size, true, &batch->bo);
+   if (result != VK_SUCCESS) {
+      vk_free(&cmd->vk.pool->alloc, batch);
+      return result;
+   }
 
    util_dynarray_init(&batch->relocs, NULL);
    *out = batch;
    return VK_SUCCESS;
-
-fail_bo:
-   g4vk_bo_unref(device, batch->bo);
-fail_alloc:
-   vk_free(&cmd->vk.pool->alloc, batch);
-   return result;
 }
 
+/* The BO goes back to the device's BO cache: the command buffer is not
+ * pending when it is reset or freed (see g4vk_bo_cache_put).
+ */
 static void
 batch_bo_destroy(struct g4vk_cmd_buffer *cmd, struct g4vk_batch_bo *batch)
 {
    util_dynarray_fini(&batch->relocs);
-   g4vk_bo_unref(cmd_device(cmd), batch->bo);
+   g4vk_bo_cache_put(cmd_device(cmd), batch->bo);
    vk_free(&cmd->vk.pool->alloc, batch);
 }
 
@@ -87,8 +102,11 @@ cmd_buffer_free_batches(struct g4vk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->state_bos);
    cmd->state_bo = NULL;
 
+   /* Compute staging BOs among them: their CPU jobs ran inside the
+    * vkQueueSubmit that executed them.
+    */
    util_dynarray_foreach(&cmd->temp_bos, struct g4vk_bo *, b)
-      g4vk_bo_unref(cmd_device(cmd), *b);
+      g4vk_bo_cache_put(cmd_device(cmd), *b);
    util_dynarray_clear(&cmd->temp_bos);
 
    util_dynarray_clear(&cmd->segments);
@@ -107,14 +125,18 @@ g4vk_cmd_buffer_temp_bo(struct g4vk_cmd_buffer *cmd, uint64_t size)
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
 
+   /* Unmapped unless a cached one still has its map (g4vk_bo_map then
+    * returns it).  Contents are stale, not zero: every user writes the
+    * temporary (BLT or copy-in) before reading it.
+    */
    struct g4vk_bo *bo;
-   VkResult result = g4vk_bo_create(cmd_device(cmd), align64(size, 4096), &bo);
+   VkResult result = g4vk_bo_cache_get(cmd_device(cmd), size, false, &bo);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return NULL;
    }
    if (!g4vk_dynarray_push(&cmd->temp_bos, struct g4vk_bo *, bo)) {
-      g4vk_bo_unref(cmd_device(cmd), bo);
+      g4vk_bo_cache_put(cmd_device(cmd), bo);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return NULL;
    }
@@ -413,7 +435,7 @@ g4vk_cmd_buffer_split(struct g4vk_cmd_buffer *cmd)
    gfx45_cmd_buffer_emit_barrier(cmd);
    gfx45_cmd_buffer_end_batch(cmd);
    cmd->current = NULL;
-   VkResult result = cmd_buffer_add_batch_bo(cmd, G4VK_BATCH_BO_FIRST_SIZE);
+   VkResult result = cmd_buffer_add_batch_bo(cmd, G4VK_BATCH_BO_SEGMENT_SIZE);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return false;
@@ -547,8 +569,13 @@ g4vk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
       container_of(vk_cmd, struct g4vk_cmd_buffer, vk);
 
    vk_command_buffer_reset(&cmd->vk);
-   /* No BO cache yet, so RELEASE_RESOURCES and a plain reset are the same:
-    * the batch BOs go back to the kernel.
+   /* Either way the BOs go back to the device's BO cache, which stands in
+    * for the pool.  RELEASE_RESOURCES is what the runtime passes when it
+    * recycles a freed command buffer (vk_command_buffer_recycle) and what
+    * vkResetCommandPool's flag becomes, so bypassing the cache for it would
+    * defeat the cache for every application that frees its command buffers
+    * per frame; the cache's cap and idle trimming return the memory to the
+    * kernel instead.  A command buffer keeps no BO across a reset.
     */
    cmd_buffer_free_batches(cmd);
    cmd_buffer_reset_state(cmd);
@@ -591,9 +618,14 @@ g4vk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd_buffer_reset_state(cmd);
 
    /* Secondaries record into the runtime's vk_cmd_queue instead (see
-    * g4vk_CreateDevice) and never write their batch BO; it is allocated
-    * anyway so that every command buffer has one.
+    * g4vk_CreateDevice): every vkCmd* entrypoint enqueues for them, so no
+    * driver command function runs on one, and they get no batch BO
+    * (current stays NULL, which g4vk_EndCommandBuffer handles).  They are
+    * never submitted themselves, only replayed into a primary.
     */
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+      return vk_command_buffer_get_record_result(&cmd->vk);
+
    VkResult result = cmd_buffer_add_batch_bo(cmd, G4VK_BATCH_BO_FIRST_SIZE);
    if (result != VK_SUCCESS)
       return vk_command_buffer_set_error(&cmd->vk, result);
