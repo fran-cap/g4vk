@@ -213,4 +213,33 @@ bool genX(draw_emit_bindings)(struct g4vk_cmd_buffer *cmd,
                               const struct draw_programs *p,
                               struct draw_bindings *out);
 
+/* G4VK_DEBUG=capture (g4vk_capture.c): what emit_draw knows about a draw
+ * it has just recorded.  Here rather than in g4vk_private.h because the
+ * structures it refers to are the draw path's own.
+ */
+struct draw_capture {
+   const struct draw_state *ds;      /* as emitted (scaled for 4x) */
+   const struct g4vk_draw *draw;
+   const struct draw_programs *p;
+   const struct urb_layout *urb;
+   const struct curbe_layout *curbe;
+   const struct draw_bindings *b;
+   /* Indirect draws (ind_bo NULL: a direct draw). */
+   struct g4vk_bo *ind_bo;
+   uint64_t ind_offset;
+   uint32_t ind_count, ind_stride;
+   struct g4vk_bo *count_bo;         /* NULL: not a Count variant */
+   uint64_t count_offset;
+   uint32_t params_vb;               /* draw-parameter VB, UINT32_MAX: none */
+   uint32_t sf_cull_mode;            /* SF_STATE CullMode as programmed */
+   bool thread_dispatch;             /* WM ThreadDispatchEnable */
+   bool writes_depth, depth_bias;
+};
+
+/* Serialises the draw and records the CPU job that writes its capture at
+ * submit time.  Called only with G4VK_DEBUG_CAPTURE set.
+ */
+void genX(capture_draw)(struct g4vk_cmd_buffer *cmd,
+                        const struct draw_capture *dc);
+
 #endif /* GENX_DRAW_H */
