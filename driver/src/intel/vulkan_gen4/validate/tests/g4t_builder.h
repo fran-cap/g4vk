@@ -196,6 +196,20 @@ void g4t_move_obj(struct g4val_capture *cap, uint32_t bo, uint64_t gtt,
 #define G4T_EXPECT_STUB 4
 int g4t_expect_rules(const struct g4val_capture *cap, const char *const *ids,
                      FILE *log);
+/* As g4t_expect_rules(), over @count captures checked in order in one
+ * session (rules that keep session state, O-12); the findings of all of
+ * them are compared with @ids.
+ */
+int g4t_expect_rules_seq(const struct g4val_capture *const *caps, uint32_t count,
+                         const char *const *ids, FILE *log);
+
+/* After a mutation that rewrote pointer dwords: every relocation entry
+ * whose dword no longer equals target.gtt + delta gets the delta that
+ * makes it so, and the object the dword now points into as its target
+ * (presumed_in from that object's offset_in), as the driver would have
+ * recorded it.  Entries are never added or removed.
+ */
+void g4t_sync_relocs(struct g4val_capture *cap);
 
 /* --- generic builder --------------------------------------------------- */
 

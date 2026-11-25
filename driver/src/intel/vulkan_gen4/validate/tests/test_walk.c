@@ -630,7 +630,10 @@ case_malformed(void *mem)
    }
 }
 
-/* Appends the dwords of golden packet @p at *@at in the batch. */
+/* Appends the dwords of golden packet @p at *@at in the batch, with the
+ * relocations of its pointer dwords (K-04; build_switch re-targets them
+ * with g4t_sync_relocs once the addresses are edited).
+ */
 static uint32_t *
 append(struct g4val_capture *cap, const struct g4t_golden_info *info,
        enum g4t_pkt p, uint32_t *at)
@@ -638,6 +641,13 @@ append(struct g4val_capture *cap, const struct g4t_golden_info *info,
    uint32_t *src = g4t_pkt(cap, info, p);
    uint32_t *dst = batch_at(cap, 0, *at);
    memcpy(dst, src, 4 * info->pkt_dwords[p]);
+   const uint32_t from = info->pkt_offset[p], to = *at;
+   const uint32_t n = cap->bos[0].reloc_count;
+   for (uint32_t r = 0; r < n; r++) {
+      const struct g4val_reloc e = cap->bos[0].relocs[r];
+      if (e.offset >= from && e.offset < from + 4 * info->pkt_dwords[p])
+         add_reloc(cap, 0, to + (e.offset - from), e.target_index, e.delta);
+   }
    *at += 4 * info->pkt_dwords[p];
    return dst;
 }
@@ -708,6 +718,7 @@ build_switch(void *mem, struct g4t_golden_info *info, bool follow, uint32_t *s2_
       at += 4;
    cap->bos[0].used = at;
    cap->batch_len = at;
+   g4t_sync_relocs(cap);
    return cap;
 }
 
@@ -731,7 +742,10 @@ case_state_switch(void *mem)
 
    cap = build_switch(mem, &info, false, &s2);
    if (cap != NULL) {
-      expect("stale pointers after switch", cap, &o, "K-06", NULL);
+      /* The pointers that stay in the old object were also not re-sent
+       * after the base changed (O-03).
+       */
+      expect("stale pointers after switch", cap, &o, "K-06", "O-03", NULL);
       CHECK(o.complete && o.ndraws == 2, "stale pointers: walk");
    }
 }

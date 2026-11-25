@@ -21,6 +21,13 @@ struct g4t_mutation {
    const char *also[4];
    /* Set to replace the capture entirely (builder-made execbufs). */
    struct g4val_capture *replace;
+   /* Checked first, in the same session (rules with session state). */
+   struct g4val_capture *before;
+   /* Keep the relocation entries as the mutation left them; by default
+    * rules_main.c runs g4t_sync_relocs() on the capture, so that a
+    * mutation of a pointer dword does not also break K-01.
+    */
+   bool raw_relocs;
 };
 
 #define G4T_RULE_TEST(ident, id) \

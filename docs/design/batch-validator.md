@@ -1183,6 +1183,78 @@ depth buffer has the depth buffer's Width, Height, LOD and Minimum Array Element
   annotation and relocation lookups, `g4val_resolve_blt`, `g4val_emit_event`, the URB
   snapshot in `struct g4val_state`.
 
+### 8.7 Rules O, C, K (P3)
+
+Every P3 rule was checked against its source again; `g4val_rules.def` carries the corrected
+name and source. Where section 3.2 differs, this list holds.
+
+- O-01: PIPE_CONTROL is legal on both pipes (V2 L4163) and is excluded; only the
+  GFXPIPE_3D subtype (type 3, bits 28:27 = 3) needs PIPELINE_SELECT(3D).
+- O-03: a "change" is the first SBA of the execbuf or an SBA with a different base.
+- O-04: only a URB_FENCE that modifies the CS allocation (first fence, CS reallocation
+  bit, CS region changed) counts, and only for a draw that reads the CURBE. A missing
+  CONSTANT_BUFFER altogether is O-07.
+- O-05: compared fields are URB entries and allocation size of VS, GS, CLIP and SF, and the
+  thread counts of GS and CLIP; the finding is at the next CONSTANT_BUFFER or draw.
+- O-07: any CONSTANT_BUFFER before the first draw satisfies it; Valid = 0 while a unit reads
+  the CURBE is C-04.
+- O-09: the constant blend factors are 7, 8, 17h, 18h (genxml); the alpha factors count
+  only with independent alpha blending.
+- O-11: additionally no other SBA between the flush and the SBA. Severity WARN: the source
+  says "should", and g4vk switches the state object inside a segment without a flush (see
+  the findings of P3).
+- O-12: per dereference: a draw that reads unit state, kernels, sampler tables, border
+  colours, viewports, binding tables or surface states from a GTT range seen in an earlier
+  execbuf with other contents (hash of the whole object) needs a State/Instruction Cache
+  Invalidate earlier in its execbuf. CURBE (read through the URB) is excluded.
+- O-14: bit 8 of MI_BATCH_BUFFER_START is reserved on GM45 ("need not be validated") and
+  is not checked. Checked: bits 22:11 and 6 zero, arbitration value 2 reserved, bit 7
+  (GTT) set, DW1 bits 5:0 zero, and a BBE/BBS that ends off a QWord is followed by
+  MI_NOOP. `batch_len % 8` is K-10.
+- O-15: open ruling. g4vk ends a split segment with a barrier (g4vk_cmd_buffer.c:436),
+  but the last batch of a command buffer only with MI_BATCH_BUFFER_END
+  (g4vk_EndCommandBuffer), so the comment at g4vk_queue.c:30-34 holds for split segments
+  only. On real captures (dEQP-VK draw.renderpass.indexed_draw, pipeline depth) O-15
+  fires on such execbufs. i915 flushes the render cache in the request breadcrumb after
+  every batch (research/04, gt/gen2_engine_cs.c), so on hardware this is probably benign;
+  the rule is kept as written until the owner rules between "rule too strict" and "driver
+  ends every execbuf with MI_FLUSH".
+- O-11 did not fire on any real capture of P3 (no workload switched the state object
+  inside a segment); the mid-segment switch remains the predicted case.
+- C-01: one generic check: bits that no genxml field of the command (or of a
+  VERTEX_BUFFER_STATE / VERTEX_ELEMENT_STATE entry) defines are zero, plus the fields
+  genxml marks MBZ. This covers the pointer alignment parts of C-05, C-06, C-07 and C-13
+  (PIPE_CONTROL DW1 bits 1:0), which are dropped there.
+- C-05: alignment dropped (C-01).
+- C-06: GS enabled implies CLIP enabled, unconditionally (the PRM's condition on the
+  GS output topology is not visible in the stream).
+- C-07: the 64 KiB limit and "inside the Surface State Base object" are dropped (K-03,
+  K-05, K-06); checked at DRAW, for VS/PS binding tables with entries.
+- C-08: Buffer Pitch <= 2047 dropped (the field cannot hold more).
+- C-09: Source Element Offset <= 2047 dropped (field width); only elements with a
+  STORE_SRC component need their VB.
+- C-10: "start and end in one object" dropped (K-05).
+- C-12: the depth-buffer part is dropped (s.8.3.1 names only the colour buffer); the render
+  target bound check runs on annotated draws only.
+- C-13: "destination relocated with WRITE" belongs to K-04/K-08 (g4vk relocations carry no
+  write domain); "Depth Stall without PS_DEPTH_COUNT" is a "should" and is dropped; DAT
+  GGTT follows crocus practice; Depth Stall together with Write Cache Flush (V2 L4196) is
+  added.
+- C-15: a linear depth buffer is refused (isl_gfx4.c, g4vk never creates one).
+- C-16: LOD must match always; the depth view extent equals its Depth on 1D/2D.
+- K-07: checkable offline from the AHSH hashes (10.3); PARAMS host-op ranges are exempt;
+  overlapping annotated allocations in one execbuf are also K-07.
+- K-09: the annotation has no per-object relocation count, so the "relocation count"
+  part is not implementable. Checked instead: BATCH_FIRST, object 0 annotated as BATCH,
+  no duplicate handle, every relocation target listed and every entry dword-aligned
+  inside its object, every annotated object present.
+- K-10: `cliprects_ptr` must be 0 without FENCE_ARRAY (num_cliprects is not checked).
+- Hooks changed from the P0 table: O-03, O-04 PACKET|DRAW; O-12 EXEC_BEGIN|DEREF|EXEC_END;
+  O-14 PACKET; C-07 DRAW; K-07 EXEC_BEGIN|DEREF; K-11 EXEC_BEGIN|PACKET|EXEC_END.
+- Tests: `g4t_sync_relocs()` and `g4t_expect_rules_seq()` (builder), `raw_relocs` and
+  `before` in `struct g4t_mutation`; `g4val-rules-p3-clean` requires valid variants
+  (hashed, relaid out, chained, moved, repeated) to give no finding at all.
+
 ## 9. Open points (after P0)
 
 - U-08: the valid WM dispatch combinations on CTG (PRM table damaged in the extraction).
