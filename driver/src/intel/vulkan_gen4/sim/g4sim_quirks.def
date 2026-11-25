@@ -61,3 +61,38 @@ G4SIM_QUIRK(vs_sample_l_lod_wrong, true, MEASURED, POISON, "driver/STATUS.md, Te
 G4SIM_QUIRK(int_border_garbage, true, MEASURED, POISON, "driver/STATUS.md, Samplers",
             "border colour on integer formats returns garbage")
             /* P7 */
+
+/* --- extended math special cases (P2, g4sim_sf_math.c) ----------------
+ * For the POISON entries below the evidence names the source that leaves
+ * the value open: the result is computed by the documented formula and
+ * then poisoned, so a shader whose output depends on it is reported
+ * (POISON_USED) until a hardware probe settles the value.
+ */
+G4SIM_QUIRK(math_log2_zero_nan, true, MEASURED, MODEL,
+            "driver/STATUS.md, After M6 acceptance, item 11 (shadow lambda: log2(0) returned NaN); PRM V4 6.3.2 states log(+-0) = -inf",
+            "LOG of +-0 or of a denormal returns NaN instead of -inf in IEEE mode (also the LOG step of POW)")
+            /* P2 */
+G4SIM_QUIRK(math_cos_zero_is_zero, false, PRM_CONFLICT, MODEL,
+            "PRM V4 6.3.8 table: the IEEE row gives cos(+-0) = +-0 (as for SIN), the ALT row +1",
+            "COS of +-0 returns +-0 in IEEE mode, as the IEEE row of the PRM table says, instead of +1")
+            /* P2 */
+G4SIM_QUIRK(math_pow_src1_scalar, false, PRM_CONFLICT, MODEL,
+            "PRM V4 6.3.6 ('Src1 is always scalar value', pseudocode without a channel index on src1) against the payload table 6.1.1.3 (Operand1[0..7])",
+            "POW uses the exponent of channel 0 (of each group of 4 in scalar mode) for every channel")
+            /* P2 */
+G4SIM_QUIRK(math_pow_special_poison, true, PRM, POISON,
+            "PRM V4 6.3.6: the IEEE and ALT special-value tables are illegible in the local copy (text extraction column-scrambled)",
+            "POW with a special operand (base +-0, denormal, +-inf or NaN; exponent +-0, denormal, +-inf or NaN) is poisoned")
+            /* P2 */
+G4SIM_QUIRK(math_idiv_zero_poison, true, PRM, POISON,
+            "PRM V4 6.3.10 division-by-zero table, reconstructed from column-scrambled text (design 3.8); not measured",
+            "INT DIV by zero (modelled: Q = R = 0xffffffff unsigned; Q = R = 0x7fffffff or 0x80000000 by numerator sign, signed) is poisoned")
+            /* P2 */
+G4SIM_QUIRK(math_idiv_overflow_poison, true, PRM, POISON,
+            "PRM V4 6.3.10 does not cover signed 0x80000000 / -1",
+            "signed INT DIV of 0x80000000 by -1 (modelled: Q = 0x80000000, R = 0) is poisoned")
+            /* P2 */
+G4SIM_QUIRK(math_trig_range_poison, false, PRM, POISON,
+            "PRM V4 6.3.7-6.3.9: precision stated for +-100*pi only; outside 'the absolute error will, in general, also increase'",
+            "SIN, COS, SINCOS of an input outside +-100*pi are poisoned")
+            /* P2 */
