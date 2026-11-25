@@ -364,10 +364,10 @@ main(int argc, char **argv)
       fclose(sink);
    }
 
-   /* The session runs; until P2 the walker reports "not implemented". */
+   /* The session walks it without a finding above WARN. */
    const char *const none[] = { NULL };
    const int r = g4t_expect_rules(cap, none, stderr);
-   CHECK(r == 0 || r == 77, "golden execbuf has findings (%d)", r);
+   CHECK(r == 0, "golden execbuf has findings (%d)", r);
 
    /* The variant without depth, texture, index buffer and BLT builds too. */
    struct g4t_golden_opts opts;

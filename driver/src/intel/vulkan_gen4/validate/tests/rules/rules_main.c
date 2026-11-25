@@ -7,7 +7,8 @@
  *
  *    g4val-rules [NAME-or-RULE-ID...]     default: all
  *
- * Exit 77 (skip) while the walker is not implemented (P2).
+ * Exit 77 (skip) while the walker is not implemented (P2).  A mutation
+ * whose expected rule is still a STUB prints "stub" and does not fail.
  */
 
 #include <string.h>
@@ -89,18 +90,21 @@ main(int argc, char **argv)
    }
    printf("%-40s %s\n", "golden", status == 0 ? "pass" : "FAIL");
 
-   unsigned passed = 0, failed = 0;
+   unsigned passed = 0, failed = 0, stubs = 0;
    for (const struct rule_test *t = tests; t->name != NULL; t++) {
       if (!selected(t, argc, argv))
          continue;
       const int r = run(spec, t);
-      printf("%-32s %-7s %s\n", t->name, t->id, r == 0 ? "pass" : "FAIL");
+      printf("%-32s %-7s %s\n", t->name, t->id,
+             r == 0 ? "pass" : r == G4T_EXPECT_STUB ? "stub" : "FAIL");
       if (r == 0)
          passed++;
+      else if (r == G4T_EXPECT_STUB)
+         stubs++;
       else
          failed++;
    }
-   printf("%u passed, %u failed\n", passed, failed);
+   printf("%u passed, %u stub, %u failed\n", passed, stubs, failed);
    g4val_spec_destroy(spec);
    return status != 0 || failed != 0;
 }

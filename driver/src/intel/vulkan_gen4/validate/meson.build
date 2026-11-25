@@ -116,16 +116,31 @@ if with_tests
        suite : ['g4val'])
 
   # Rule mutation tests: P3 and P4 add lines to tests/rules/rule_tests.def
-  # and functions to their file; skipped (77) until the walker exists.
+  # and functions to their file; a case of a rule still STUB prints "stub"
+  # and does not fail.
   test('g4val-rules', executable(
          'g4val-rules',
-         files('tests/rules/rules_main.c', 'tests/rules/rules_p3.c',
-               'tests/rules/rules_p4.c', 'tests/rules/g4t_rules.h'),
+         files('tests/rules/rules_main.c', 'tests/rules/rules_p2.c',
+               'tests/rules/rules_p3.c', 'tests/rules/rules_p4.c',
+               'tests/rules/g4t_rules.h'),
          include_directories : [inc_include, inc_src, inc_intel],
          c_args : g4val_c_args,
          dependencies : [idep_g4val_test],
        ),
        suite : ['g4val'])
 
+  # P2: walker, state tracker, resolver; the tool checks the golden file.
+  test('g4val-walk', executable(
+         'g4val-test-walk',
+         files('tests/test_walk.c'),
+         include_directories : [inc_include, inc_src, inc_intel],
+         c_args : g4val_c_args,
+         dependencies : [idep_g4val_test],
+       ),
+       suite : ['g4val'])
+  test('g4val-check-golden', g4vk_batchcheck,
+       args : ['check', g4val_golden_g4x],
+       depends : g4val_golden_g4x,
+       suite : ['g4val'])
   # P1 (shim end-to-end) and P5 (record/diff) add their tests here.
 endif
