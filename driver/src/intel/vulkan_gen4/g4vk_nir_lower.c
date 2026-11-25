@@ -498,18 +498,17 @@ g4vk_nir_lower_ms_tex(nir_tex_instr *tex, bool *removed)
 static bool
 lower_tex(nir_tex_instr *tex, struct lower_state *st)
 {
-   if (tex->sampler_dim == GLSL_SAMPLER_DIM_MS ||
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS ||
        tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
-      const enum glsl_sampler_dim dim =
-         tex->sampler_dim == GLSL_SAMPLER_DIM_MS ? GLSL_SAMPLER_DIM_2D :
-                                                   GLSL_SAMPLER_DIM_SUBPASS;
       const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-      if (tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS && ci >= 0) {
+      if (ci >= 0) {
          /* nir_lower_input_attachments truncates the raw FragCoord, which
-          * under sample shading is the sample position minus 0.5
-          * (g4vk_nir_msaa.c): x - 0.25 at even samples.  The pixel is
-          * floor(raw + 0.5) in both conventions (the coordinate of a
-          * subpassLoad is always the fragment's own pixel).
+          * in a 4-sample variant under sample shading is the sample
+          * position minus 0.5 (g4vk_nir_msaa.c): x - 0.25 at even samples.
+          * The pixel is floor(raw + 0.5) in both conventions (the
+          * coordinate of a subpassLoad is always the fragment's own pixel).
+          * Single-sample input attachments too: a subpass may render 4
+          * samples and read a single-sample attachment.
           */
          nir_builder b = nir_builder_at(nir_before_instr(&tex->instr));
          nir_def *coord = tex->src[ci].src.ssa;
@@ -521,6 +520,12 @@ lower_tex(nir_tex_instr *tex, struct lower_state *st)
          nir_src_rewrite(&tex->src[ci].src,
                          nir_vec(&b, c, coord->num_components));
       }
+   }
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_MS ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
+      const enum glsl_sampler_dim dim =
+         tex->sampler_dim == GLSL_SAMPLER_DIM_MS ? GLSL_SAMPLER_DIM_2D :
+                                                   GLSL_SAMPLER_DIM_SUBPASS;
       bool removed;
       st->error = g4vk_nir_lower_ms_tex(tex, &removed);
       if (st->error != NULL)
