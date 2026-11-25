@@ -323,6 +323,14 @@ implied_move(struct g4_thread *t, const struct g4_insn *in, unsigned half)
    mv.dst.writemask = 0xf;
    if (in->access_mode == ELK_ALIGN_16)
       mv.dst.hstride = 1;
+   /* A raw copy in the post_dest type: elk emits SIMD16 sampler sends with
+    * "g8<1>UW g0<8,8,1>F" (the r0 header, one register), which work on
+    * hardware; reading 16 floats would take g1 as well and overwrite
+    * m(n+1).  So src0 is read as post_dest-typed elements with its region
+    * (behaviour choice; the PRM text names the post_dest type only for
+    * the destination).
+    */
+   mv.src[0].type = in->dst.type;
 
    const unsigned n = in->compression == ELK_COMPRESSION_COMPRESSED
                          ? in->exec_size / 2 : in->exec_size;
