@@ -142,5 +142,16 @@ if with_tests
        args : ['check', g4val_golden_g4x],
        depends : g4val_golden_g4x,
        suite : ['g4val'])
+  # LD_PRELOAD helper that dumps execbufs under the no-op drm-shim as .g4x
+  # (tests/g4t_execdump.c); built for manual runs, not installed.
+  shared_module(
+    'g4val_execdump',
+    files('tests/g4t_execdump.c'),
+    include_directories : [inc_include, inc_src, inc_intel],
+    c_args : g4val_c_args,
+    dependencies : [idep_g4val, dep_dl, dep_thread],
+    gnu_symbol_visibility : 'hidden',
+  )
+
   # P1 (shim end-to-end) and P5 (record/diff) add their tests here.
 endif

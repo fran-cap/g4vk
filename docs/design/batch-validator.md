@@ -1172,6 +1172,13 @@ depth buffer has the depth buffer's Width, Height, LOD and Minimum Array Element
 - Sampler-table extent without annotation: (Sampler Count - 1) x 4 + 1 entries (the lower
   bound), not Sampler Count x 4, so that trailing slots of the last group are not decoded.
 - Kernel extent without annotation: up to the first SEND with End Of Thread.
+- Real g4vk execbufs before P1: `tests/g4t_execdump.c` (`libg4val_execdump.so`, built with
+  `--tests`, not installed) interposes `ioctl` in front of the no-op drm-shim
+  (`LD_PRELOAD=libg4val_execdump.so:libintel_noop_drm_shim.so`,
+  `G4T_EXECDUMP_DIR=<dir>`, optional `G4T_EXECDUMP_MAX=<n>`, default 64) and writes each
+  execbuf as `.g4x`: object sizes from GEM_CREATE, contents through the shim's GEM_MMAP,
+  fixed addresses from 0x00100000, every relocation applied to the copy, no annotation.
+  `g4vk-batchcheck check <dir>/*.g4x` then walks them. Not a kernel model (that is P1).
 - `g4val_priv.h` additions: `ctx->next`, `ctx->walk_end`, the session observer, the
   annotation and relocation lookups, `g4val_resolve_blt`, `g4val_emit_event`, the URB
   snapshot in `struct g4val_state`.
