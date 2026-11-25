@@ -33,6 +33,7 @@ g4sim_files = files(
   # P3 capture reader
   'g4sim_capture_read.c',
   # P5 shared functions, payload, replay
+  'g4sim_p5.h',
   'g4sim_sf_dp.c',
   'g4sim_sf_urb.c',
   'g4sim_payload.c',
