@@ -11,6 +11,8 @@
 # the retry) are not listed. Four M5b part 2 entries in the half of
 # pipeline.* not selected here are kept (multisample.mixed_count.{1_4,
 # 1_4_unused,4_1}, multisample_shader_builtin.write_sample_mask.4_samples).
+# Removed after acceptance: glsl.struct.uniform.
+# struct_array_dynamic_index_fragment (fixed by the elk patch, 50/50).
 # Format: <test>,<Fail|Crash|Timeout>
 dEQP-VK.api.driver_properties.conformance_version,Fail
 dEQP-VK.api.get_device_proc_addr.non_enabled,Fail
@@ -206,7 +208,6 @@ dEQP-VK.glsl.derivate.fwidth.texture.msaa4.vec3_mediump,Fail
 dEQP-VK.glsl.derivate.fwidth.texture.msaa4.vec4_highp,Fail
 dEQP-VK.glsl.derivate.fwidth.texture.msaa4.vec4_mediump,Fail
 dEQP-VK.glsl.logical_copy.initialized_struct,Fail
-dEQP-VK.glsl.struct.uniform.struct_array_dynamic_index_fragment,Fail
 dEQP-VK.glsl.texture_functions.texturegrad.isamplercube_vertex,Fail
 dEQP-VK.glsl.texture_functions.texturegrad.usamplercube_vertex,Fail
 dEQP-VK.glsl.texture_functions.texturelod.isamplercube_vertex,Fail
