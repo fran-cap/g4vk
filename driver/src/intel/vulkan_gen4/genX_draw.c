@@ -600,6 +600,8 @@ struct draw_units {
    uint32_t params_vb;
    /* A unit state was committed (not reused from an earlier draw). */
    bool units_changed;
+   /* The CURBE contents were committed to a new offset. */
+   bool curbe_changed;
 };
 
 /* Unit state the WM, CC and command stages share. */
@@ -1289,17 +1291,23 @@ emit_units(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    return true;
 }
 
-/* CURBE: FS parameters, clip planes, VS parameters. */
+/* CURBE: FS parameters, clip planes, VS parameters.  Filled on the stack
+ * and compared with the last committed contents; equal, the same offset
+ * is used again (u->curbe_changed false).  No relocations: plain data.
+ */
 static bool
 emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
            const struct draw_programs *p, const struct curbe_layout *curbe,
            const struct draw_bindings *b, struct draw_units *u)
 {
    const struct g4vk_rendering *r = &cmd->state.rendering;
-   uint32_t *curbe_map = g4vk_cmd_buffer_state_alloc(cmd, curbe->total * 64,
-                                                     64, &u->curbe);
-   if (curbe_map == NULL)
-      return false;
+   struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   /* compute_layouts refuses more than 32 units. */
+   assert(curbe->total <= 32);
+   const uint32_t ndw = MIN2(curbe->total, 32) * 16;
+   uint32_t curbe_map[32 * 16];
+   STATIC_ASSERT(sizeof(curbe_map) == sizeof(e->curbe_data));
+   memset(curbe_map, 0, ndw * 4);
    const uint32_t view_index = r->view_mask ? r->layer_offset : 0;
    fill_params(curbe_map + curbe->wm_start * 16, p->fs->param,
                p->fs_pd->base.nr_params, ds->push, view_index, b->fs_sizes);
@@ -1312,6 +1320,24 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    fill_params(curbe_map + curbe->vs_start * 16, p->vs->param,
                p->vs_pd->base.base.nr_params, ds->push, view_index,
                b->vs_sizes);
+
+   if ((e->valid & G4VK_EMIT_CURBE) && e->curbe_len == curbe->total &&
+       memcmp(e->curbe_data, curbe_map, ndw * 4) == 0) {
+      u->curbe = e->curbe;
+      u->curbe_changed = false;
+      g4vk_stat_cmd(cmd, skip_curbe, 1);
+      return true;
+   }
+
+   uint32_t *dst = g4vk_cmd_buffer_state_alloc(cmd, ndw * 4, 64, &u->curbe);
+   if (dst == NULL)
+      return false;
+   memcpy(dst, curbe_map, ndw * 4);
+   memcpy(e->curbe_data, curbe_map, ndw * 4);
+   e->curbe_len = curbe->total;
+   e->curbe = u->curbe;
+   e->valid |= G4VK_EMIT_CURBE;
+   u->curbe_changed = true;
    g4vk_stat_cmd(cmd, emit_curbe, 1);
    return true;
 }
