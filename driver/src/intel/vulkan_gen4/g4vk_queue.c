@@ -27,11 +27,11 @@
  * wait covers, in this order: the submission's wait semaphores (attached
  * to the first execbuf), every execbuf submitted earlier on this queue (the
  * render ring executes one context's requests in order), and every command
- * recorded before the operation in the same command buffer.  Each segment
- * ends with MI_FLUSH and the ring flushes caches between batches, so GPU
- * writes made by any of them (for
- * example a vkCmdCopyBuffer into the indirect buffer) are visible to the
- * CPU read; CPU writes are drained (sfence) before the next execbuf.  A
+ * recorded before the operation in the same command buffer.  A split segment
+ * ends with MI_FLUSH, the last batch of a command buffer does not; on Gen4 the
+ * kernel ends every request with MI_FLUSH (i915 gen3_emit_breadcrumb), so GPU
+ * writes of earlier execbufs (a copy into the indirect buffer) reach the CPU
+ * read; CPU writes are drained (sfence) before the next execbuf.  A
  * CPU job that fails loses the device.  The submit call blocks for as long
  * as that takes.
  *
