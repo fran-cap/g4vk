@@ -939,6 +939,8 @@ g4vk_CreateDevice(VkPhysicalDevice physicalDevice,
                           "queue create flags are not supported");
    }
 
+   g4vk_stats_parse_env();
+
    struct g4vk_device *device =
       vk_zalloc2(&pdevice->instance->vk.alloc, pAllocator, sizeof(*device),
                  8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
@@ -1003,6 +1005,7 @@ g4vk_CreateDevice(VkPhysicalDevice physicalDevice,
    device->vk.command_dispatch_table = &device->cmd_dispatch;
 
    device->physical = pdevice;
+   g4vk_stats_device_init(device);
    g4vk_cpu_device_init(device);
    device->vk.command_buffer_ops = &g4vk_cmd_buffer_ops;
    device->vk.shader_ops = &g4vk_device_shader_ops;
@@ -1080,6 +1083,7 @@ fail_fd:
 fail_device:
    vk_device_finish(&device->vk);
    g4vk_cpu_device_finish(device);
+   simple_mtx_destroy(&device->stats.lock);
 fail_alloc:
    vk_free(&device->vk.alloc, device);
    return result;
@@ -1098,6 +1102,7 @@ g4vk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     */
    if (device->queue.vk.base.device != NULL)
       vk_queue_finish(&device->queue.vk);
+   g4vk_stats_device_finish(device);
 
    g4vk_device_finish_shaders(device);
    g4vk_device_finish_batch_decoder(device);

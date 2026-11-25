@@ -52,6 +52,7 @@
 #include "decoder/intel_decoder.h"
 #include "dev/intel_debug.h"
 #include "drm-uapi/i915_drm.h"
+#include "util/os_time.h"
 #include "util/u_math.h"
 #include "vk_drm_syncobj.h"
 
@@ -192,6 +193,7 @@ execbuf_add_cmd_buffer(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
       return false;
 
    struct drm_i915_gem_relocation_entry *out = eb->relocs.data;
+   uint64_t mismatch = 0;
    cmd_foreach_reloc_bo(cmd, b) {
       uint32_t n = util_dynarray_num_elements(&(*b)->relocs, struct g4vk_reloc);
       struct drm_i915_gem_exec_object2 *obj =
@@ -206,8 +208,12 @@ execbuf_add_cmd_buffer(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
             .offset = r->offset,
             .presumed_offset = r->presumed,
          };
+         if (unlikely(g4vk_perf))
+            mismatch += r->presumed != r->target->presumed_offset;
       }
    }
+   g4vk_stat_dev(eb->device, exec_relocs, total);
+   g4vk_stat_dev(eb->device, exec_presumed_mismatch, mismatch);
    return true;
 }
 
@@ -399,10 +405,12 @@ execbuf_submit(struct g4vk_queue *queue, struct g4vk_execbuf *eb,
    __builtin_ia32_sfence();
 #endif
 
+   const int64_t start = unlikely(g4vk_perf) ? os_time_get_nano() : 0;
    int ret = i915_gem_execbuf_ioctl(device->fd, &device->physical->info,
                                     &execbuf);
+   const int err = errno;
+   g4vk_stat_dev(device, execbuf_ns, os_time_get_nano() - start);
    if (ret != 0) {
-      const int err = errno;
       if (cmd != NULL)
          cmd_buffer_invalidate_presumed(cmd);
       if (err == ENOMEM || err == ENOSPC) {
@@ -417,6 +425,10 @@ execbuf_submit(struct g4vk_queue *queue, struct g4vk_execbuf *eb,
       return vk_queue_set_lost(&queue->vk, "execbuf failed: %s",
                                strerror(err));
    }
+
+   g4vk_stat_dev(device, execbufs, 1);
+   if (unlikely(g4vk_perf))
+      g4vk_stats_exec_objects(device, execbuf_bo_count(eb));
 
    /* Kernel placement for the next submission's presumed offsets. */
    for (uint32_t i = 0; i < execbuf_bo_count(eb); i++) {
@@ -447,8 +459,12 @@ wait_bo_idle(struct g4vk_queue *queue, struct g4vk_bo *bo)
       .bo_handle = bo->gem_handle,
       .timeout_ns = -1,
    };
-   if (intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_WAIT, &wait) != 0) {
-      const int err = errno;
+   const int64_t start = unlikely(g4vk_perf) ? os_time_get_nano() : 0;
+   const int ret = intel_ioctl(device->fd, DRM_IOCTL_I915_GEM_WAIT, &wait);
+   const int err = errno;
+   g4vk_stat_dev(device, gem_waits, 1);
+   g4vk_stat_dev(device, gem_wait_ns, os_time_get_nano() - start);
+   if (ret != 0) {
       mesa_loge("g4vk: GEM_WAIT failed: %s; device lost", strerror(err));
       return vk_queue_set_lost(&queue->vk, "GEM_WAIT failed: %s",
                                strerror(err));
@@ -514,6 +530,8 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
        * whose recording succeeded.
        */
       assert(vk_command_buffer_get_record_result(&cmd->vk) == VK_SUCCESS);
+      if (unlikely(g4vk_perf))
+         g4vk_stats_submit_cmd(device, cmd);
       const uint32_t n = MAX2(util_dynarray_num_elements(&cmd->segments,
                                                          struct g4vk_segment),
                               1);
@@ -573,7 +591,10 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                result = wait_bo_idle(queue, b0->bo);
                if (result != VK_SUCCESS)
                   break;
+               const int64_t start =
+                  unlikely(g4vk_perf) ? os_time_get_nano() : 0;
                result = run_host_ops(queue, cmd, seg->first_op, op_end);
+               g4vk_stat_dev(device, cpu_job_ns, os_time_get_nano() - start);
                if (result != VK_SUCCESS)
                   break;
             }
@@ -632,5 +653,7 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    execbuf_finish(&eb);
    util_dynarray_fini(&units);
+   if (unlikely(g4vk_perf))
+      g4vk_stats_tick(device);
    return result;
 }

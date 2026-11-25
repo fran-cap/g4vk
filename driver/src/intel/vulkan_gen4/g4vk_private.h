@@ -47,6 +47,7 @@
 #include "compiler/elk/elk_compiler.h"
 
 #include "g4vk_bo.h"
+#include "g4vk_stats.h"
 
 struct pipe_context;
 struct pipe_screen;
@@ -438,6 +439,9 @@ struct g4vk_device {
    struct g4vk_shader *empty_fs;
 
    struct g4vk_queue queue;
+
+   /* G4VK_PERF counters (g4vk_stats.h). */
+   struct g4vk_device_stats stats;
 };
 
 VK_DEFINE_HANDLE_CASTS(g4vk_device, vk.base, VkDevice,
@@ -892,6 +896,9 @@ struct g4vk_cmd_buffer {
       struct vk_vertex_input_state _dynamic_vi;
       struct vk_sample_locations_state _dynamic_sl;
    } state;
+
+   /* G4VK_PERF counters of this recording (g4vk_stats.h). */
+   struct g4vk_cmd_stats stats;
 };
 
 VK_DEFINE_HANDLE_CASTS(g4vk_cmd_buffer, vk.base, VkCommandBuffer,

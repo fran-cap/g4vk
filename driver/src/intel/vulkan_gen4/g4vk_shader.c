@@ -45,6 +45,7 @@
 #include "dev/intel_debug.h"
 #include "util/blob.h"
 #include "util/hash_table.h"
+#include "util/os_time.h"
 #include "util/ralloc.h"
 #include "vk_nir.h"
 #include "vk_pipeline.h"
@@ -595,6 +596,7 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
 
    simple_mtx_lock(&cache->lock);
 
+   g4vk_stat_dev(device, variant_lookups, 1);
    struct hash_entry *entry = _mesa_hash_table_search(cache->table, key);
    if (entry != NULL) {
       simple_mtx_unlock(&cache->lock);
@@ -606,9 +608,12 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
    void *prog_data = NULL;
    size_t prog_data_size = 0;
    uint32_t program_size = 0;
+   const int64_t compile_start = unlikely(g4vk_perf) ? os_time_get_nano() : 0;
    const unsigned *program =
       variant_compile(device, job, mem_ctx, &prog_data, &prog_data_size,
                       &program_size);
+   g4vk_stat_dev(device, variant_compiles, 1);
+   g4vk_stat_dev(device, compile_ns, os_time_get_nano() - compile_start);
    if (program == NULL)
       goto out;
 

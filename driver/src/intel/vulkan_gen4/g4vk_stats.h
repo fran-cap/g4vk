@@ -1,0 +1,181 @@
+/*
+ * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Performance counters (G4VK_PERF) and debug switches (G4VK_DEBUG).
+ *
+ * G4VK_PERF=1 counts what recording, buffer objects, programs and
+ * submission do; G4VK_PERF=2 also times every draw's emission (two
+ * os_time_get_nano() calls per draw).  Recording counters are plain fields
+ * of the command buffer, folded into the device totals at every
+ * submission of the recording (a command buffer submitted twice counts
+ * twice: the counters describe submitted work; cmd_resubmits says how
+ * often that happened).  Device counters are updated atomically where
+ * they happen.  About once per second the submitting thread prints the
+ * non-zero deltas to stderr ("g4vk perf: +<seconds>s name=value ..."), and
+ * the device prints its totals when it is destroyed ("g4vk perf total:").
+ * Off, each hook is one predictable branch on a global.
+ *
+ * Counters whose feature does not exist yet (state-cache skips, signature
+ * hits, the BO cache, NO_RELOC) are listed so that the later work only has
+ * to increment them; until then they stay zero and are not printed.
+ *
+ * G4VK_DEBUG is a comma-separated list:
+ *   nostatecache  forget the emitted 3D state before every draw (the draw
+ *                 state cache, once there is one, then re-emits everything).
+ */
+
+#ifndef G4VK_STATS_H
+#define G4VK_STATS_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "util/macros.h"
+#include "util/simple_mtx.h"
+#include "util/u_atomic.h"
+
+/* Per command buffer, counted while recording:
+ *
+ *   draws               application 3DPRIMITIVEs (one per view, one per
+ *                       indirect command)
+ *   internal_draws      clears, resolves, blits, depth/stencil copies
+ *   state_bytes         indirect state allocated (alignment padding not
+ *                       counted)
+ *   batch_bytes         commands written through emit_dwords
+ *   relocs              relocations recorded
+ *   state_bos, batch_bos, segments (execbufs added by host operations),
+ *   host_ops, mi_flushes, barriers (genX(cmd_buffer_emit_barrier))
+ *
+ *   emit_* / skip_*     per emit group of a draw: written, and reused
+ *                       because unchanged (the draw state cache; zero until
+ *                       it exists).  viewports = SF + CLIP + CC viewports;
+ *                       psp = PIPELINED_POINTERS, URB_FENCE, CS_URB_STATE and
+ *                       CONSTANT_BUFFER; btp = BINDING_TABLE_POINTERS;
+ *                       curbe = CURBE contents; curbe_only = CONSTANT_BUFFER
+ *                       without the PSP group; cc_color = CONSTANT_COLOR;
+ *                       bias_clamp = GLOBAL_DEPTH_OFFSET_CLAMP; fb = depth
+ *                       buffer + drawing rectangle; sba = STATE_BASE_ADDRESS;
+ *                       bindings = binding tables and samplers
+ *   surface_states, sampler_states   packed by draws
+ *   get_programs, signature_hits     program lookups per draw, and those
+ *                       answered by the signature cache (zero until it
+ *                       exists)
+ *   draw_ns             inside emit_draw (G4VK_PERF=2 only)
+ */
+#define G4VK_CMD_STATS(X)                                                   \
+   X(draws) X(internal_draws) X(state_bytes) X(batch_bytes) X(relocs)       \
+   X(state_bos) X(batch_bos) X(segments) X(host_ops) X(mi_flushes)          \
+   X(barriers)                                                              \
+   X(emit_viewports) X(emit_vs) X(emit_gs) X(emit_clip) X(emit_sf)          \
+   X(emit_wm) X(emit_cc) X(emit_psp) X(emit_btp) X(emit_curbe)              \
+   X(emit_curbe_only) X(emit_cc_color) X(emit_bias_clamp) X(emit_ve)        \
+   X(emit_vb) X(emit_ib) X(emit_fb) X(emit_sba) X(emit_render_context)      \
+   X(surface_states) X(sampler_states)                                      \
+   X(skip_viewports) X(skip_vs) X(skip_gs) X(skip_clip) X(skip_sf)          \
+   X(skip_wm) X(skip_cc) X(skip_psp) X(skip_btp) X(skip_curbe)              \
+   X(skip_cc_color) X(skip_bias_clamp) X(skip_ve) X(skip_vb) X(skip_ib)     \
+   X(skip_bindings)                                                         \
+   X(get_programs) X(signature_hits)                                        \
+   X(draw_ns)
+
+/* Per device:
+ *
+ *   cmd_submits, cmd_resubmits   command buffers submitted, and those of
+ *                       them submitted before since their recording
+ *   variant_lookups     VS/FS/CLIP/SF variant hash lookups
+ *   variant_compiles, compile_ns
+ *   gem_creates, gem_create_bytes, mmaps
+ *   bo_cache_hits, bo_cache_misses, bo_cached_bytes   (zero until there
+ *                       is a BO cache)
+ *   execbufs
+ *   exec_objects        validation-list entries, summed;
+ *   exec_objects_max    the largest list (a maximum: the delta line shows
+ *                       the interval's)
+ *   exec_relocs         relocation entries passed
+ *   exec_presumed_mismatch   entries whose presumed offset differs from the
+ *                       target's last known placement (a proxy for the
+ *                       relocations the kernel rewrites)
+ *   exec_no_reloc, exec_no_reloc_refused   execbufs with I915_EXEC_NO_RELOC,
+ *                       and those where it could not be set (zero until it
+ *                       is used)
+ *   execbuf_ns          inside the execbuf ioctl
+ *   gem_waits, gem_wait_ns
+ *   cpu_job_ns          host operations run at submit time
+ */
+#define G4VK_DEV_STATS(X)                                                   \
+   X(cmd_submits) X(cmd_resubmits)                                          \
+   X(variant_lookups) X(variant_compiles) X(compile_ns)                     \
+   X(gem_creates) X(gem_create_bytes) X(mmaps)                              \
+   X(bo_cache_hits) X(bo_cache_misses) X(bo_cached_bytes)                   \
+   X(execbufs) X(exec_objects) X(exec_objects_max) X(exec_relocs)           \
+   X(exec_presumed_mismatch) X(exec_no_reloc) X(exec_no_reloc_refused)      \
+   X(execbuf_ns) X(gem_waits) X(gem_wait_ns) X(cpu_job_ns)
+
+/* One index space: the command-buffer counters first, at the same index in
+ * the device totals.
+ */
+enum g4vk_stat {
+#define G4VK_STAT_ENUM(name) G4VK_STAT_##name,
+   G4VK_CMD_STATS(G4VK_STAT_ENUM)
+   G4VK_DEV_STATS(G4VK_STAT_ENUM)
+#undef G4VK_STAT_ENUM
+   G4VK_STAT_COUNT,
+};
+
+/* The number of command-buffer counters: the first device counter. */
+#define G4VK_STAT_CMD_COUNT G4VK_STAT_cmd_submits
+
+/* G4VK_PERF (0: off) and G4VK_DEBUG (G4VK_DEBUG_*), read at device
+ * creation.
+ */
+extern int g4vk_perf;
+extern uint32_t g4vk_debug;
+
+#define G4VK_DEBUG_NOSTATECACHE (1u << 0)
+
+struct g4vk_cmd_stats {
+   uint64_t v[G4VK_STAT_CMD_COUNT];
+   /* Folded into the device totals since the recording began. */
+   bool submitted;
+};
+
+struct g4vk_device_stats {
+   uint64_t v[G4VK_STAT_COUNT];
+   /* The totals at the last delta line. */
+   uint64_t last[G4VK_STAT_COUNT];
+   /* exec_objects_max since the last delta line. */
+   uint64_t interval_objects_max;
+   int64_t start_ns, last_ns;
+   simple_mtx_t lock;
+};
+
+#define g4vk_stat_cmd(cmd, name, n)                                         \
+   do {                                                                     \
+      if (unlikely(g4vk_perf))                                              \
+         (cmd)->stats.v[G4VK_STAT_##name] += (n);                           \
+   } while (0)
+
+#define g4vk_stat_dev(dev, name, n)                                         \
+   do {                                                                     \
+      if (unlikely(g4vk_perf))                                              \
+         p_atomic_add(&(dev)->stats.v[G4VK_STAT_##name], (uint64_t)(n));    \
+   } while (0)
+
+struct g4vk_device;
+struct g4vk_cmd_buffer;
+
+/* Reads G4VK_PERF and G4VK_DEBUG (g4vk_CreateDevice). */
+void g4vk_stats_parse_env(void);
+void g4vk_stats_device_init(struct g4vk_device *device);
+/* Prints the totals (G4VK_PERF set). */
+void g4vk_stats_device_finish(struct g4vk_device *device);
+/* At each submission of @cmd: adds its recording counters to the device. */
+void g4vk_stats_submit_cmd(struct g4vk_device *device,
+                           struct g4vk_cmd_buffer *cmd);
+/* One execbuf with @count validation-list entries. */
+void g4vk_stats_exec_objects(struct g4vk_device *device, uint32_t count);
+/* Prints the deltas if about a second has passed since the last line. */
+void g4vk_stats_tick(struct g4vk_device *device);
+
+#endif /* G4VK_STATS_H */

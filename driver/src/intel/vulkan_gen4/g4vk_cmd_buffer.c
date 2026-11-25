@@ -141,6 +141,7 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    memset(&cmd->state.cs_desc, 0, sizeof(cmd->state.cs_desc));
    cmd->state.occlusion_active = 0;
    memset(cmd->state.push, 0, sizeof(cmd->state.push));
+   memset(&cmd->stats, 0, sizeof(cmd->stats));
 }
 
 static VkResult
@@ -159,6 +160,7 @@ cmd_buffer_add_batch_bo(struct g4vk_cmd_buffer *cmd, uint32_t size)
    if (cmd->current != NULL)
       gfx45_batch_bo_chain(cmd, cmd->current, batch);
    cmd->current = batch;
+   g4vk_stat_cmd(cmd, batch_bos, 1);
    return VK_SUCCESS;
 }
 
@@ -196,6 +198,7 @@ g4vk_cmd_buffer_emit_dwords(struct g4vk_cmd_buffer *cmd, uint32_t dwords)
    struct g4vk_batch_bo *batch = cmd->current;
    uint32_t *p = (uint32_t *)batch->bo->map + batch->used / 4;
    batch->used += dwords * 4;
+   g4vk_stat_cmd(cmd, batch_bytes, dwords * 4);
    return p;
 }
 
@@ -235,6 +238,7 @@ g4vk_cmd_buffer_reloc(struct g4vk_cmd_buffer *cmd, void *location,
    };
    if (!g4vk_dynarray_push(&b->relocs, struct g4vk_reloc, reloc))
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   g4vk_stat_cmd(cmd, relocs, 1);
 
    return (uint32_t)reloc.presumed + delta;
 }
@@ -272,6 +276,7 @@ g4vk_cmd_buffer_state_reserve(struct g4vk_cmd_buffer *cmd, uint32_t size)
    state->used = 64;
    cmd->state_bo = state;
    cmd->state.sba_valid = false;
+   g4vk_stat_cmd(cmd, state_bos, 1);
    return true;
 }
 
@@ -298,6 +303,7 @@ g4vk_cmd_buffer_state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size,
    *offset = start;
    void *p = (char *)s->bo->map + start;
    memset(p, 0, size);
+   g4vk_stat_cmd(cmd, state_bytes, size);
    return p;
 }
 
@@ -352,6 +358,7 @@ g4vk_cmd_buffer_split(struct g4vk_cmd_buffer *cmd)
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return false;
    }
+   g4vk_stat_cmd(cmd, segments, 1);
 
    cmd->state.render_ready = false;
    cmd->state.sba_valid = false;
@@ -374,6 +381,7 @@ g4vk_cmd_buffer_add_host_op(struct g4vk_cmd_buffer *cmd,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return false;
    }
+   g4vk_stat_cmd(cmd, host_ops, 1);
    return true;
 }
 

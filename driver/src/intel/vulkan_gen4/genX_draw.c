@@ -48,6 +48,7 @@
 #include "compiler/elk/elk_compiler.h"
 #include "compiler/nir/nir.h"
 #include "isl/isl.h"
+#include "util/os_time.h"
 #include "util/u_math.h"
 #include "vk_format.h"
 #include "vk_graphics_state.h"
@@ -531,6 +532,7 @@ emit_render_context(struct g4vk_cmd_buffer *cmd)
       vfs.StatisticsEnable = false;
    }
    cmd->state.render_ready = true;
+   g4vk_stat_cmd(cmd, emit_render_context, 1);
 }
 
 void
@@ -559,6 +561,7 @@ emit_state_base_address(struct g4vk_cmd_buffer *cmd)
       sba.IndirectObjectAccessUpperBoundModifyEnable = true;
    }
    cmd->state.sba_valid = true;
+   g4vk_stat_cmd(cmd, emit_sba, 1);
 }
 
 /* docs/research/07 A1, PRM-G45 V1a s.3.4.1 note 5: URB_FENCE (3 dwords)
@@ -717,6 +720,7 @@ emit_framebuffer(struct g4vk_cmd_buffer *cmd)
       rect.DrawingRectangleOriginY = r->origin_y;
    }
    cmd->state.fb_emitted = true;
+   g4vk_stat_cmd(cmd, emit_fb, 1);
 }
 
 /* ------------------------------------------------------------------------
@@ -1217,6 +1221,7 @@ emit_binding_table(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                                              isl_dev->ss.align, &ss_off);
       if (ss == NULL)
          return false;
+      g4vk_stat_cmd(cmd, surface_states, 1);
 
       bool ok;
       if (e->kind == G4VK_BIND_TEXTURE ||
@@ -1336,6 +1341,7 @@ emit_samplers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       cmd, map->sampler_count * GENX(SAMPLER_STATE_length) * 4, 32, off);
    if (dw == NULL)
       return false;
+   g4vk_stat_cmd(cmd, sampler_states, map->sampler_count);
 
    for (uint32_t i = 0; i < map->sampler_count; i++) {
       const struct g4vk_sampler *s = samplers[i].s;
@@ -1701,6 +1707,7 @@ emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                                              isl_dev->ss.align, &ss_off[i]);
       if (ss == NULL)
          return false;
+      g4vk_stat_cmd(cmd, surface_states, 1);
 
       if (rt == NULL) {
          /* With a depth buffer: its level-0 size, LOD and Minimum Array
@@ -1818,8 +1825,8 @@ struct draw_indirect {
 };
 
 static void
-emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-          const struct g4vk_draw *draw, const struct draw_indirect *ind)
+emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+               const struct g4vk_draw *draw, const struct draw_indirect *ind)
 {
    struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
    const struct intel_device_info *devinfo = &device->physical->info;
@@ -1847,6 +1854,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    }
 
    struct draw_programs p;
+   g4vk_stat_cmd(cmd, get_programs, 1);
    if (!get_programs(cmd, ds, &p))
       return;
 
@@ -1955,6 +1963,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       v.MinimumDepth = MIN2(vp->minDepth, vp->maxDepth);
       v.MaximumDepth = MAX2(vp->minDepth, vp->maxDepth);
    }
+   g4vk_stat_cmd(cmd, emit_viewports, 1);
 
    /* Binding tables and samplers. */
    uint32_t rt_ss[G4VK_MAX_RTS];
@@ -2004,6 +2013,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          vs.SamplerStatePointer = g4vk_state_addr(cmd, vs_samp);
       vs.Enable = true;
    }
+   g4vk_stat_cmd(cmd, emit_vs, 1);
 
    /* GS_STATE, disabled (no ff_gs kernel is needed for Vulkan topologies). */
    uint32_t gs_off;
@@ -2011,6 +2021,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       gs.DispatchGRFStartRegisterForURBData = 1;
       gs.MaximumVPIndex = 0;
    }
+   g4vk_stat_cmd(cmd, emit_gs, 1);
 
    /* CLIP_STATE. */
    uint32_t clip_off;
@@ -2057,6 +2068,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       clip.ClipMode = p.clip_pd->clip_mode;
       clip.NegativeWClipTestEnable = true;
    }
+   g4vk_stat_cmd(cmd, emit_clip, 1);
 
    /* SF_STATE. */
    uint32_t sf_off;
@@ -2094,6 +2106,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       sf.TriangleStripListProvokingVertexSelect = 0;
       sf.LineStripListProvokingVertexSelect = 0;
    }
+   g4vk_stat_cmd(cmd, emit_sf, 1);
 
    /* WM_STATE. */
    const struct elk_fs_prog_data *fs = p.fs_pd;
@@ -2182,6 +2195,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       wm.ThreadDispatchEnable = writes_color || writes_depth || fs->uses_kill;
       wm.PixelShaderComputedDepth = writes_depth;
    }
+   g4vk_stat_cmd(cmd, emit_wm, 1);
 
    /* COLOR_CALC_STATE: depth, stencil, one blend state for RT 0 (crocus
     * set_blend_entry_bits / set_depth_stencil_bits).
@@ -2269,6 +2283,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       cc.StatisticsEnable = ds->statistics;
       cc.CCViewportStatePointer = g4vk_state_addr(cmd, cc_vp);
    }
+   g4vk_stat_cmd(cmd, emit_cc, 1);
 
    /* CURBE: FS parameters, clip planes, VS parameters. */
    uint32_t curbe_off;
@@ -2287,6 +2302,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    }
    fill_params(curbe_map + curbe.vs_start * 16, p.vs->param,
                vue->base.nr_params, ds->push, view_index, vs_sizes);
+   g4vk_stat_cmd(cmd, emit_curbe, 1);
 
    /* Draw parameters: (first vertex, base instance, draw id, is indexed),
     * read by the SGVS elements as two R32G32_UINT (crocus draw_params and
@@ -2325,6 +2341,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       btp.PointertoVSBindingTable = vs_bt;
       btp.PointertoPSBindingTable = fs_bt;
    }
+   g4vk_stat_cmd(cmd, emit_btp, 1);
 
    emit_urb_fence(cmd, &urb);
    g4vk_emit(cmd, GENX(CS_URB_STATE), cs) {
@@ -2337,6 +2354,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       cb.BufferLength = curbe.total - 1;
       cb.BufferStartingAddress = g4vk_state_addr(cmd, curbe_off);
    }
+   g4vk_stat_cmd(cmd, emit_psp, 1);
 
    g4vk_emit(cmd, GENX(3DSTATE_CONSTANT_COLOR), cc) {
       cc.BlendConstantColorRed = ds->blend_constants[0];
@@ -2344,11 +2362,13 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       cc.BlendConstantColorBlue = ds->blend_constants[2];
       cc.BlendConstantColorAlpha = ds->blend_constants[3];
    }
+   g4vk_stat_cmd(cmd, emit_cc_color, 1);
 
    if (depth_bias) {
       g4vk_emit(cmd, GENX(3DSTATE_GLOBAL_DEPTH_OFFSET_CLAMP), clamp) {
          clamp.GlobalDepthOffsetClamp = ds->bias_clamp;
       }
+      g4vk_stat_cmd(cmd, emit_bias_clamp, 1);
    }
 
    /* Vertex elements, in location order: the VS reads its inputs from
@@ -2466,6 +2486,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       };
       GENX(VERTEX_ELEMENT_STATE_pack)(cmd, ve, &e);
    }
+   g4vk_stat_cmd(cmd, emit_ve, 1);
 
    const uint32_t vb_count = util_bitcount(used_bindings) +
                              (params_vb != UINT32_MAX);
@@ -2529,6 +2550,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          };
          GENX(VERTEX_BUFFER_STATE_pack)(cmd, vbs, &s);
       }
+      g4vk_stat_cmd(cmd, emit_vb, 1);
    }
 
    if (draw->indexed) {
@@ -2545,6 +2567,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          ibs.BufferStartingAddress = g4vk_ro(ib->bo, ib->offset);
          ibs.BufferEndingAddress = g4vk_ro(ib->bo, ib->offset + ib->size - 1);
       }
+      g4vk_stat_cmd(cmd, emit_ib, 1);
    }
 
    if (ind == NULL) {
@@ -2591,6 +2614,7 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                .MaxIndex = 0,
             };
             GENX(VERTEX_BUFFER_STATE_pack)(cmd, vbs + 1, &s);
+            g4vk_stat_cmd(cmd, emit_vb, 1);
          }
          params_state = cmd->state_bo;
       }
@@ -2620,6 +2644,20 @@ emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       if (!g4vk_cmd_buffer_add_host_op(cmd, &op))
          return;
    }
+}
+
+static void
+emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+          const struct g4vk_draw *draw, const struct draw_indirect *ind)
+{
+   /* G4VK_PERF=2: the time spent emitting each draw. */
+   if (likely(g4vk_perf < 2)) {
+      emit_draw_body(cmd, ds, draw, ind);
+      return;
+   }
+   const int64_t start = os_time_get_nano();
+   emit_draw_body(cmd, ds, draw, ind);
+   cmd->stats.v[G4VK_STAT_draw_ns] += os_time_get_nano() - start;
 }
 
 void
@@ -2892,6 +2930,7 @@ genX(cmd_buffer_draw)(struct g4vk_cmd_buffer *cmd,
    u_foreach_bit(view, draw_views(cmd)) {
       set_layer_offset(cmd, cmd->state.rendering.view_mask ? view : 0);
       emit_draw(cmd, &ds, draw, NULL);
+      g4vk_stat_cmd(cmd, draws, 1);
    }
    set_layer_offset(cmd, 0);
 }
@@ -2947,6 +2986,7 @@ genX(cmd_buffer_draw_indirect)(struct g4vk_cmd_buffer *cmd,
    u_foreach_bit(view, draw_views(cmd)) {
       set_layer_offset(cmd, cmd->state.rendering.view_mask ? view : 0);
       emit_draw(cmd, &ds, &draw, &ind);
+      g4vk_stat_cmd(cmd, draws, count);
    }
    set_layer_offset(cmd, 0);
    g4vk_cmd_buffer_end_host_op(cmd);
@@ -3029,6 +3069,7 @@ emit_rect_draw(struct g4vk_cmd_buffer *cmd, struct draw_state *ds,
       .instance_count = 1,
    };
    emit_draw(cmd, ds, &draw, NULL);
+   g4vk_stat_cmd(cmd, internal_draws, 1);
 }
 
 void

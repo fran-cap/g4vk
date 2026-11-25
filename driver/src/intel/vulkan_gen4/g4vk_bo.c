@@ -93,6 +93,8 @@ g4vk_bo_create(struct g4vk_device *device, uint64_t size,
 
    bo->size = size;
    bo->refcount = 1;
+   g4vk_stat_dev(device, gem_creates, 1);
+   g4vk_stat_dev(device, gem_create_bytes, size);
    *bo_out = bo;
    return VK_SUCCESS;
 }
@@ -138,6 +140,7 @@ g4vk_bo_map(struct g4vk_device *device, struct g4vk_bo *bo)
       return vk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
                        "%s failed: %s", step, strerror(-err));
    }
+   g4vk_stat_dev(device, mmaps, 1);
 
    void *prev = p_atomic_cmpxchg_ptr(&bo->map, NULL, map);
    if (prev != NULL) {

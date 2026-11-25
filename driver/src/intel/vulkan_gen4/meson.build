@@ -99,6 +99,8 @@ g4vk_files = files(
   'g4vk_private.h',
   'g4vk_queue.c',
   'g4vk_shader.c',
+  'g4vk_stats.c',
+  'g4vk_stats.h',
   'g4vk_wsi.c',
 )
 

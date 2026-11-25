@@ -1,0 +1,140 @@
+/*
+ * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * G4VK_PERF counters and G4VK_DEBUG switches (see g4vk_stats.h).
+ */
+
+#include "g4vk_private.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+
+#include "util/os_time.h"
+#include "util/u_debug.h"
+
+int g4vk_perf;
+uint32_t g4vk_debug;
+
+static const char *const stat_names[G4VK_STAT_COUNT] = {
+#define G4VK_STAT_NAME(name) #name,
+   G4VK_CMD_STATS(G4VK_STAT_NAME)
+   G4VK_DEV_STATS(G4VK_STAT_NAME)
+#undef G4VK_STAT_NAME
+};
+
+static const struct debug_control debug_control[] = {
+   { "nostatecache", G4VK_DEBUG_NOSTATECACHE },
+   { NULL, 0 },
+};
+
+void
+g4vk_stats_parse_env(void)
+{
+   /* The same values for every device: only ever written with what the
+    * environment says.
+    */
+   g4vk_perf = (int)CLAMP(debug_get_num_option("G4VK_PERF", 0), 0, 2);
+   g4vk_debug = (uint32_t)parse_debug_string(os_get_option("G4VK_DEBUG"),
+                                             debug_control);
+}
+
+void
+g4vk_stats_device_init(struct g4vk_device *device)
+{
+   struct g4vk_device_stats *s = &device->stats;
+   memset(s, 0, sizeof(*s));
+   simple_mtx_init(&s->lock, mtx_plain);
+   s->start_ns = s->last_ns = os_time_get_nano();
+}
+
+/* " name=value" for every counter whose @v is non-zero. */
+static void
+print_values(const char *prefix, double seconds, const uint64_t *v,
+             uint64_t objects_max)
+{
+   char line[4096];
+   int len = snprintf(line, sizeof(line), "g4vk perf%s: %s%.3fs", prefix,
+                      prefix[0] ? "" : "+", seconds);
+   for (uint32_t i = 0; i < G4VK_STAT_COUNT; i++) {
+      const uint64_t x = i == G4VK_STAT_exec_objects_max ? objects_max : v[i];
+      if (x == 0 || len >= (int)sizeof(line))
+         continue;
+      len += snprintf(line + len, sizeof(line) - len, " %s=%" PRIu64,
+                      stat_names[i], x);
+   }
+   fprintf(stderr, "%s\n", line);
+}
+
+void
+g4vk_stats_device_finish(struct g4vk_device *device)
+{
+   struct g4vk_device_stats *s = &device->stats;
+   if (g4vk_perf) {
+      const int64_t now = os_time_get_nano();
+      uint64_t v[G4VK_STAT_COUNT];
+      for (uint32_t i = 0; i < G4VK_STAT_COUNT; i++)
+         v[i] = p_atomic_read(&s->v[i]);
+      print_values(" total", (now - s->start_ns) * 1e-9, v,
+                   v[G4VK_STAT_exec_objects_max]);
+   }
+   simple_mtx_destroy(&s->lock);
+}
+
+void
+g4vk_stats_submit_cmd(struct g4vk_device *device, struct g4vk_cmd_buffer *cmd)
+{
+   struct g4vk_device_stats *s = &device->stats;
+   for (uint32_t i = 0; i < G4VK_STAT_CMD_COUNT; i++) {
+      if (cmd->stats.v[i] != 0)
+         p_atomic_add(&s->v[i], cmd->stats.v[i]);
+   }
+   p_atomic_inc(&s->v[G4VK_STAT_cmd_submits]);
+   if (cmd->stats.submitted)
+      p_atomic_inc(&s->v[G4VK_STAT_cmd_resubmits]);
+   cmd->stats.submitted = true;
+}
+
+static void
+atomic_max(uint64_t *p, uint64_t x)
+{
+   uint64_t old = p_atomic_read(p);
+   while (old < x) {
+      const uint64_t prev = p_atomic_cmpxchg(p, old, x);
+      if (prev == old)
+         break;
+      old = prev;
+   }
+}
+
+void
+g4vk_stats_exec_objects(struct g4vk_device *device, uint32_t count)
+{
+   struct g4vk_device_stats *s = &device->stats;
+   p_atomic_add(&s->v[G4VK_STAT_exec_objects], (uint64_t)count);
+   atomic_max(&s->v[G4VK_STAT_exec_objects_max], count);
+   atomic_max(&s->interval_objects_max, count);
+}
+
+void
+g4vk_stats_tick(struct g4vk_device *device)
+{
+   struct g4vk_device_stats *s = &device->stats;
+   const int64_t now = os_time_get_nano();
+   if (now - p_atomic_read(&s->last_ns) < 1000000000ll)
+      return;
+
+   simple_mtx_lock(&s->lock);
+   if (now - s->last_ns >= 1000000000ll) {
+      uint64_t d[G4VK_STAT_COUNT];
+      for (uint32_t i = 0; i < G4VK_STAT_COUNT; i++) {
+         const uint64_t v = p_atomic_read(&s->v[i]);
+         d[i] = v - s->last[i];
+         s->last[i] = v;
+      }
+      const uint64_t objects_max = p_atomic_xchg(&s->interval_objects_max, 0);
+      print_values("", (now - s->last_ns) * 1e-9, d, objects_max);
+      p_atomic_set(&s->last_ns, now);
+   }
+   simple_mtx_unlock(&s->lock);
+}

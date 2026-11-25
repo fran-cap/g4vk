@@ -84,6 +84,7 @@ genX(batch_bo_chain)(struct g4vk_cmd_buffer *cmd,
     */
    if (!g4vk_dynarray_push(&from->relocs, struct g4vk_reloc, reloc))
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+   g4vk_stat_cmd(cmd, relocs, 1);
    dw[1] = (uint32_t)to->bo->presumed_offset;
    from->used += 4;
 
@@ -112,6 +113,7 @@ genX(cmd_buffer_emit_barrier)(struct g4vk_cmd_buffer *cmd)
    g4vk_emit_mi_flush(cmd, true);
    if (cmd->state.render_ready)
       g4vk_emit_texture_cache_invalidate(cmd);
+   g4vk_stat_cmd(cmd, barriers, 1);
 }
 
 void

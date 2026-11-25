@@ -110,6 +110,7 @@ g4vk_emit_mi_flush(struct g4vk_cmd_buffer *cmd, bool invalidate)
       flush.StateInstructionCacheInvalidate = invalidate;
       flush.RenderCacheFlushInhibit = false;
    }
+   g4vk_stat_cmd(cmd, mi_flushes, 1);
 }
 
 /* Invalidates the texture (sampler) cache.  On the G45 MI_FLUSH does not:
