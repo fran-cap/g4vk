@@ -129,6 +129,17 @@ if with_tests
        ),
        suite : ['g4val'])
 
+  # P3: valid variants of the golden execbuf give no finding, WARN included.
+  test('g4val-rules-p3-clean', executable(
+         'g4val-rules-p3-clean',
+         files('tests/rules/rules_p3_clean.c', 'tests/rules/rules_p3.c',
+               'tests/rules/rules_p3.h'),
+         include_directories : [inc_include, inc_src, inc_intel],
+         c_args : g4val_c_args,
+         dependencies : [idep_g4val_test],
+       ),
+       suite : ['g4val'])
+
   # P1: the shim's ioctl model, driven through ioctl() with the shim
   # preloaded; captures go to the build directory and are printed with
   # g4vk-batchcheck.

@@ -742,7 +742,10 @@ case_state_switch(void *mem)
 
    cap = build_switch(mem, &info, false, &s2);
    if (cap != NULL) {
-      expect("stale pointers after switch", cap, &o, "K-06", NULL);
+      /* The pointers that stay in the old object were also not re-sent
+       * after the base changed (O-03).
+       */
+      expect("stale pointers after switch", cap, &o, "K-06", "O-03", NULL);
       CHECK(o.complete && o.ndraws == 2, "stale pointers: walk");
    }
 }
