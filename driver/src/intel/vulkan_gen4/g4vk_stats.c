@@ -26,6 +26,7 @@ static const char *const stat_names[G4VK_STAT_COUNT] = {
 static const struct debug_control debug_control[] = {
    { "nostatecache", G4VK_DEBUG_NOSTATECACHE },
    { "noprogcache", G4VK_DEBUG_NOPROGCACHE },
+   { "forcereloc", G4VK_DEBUG_FORCERELOC },
    { NULL, 0 },
 };
 

@@ -1105,6 +1105,8 @@ g4vk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     */
    if (device->queue.vk.base.device != NULL)
       vk_queue_finish(&device->queue.vk);
+   /* The execbuf storage the queue kept between submissions. */
+   g4vk_queue_finish_exec(&device->queue);
    g4vk_stats_device_finish(device);
 
    g4vk_device_finish_shaders(device);
