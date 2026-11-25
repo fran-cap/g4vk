@@ -114,6 +114,8 @@ g4sim_p2_eu_tests = files(
   'tests/eu/check-mrf-header-idiom.g4t',
   'tests/eu/check-cmp-high-bits.g4t',
   'tests/eu/check-uninit.g4t',
+  'tests/eu/check-cmp-and-resolve.g4t',
+  'tests/eu/check-rt-write-enables.g4t',
 )
 
 if with_tests
@@ -131,9 +133,11 @@ g4sim_p1_eu_tests = files(
   'tests/eu/add-int-sat.g4t',
   'tests/eu/align16-swizzle.g4t',
   'tests/eu/avg-lzd.g4t',
+  'tests/eu/check-cmp-and-resolve.g4t',
   'tests/eu/check-cmp-high-bits.g4t',
   'tests/eu/check-mrf-clobber.g4t',
   'tests/eu/check-mrf-header-idiom.g4t',
+  'tests/eu/check-rt-write-enables.g4t',
   'tests/eu/check-uninit.g4t',
   'tests/eu/cmod-alu.g4t',
   'tests/eu/cmp-float-nan.g4t',
@@ -172,6 +176,8 @@ g4sim_p1_eu_tests = files(
   'tests/eu/pred-align16.g4t',
   'tests/eu/sechalf.g4t',
   'tests/eu/sel.g4t',
+  'tests/eu/send-implied-move-emask.g4t',
+  'tests/eu/send-implied-move-whole.g4t',
   'tests/eu/send-implied-move.g4t',
   'tests/eu/simd16-compr.g4t',
   'tests/eu/unimplemented.g4t',

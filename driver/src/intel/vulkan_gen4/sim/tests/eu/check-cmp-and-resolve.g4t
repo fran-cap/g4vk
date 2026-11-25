@@ -1,0 +1,22 @@
+# CMP_HIGH_BITS through an AND (ruling A).  elk resolves a Gen4/5 boolean
+# with "and dst, cmp, 1D" and then negates it to 0/~0 ("mov dst, -x"): the
+# and clears the undefined bits 31:1 (PRM V4 14.2.6), so the negate reads
+# defined data and is not reported.  An and whose mask keeps bit 1 leaves
+# an undefined bit in the result, and the add that reads it is reported.
+# One report in total (before the ruling the taint survived every and:
+# two reports).
+name: eu-check-cmp-and-resolve
+kind: eu
+origin: PRM V4 14.2.6 ("The other bits are undefined ... software should make sure all higher bits are masked out"); elk_fs_nir.cpp resolve_source_modifiers / emit_boolean resolve on Gen4/5
+simd: 8
+set: g2:f = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+set: g3:f = 4.5*8
+asm: |
+  cmp.l.f0.0(8)   g6<1>D          g2<8,8,1>F      g3<8,8,1>F      { align1 };
+  and(8)          g8<1>D          g6<8,8,1>D      1D              { align1 };
+  mov(8)          g9<1>D          -g8<8,8,1>D                     { align1 };
+  and(8)          g10<1>D         g6<8,8,1>D      3D              { align1 };
+  add(8)          g11<1>D         g10<8,8,1>D     1D              { align1 };
+expect: g8:d = 1, 1, 1, 1, 0, 0, 0, 0
+expect: g9:d = -1, -1, -1, -1, 0, 0, 0, 0
+expect: check CMP_HIGH_BITS count=1

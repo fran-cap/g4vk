@@ -20,10 +20,10 @@ another package's area is reported to the lead, not patched around.
 |---|---|---|---|
 | P0 | `sim/g4sim.h`, `sim/g4sim_private.h`, `sim/g4sim_capture_format.h`, `sim/g4sim_checks.def`, `sim/g4sim_quirks.def`, `sim/meson.build`, `sim/g4sim_util.c`, `sim/g4sim_testfile.c`, `sim/g4sim_main.c` (P5 may extend), `sim/tests/README.md`, the `subdir('sim')` line in `meson.build` | `g4_status_name`, `g4_stage_name`, `g4_devinfo_init_g4x`, `g4t_*`, `main` (dispatch, `--version`, `selftest`) | elk, libintel_dev |
 | P1 decode + interpreter | `sim/g4sim_decode.c`, `sim/g4sim_region.c`, `sim/g4sim_alu.c`, `sim/g4sim_mask.c`, `sim/g4sim_exec.c`, `sim/g4sim_eutest.c`, `sim/tests/eu/*` for opcodes, regions, types, flow control, compression | `g4_kernel_decode`, `g4_kernel_finish`, `g4_kernel_insn_at`, `g4_env_init`, `g4_thread_init`, `g4_thread_run`, `g4_disasm_insn`, all of `g4sim_private.h` section 1, `g4sim_cmd_eu` | elk (`elk_inst_*`, `elk_uncompact_instruction`, `elk_disassemble_inst`, `elk_opcode_desc`), section 2 hooks (`g4_chk_*`), `g4_report`, `g4_sf_math`, `g4_sf_dp_*`, `g4_sf_urb` through `env->sfid`, `g4_quirk_get`, `g4t_*` |
-| P2 checkers, quirks, math, lint | `sim/g4sim_check.c`, `sim/g4sim_quirks.c`, `sim/g4sim_sf_math.c`, `sim/g4sim_lint.c`, `sim/tests/eu/*` for math and checkers | `g4_check_info`, `g4_check_from_name`, `g4_report`, `g4_allow_parse`, `g4_report_to_stderr`, `g4_quirk*`, `g4_sf_math`, `g4_lint_kernel`, `g4_lint_depth_scan`, section 2 of `g4sim_private.h`, `g4sim_cmd_lint`, `g4sim_cmd_checks`, `g4sim_cmd_quirks` | elk (`elk_validate_instructions`, accessors), `g4_kernel_*` (P1; until P1 lands, unit tests build `struct g4_kernel`/`g4_insn` by hand), `g4c_*` (P3) in `g4sim_cmd_lint` |
+| P2 checkers, quirks, math, lint | `sim/g4sim_p2.h` (helpers shared by the P2 files, not a contract), `sim/g4sim_check.c`, `sim/g4sim_quirks.c`, `sim/g4sim_sf_math.c`, `sim/g4sim_lint.c`, `sim/g4sim_p2_test.c` (unit tests, `g4sim_p2_test`), `sim/tests/eu/*` for math and checkers | `g4_check_info`, `g4_check_from_name`, `g4_report`, `g4_allow_parse`, `g4_report_to_stderr`, `g4_quirk*`, `g4_sf_math`, `g4_lint_kernel`, `g4_lint_depth_scan`, section 2 of `g4sim_private.h`, `g4sim_cmd_lint`, `g4sim_cmd_checks`, `g4sim_cmd_quirks` | elk (`elk_validate_instructions`, accessors), `g4_kernel_*` (P1; until P1 lands, unit tests build `struct g4_kernel`/`g4_insn` by hand), `g4c_*` (P3) in `g4sim_cmd_lint` |
 | P3 capture hook | `g4vk_capture.c` (new, driver), the `G4VK_DEBUG` additions in `g4vk_stats.[ch]`, the one call in `genX_draw.c`, its declaration in `g4vk_private.h`, `meson.build` file list entry for `g4vk_capture.c`, `sim/g4sim_capture_read.c` | the writer of `g4sim_capture_format.h`, `g4c_*` (section 3), `g4sim_cmd_info` | `g4sim_capture_format.h` only, from the driver (never `g4sim.h`); in the reader: `g4_kernel_decode`, `g4_disasm_insn` (P1) with a fallback to `elk_disassemble_with_labels` while P1 is a stub |
 | P4 runner + corpus tooling | `sim/g4sim_vkrun.c`, `sim/run-corpus.py`, `sim/gen-corpus.py`, `toolchain/simtest.sh`, `toolchain/shim-gate.sh`, the `simtest`/`shim-gate` actions in `toolchain/run.ps1`, the `build-mesa.sh` changes (section 8) | `g4sim_vkrun` (writes `.g4i`, section 7 of `g4sim_private.h`), the corpus driver | `g4t_*`, the `g4sim` program (as a subprocess) |
-| P5 shared functions + payload + replay | `sim/g4sim_sf_dp.c`, `sim/g4sim_sf_urb.c`, `sim/g4sim_payload.c`, `sim/g4sim_setup.c`, `sim/g4sim_rast.c`, `sim/g4sim_replay.c`, extensions of `sim/g4sim_main.c` | `g4_sf_dp_write`, `g4_sf_dp_read` (scratch), `g4_sf_urb`, section 4, `g4sim_cmd_replay`, `g4sim_cmd_cmp` | everything above |
+| P5 shared functions + payload + replay | `sim/g4sim_p5.h` (structures shared by the P5 files, not a contract), `sim/g4sim_sf_dp.c`, `sim/g4sim_sf_urb.c`, `sim/g4sim_payload.c`, `sim/g4sim_setup.c`, `sim/g4sim_rast.c`, `sim/g4sim_replay.c`, extensions of `sim/g4sim_main.c` | `g4_sf_dp_write`, `g4_sf_dp_read` (scratch), `g4_sf_urb`, section 4, `g4sim_cmd_replay`, `g4sim_cmd_cmp` | everything above |
 | P6-P9 | as in design section 7.5 | | |
 
 Rules every package follows:
@@ -82,9 +82,16 @@ to the base run.
 
 ## 3. `kind: eu` - instruction-level tests (`tests/eu/`, runner: `g4sim eu`, P1)
 
-The runner assembles the kernel with `elk_asm -g g4x -t bin [--compact]`
-(path from `--elk-asm`, default `<build>/src/intel/compiler/elk/elk_asm`),
-decodes it, builds a thread from the `set` entries, runs it, and compares.
+The runner assembles the kernel with `elk_asm -g g4x -t bin` (path from
+`--elk-asm`, default `<build>/src/intel/compiler/elk/elk_asm`), compacts it
+in-process with `elk_compact_instructions()` as the driver's generators do
+(unless `compact: no`), decodes it, builds a thread from the `set` entries,
+runs it, and compares. elk_asm's own `--compact` is not used: it prints only
+as many entries as the program had uncompacted instructions and drops the
+tail when a `nenop` pad is inserted. The runner appends one `nop` to every
+program, because elk's compactor reads the compaction count of a jump target
+and a target just past the last instruction would lie outside its table.
+IPs in expectations (`check ID@ip=`) are those of the compacted program.
 
 | Key | Default | Meaning |
 |---|---|---|

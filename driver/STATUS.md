@@ -1723,8 +1723,7 @@ changes no driver behaviour. Run by `toolchain\run.ps1 -Action simtest`.
      597 for idiv and 768 for imod (every non-upper-left pixel of a
      subspan whose value differs from the upper-left one). Both switches
      change the emitted code (checked in the captures' disassembly). With
-     the lowerings on, pow and imod pass; idiv ends in Check
-     `CMP_HIGH_BITS`, a simulator false positive (baseline cause A).
+     the lowerings on, pow, idiv and imod pass.
   2. `m14-mixed-pulls` (`.g4c` from `build-mesa.sh --skip-patches`):
      `g4sim lint` reports `MRF_CLOBBER` at ip 0x80, the `mov(8) m14, g0`
      after `shl(16) m14`; `m14-mixed-pulls-patched` (normal build, patch
@@ -1736,17 +1735,32 @@ changes no driver behaviour. Run by `toolchain\run.ps1 -Action simtest`.
      shader forms `discard-in-loop` and `demote-in-loop` on the normal
      build render as lavapipe.
   4. Corpus (825 generated cases plus `tests/bugs` and `tests/shaders`):
-     846 results in 26 s with 12 jobs, 724 Pass, 122 Check, all of them
-     listed in `driver/ci/g4sim-fails.txt`, none an image mismatch.
+     846 results in 26 s with 12 jobs, all Pass; `driver/ci/g4sim-fails.txt`
+     is empty (build g4vk-7e92c4b4182f, after the four checker fixes below).
   5. Not done yet: one corpus shader on the X200 compared with the
      simulator's image.
-* The 122 baseline entries are checker reports of the interpreter and
-  checker packages, not of the replay (causes A-D in the baseline file):
-  the cmp taint survives "and ..., 1"; the implied move of a math SEND is
-  checked in disabled channels; the SIMD8 render-target header copy is 8
-  words in the model where PRM Vol. 4 2.6.7 says a whole register (PRM
-  conflict, needs a ruling); render-target data is checked in discarded
-  lanes.
+* The first corpus run (build g4vk-380af3dd7d79) had 122 Check results,
+  all checker reports of the interpreter and checker packages, none an
+  image mismatch. Fixed, each with a `tests/eu` case that fails before:
+  an AND whose other operand keeps only bit 0 now clears the cmp taint
+  (`CMP_HIGH_BITS` stays for readers of bits 31:1, PRM V4 14.2.6;
+  `check-cmp-and-resolve`); the implied move of a SEND is checked only in
+  the SEND's execution mask (`send-implied-move-emask`); the implied move
+  copies one whole register (`send-implied-move-whole`, below);
+  render-target data definedness follows the header's pixel enables
+  (`check-rt-write-enables`). With the whole-register move the SIMD8
+  render-target headers of elk read no undefined byte: m1 dwords 4-7 come
+  from g0, which the thread payload defines.
+* Implied move of a SEND, a PRM conflict: V4 2.6.7 says one whole
+  register regardless of the execution size, V4 14.2.44 that only the
+  region of `move_dest` is valid. The model copies the whole register
+  (quirk `implied_move_region` selects the region-only reading). elk's
+  SIMD8 render-target write (`send(8) ... g0<8,8,1>UW`, 8 words) relies
+  on the whole register for the FFTID in dword 5 of the header. Hardware
+  probe, not run yet: a SIMD8 FS that overwrites m1 dwords 4-7 with
+  `mov(4) m1.4<1>UD` before an EOT render-target write with the implied
+  move; whole register: the draw completes; region only: the thread
+  frees a wrong FFTID (run under the `hw-group.sh` hang watchdog).
 * Model choices of the replay that the PRM does not settle (no hardware
   measurement yet): pixel (x, y) is sampled at the integer point after
   the destination origin bias of 0.5; 8 subpixel bits, round to nearest;

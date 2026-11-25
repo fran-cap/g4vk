@@ -1,0 +1,17 @@
+# Ruling B: the implied move of a SEND is not subject to EMask (PRM V4
+# 14.2.44, all write enables on), but only the enabled channels' data is
+# used by the math function (it observes EMask, PRM V4 2.6.7).  The
+# definedness check of the move therefore follows the SEND's execution
+# mask: channels 4-7 of g2 were never written and are disabled here, so
+# no GRF_UNINIT (before the ruling: one report).
+name: eu-send-implied-move-emask
+kind: eu
+origin: PRM V4 2.6.7 L1971-1983 (EMask forwarded, the math function observes it), 14.2.44 L25804-25836 (implied move not subject to EMask)
+simd: 8
+dmask: 0x000f
+set: g2:f = 1.0, 2.0, 4.0, 8.0, undef*4
+asm: |
+  send(8) 2       g10<1>F         g2<8,8,1>F      0x01110001
+                  math MsgDesc: inv mlen 1 rlen 1                 { align1 };
+expect: g10:f = 1.0, 0.5, 0.25, 0.125, undef*4
+expect: no-check

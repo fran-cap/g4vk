@@ -604,20 +604,54 @@ payload_need(const struct g4_thread *t, const struct g4_msg *m, unsigned i,
              uint32_t *bytes)
 {
    const uint16_t em = m->emask;
-   const unsigned lanes8 = m->exec_size == 16 ? (em & (em >> 8)) & 0xff
-                                              : em & 0xff;
    const unsigned dp_type = (m->desc >> 12) & 7;
    const unsigned dp_ctrl = (m->desc >> 8) & 7;
    if (m->sfid == ELK_SFID_DATAPORT_WRITE && dp_type == 4 &&
        (dp_ctrl == 0 || dp_ctrl == 4)) {
       /* Render-target write: m(n) = r0, m(n+1) = r1 copies, then data per
-       * channel (SIMD16 single source / SIMD8 single source).
+       * pixel (SIMD16 single source / SIMD8 single source).  Ruling D: the
+       * data port writes the pixels of the header's Pixel Enables
+       * (m(n).0[15:0], the kill mask) and ignores the execution mask (PRM
+       * V4 5.10.6.3, L10531-10533), so the data lanes read are those
+       * enables, not EMask.  Layout after the header (elk
+       * lower_fb_write_logical_send): an optional AA register (an odd
+       * number of registers beyond the colour and depth pairs), the colour
+       * (SIMD8: R, G, B, A of pixels 0-7; SIMD16: R, G, B, A of pixels 0-7,
+       * then of pixels 8-15), then source/destination depth in pairs
+       * (SIMD8: the second register of a pair carries no data).
        */
       if (i < 2) {
          *bytes = 0xffffffffu;
          return NEED_EXACT;
       }
-      *bytes = g4_lanes_to_bytes(dp_ctrl == 4 ? em & 0xff : lanes8);
+      const bool simd16 = dp_ctrl == 0;
+      const unsigned color_regs = simd16 ? 8 : 4;
+      const uint16_t enables =
+         m->payload != NULL && m->payload_def != NULL &&
+            (m->payload_def[0] & 0x3u) == 0x3u
+            ? m->payload[0].uw[0]
+            : em;
+      const unsigned extra = m->mlen > 2 + color_regs ? m->mlen - 2 - color_regs : 0;
+      const unsigned aa = extra & 1;
+      if (aa && i == 2) {
+         *bytes = 0xffffffffu;
+         return NEED_ANY;
+      }
+      const unsigned j = i - 2 - aa; /* data register index */
+      unsigned lanes;
+      if (j < color_regs)
+         lanes = simd16 && j >= 4 ? enables >> 8 : enables & 0xff;
+      else if (simd16)
+         lanes = (j - color_regs) & 1 ? enables >> 8 : enables & 0xff;
+      else if ((j - color_regs) & 1)
+         lanes = 0; /* SIMD8: no data in the second register of a pair */
+      else
+         lanes = enables & 0xff;
+      if (lanes == 0) {
+         *bytes = 0;
+         return NEED_NONE;
+      }
+      *bytes = g4_lanes_to_bytes(lanes & 0xff);
       return NEED_EXACT;
    }
    switch (m->sfid) {
