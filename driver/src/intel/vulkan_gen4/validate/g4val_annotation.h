@@ -43,7 +43,7 @@ extern "C" {
  * ignores (and reports once) an annotation whose version or size it does
  * not know.
  */
-#define G4VAL_ANNOTATION_VERSION 1
+#define G4VAL_ANNOTATION_VERSION 2   /* 2: g4val_ann_alloc::hash */
 
 /* Exported by libg4vk_val_drm_shim.so. */
 #define G4VAL_ANNOTATE_SYMBOL "g4val_annotate"
@@ -110,13 +110,23 @@ struct g4val_ann_packet {
    const struct g4val_site *site;
 };
 
-/* One indirect-state allocation (state_alloc / state_commit). */
+/* One indirect-state allocation (state_alloc / state_commit).
+ *
+ * hash (rule K-07, "never rewrite a state allocation in place"): XXH64,
+ * seed 0, of the allocation's `size` bytes as the driver last wrote them
+ * when it committed the allocation (record time); 0 = not hashed.  The
+ * validator compares it with the same bytes in the capture (submit time):
+ * a difference outside host-op ranges means the allocation was rewritten
+ * after a draw had referenced it.  Only the driver can produce it: the
+ * shim sees the bytes once, at the execbuf.
+ */
 struct g4val_ann_alloc {
    uint32_t handle;        /* state BO */
    uint32_t offset;        /* bytes */
    uint32_t size;          /* bytes, without alignment padding */
    uint32_t align;
    const struct g4val_site *site;
+   uint64_t hash;
 };
 
 /* One range patched by run_host_ops before the ioctl. */

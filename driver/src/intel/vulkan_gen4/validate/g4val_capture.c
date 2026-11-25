@@ -209,6 +209,7 @@ g4val_capture_set_annotation(struct g4val_capture *cap,
       allocs[i].size = a->allocs[i].size;
       allocs[i].align = a->allocs[i].align;
       allocs[i].site = intern_site_ptr(cap, a->allocs[i].site);
+      allocs[i].hash = a->allocs[i].hash;
    }
    ANN_ARRAY(hostops, hostop_count, struct g4val_cap_ann_hostop)
    for (uint32_t i = 0; i < a->hostop_count; i++) {
@@ -370,6 +371,7 @@ g4val_capture_site_string(const struct g4val_capture *cap, uint32_t site,
 #define TAG_DATA TAG('D', 'A', 'T', 'A')
 #define TAG_SITE TAG('S', 'I', 'T', 'E')
 #define TAG_ANN  TAG('A', 'N', 'N', '_')
+#define TAG_AHSH TAG('A', 'H', 'S', 'H')
 #define TAG_LABL TAG('L', 'A', 'B', 'L')
 #define TAG_END  TAG('E', 'N', 'D', '_')
 
@@ -647,6 +649,16 @@ g4val_capture_write(FILE *f, const struct g4val_capture *cap, unsigned flags)
       put_ann(&w, cap->ann);
       if ((ret = emit_chunk(f, TAG_ANN, &w)) != G4VAL_OK)
          goto out;
+      bool hashed = false;
+      for (uint32_t i = 0; i < cap->ann->alloc_count && !hashed; i++)
+         hashed = cap->ann->allocs[i].hash != 0;
+      if (hashed) {
+         put_u32(&w, cap->ann->alloc_count);
+         for (uint32_t i = 0; i < cap->ann->alloc_count; i++)
+            put_u64(&w, cap->ann->allocs[i].hash);
+         if ((ret = emit_chunk(f, TAG_AHSH, &w)) != G4VAL_OK)
+            goto out;
+      }
    }
    if (cap->label != NULL) {
       const size_t n = strlen(cap->label);
@@ -949,6 +961,17 @@ read_chunk(uint32_t tag, struct rbuf *r, struct g4val_capture *cap)
    }
    case TAG_ANN:
       return read_ann(r, cap);
+   case TAG_AHSH: {
+      const uint32_t count = get_u32(r);
+      if (r->fail || cap->ann == NULL || count != cap->ann->alloc_count ||
+          (uint64_t)count * 8 > (uint64_t)(r->end - r->p))
+         return G4VAL_ERR_FORMAT;
+      struct g4val_cap_ann_alloc *allocs =
+         (struct g4val_cap_ann_alloc *)cap->ann->allocs;
+      for (uint32_t i = 0; i < count; i++)
+         allocs[i].hash = get_u64(r);
+      return r->fail ? G4VAL_ERR_FORMAT : G4VAL_OK;
+   }
    case TAG_LABL: {
       const uint32_t n = get_u32(r);
       cap->label = get_str(r, cap, n);

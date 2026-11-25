@@ -127,5 +127,29 @@ if with_tests
        ),
        suite : ['g4val'])
 
-  # P1 (shim end-to-end) and P5 (record/diff) add their tests here.
+  # P1: the shim's ioctl model, driven through ioctl() with the shim
+  # preloaded; captures go to the build directory and are printed with
+  # g4vk-batchcheck.
+  if with_tools.contains('drm-shim')
+    test('g4val-shim', executable(
+           'g4val-test-shim',
+           files('tests/shim/test_shim.c'),
+           include_directories : [inc_include, inc_src, inc_intel],
+           c_args : g4val_c_args,
+           dependencies : [idep_g4val, dep_dl],
+         ),
+         args : [meson.current_build_dir() / 'shim-captures', g4vk_batchcheck],
+         env : {
+           'LD_PRELOAD' : libg4vk_val_drm_shim.full_path(),
+           'INTEL_STUB_GPU_PLATFORM' : 'g4x',
+           'G4VAL_MOVE' : 'none',
+           'G4VAL_CAPTURE' : meson.current_build_dir() / 'shim-captures',
+           'G4VAL_CAPTURE_ALL' : '1',
+           'G4VAL_VERBOSE' : '1',
+         },
+         depends : [libg4vk_val_drm_shim, g4vk_batchcheck],
+         suite : ['g4val'])
+  endif
+
+  # P5 (record/diff) adds its tests here.
 endif

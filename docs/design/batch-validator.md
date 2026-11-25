@@ -1160,6 +1160,142 @@ depth buffer has the depth buffer's Width, Height, LOD and Minimum Array Element
 - O-11: which construct in the golden sequence is expected to fire it, if any.
 - `DRIVER_SHA` excluding `validate/` (toolchain owner).
 - Whether the validator builds by default or behind an option.
-- K-07 mechanism: per-draw content hashes need the shim (P1) and a hook into P3.
+- K-07 mechanism: per-draw content hashes need the shim (P1) and a hook into P3. Settled in
+  10.3: the hash comes from the driver, not the shim.
 - `G4VK_DEBUG` bit allocation from 12 as in 8.1.
 - Who edits the test lists in `validate/meson.build` (proposal: each package its own block).
+
+## 10. P1: the modelling drm-shim
+
+Where this section and the text above disagree, this section applies.
+
+### 10.1 What exists
+
+`validate/shim/g4val_shim.c` builds `libg4vk_val_drm_shim.so` (installed next to
+`libintel_noop_drm_shim.so`, only with `-Dtools=drm-shim`). It includes
+`tools/intel_noop_drm_shim.c` with `drm_shim_driver_init` renamed, calls it, and replaces
+the table entries of EXECBUFFER2, GEM_CREATE(_EXT), USERPTR, MMAP, MMAP_OFFSET,
+SET/GET_TILING, BUSY, WAIT, SET/GET_CACHING, SET_DOMAIN, MADVISE, CONTEXT_CREATE and
+GETPARAM; every other driver ioctl goes through a wrapper that drops a pending annotation.
+Per-BO model state is not in a side table: the shim's GEM_CREATE allocates a larger
+structure whose first member is the no-op shim's `struct i915_bo`, which drm-shim frees
+through. The environment is documented in `shim/g4val_shim.h`.
+
+Changes to sections 1.3 and 5.2:
+
+- **No validation in the shim.** The shim links only the capture writer
+  (`g4val_capture.c`), not the walker or the rules. Per execbuf it writes
+  `<G4VAL_CAPTURE>/exec-<pid>-<stream>-<seq>.g4x` after relocation, so the file holds the
+  final addresses and bytes. `G4VAL_CHECK=<g4vk-batchcheck>` runs `check FILE` on each
+  file out of process (synchronously, `LD_PRELOAD` removed from its environment); a file
+  whose check passes is removed unless `G4VAL_CAPTURE_ALL=1`; with `G4VAL_ABORT=1` a
+  check with findings (exit 1) aborts the process inside the execbuf ioctl, which keeps
+  the attribution of 5.4. `G4VAL_FINDINGS`, `G4VAL_RECORD` and `G4VAL_WAIVERS` are
+  therefore options of the checker run, not of the shim.
+- **Contents policy.** Contents are stored for the batch object, for every object that
+  carries relocations and for every other object up to `G4VAL_CAPTURE_MAXBO` KiB (default
+  1024; 0 = all); larger objects (render targets, textures) are metadata only.
+  `G4VAL_CAPTURE_MAX` caps the number of files, `G4VAL_ONLY=stream:seq[-seq]` selects.
+- **Rejected execbufs** produce a `g4val-shim: execbuf rejected (<errno>): <reason>` line
+  on stderr and the kernel's errno, but no capture: the format has no status field, and
+  the ABI rules (K-10) get their input from the accepted execbufs.
+- **Streams** are DRM file descriptions (dup'ed fds share one), numbered from 0 in the
+  order of their first execbuf; `seq` counts execbufs on the stream that passed the
+  argument and handle checks.
+- **SET_TILING** follows `i915_tiling_ok()` for Gen4 with 128-byte Y tiles: X stride a
+  non-zero multiple of 512, Y of 128, stride/128 at most 1024 (fence pitch limit). There is
+  no object-size check on i965+ (the design's "at most the object size" is not kernel
+  behaviour). NONE writes back stride 0.
+- **Busy model.** `G4VAL_BUSY=n`: every object an execbuf names reports busy to the next n
+  GEM_BUSY queries (render engine reading, plus writing when the execbuf wrote it), a
+  GEM_WAIT with timeout 0 counts as a query and fails with ETIME, a GEM_WAIT with a
+  timeout ends the busy period.
+- **GETPARAM** differs from the no-op shim where `i915_getparam.c` gives other values on a
+  GM45: HAS_BLT 0, HAS_CONTEXT_ISOLATION 0, HAS_SCHEDULER 0, HAS_EXEC_HANDLE_LUT 1,
+  HAS_PINNED_BATCHES 1, HAS_RELAXED_DELTA 1, NUM_FENCES_AVAIL 16.
+- `G4VAL_VERBOSE=1` prints one summary line at exit (execbufs, NO_RELOC, relocation
+  passes skipped, moved objects, binds/unbinds, relocations applied, busy replies,
+  annotated execbufs, captures).
+
+### 10.2 GTT and EXECBUFFER2 model
+
+Address space `[1 MiB, 2 GiB)`, first fit from the bottom, 4 KiB alignment (or the
+object's power-of-two `alignment`), one guard page per object. An unbound object's range
+goes to a quarantine list and is only reused when the free space runs out; then objects
+not named by the current execbuf are evicted. EXECBUFFER2, in the kernel's order:
+argument checks (`i915_gem_check_execbuffer`, flags, ring, context), handle lookup
+(ENOENT), per-object checks (unknown flags, alignment, pad_to_size; WRITE on the batch,
+batch range), placement, then relocation processing unless `NO_RELOC` is set and no
+object's `offset` differs from its placement. Per entry: target lookup (index with
+HANDLE_LUT, else handle; ENOENT), write-domain checks (EINVAL), skip if `presumed_offset`
+equals the target's placement (before the bounds check, as the kernel does), bounds and
+alignment (EINVAL), then the dword is written and the entry's `presumed_offset` updated.
+On success the objects' `offset`s are written back; after a relocation error they are not
+(the kernel clears `__EXEC_HAS_RELOC`), already rewritten dwords stay. Movement
+(`G4VAL_MOVE`) happens after an execbuf, never inside one.
+
+### 10.3 K-07: where the content hashes come from (open point 6)
+
+The shim sees an allocation's bytes once, at the execbuf, after every draw of the
+command buffer was recorded. An allocation rewritten in place between two draws holds
+its final bytes for both, so no per-draw hash can be computed in the shim, in-process or
+not. The only point where the bytes a draw referenced are known is the driver at record
+time. Decision:
+
+- The driver (P6, with `G4VK_DEBUG=annotate`) hashes each state allocation when it
+  commits it: `g4val_ann_alloc::hash`, XXH64 with seed 0 over `size` bytes, 0 = not
+  hashed. `G4VAL_ANNOTATION_VERSION` is 2.
+- The shim copies it unchanged into the capture (`g4val_cap_ann_alloc::hash`). The file
+  carries it in a new optional chunk `AHSH` after `ANN_`: `u32 count` (equal to the
+  annotation's allocation count) and `count` x `u64`. It is written only when some hash is
+  non-zero; readers that do not know the tag skip it, so `G4VAL_CAPTURE_VERSION` stays 1.
+- K-07 then runs offline on the capture like every other rule: for each hashed allocation
+  referenced by a draw, XXH64 of the same bytes in the capture must equal the
+  record-time hash, except inside host-op ranges (`G4VAL_HOSTOP_PARAMS`, patched at
+  submit on purpose). A mismatch is a rewrite after commit. Two allocations with
+  overlapping extents in one annotation are the other form of an in-place rewrite and
+  are reported by the same rule.
+
+This is the smallest addition: one `u64` per allocation in the annotation ABI, one
+optional chunk in the file. No per-object hash is stored: the capture already holds the
+bytes, and a cross-execbuf comparison of whole objects would flag every BO-cache reuse.
+
+### 10.4 Known deviations from Linux 6.8
+
+- An object listed twice is refused with EINVAL; the kernel has no explicit check (the
+  second entry aliases the first through the handle LUT).
+- `EXEC_OBJECT_PINNED` (softpin), the BSD ring, `FENCE_IN`/`FENCE_OUT`/`FENCE_SUBMIT`,
+  `USE_EXTENSIONS` and GEM_CREATE_EXT extensions are refused with EINVAL as not modelled;
+  the kernel accepts them on a GM45. g4vk uses none of them.
+- Placement and eviction are synthetic: no mappable-aperture (256 MiB) constraint for
+  objects that need a fence or a GTT mmap, no fence registers, no batch bias, eviction
+  only on exhaustion or by `G4VAL_MOVE`. Exhaustion of the 2 GiB after evicting
+  everything else is ENOSPC; a GEM_CREATE over 2 GiB is E2BIG (the kernel fails later,
+  at bind).
+- Bit-6 swizzle is reported as NONE (the no-op shim's value); the GM45's real swizzle
+  depends on its memory configuration.
+- The busy model is synthetic (10.1); GEM_WAIT does not decrement `timeout_ns`.
+- Fence-array entries are checked for unknown flags only; syncobj handles are drm-shim
+  stubs and are not validated. Only context ids 0 and 1 (the no-op shim's id) are valid.
+- `EXEC_OBJECT_WRITE` is not added to objects that are targets of write-domain
+  relocations in the capture (the kernel does so internally; it is not visible in the
+  ABI either). The busy model treats them as written.
+- USERPTR objects do not share the user's pages (as in the no-op shim).
+- MMAP_OFFSET with WC assumes PAT (true on the X200s); FIXED is ENODEV.
+- A stream is keyed by the drm-shim file description; a description freed and
+  reallocated at the same address would keep the old stream number.
+
+### 10.5 Contract changes made in P1
+
+- `g4val_annotation.h`: `struct g4val_ann_alloc` gains `uint64_t hash`;
+  `G4VAL_ANNOTATION_VERSION` 1 -> 2 (no producer existed yet).
+- `g4val_capture.h`: `struct g4val_cap_ann_alloc` gains `uint64_t hash`; the format comment
+  documents the `AHSH` chunk.
+- `g4val_capture.c`: `g4val_capture_set_annotation` copies the hash; the writer emits
+  `AHSH`, the reader parses it (clone and compare cover the field already).
+- `shim/g4val_shim.h` (owned by P1): the configuration gains `capture_maxbo`,
+  `capture_max`, `only*`, `check_path`, `abort_on_finding`, `verbose`; new
+  `g4val_shim_parse_move()` and the test controls `g4val_shim_set_move()`,
+  `g4val_shim_evict_all()`, `g4val_shim_set_busy()` (exported, found with `dlsym`).
+- `validate/meson.build`: the P1 test block (`g4val-shim`, run with the shim in
+  `LD_PRELOAD`).

@@ -44,6 +44,10 @@
  *          reserved, u64 used; draws: bo_index, offset, rt_count, flags,
  *          pair_count, followed by pair_count x 4 bytes stage, surface,
  *          sampler, flags).
+ *    AHSH  after ANN_, only when an allocation carries a hash: u32 count
+ *          (== the ANN_ alloc count), then count x u64, the record-time
+ *          content hash of each allocation (g4val_ann_alloc::hash, K-07).
+ *          Readers that do not know the tag skip it.
  *    LABL  u32 length then the label string.
  *    END_  empty.
  *
@@ -135,7 +139,8 @@ struct g4val_bo {
  */
 struct g4val_cap_ann_bo      { uint32_t handle, bo_index; uint8_t role; uint64_t used; };
 struct g4val_cap_ann_packet  { uint32_t bo_index, offset, dwords, site; };
-struct g4val_cap_ann_alloc   { uint32_t bo_index, offset, size, align, site; };
+struct g4val_cap_ann_alloc   { uint32_t bo_index, offset, size, align, site;
+                               uint64_t hash;   /* record-time XXH64, 0 = none */ };
 struct g4val_cap_ann_hostop  { uint32_t bo_index, offset, dwords; uint8_t kind; };
 struct g4val_cap_ann_kernel  { uint32_t bo_index, offset, size; uint8_t stage; };
 struct g4val_cap_ann_draw {
