@@ -64,7 +64,7 @@ struct g4vk_bo {
  * (16, 20, 24, 28, 32, 40, ... KiB), and 4 MiB.  All are page multiples,
  * and a page-aligned request is rounded up by less than a quarter (plain
  * powers of two would waste up to half of the memory of temporaries).
- * The batch BOs (8 KiB to 1 MiB, powers of two) and the state BOs (64 KiB)
+ * The batch BOs (8 KiB to 1 MiB, powers of two) and the state BOs (256 KiB)
  * fall on a bucket exactly.  Larger BOs are not cached.
  */
 #define G4VK_BO_CACHE_BUCKETS 35

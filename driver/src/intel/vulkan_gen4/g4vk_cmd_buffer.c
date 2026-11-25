@@ -4,21 +4,25 @@
  *
  * Command buffers on top of the common vk_command_pool/vk_command_buffer.
  * Commands are written directly into write-combined batch BOs.  A command
- * buffer starts with one 8 KiB batch BO and chains to batch BOs twice as
- * large (up to 1 MiB each) with MI_BATCH_BUFFER_START when it runs out of
- * space, as hasvk does on its relocation path (anv_batch_chain.c), instead
- * of crocus's grow-and-copy.  Relocations are recorded per batch BO with a
+ * buffer starts with one 32 KiB batch BO (each later segment of a split
+ * one with an 8 KiB one) and chains to batch BOs twice as large (up to
+ * 1 MiB each) with MI_BATCH_BUFFER_START when it runs out of space, as
+ * hasvk does on its relocation path (anv_batch_chain.c), instead of
+ * crocus's grow-and-copy.  Relocations are recorded per batch BO with a
  * pointer to the target BO; the validation-list indices are only known at
  * submit time (g4vk_queue.c).
  *
  * Indirect state (unit state, viewports, binding tables, surface state,
  * CURBE, vertex data of internal draws, vkCmdUpdateBuffer data) goes into a
- * second stream of 64 KiB state BOs with their own relocation lists.  The
+ * second stream of 256 KiB state BOs with their own relocation lists.  The
  * current state BO is the Surface State Base Address; moving to a new one
- * invalidates STATE_BASE_ADDRESS (re-emitted by the next draw).
+ * invalidates STATE_BASE_ADDRESS and every emitted state pointer
+ * (re-emitted by the next draw).
  *
  * Batch, state and temporary BOs come from the device's BO cache
- * (g4vk_bo_cache_get) and go back to it at reset and free.
+ * (g4vk_bo_cache_get) and go back to it at reset and free, so the sizes
+ * cost memory only once per concurrently recorded command buffer, not per
+ * recording.
  */
 
 #include "g4vk_private.h"
@@ -28,9 +32,18 @@
 #include "vk_command_pool.h"
 #include "vk_util.h"
 
-#define G4VK_BATCH_BO_FIRST_SIZE (8 * 1024)
-#define G4VK_BATCH_BO_MAX_SIZE   (1024 * 1024)
-#define G4VK_STATE_BO_SIZE       (64 * 1024)
+#define G4VK_BATCH_BO_FIRST_SIZE   (32 * 1024)
+/* A segment after a split usually holds the commands of one host
+ * operation (an indirect draw); a command buffer with hundreds of indirect
+ * draws would otherwise hold hundreds of 32 KiB BOs.
+ */
+#define G4VK_BATCH_BO_SEGMENT_SIZE (8 * 1024)
+#define G4VK_BATCH_BO_MAX_SIZE     (1024 * 1024)
+/* Larger than the ~11 KiB DRAW_STATE_BOUND of one draw by far, so that
+ * the switch to a new state BO (STATE_BASE_ADDRESS and a full re-emit of
+ * the pointers) is rare and the space left unused at a switch is small.
+ */
+#define G4VK_STATE_BO_SIZE         (256 * 1024)
 
 static struct g4vk_device *
 cmd_device(struct g4vk_cmd_buffer *cmd)
@@ -422,7 +435,7 @@ g4vk_cmd_buffer_split(struct g4vk_cmd_buffer *cmd)
    gfx45_cmd_buffer_emit_barrier(cmd);
    gfx45_cmd_buffer_end_batch(cmd);
    cmd->current = NULL;
-   VkResult result = cmd_buffer_add_batch_bo(cmd, G4VK_BATCH_BO_FIRST_SIZE);
+   VkResult result = cmd_buffer_add_batch_bo(cmd, G4VK_BATCH_BO_SEGMENT_SIZE);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return false;
