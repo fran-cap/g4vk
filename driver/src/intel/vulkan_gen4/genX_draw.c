@@ -22,13 +22,15 @@
  *  - first-vertex provoking vertex (crocus's flatshade_first values);
  *  - front face as in hasvk (VK_FRONT_FACE_COUNTER_CLOCKWISE -> 1).
  *
- * Everything a draw depends on is emitted with that draw, into the same
- * batch: the unit states (VS, GS, CLIP, SF, WM, CC), viewports, binding
- * tables, surface and sampler state, CURBE and the draw-parameter vertex
- * buffer are written into the state BO and pointed at by
- * 3DSTATE_PIPELINED_POINTERS / 3DSTATE_BINDING_TABLE_POINTERS, followed by
- * URB_FENCE, CS_URB_STATE and CONSTANT_BUFFER (docs/research/07 A3/E3:
- * CONSTANT_BUFFER after every URB_FENCE and in every batch).
+ * Everything a draw depends on is in the same execbuf as that draw: the
+ * unit states (VS, GS, CLIP, SF, WM, CC), viewports, binding tables,
+ * surface and sampler state, CURBE and the draw-parameter vertex buffer are
+ * written into the state BO and pointed at by 3DSTATE_PIPELINED_POINTERS /
+ * 3DSTATE_BINDING_TABLE_POINTERS, followed by URB_FENCE, CS_URB_STATE and
+ * CONSTANT_BUFFER (docs/research/07 A3/E3: CONSTANT_BUFFER after every
+ * URB_FENCE and in every batch).  What equals the previous draw's copy is
+ * not written or emitted again (the draw state cache, struct
+ * g4vk_gfx_emitted; G4VK_DEBUG=nostatecache turns it off).
  * PIPELINE_SELECT and the invariant state are emitted once per command
  * buffer, STATE_BASE_ADDRESS once per state BO; 3DSTATE_PIPELINED_POINTERS
  * and 3DSTATE_BINDING_TABLE_POINTERS always follow it (A2).  The
@@ -1368,68 +1370,143 @@ alloc_draw_params(struct g4vk_cmd_buffer *cmd, const struct g4vk_draw *draw,
    return true;
 }
 
+static void
+emit_constant_buffer(struct g4vk_cmd_buffer *cmd,
+                     const struct curbe_layout *curbe,
+                     const struct draw_units *u)
+{
+   g4vk_emit(cmd, GENX(CONSTANT_BUFFER), cb) {
+      cb.Valid = true;
+      cb.BufferLength = curbe->total - 1;
+      cb.BufferStartingAddress = g4vk_state_addr(cmd, u->curbe);
+   }
+}
+
 /* PIPELINED_POINTERS, BINDING_TABLE_POINTERS, then URB_FENCE,
- * CS_URB_STATE and CONSTANT_BUFFER.
+ * CS_URB_STATE and CONSTANT_BUFFER, as far as they changed:
+ * - PIPELINED_POINTERS, URB_FENCE, CS_URB_STATE and CONSTANT_BUFFER as
+ *   one group whenever a unit state was committed, the URB layout or CURBE
+ *   size differs, or the group is not known (crocus_state.c
+ *   CROCUS_DIRTY_GEN5_PIPELINED_POINTERS, which also sets the CURBE dirty:
+ *   CONSTANT_BUFFER after every URB_FENCE, A3).  The URB entry counts and
+ *   sizes are also unit-state fields, so a URB change commits units too.
+ * - Otherwise CONSTANT_BUFFER alone when the CURBE moved (crocus
+ *   CROCUS_DIRTY_GEN4_CURBE).  E3 (a reload in every batch) holds because
+ *   every execbuf starts with the group unknown (g4vk_cmd_buffer_split).
+ * - BINDING_TABLE_POINTERS on its own compare; after STATE_BASE_ADDRESS
+ *   both are unknown (A2).
+ * With nothing known (G4VK_DEBUG=nostatecache) this is the sequence every
+ * draw emitted before the cache.
  */
 static void
 emit_pointers(struct g4vk_cmd_buffer *cmd, const struct urb_layout *urb,
               const struct curbe_layout *curbe,
               const struct draw_bindings *b, const struct draw_units *u)
 {
-   g4vk_emit(cmd, GENX(3DSTATE_PIPELINED_POINTERS), pp) {
-      pp.PointertoVSState = g4vk_state_addr(cmd, u->vs);
-      pp.GSEnable = false;
-      pp.PointertoGSState = g4vk_state_addr(cmd, u->gs);
-      pp.ClipEnable = true;
-      pp.PointertoCLIPState = g4vk_state_addr(cmd, u->clip);
-      pp.PointertoSFState = g4vk_state_addr(cmd, u->sf);
-      pp.PointertoWMState = g4vk_state_addr(cmd, u->wm);
-      pp.PointertoColorCalcState = g4vk_state_addr(cmd, u->cc);
+   struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   struct g4vk_urb_key key;
+   memset(&key, 0, sizeof(key));
+   STATIC_ASSERT(sizeof(key.nr) == sizeof(urb->nr));
+   memcpy(key.nr, urb->nr, sizeof(key.nr));
+   key.vsize = urb->vsize;
+   key.sfsize = urb->sfsize;
+   key.csize = urb->csize;
+
+   const bool need_psp = !(e->valid & G4VK_EMIT_PSP) || u->units_changed ||
+                    memcmp(&key, &e->urb, sizeof(key)) != 0;
+   const bool need_btp = !(e->valid & G4VK_EMIT_BTP) ||
+                    b->vs_bt != e->vs_bt || b->fs_bt != e->fs_bt;
+
+   if (need_psp) {
+      g4vk_emit(cmd, GENX(3DSTATE_PIPELINED_POINTERS), pp) {
+         pp.PointertoVSState = g4vk_state_addr(cmd, u->vs);
+         pp.GSEnable = false;
+         pp.PointertoGSState = g4vk_state_addr(cmd, u->gs);
+         pp.ClipEnable = true;
+         pp.PointertoCLIPState = g4vk_state_addr(cmd, u->clip);
+         pp.PointertoSFState = g4vk_state_addr(cmd, u->sf);
+         pp.PointertoWMState = g4vk_state_addr(cmd, u->wm);
+         pp.PointertoColorCalcState = g4vk_state_addr(cmd, u->cc);
+      }
    }
 
-   g4vk_emit(cmd, GENX(3DSTATE_BINDING_TABLE_POINTERS), btp) {
-      btp.PointertoVSBindingTable = b->vs_bt;
-      btp.PointertoPSBindingTable = b->fs_bt;
+   if (need_btp) {
+      g4vk_emit(cmd, GENX(3DSTATE_BINDING_TABLE_POINTERS), btp) {
+         btp.PointertoVSBindingTable = b->vs_bt;
+         btp.PointertoPSBindingTable = b->fs_bt;
+      }
+      e->vs_bt = b->vs_bt;
+      e->fs_bt = b->fs_bt;
+      e->valid |= G4VK_EMIT_BTP;
+      g4vk_stat_cmd(cmd, emit_btp, 1);
+   } else {
+      g4vk_stat_cmd(cmd, skip_btp, 1);
    }
-   g4vk_stat_cmd(cmd, emit_btp, 1);
 
-   emit_urb_fence(cmd, urb);
-   g4vk_emit(cmd, GENX(CS_URB_STATE), cs) {
-      cs.NumberofURBEntries = urb->nr[URB_CS];
-      cs.URBEntryAllocationSize = urb->csize - 1;
+   if (need_psp) {
+      emit_urb_fence(cmd, urb);
+      g4vk_emit(cmd, GENX(CS_URB_STATE), cs) {
+         cs.NumberofURBEntries = urb->nr[URB_CS];
+         cs.URBEntryAllocationSize = urb->csize - 1;
+      }
+      /* After URB_FENCE (A3) and in every batch (E3). */
+      emit_constant_buffer(cmd, curbe, u);
+      e->urb = key;
+      e->valid |= G4VK_EMIT_PSP;
+      g4vk_stat_cmd(cmd, emit_psp, 1);
+   } else {
+      g4vk_stat_cmd(cmd, skip_psp, 1);
+      if (u->curbe_changed) {
+         emit_constant_buffer(cmd, curbe, u);
+         g4vk_stat_cmd(cmd, emit_curbe_only, 1);
+      }
    }
-   /* After URB_FENCE (A3) and in every batch (E3). */
-   g4vk_emit(cmd, GENX(CONSTANT_BUFFER), cb) {
-      cb.Valid = true;
-      cb.BufferLength = curbe->total - 1;
-      cb.BufferStartingAddress = g4vk_state_addr(cmd, u->curbe);
-   }
-   g4vk_stat_cmd(cmd, emit_psp, 1);
 }
 
 static void
 emit_constant_color(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds)
 {
+   struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   if ((e->valid & G4VK_EMIT_CC_COLOR) &&
+       memcmp(e->blend_constants, ds->blend_constants,
+              sizeof(e->blend_constants)) == 0) {
+      g4vk_stat_cmd(cmd, skip_cc_color, 1);
+      return;
+   }
    g4vk_emit(cmd, GENX(3DSTATE_CONSTANT_COLOR), cc) {
       cc.BlendConstantColorRed = ds->blend_constants[0];
       cc.BlendConstantColorGreen = ds->blend_constants[1];
       cc.BlendConstantColorBlue = ds->blend_constants[2];
       cc.BlendConstantColorAlpha = ds->blend_constants[3];
    }
+   memcpy(e->blend_constants, ds->blend_constants,
+          sizeof(e->blend_constants));
+   e->valid |= G4VK_EMIT_CC_COLOR;
    g4vk_stat_cmd(cmd, emit_cc_color, 1);
 }
 
+/* Only draws with depth bias read the clamp, so draws without leave the
+ * last value (and its validity) alone.
+ */
 static void
 emit_depth_offset_clamp(struct g4vk_cmd_buffer *cmd,
                         const struct draw_state *ds,
                         const struct draw_derived *d)
 {
-   if (d->depth_bias) {
-      g4vk_emit(cmd, GENX(3DSTATE_GLOBAL_DEPTH_OFFSET_CLAMP), clamp) {
-         clamp.GlobalDepthOffsetClamp = ds->bias_clamp;
-      }
-      g4vk_stat_cmd(cmd, emit_bias_clamp, 1);
+   if (!d->depth_bias)
+      return;
+   struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   if ((e->valid & G4VK_EMIT_BIAS_CLAMP) &&
+       memcmp(&e->bias_clamp, &ds->bias_clamp, sizeof(e->bias_clamp)) == 0) {
+      g4vk_stat_cmd(cmd, skip_bias_clamp, 1);
+      return;
    }
+   g4vk_emit(cmd, GENX(3DSTATE_GLOBAL_DEPTH_OFFSET_CLAMP), clamp) {
+      clamp.GlobalDepthOffsetClamp = ds->bias_clamp;
+   }
+   e->bias_clamp = ds->bias_clamp;
+   e->valid |= G4VK_EMIT_BIAS_CLAMP;
+   g4vk_stat_cmd(cmd, emit_bias_clamp, 1);
 }
 
 /* Vertex elements, in location order: the VS reads its inputs from
