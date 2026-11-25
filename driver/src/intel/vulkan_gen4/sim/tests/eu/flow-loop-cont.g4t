@@ -1,6 +1,7 @@
 # CONTINUE: channels with g4 < g2 skip the rest of the iteration (CMask)
-# and are re-enabled at the WHILE; the loop runs four times (predicated
-# WHILE on a uniform flag).
+# and are re-enabled at the WHILE; the loop runs four times (WHILE
+# predicated on a uniform f0.1, copied from f0.0 because elk_asm encodes
+# conditional modifiers into f0.0 only for Gen4).
 name: eu-flow-loop-cont
 kind: eu
 origin: PRM V4 instruction reference cont/while; jump counts as elk_eu_emit.c elk_patch_break_cont (cont: while - cont); elk tests/gen4.5/cont.asm for the syntax
@@ -10,11 +11,12 @@ asm: |
   mov(8)          g5<1>D          0D                              { align1 };
   do(8)                                                           { align1 };
   add(8)          g4<1>D          g4<8,8,1>D      1D              { align1 };
-  cmp.l.f0.1(8)   null<1>D        g4<8,8,1>D      4D              { align1 };
+  cmp.l.f0.0(8)   null<1>D        g4<8,8,1>D      4D              { align1 };
+  mov(1)          f0.1<1>UW       f0.0<0,1,0>UW                   { align1 nomask };
   cmp.l.f0.0(8)   null<1>D        g4<8,8,1>D      g2<8,8,1>D      { align1 };
   (+f0.0) cont(8) Jump: 2         Pop: 0                          { align1 };
   add(8)          g5<1>D          g5<8,8,1>D      1D              { align1 };
-  (+f0.1) while(8) Jump: -5                                       { align1 };
+  (+f0.1) while(8) Jump: -6                                       { align1 };
   mov(8)          g6<1>D          3D                              { align1 };
 expect: g4:d = 4*8
 expect: g5:d = 4, 4, 3, 2, 1, 0, 0, 0
