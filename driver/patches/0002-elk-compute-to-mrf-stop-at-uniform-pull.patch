@@ -11,6 +11,8 @@ into that MRF above the uniform pull, whose header then overwrote it
 
 Applied by toolchain/build-mesa.sh after mesa-wiring.patch.
 
+Generated-by: LLM
+
 diff -ru a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
 --- a/src/intel/compiler/elk/elk_fs.cpp	2026-11-24 18:29:14.789507700 -0500
 +++ b/src/intel/compiler/elk/elk_fs.cpp	2026-11-24 18:29:14.835144700 -0500
