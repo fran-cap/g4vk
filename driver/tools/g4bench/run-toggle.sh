@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # usage: run-toggle.sh <outdir> [frames]
 #
-# The draw state cache test: every "g4bench toggle" class plus "all", once
-# with the cache and once with G4VK_DEBUG=nostatecache, frames in
-# <outdir>/{cache,nocache}/toggle-<class>.ppm and the outputs (counters with
-# G4VK_PERF=1 on stderr) next to them.  Prints one line per class: "same"
-# or "DIFFERS".  A difference is a missed invalidation or a stale compare
-# in the driver.  The environment selects the driver (on the X200s:
+# The draw state and program cache test: every "g4bench toggle" class plus
+# "all" (the state classes) and "progs" (the program classes), once
+# with the caches and once with G4VK_DEBUG=nostatecache,noprogcache, frames
+# in <outdir>/{cache,nocache}/toggle-<class>.ppm and the outputs (counters
+# with G4VK_PERF=1 on stderr) next to them.  Prints one line per class:
+# "same" or "DIFFERS".  A difference is a missed invalidation, a stale
+# compare or a program signature that misses an input.  The stats and
+# subpass classes have parts without a visible effect (an occlusion query,
+# a 4x target that is not resolved): those parts are covered by the
+# differential mode of g4val only.  The environment selects the driver (on the X200s:
 # X200_VK=gen4 source ~/x200-mesa/x200-env.sh).  Exit 1 if any image
 # differs or a run failed.
 set -uo pipefail
@@ -17,11 +21,13 @@ mkdir -p "$OUT/cache" "$OUT/nocache"
 [ -x "$HERE/g4bench" ] || "$HERE/build.sh"
 rc=0
 for c in viewport scissor blendconst bias pc vb ib desc pipe stencil cull \
-         clear indirect descalt descupd all; do
+         clear indirect descalt descupd all \
+         stenciltest depthtest biasline polymode cullfb cullline flipline \
+         samplemask stats prim fsswap vsswap subpass blitswz progs; do
   G4VK_PERF=${G4VK_PERF:-1} G4B_DUMP="$OUT/cache/toggle-$c.ppm" \
     "$HERE/g4bench" toggle "$c" "$FRAMES" > "$OUT/cache/toggle-$c.txt" 2>&1
   r1=$?
-  G4VK_DEBUG=nostatecache G4VK_PERF=${G4VK_PERF:-1} \
+  G4VK_DEBUG=nostatecache,noprogcache G4VK_PERF=${G4VK_PERF:-1} \
     G4B_DUMP="$OUT/nocache/toggle-$c.ppm" \
     "$HERE/g4bench" toggle "$c" "$FRAMES" > "$OUT/nocache/toggle-$c.txt" 2>&1
   r2=$?
