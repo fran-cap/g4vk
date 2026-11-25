@@ -1,0 +1,20 @@
+# The legitimate header fix-up idiom of a uniform pull (instructions 0-2
+# of artifacts/m6/m14/fs-after-4beeb562a034.txt): "mov(8) m14, g0" then
+# "mov(1) m14.2, 0" overwrites bytes of a whole-register copy of r0, which
+# MRF_CLOBBER exempts; the offsets written afterwards for the sampler ld
+# overwrite only consumed bytes.  No checker fires.
+name: eu-check-mrf-header-idiom
+kind: eu
+origin: artifacts/m6/m14/fs-after-4beeb562a034.txt (patched build 4beeb562); design 5.2 MRF_CLOBBER exemptions
+simd: 16
+set: g0:ud = 0x10*8
+set: g6:ud = 0x40*16
+asm: |
+  mov(8)          m14<1>UD        g0<8,8,1>UD                     { align1 nomask };
+  mov(1)          m14.2<1>UD      0x00000000UD                    { align1 nomask };
+  send(16) 14     g20<1>UW        null<8,8,1>F    0x04120301
+                  read MsgDesc: OWord Block Read MsgCtrl = 0x3 Surface = 1  mlen 1 rlen 2 { align1 nomask };
+  mov(16)         m14<1>UD        g6<8,8,1>UD                     { align1 compr };
+  send(16) 13     g8<1>UW         g0<8,8,1>F      0x02383002
+                  sampler MsgDesc: (bti 2, sampler 0, msg_type 3, )  mlen 3 rlen 8 { align1 };
+expect: no-check

@@ -1,0 +1,20 @@
+# MRF_CLOBBER at run time, the m14 hazard in its smallest form (the
+# instructions 8-11 of artifacts/m6/m14/fs-before-8b1886f1efd5.txt, SIMD16
+# FS): compute-to-MRF placed the varying-pull offsets "shl(16) m14" above
+# a uniform pull whose header "mov(8) m14, g0" overwrites them before the
+# sampler ld that needed them.  One report, at the header mov; the
+# mov(1) m14.2 that follows overwrites only bytes of the r0 copy (exempt).
+# The data port read is not executed by the eu runner (response zeros).
+name: eu-check-mrf-clobber
+kind: eu
+origin: driver/STATUS.md "Verification at M6" (glsl.struct.uniform.struct_array_dynamic_index_fragment, elk m14 hazard); design 5.2 MRF_CLOBBER
+simd: 16
+set: g0:ud = 0x10*8
+set: g4:d = 3*8
+asm: |
+  shl(16)         m14<1>D         g4<0,1,0>D      0x00000004UD    { align1 compr };
+  mov(8)          m14<1>UD        g0<8,8,1>UD                     { align1 nomask };
+  mov(1)          m14.2<1>UD      0x00000000UD                    { align1 nomask };
+  send(16) 14     g20<1>UW        null<8,8,1>F    0x04120301
+                  read MsgDesc: OWord Block Read MsgCtrl = 0x3 Surface = 1  mlen 1 rlen 2 { align1 nomask };
+expect: check MRF_CLOBBER count=1

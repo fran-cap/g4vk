@@ -1,0 +1,35 @@
+# INT DIV, vector source structure, SIMD8.  Operand 0 (m2, the implied
+# move) is the denominator, operand 1 (m3) the numerator: the payload
+# table, which elk and the hardware follow (PRM 6.3.10 says the opposite).
+# Signed quotient truncates toward zero, the remainder has the sign of the
+# numerator.  Division by zero: the reconstructed PRM table (signed: Q =
+# 0x7fffffff for a numerator >= 0, 0x80000000 below; unsigned 0xffffffff),
+# poisoned by quirk math_idiv_zero_poison (no checker: poison is reported
+# only when it reaches an output, POISON_USED).
+name: eu-math-int-div
+kind: eu
+origin: PRM V4 6.1.1.3 payload table (operand 0 = denominator), 6.3.10 (sign table, division by zero, reconstructed: design 3.8); docs/research/08 section 1
+simd: 8
+set: g2:d = 2, 2, -2, -2, 3, 7, 1, 5
+set: g3:d = 7, -7, 7, -7, 0, 100, -1, 24
+set: g4:d = 0*8
+set: g5:d = 5, -5, 0, 1, -1, 2147483647, -2147483648, 9
+asm: |
+  mov(8)          m3<1>D          g3<8,8,1>D                      { align1 };
+  send(8) 2       g10<1>D         g2<8,8,1>D      0x0122001b
+                  math MsgDesc: intdivmod signed mlen 2 rlen 2    { align1 };
+  mov(8)          m3<1>D          g3<8,8,1>D                      { align1 };
+  send(8) 2       g12<1>UD        g2<8,8,1>UD     0x0121000c
+                  math MsgDesc: intdiv mlen 2 rlen 1              { align1 };
+  mov(8)          m3<1>D          g5<8,8,1>D                      { align1 };
+  send(8) 2       g13<1>D         g4<8,8,1>D      0x0121001c
+                  math MsgDesc: intdiv signed mlen 2 rlen 1       { align1 };
+  mov(8)          m3<1>D          g5<8,8,1>D                      { align1 };
+  send(8) 2       g14<1>UD        g4<8,8,1>UD     0x0121000d
+                  math MsgDesc: intmod mlen 2 rlen 1              { align1 };
+expect: g10:d = 3, -3, -3, 3, 0, 14, -1, 4
+expect: g11:d = 1, -1, 1, -1, 0, 2, 0, 4
+expect: g12:ud = 3, 0x7ffffffc, 0, 0, 0, 14, 0xffffffff, 4
+expect: g13:ud = 0x7fffffff, 0x80000000, 0x7fffffff, 0x7fffffff, 0x80000000, 0x7fffffff, 0x80000000, 0x7fffffff
+expect: g14:ud = 0xffffffff*8
+expect: no-check
