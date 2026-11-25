@@ -663,9 +663,10 @@ struct g4vk_reloc {
    uint32_t delta;
    struct g4vk_bo *target;
    /* Target address the dword holds now: written at record time, updated
-    * after every execbuf.  The kernel skips a relocation whose presumed
-    * offset matches the target's position, so this must be the value in
-    * memory, not the target's latest known offset.
+    * after every execbuf that passes the BO holding it.  The kernel skips
+    * a relocation whose presumed offset matches the target's position, so
+    * this must be the value in memory, not the target's latest known
+    * offset.
     */
    uint64_t presumed;
    bool write;
@@ -852,7 +853,8 @@ struct g4vk_host_op {
  * that was current when the segment began (0 if there was none yet); the
  * segment's indirect state lies in state_bos[first_state] up to and
  * including the next segment's first_state (a state BO continues across a
- * split).  Recorded, not used by the submission yet.
+ * split).  The segment's execbuf passes exactly those batch and state BOs
+ * (g4vk_queue.c, segment_range).
  */
 struct g4vk_segment {
    uint32_t first_batch;

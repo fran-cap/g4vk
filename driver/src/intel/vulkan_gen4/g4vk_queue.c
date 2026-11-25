@@ -19,8 +19,10 @@
  * Split command buffers (host operations: indirect draws and CPU jobs,
  * struct g4vk_host_op) are one execbuf per segment.  Before a segment that has
  * host operations is submitted, the previous segment's execbuf is waited
- * for on the CPU (GEM_WAIT on the command buffer's first batch BO, which
- * every segment's execbuf references), then the operations run.  The
+ * for on the CPU (GEM_WAIT on that segment's first batch BO, which no later
+ * execbuf references), then the operations run.  Each segment's execbuf
+ * lists only its own batch BOs and the state BOs current while it was
+ * recorded (segment_range), plus their relocation targets.  The
  * first segment never has host operations (g4vk_cmd_buffer_split), so the
  * wait covers, in this order: the submission's wait semaphores (attached
  * to the first execbuf), every execbuf submitted earlier on this queue (the
@@ -38,7 +40,8 @@
  * address its dword holds (g4vk_reloc::presumed): the kernel skips the
  * rewrite when that matches the target's placement, so it must describe the
  * memory, not the target's latest known offset.  It is refreshed after
- * every successful execbuf and invalidated after a failed one.
+ * every successful execbuf that passes its BO and invalidated after a
+ * failed one.
  */
 
 #include "g4vk_private.h"
@@ -136,30 +139,100 @@ execbuf_add_fence(struct g4vk_execbuf *eb, struct vk_sync *sync,
                                fence);
 }
 
-/* Iterates @b (struct g4vk_batch_bo **) over every BO of @cmd that carries
- * relocations: the batch BOs in execution order, then the state BOs.
+/* The BOs carrying relocations that one execbuf passes: batch_bos[batch_begin,
+ * batch_end) and state_bos[state_begin, state_end).
  */
-#define cmd_foreach_reloc_bo(cmd, b)                                        \
-   for (struct util_dynarray *_lists[] = { &(cmd)->batch_bos,               \
-                                           &(cmd)->state_bos },             \
-        **_l = _lists; _l < _lists + 2; _l++)                               \
-      util_dynarray_foreach(*_l, struct g4vk_batch_bo *, b)
+struct reloc_range {
+   uint32_t batch_begin, batch_end;
+   uint32_t state_begin, state_end;
+};
+
+/* Every BO of @cmd. */
+static struct reloc_range
+cmd_buffer_range(const struct g4vk_cmd_buffer *cmd)
+{
+   return (struct reloc_range) {
+      .batch_end =
+         util_dynarray_num_elements(&cmd->batch_bos, struct g4vk_batch_bo *),
+      .state_end =
+         util_dynarray_num_elements(&cmd->state_bos, struct g4vk_batch_bo *),
+   };
+}
+
+/* The BOs of segment @s (every BO if @cmd was never split).  The batch BOs
+ * are the segment's own: it starts in batch_bos[first_batch] and chains
+ * only to BOs recorded before the next split.  The state BOs are those that
+ * were current while the segment was recorded, state_bos[first_state] up to
+ * and including the next segment's first_state: the state BO that is
+ * current at a split continues in the next segment, so that boundary BO is
+ * passed by both, with its whole relocation list (the relocations recorded
+ * by the other segment are valid too, and their targets are added, which is
+ * only a superset).  No command of a segment points at a state BO outside
+ * this range: the draw state is invalidated at every split and at every
+ * state-BO switch (g4vk_cmd_buffer_split, g4vk_cmd_buffer_state_reserve),
+ * and Surface State Base Address is the current state BO.  first_state is 0
+ * for a split recorded before any state BO existed; the range is then a
+ * superset by one BO at most.
+ */
+static struct reloc_range
+segment_range(const struct g4vk_cmd_buffer *cmd, uint32_t s)
+{
+   struct reloc_range r = cmd_buffer_range(cmd);
+   const uint32_t seg_count =
+      util_dynarray_num_elements(&cmd->segments, struct g4vk_segment);
+   if (seg_count == 0)
+      return r;
+
+   const struct g4vk_segment *seg =
+      util_dynarray_element(&cmd->segments, struct g4vk_segment, s);
+   const uint32_t batch_count = r.batch_end, state_count = r.state_end;
+   r.batch_begin = seg->first_batch;
+   if (s + 1 < seg_count) {
+      r.batch_end = seg[1].first_batch;
+      r.state_end = MIN2(seg[1].first_state + 1, state_count);
+   }
+   r.state_begin = MIN2(seg->first_state, r.state_end);
+   assert(r.batch_begin < r.batch_end && r.batch_end <= batch_count);
+   (void)batch_count;
+   return r;
+}
+
+/* Iterates @b (struct g4vk_batch_bo **) over the BOs of @cmd in @range: the
+ * batch BOs in execution order, then the state BOs.
+ */
+#define range_foreach_reloc_bo(cmd, range, b)                               \
+   for (uint32_t _l = 0; _l < 2; _l++)                                      \
+      for (struct g4vk_batch_bo **b =                                       \
+              util_dynarray_element(_l ? &(cmd)->state_bos                  \
+                                       : &(cmd)->batch_bos,                 \
+                                    struct g4vk_batch_bo *,                 \
+                                    _l ? (range)->state_begin               \
+                                       : (range)->batch_begin),             \
+              **_end = util_dynarray_element(_l ? &(cmd)->state_bos         \
+                                                : &(cmd)->batch_bos,        \
+                                             struct g4vk_batch_bo *,        \
+                                             _l ? (range)->state_end        \
+                                                : (range)->batch_end);      \
+           b < _end; b++)
 
 /* Validation list for one segment of a command buffer: the segment's first
- * batch BO at index 0 (I915_EXEC_BATCH_FIRST), then every batch BO of the
- * command buffer (those of other segments too: simpler, and their
- * relocations are kept current), every state BO and every BO a relocation
- * points at.  Relocation entries are written with validation list indices
- * (I915_EXEC_HANDLE_LUT), one contiguous array per BO.
+ * batch BO at index 0 (I915_EXEC_BATCH_FIRST), then the segment's batch and
+ * state BOs (@range) and every BO a relocation in them points at.  Every BO
+ * listed with relocations has its complete list, and every target of those
+ * relocations is listed: the kernel can process all of them whatever
+ * moved, and the targets stay busy for as long as the BO holding their
+ * addresses executes.  Relocation entries are written with validation list
+ * indices (I915_EXEC_HANDLE_LUT), one contiguous array per BO.
  */
 static bool
 execbuf_add_cmd_buffer(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
+                       const struct reloc_range *range,
                        struct g4vk_batch_bo *first)
 {
    if (!execbuf_add_bo(eb, first->bo, false))
       return false;
    uint32_t total = 0;
-   cmd_foreach_reloc_bo(cmd, b) {
+   range_foreach_reloc_bo(cmd, range, b) {
       if (!execbuf_add_bo(eb, (*b)->bo, false))
          return false;
       total += util_dynarray_num_elements(&(*b)->relocs, struct g4vk_reloc);
@@ -180,7 +253,7 @@ execbuf_add_cmd_buffer(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
     */
    struct drm_i915_gem_relocation_entry *out = eb->relocs.data;
    uint64_t mismatch = 0;
-   cmd_foreach_reloc_bo(cmd, b) {
+   range_foreach_reloc_bo(cmd, range, b) {
       struct drm_i915_gem_relocation_entry *list = out;
       util_dynarray_foreach(&(*b)->relocs, struct g4vk_reloc, r) {
          if (!execbuf_add_bo(eb, r->target, r->write))
@@ -204,13 +277,18 @@ execbuf_add_cmd_buffer(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
    return true;
 }
 
-/* After a successful execbuf every relocated dword holds its target's new
- * address.
+/* After a successful execbuf every relocated dword in the BOs it passed
+ * (@range) holds its target's new address; every target was in the same
+ * execbuf, so its presumed_offset is that address.  Relocations in other
+ * BOs of @cmd (other segments) were not processed and keep describing
+ * their dwords: their targets may have moved, which the next execbuf that
+ * passes them finds out (presumed != presumed_offset).
  */
 static void
-cmd_buffer_update_presumed(struct g4vk_cmd_buffer *cmd)
+cmd_buffer_update_presumed(struct g4vk_cmd_buffer *cmd,
+                           const struct reloc_range *range)
 {
-   cmd_foreach_reloc_bo(cmd, b) {
+   range_foreach_reloc_bo(cmd, range, b) {
       util_dynarray_foreach(&(*b)->relocs, struct g4vk_reloc, r)
          r->presumed = r->target->presumed_offset;
    }
@@ -218,13 +296,15 @@ cmd_buffer_update_presumed(struct g4vk_cmd_buffer *cmd)
 
 /* After a failed execbuf the kernel may already have rewritten some of the
  * relocated dwords, so no presumed value is known to match memory.
- * UINT64_MAX is no 32-bit GTT address: the next execbuf of this command
- * buffer rewrites every entry.
+ * UINT64_MAX is no 32-bit GTT address: the next execbuf that passes them
+ * rewrites every entry.  All of @cmd, not only the failed execbuf's BOs: a
+ * superset, which costs only kernel rewrites.
  */
 static void
 cmd_buffer_invalidate_presumed(struct g4vk_cmd_buffer *cmd)
 {
-   cmd_foreach_reloc_bo(cmd, b) {
+   const struct reloc_range all = cmd_buffer_range(cmd);
+   range_foreach_reloc_bo(cmd, &all, b) {
       util_dynarray_foreach(&(*b)->relocs, struct g4vk_reloc, r)
          r->presumed = UINT64_MAX;
    }
@@ -301,7 +381,8 @@ g4vk_device_finish_batch_decoder(struct g4vk_device *device)
  * one from the header and would read past the end of the BO).
  */
 static void
-decode_execbuf(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd)
+decode_execbuf(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
+               const struct reloc_range *range)
 {
    struct intel_batch_decode_ctx *ctx = eb->device->decoder;
    ctx->user_data = eb;
@@ -314,19 +395,24 @@ decode_execbuf(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd)
       return;
    }
 
-   uint32_t i = 0;
-   util_dynarray_foreach(&cmd->state_bos, struct g4vk_batch_bo *, b) {
+   /* Only the BOs this execbuf passed: the others' addresses are not
+    * necessarily current.
+    */
+   for (uint32_t i = range->state_begin; i < range->state_end; i++) {
+      struct g4vk_batch_bo *const *b =
+         util_dynarray_element(&cmd->state_bos, struct g4vk_batch_bo *, i);
       fprintf(stderr, "g4vk: command buffer %p state BO %u @ 0x%08" PRIx64
-              ", %u bytes, %u relocations\n", (void *)cmd, i++,
+              ", %u bytes, %u relocations\n", (void *)cmd, i,
               (*b)->bo->presumed_offset, (*b)->used,
               (unsigned)util_dynarray_num_elements(&(*b)->relocs,
                                                         struct g4vk_reloc));
    }
 
-   i = 0;
-   util_dynarray_foreach(&cmd->batch_bos, struct g4vk_batch_bo *, b) {
+   for (uint32_t i = range->batch_begin; i < range->batch_end; i++) {
+      struct g4vk_batch_bo *const *b =
+         util_dynarray_element(&cmd->batch_bos, struct g4vk_batch_bo *, i);
       fprintf(stderr, "g4vk: command buffer %p batch BO %u @ 0x%08" PRIx64
-              ", %u bytes, %u relocations\n", (void *)cmd, i++,
+              ", %u bytes, %u relocations\n", (void *)cmd, i,
               (*b)->bo->presumed_offset, (*b)->used,
               (unsigned)util_dynarray_num_elements(&(*b)->relocs,
                                                         struct g4vk_reloc));
@@ -351,7 +437,8 @@ decode_execbuf(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd)
 
 static VkResult
 execbuf_submit(struct g4vk_queue *queue, struct g4vk_execbuf *eb,
-               struct g4vk_cmd_buffer *cmd, struct g4vk_batch_bo *first)
+               struct g4vk_cmd_buffer *cmd, const struct reloc_range *range,
+               struct g4vk_batch_bo *first)
 {
    struct g4vk_device *device =
       container_of(queue->vk.base.device, struct g4vk_device, vk);
@@ -423,10 +510,10 @@ execbuf_submit(struct g4vk_queue *queue, struct g4vk_execbuf *eb,
       bo->presumed_offset = execbuf_object(eb, i)->offset;
    }
    if (cmd != NULL)
-      cmd_buffer_update_presumed(cmd);
+      cmd_buffer_update_presumed(cmd, range);
 
    if (device->decoder)
-      decode_execbuf(eb, cmd);
+      decode_execbuf(eb, cmd, range);
 
    return VK_SUCCESS;
 }
@@ -550,29 +637,35 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          util_dynarray_element(units, struct exec_unit, e);
       struct g4vk_cmd_buffer *cmd = u->cmd;
       struct g4vk_batch_bo *first = NULL;
+      struct reloc_range range = { 0 };
 
       if (cmd != NULL) {
          const uint32_t seg_count =
             util_dynarray_num_elements(&cmd->segments, struct g4vk_segment);
-         uint32_t first_batch = 0;
+         range = segment_range(cmd, u->segment);
          if (seg_count > 0) {
             const struct g4vk_segment *seg =
                util_dynarray_element(&cmd->segments, struct g4vk_segment,
                                      u->segment);
-            first_batch = seg->first_batch;
             const uint32_t op_end =
                u->segment + 1 < seg_count ? seg[1].first_op :
                util_dynarray_num_elements(&cmd->host_ops,
                                           struct g4vk_host_op);
             if (seg->first_op < op_end) {
                /* Never the first segment: the previous execbuf is this
-                * command buffer's.
+                * command buffer's previous segment, submitted by the
+                * previous iteration.  Its first batch BO is in that
+                * execbuf (at index 0) and in none submitted since, so
+                * waiting for it waits for that execbuf and, in ring
+                * order, for everything before it.  (batch_bos[0] is not
+                * in every segment's execbuf.)
                 */
-               assert(u->segment > 0);
-               struct g4vk_batch_bo *b0 =
+               assert(u->segment > 0 && e > 0);
+               struct g4vk_batch_bo *prev_first =
                   *util_dynarray_element(&cmd->batch_bos,
-                                         struct g4vk_batch_bo *, 0);
-               result = wait_bo_idle(queue, b0->bo);
+                                         struct g4vk_batch_bo *,
+                                         seg[-1].first_batch);
+               result = wait_bo_idle(queue, prev_first->bo);
                if (result != VK_SUCCESS)
                   break;
                const int64_t start =
@@ -584,12 +677,13 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
             }
          }
          first = *util_dynarray_element(&cmd->batch_bos,
-                                        struct g4vk_batch_bo *, first_batch);
+                                        struct g4vk_batch_bo *,
+                                        range.batch_begin);
       }
 
       execbuf_reset(eb, device);
       if (cmd != NULL)
-         ok = execbuf_add_cmd_buffer(eb, cmd, first);
+         ok = execbuf_add_cmd_buffer(eb, cmd, &range, first);
       else
          ok = execbuf_add_bo(eb, device->trivial_batch_bo, false);
 
@@ -616,7 +710,7 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          break;
       }
 
-      result = execbuf_submit(queue, eb, cmd, first);
+      result = execbuf_submit(queue, eb, cmd, &range, first);
       if (result != VK_SUCCESS)
          break;
       submitted_any = true;
