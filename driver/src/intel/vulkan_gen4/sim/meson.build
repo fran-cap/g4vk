@@ -25,6 +25,7 @@ g4sim_files = files(
   'g4sim_exec.c',
   'g4sim_eutest.c',
   # P2 checkers, quirks, math, lint
+  'g4sim_p2.h',
   'g4sim_check.c',
   'g4sim_quirks.c',
   'g4sim_sf_math.c',
@@ -85,5 +86,37 @@ g4sim_example_tests = files(
 
 if with_tests
   test('g4sim selftest', g4sim, args : ['selftest', g4sim_example_tests],
+       suite : ['g4sim'])
+endif
+
+# P2: unit tests of the checkers, quirks, math function and lint (they do
+# not need the interpreter), and the syntax of P2's tests/eu files (run by
+# "g4sim eu", P1).  The program is always built so that it stays
+# warning-free.
+g4sim_p2_test = executable(
+  'g4sim_p2_test',
+  'g4sim_p2_test.c',
+  include_directories : [inc_include, inc_src, inc_intel],
+  link_with : [libg4sim, libintel_common],
+  dependencies : g4sim_deps,
+  c_args : [no_override_init_args],
+  gnu_symbol_visibility : 'hidden',
+  install : false,
+)
+
+g4sim_p2_eu_tests = files(
+  'tests/eu/math-functions.g4t',
+  'tests/eu/math-int-div.g4t',
+  'tests/eu/math-scalar-idiv.g4t',
+  'tests/eu/math-simd16.g4t',
+  'tests/eu/check-mrf-clobber.g4t',
+  'tests/eu/check-mrf-header-idiom.g4t',
+  'tests/eu/check-cmp-high-bits.g4t',
+  'tests/eu/check-uninit.g4t',
+)
+
+if with_tests
+  test('g4sim p2 unit', g4sim_p2_test, suite : ['g4sim'])
+  test('g4sim p2 test files', g4sim, args : ['selftest', g4sim_p2_eu_tests],
        suite : ['g4sim'])
 endif

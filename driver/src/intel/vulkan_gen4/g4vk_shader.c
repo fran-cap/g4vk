@@ -83,11 +83,14 @@ g4vk_physical_device_init_compiler(struct g4vk_physical_device *pdevice)
     * exp2(log2(a) * b): elk's Gen4 two-operand POW is wrong with a uniform
     * first operand (see the nir_lower_idiv comment in g4vk_preprocess_nir),
     * and lower_fpow also keeps nir_opt_algebraic from forming fpow again.
+    * G4VK_DEBUG=nofpowlower (an experiment switch, latched before this
+    * runs: g4vk_stats.h) leaves it off.
     */
+   const bool lower_fpow = !(g4vk_debug & G4VK_DEBUG_NOFPOWLOWER);
    for (unsigned i = 0; i < MESA_ALL_SHADER_STAGES; i++) {
       if (pdevice->compiler->nir_options[i] != NULL) {
          pdevice->compiler->nir_options[i]->lower_bit_count = true;
-         pdevice->compiler->nir_options[i]->lower_fpow = true;
+         pdevice->compiler->nir_options[i]->lower_fpow = lower_fpow;
       }
    }
    return VK_SUCCESS;
@@ -1234,9 +1237,12 @@ g4vk_preprocess_nir(struct vk_physical_device *vk_pdevice, nir_shader *nir,
     * holds its even-x neighbour's result (hand test with a push-constant
     * first operand; `value % pushC.bufferSize` in
     * dEQP-VK.memory.pipeline_barrier.graphics.host_write_*.*).
+    * G4VK_DEBUG=noidivlower skips it (experiment switch, g4vk_stats.h).
     */
-   const nir_lower_idiv_options idiv_opts = { 0 };
-   NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
+   if (likely(!(g4vk_debug & G4VK_DEBUG_NOIDIVLOWER))) {
+      const nir_lower_idiv_options idiv_opts = { 0 };
+      NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
+   }
 
    /* Vulkan uses the separate-shader linking model. */
    nir->info.separate_shader = true;

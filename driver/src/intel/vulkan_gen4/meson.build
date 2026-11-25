@@ -135,7 +135,8 @@ foreach _gfx_ver : ['45']
     'g4vk_per_hw_ver@0@'.format(_gfx_ver),
     [files('genX_cmd_buffer.c', 'genX_draw.c', 'genX_draw_bindings.c',
            'genX_draw_programs.c', 'genX_blt.c', 'genX_draw.h',
-           'genX_emit.h'),
+           'genX_emit.h', 'g4vk_capture.c',
+           'sim/g4sim_capture_format.h'),
      g4vk_entrypoints[0]],
     include_directories : [inc_include, inc_src, inc_intel],
     c_args : [no_override_init_args, '-DGFX_VERx10=@0@'.format(_gfx_ver)],
@@ -183,3 +184,6 @@ endif
 # The EU simulator (host tool; neither linked into the driver nor
 # installed, see sim/meson.build).
 subdir('sim')
+
+# Host-side tools; nothing below is linked into the driver.
+subdir('validate')

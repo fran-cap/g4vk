@@ -1,0 +1,131 @@
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
+# g4val: host-side command-stream validator for g4vk
+# (docs/design/batch-validator.md).  Nothing here is linked into
+# libvulkan_intel_gen4.so.
+#
+# Owners: P0 this file and the library skeleton; P1 shim/; P2 walk and
+# resolve; P3 order/cmd/abi rules; P4 unit/surf/blt rules; P5 record/diff.
+# New sources are added to the list of the owning package only.
+
+g4val_c_args = [no_override_init_args]
+
+# The .def files are #included (not listed: meson has no compiler for them).
+libg4val_files = files(
+  # P0
+  'g4val.h',
+  'g4val_annotation.h',
+  'g4val_capture.c',
+  'g4val_capture.h',
+  'g4val_print.c',
+  'g4val_priv.h',
+  'g4val_report.c',
+  'g4val_rules.c',
+  'g4val_spec.c',
+  'g4val_spec.h',
+  # P2
+  'g4val_walk.c',
+  'g4val_resolve.c',
+  # P3
+  'g4val_rules_order.c',
+  'g4val_rules_cmd.c',
+  'g4val_rules_abi.c',
+  # P4
+  'g4val_rules_unit.c',
+  'g4val_rules_surf.c',
+  'g4val_rules_blt.c',
+  # P5
+  'g4val_record.c',
+  'g4val_record.h',
+  'g4val_diff.c',
+)
+
+libg4val = static_library(
+  'g4val',
+  libg4val_files,
+  include_directories : [inc_include, inc_src, inc_intel],
+  c_args : g4val_c_args,
+  gnu_symbol_visibility : 'hidden',
+  dependencies : [idep_intel_decoder, idep_intel_dev, idep_genxml,
+                  idep_mesautil, dep_libdrm, dep_zstd],
+  build_by_default : true,
+)
+
+idep_g4val = declare_dependency(
+  # intel_decoder.c prints surface formats through isl.
+  link_with : [libg4val, libisl],
+  include_directories : include_directories('.'),
+  dependencies : [idep_intel_decoder, idep_intel_dev, idep_mesautil,
+                  dep_zstd],
+)
+
+subdir('shim')
+
+g4vk_batchcheck = executable(
+  'g4vk-batchcheck',
+  files('tool/g4vk_batchcheck.c'),
+  include_directories : [inc_include, inc_src, inc_intel],
+  c_args : g4val_c_args,
+  dependencies : [idep_g4val],
+  install : true,
+)
+
+if with_tests
+  # Golden-execbuf builder: packs with genX_pack.h for Gen4.5.
+  libg4val_test = static_library(
+    'g4val_test',
+    files('tests/g4t_builder.c', 'tests/g4t_builder.h'),
+    include_directories : [inc_include, inc_src, inc_intel],
+    c_args : [g4val_c_args, '-DGFX_VERx10=45'],
+    dependencies : [idep_g4val, idep_genxml, dep_libdrm],
+  )
+  idep_g4val_test = declare_dependency(
+    link_with : libg4val_test,
+    dependencies : [idep_g4val],
+  )
+
+  foreach t : ['capture', 'spec', 'golden']
+    _exe = executable(
+      'g4val-test-' + t,
+      files('tests/test_' + t + '.c'),
+      include_directories : [inc_include, inc_src, inc_intel],
+      c_args : g4val_c_args,
+      dependencies : [idep_g4val_test],
+    )
+    set_variable('g4val_test_' + t, _exe)
+    test('g4val-' + t, _exe, suite : ['g4val'],
+         workdir : meson.current_build_dir())
+  endforeach
+
+  test('g4val-selftest', g4vk_batchcheck, args : ['selftest'],
+       suite : ['g4val'])
+  test('g4val-rules-list', g4vk_batchcheck, args : ['rules'],
+       suite : ['g4val'])
+
+  # The golden execbuf as a file, printed by the tool.
+  g4val_golden_g4x = custom_target(
+    'g4val-golden.g4x',
+    output : 'g4val-golden.g4x',
+    command : [g4val_test_golden, '--write', '@OUTPUT@'],
+    build_by_default : true,
+  )
+  test('g4val-print-golden', g4vk_batchcheck,
+       args : ['print', '--fields', '--objects', g4val_golden_g4x],
+       depends : g4val_golden_g4x,
+       suite : ['g4val'])
+
+  # Rule mutation tests: P3 and P4 add lines to tests/rules/rule_tests.def
+  # and functions to their file; skipped (77) until the walker exists.
+  test('g4val-rules', executable(
+         'g4val-rules',
+         files('tests/rules/rules_main.c', 'tests/rules/rules_p3.c',
+               'tests/rules/rules_p4.c', 'tests/rules/g4t_rules.h'),
+         include_directories : [inc_include, inc_src, inc_intel],
+         c_args : g4val_c_args,
+         dependencies : [idep_g4val_test],
+       ),
+       suite : ['g4val'])
+
+  # P1 (shim end-to-end) and P5 (record/diff) add their tests here.
+endif

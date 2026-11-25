@@ -11,6 +11,7 @@
 #include <stdio.h>
 
 #include "util/os_time.h"
+#include "util/u_call_once.h"
 #include "util/u_debug.h"
 
 int g4vk_perf;
@@ -29,18 +30,39 @@ static const struct debug_control debug_control[] = {
    { "forcereloc", G4VK_DEBUG_FORCERELOC },
    { "linearscanout", G4VK_DEBUG_LINEARSCANOUT },
    { "nobindcache", G4VK_DEBUG_NOBINDCACHE },
+   { "capture", G4VK_DEBUG_CAPTURE },
+   { "noidivlower", G4VK_DEBUG_NOIDIVLOWER },
+   { "nofpowlower", G4VK_DEBUG_NOFPOWLOWER },
    { NULL, 0 },
 };
+
+static uint32_t
+parse_debug(void)
+{
+   return (uint32_t)parse_debug_string(os_get_option("G4VK_DEBUG"),
+                                       debug_control);
+}
+
+/* The lowering switches of the first parse (g4vk_stats.h). */
+static uint32_t lowering_bits;
+
+static void
+latch_lowering(void)
+{
+   lowering_bits = parse_debug() & G4VK_DEBUG_LOWERING_BITS;
+}
 
 void
 g4vk_stats_parse_env(void)
 {
    /* The same values for every device: only ever written with what the
-    * environment says.
+    * environment says, except that the lowering switches keep the value
+    * of the first parse.
     */
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   util_call_once(&once, latch_lowering);
    g4vk_perf = (int)CLAMP(debug_get_num_option("G4VK_PERF", 0), 0, 2);
-   g4vk_debug = (uint32_t)parse_debug_string(os_get_option("G4VK_DEBUG"),
-                                             debug_control);
+   g4vk_debug = (parse_debug() & ~G4VK_DEBUG_LOWERING_BITS) | lowering_bits;
 }
 
 void

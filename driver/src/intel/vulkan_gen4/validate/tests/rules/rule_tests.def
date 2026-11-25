@@ -1,0 +1,23 @@
+/*
+ * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * Owner: P0 (format); P3 and P4 append to their blocks.
+ *
+ * One mutation test per line:
+ *
+ *    G4T_RULE_TEST(ident, "RULE-ID")
+ *
+ * The test builds the golden execbuf, calls
+ *
+ *    void g4t_mutate_<ident>(struct g4t_mutation *m);
+ *
+ * (defined in rules_p3.c or rules_p4.c), and expects findings of exactly
+ * "RULE-ID" (plus any WARN).  Further expected ids, for a mutation that
+ * necessarily breaks two rules, go into m->also[].  A rule becomes ACTIVE
+ * in g4val_rules.def only together with at least one line here.
+ */
+
+/* --- P3: rules O, C, K ------------------------------------------------- */
+
+/* --- P4: rules U, S, M, B ---------------------------------------------- */

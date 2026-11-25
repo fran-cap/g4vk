@@ -1,0 +1,16 @@
+# GRF_UNINIT and FLAG_UNINIT: g5 and f0.0 are never written; g2 is set.
+# Each checker fires exactly once (the add reads g2 too, the second mov
+# is predicated on a flag the cmp wrote).
+name: eu-check-uninit
+kind: eu
+origin: PRM V4 11.3.2 L15228-15237 (GRFs not initialised), 11.3.4.6 L15864 (flag has no default value); design 5.2
+simd: 8
+set: g2:f = 1.0*8
+asm: |
+  add(8)          g6<1>F          g5<8,8,1>F      g2<8,8,1>F      { align1 };
+  (+f0.0) mov(8)  g7<1>F          g2<8,8,1>F                      { align1 };
+  cmp.l.f0.0(8)   null<1>F        g2<8,8,1>F      0x40000000F  /* 2F */ { align1 };
+  (+f0.0) mov(8)  g8<1>F          g2<8,8,1>F                      { align1 };
+expect: check GRF_UNINIT count=1
+expect: check FLAG_UNINIT count=1
+expect: g8:f = 1.0*8

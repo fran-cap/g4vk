@@ -651,7 +651,11 @@ g4vk_physical_device_init_uuids(struct g4vk_physical_device *pdevice)
                        "build-id too short.  It needs to be a SHA");
    }
 
-   /* The pipeline cache UUID depends on the driver build and the PCI ID. */
+   /* The pipeline cache UUID depends on the driver build, the PCI ID and
+    * the lowering switches (G4VK_DEBUG noidivlower/nofpowlower change the
+    * NIR the cached shaders hold).  Without a switch the hash input is the
+    * same as before the switches existed.
+    */
    blake3_hasher ctx;
    uint8_t blake3[BLAKE3_KEY_LEN];
    STATIC_ASSERT(VK_UUID_SIZE <= sizeof(blake3));
@@ -660,6 +664,9 @@ g4vk_physical_device_init_uuids(struct g4vk_physical_device *pdevice)
    _mesa_blake3_update(&ctx, build_id_data(note), build_id_len);
    _mesa_blake3_update(&ctx, &pdevice->info.pci_device_id,
                        sizeof(pdevice->info.pci_device_id));
+   const uint32_t lowering = g4vk_debug & G4VK_DEBUG_LOWERING_BITS;
+   if (lowering != 0)
+      _mesa_blake3_update(&ctx, &lowering, sizeof(lowering));
    _mesa_blake3_final(&ctx, blake3);
    memcpy(pdevice->pipeline_cache_uuid, blake3, VK_UUID_SIZE);
 
@@ -764,6 +771,10 @@ g4vk_physical_device_try_create(struct vk_instance *vk_instance,
    isl_device_init(&pdevice->isl_dev, &pdevice->info);
    pdevice->local_fd = fd;
 
+   /* G4VK_DEBUG=noidivlower/nofpowlower shape the compiler options and the
+    * pipeline cache UUID: parsed (and latched) before either.
+    */
+   g4vk_stats_parse_env();
    result = g4vk_physical_device_init_compiler(pdevice);
    if (result != VK_SUCCESS)
       goto fail_base;

@@ -35,13 +35,19 @@ usage: build-mesa.sh [options]
   --driver DIR       Gen4 Vulkan driver overlay to apply (default: /driver, the
                      read-only mount of <repo>/driver set up by run.ps1)
   --no-overlay       build stock Mesa, without the Gen4 driver overlay
+  --skip-patches     EXPERIMENT BUILD: apply the overlay but not <driver>/patches/*.patch
+                     (e.g. to produce simulator fixtures from the unpatched elk).
+                     Builds into <build dir>-nopatches, stages into its own tree and
+                     names the artifact ...-g4vk-<hash>-EXPERIMENT-nopatches-<march>
   -h, --help
 
 Overlay: after the pinned commit is checked out, the three Mesa build files
 touched by <driver>/mesa-wiring.patch are reset to the commit, the patch is
 applied and <driver>/src/intel/vulkan_gen4 is copied into the tree. This is
 repeated on every run, so builds are idempotent; the artifact name carries
-"-g4vk-<hash of the driver directory>".
+"-g4vk-<hash of the driver directory>". The hash leaves out STATUS.md and
+the simulator (src/intel/vulkan_gen4/sim/, not part of the driver library)
+except sim/g4sim_capture_format.h, which the driver's capture hook compiles.
 EOF
 }
 
@@ -49,7 +55,7 @@ load_versions
 
 SRC="" REPO="${MESA_REPO}" COMMIT="${MESA_COMMIT}" FETCH=1 BUILD="" PREFIX=/opt/x200-mesa
 MARCH="${X200_MARCH:-core2}" BUILDTYPE=debugoptimized TESTS=0 JOBS="" COMP=zst CLEAN=0 CONFIGURE_ONLY=0
-DRIVER="${X200_DRIVER_DIR:-/driver}" OVERLAY=1
+DRIVER="${X200_DRIVER_DIR:-/driver}" OVERLAY=1 SKIP_PATCHES=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -68,6 +74,7 @@ while [ $# -gt 0 ]; do
     --configure-only) CONFIGURE_ONLY=1; shift ;;
     --driver) DRIVER="$2"; shift 2 ;;
     --no-overlay) OVERLAY=0; shift ;;
+    --skip-patches) SKIP_PATCHES=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown option: $1" ;;
   esac
@@ -77,7 +84,19 @@ require_jammy
 init_dirs
 
 SRC="${SRC:-$X200_SRC_ROOT/mesa}"
-BUILD="${BUILD:-$X200_BUILD_ROOT/mesa-$MARCH}"
+NORMAL_BUILD="$X200_BUILD_ROOT/mesa-$MARCH"
+# Suffix of everything an experiment build writes (build dir, stage tree,
+# artifact), so that it can never be taken for a normal build.
+EXPERIMENT=""
+if [ "$SKIP_PATCHES" = "1" ]; then
+  [ "$OVERLAY" = "1" ] || die "--skip-patches needs the driver overlay (drop --no-overlay)"
+  EXPERIMENT="-nopatches"
+  BUILD="${BUILD:-$NORMAL_BUILD$EXPERIMENT}"
+  [ "$(realpath -m "$BUILD")" != "$(realpath -m "$NORMAL_BUILD")" ] ||
+    die "--skip-patches must not build into the normal build directory $NORMAL_BUILD"
+  warn "EXPERIMENT BUILD without $DRIVER/patches/*.patch: not for deployment"
+fi
+BUILD="${BUILD:-$NORMAL_BUILD}"
 JOBS="${JOBS:-$(default_jobs 2)}"
 case "$SRC" in /mnt/[a-z]/*) warn "--src is under /mnt/<drive>: Windows-backed checkouts build slowly and lose exec bits." ;; esac
 
@@ -119,6 +138,10 @@ overlay_apply() {
   local p
   for p in "$DRIVER"/patches/*.patch; do
     [ -f "$p" ] || continue
+    if [ "$SKIP_PATCHES" = "1" ]; then
+      log "skipping $(basename "$p") (--skip-patches, experiment build)"
+      continue
+    fi
     ! grep -qI $'\r' "$p" || die "CRLF line endings in: $p"
     log "applying $(basename "$p")"
     git -C "$SRC" apply --numstat "$p" | cut -f3 >> "$SRC/$OVERLAY_MARKER"
@@ -144,11 +167,17 @@ VK_DRIVERS=intel_hasvk,swrast
 DRIVER_SHA="" WIRING_SHA=""
 if [ "$OVERLAY" = "1" ]; then
   overlay_apply
-  # Content hash of the driver directory (STATUS.md excluded: not built).
-  DRIVER_SHA="$(cd "$DRIVER" && find . -type f ! -name STATUS.md -print0 | LC_ALL=C sort -z |
-                xargs -0 sha256sum | sha256sum | cut -c1-12)"
+  # Content hash of the driver directory. Excluded: STATUS.md (not built)
+  # and the simulator under sim/ (built beside the driver, not linked into
+  # it), except sim/g4sim_capture_format.h, which the driver's capture hook
+  # compiles in (docs/design/eu-simulator.md, ruling 2 / C14).
+  DRIVER_SHA="$(cd "$DRIVER" && find . -type f ! -name STATUS.md \
+                  \( ! -path './src/intel/vulkan_gen4/sim/*' \
+                     -o -path './src/intel/vulkan_gen4/sim/g4sim_capture_format.h' \) \
+                  -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)"
   WIRING_SHA="$(sha256sum "$DRIVER/mesa-wiring.patch" | cut -c1-12)"
   MESA_SHORT="${MESA_SHORT}-g4vk-${DRIVER_SHA}"
+  if [ -n "$EXPERIMENT" ]; then MESA_SHORT="${MESA_SHORT}-EXPERIMENT${EXPERIMENT}"; fi
   VK_DRIVERS="$VK_DRIVERS,intel_gen4"
 fi
 
@@ -240,7 +269,7 @@ if [ "$TESTS" = "1" ]; then
 fi
 
 log "install to staging"
-STAGE="$X200_STAGE_ROOT/mesa-$MARCH"
+STAGE="$X200_STAGE_ROOT/mesa-$MARCH$EXPERIMENT"
 rm -rf "$STAGE"
 DESTDIR="$STAGE" meson install -C "$BUILD" --no-rebuild >"$BUILD/meson-logs/x200-install.log"
 ROOT="$STAGE$PREFIX"
@@ -265,6 +294,11 @@ fi
     echo "g4vk_overlay=applied"
     echo "g4vk_driver_tree_sha256=$DRIVER_SHA"
     echo "g4vk_wiring_patch_sha256=$WIRING_SHA"
+    if [ "$SKIP_PATCHES" = "1" ]; then
+      echo "g4vk_patches=SKIPPED (experiment build, --skip-patches; not for deployment)"
+    else
+      echo "g4vk_patches=$(cd "$DRIVER" && ls patches/*.patch 2>/dev/null | tr '\n' ' ')"
+    fi
   else
     echo "g4vk_overlay=none"
   fi

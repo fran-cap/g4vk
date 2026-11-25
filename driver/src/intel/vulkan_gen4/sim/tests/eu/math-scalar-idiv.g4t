@@ -1,0 +1,22 @@
+# The elk integer-division bug (docs/research/08 #1, driver/STATUS.md M6
+# "Integer division and modulo through elk's Gen4 math box"): a uniform
+# divisor as operand 0 makes elk_gfx4_math select scalar source structure,
+# the per-pixel numerator in operand 1 is then read from channel 0 of each
+# group of four only.  Channels 1-3 and 5-7 carry the quotient of
+# channels 0 and 4.  With math_scalar_group off every channel gets its own
+# quotient; MATH_SCALAR_NONUNIFORM fires in both runs (it looks at the
+# operands).
+name: eu-math-scalar-idiv
+kind: eu
+origin: PRM V4 6.1.1.1 L12004-12016 and 6.3.10 pseudocode (srcCh = n < 4 ? 0 : 4 for both operands); driver/STATUS.md "After M6 acceptance" (pow/idiv hand test, odd-x pixels wrong)
+simd: 8
+set: g2:d = 3*8
+set: g3:d = 0, 3, 6, 9, 12, 15, 18, 21
+asm: |
+  mov(8)          m3<1>D          g3<8,8,1>D                      { align1 };
+  send(8) 2       g10<1>D         g2<8,8,1>D      0x0121009c
+                  math MsgDesc: intdiv signed scalar mlen 2 rlen 1 { align1 };
+expect: g10:d = 0, 0, 0, 0, 4, 4, 4, 4
+expect: check MATH_SCALAR_NONUNIFORM count=1
+expect[-math_scalar_group]: g10:d = 0, 1, 2, 3, 4, 5, 6, 7
+expect[-math_scalar_group]: check MATH_SCALAR_NONUNIFORM count=1

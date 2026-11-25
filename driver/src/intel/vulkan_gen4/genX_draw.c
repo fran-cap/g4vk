@@ -1926,6 +1926,39 @@ emit_indirect_primitives(struct g4vk_cmd_buffer *cmd,
    }
 }
 
+/* G4VK_DEBUG=capture: hands the draw to g4vk_capture.c.  Out of line, so
+ * that the draw path pays one predictable branch when the bit is unset.
+ */
+static void ATTRIBUTE_NOINLINE
+capture_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+             const struct g4vk_draw *draw, const struct draw_indirect *ind,
+             const struct draw_programs *p, const struct urb_layout *urb,
+             const struct curbe_layout *curbe, const struct draw_bindings *b,
+             const struct draw_derived *d, const struct draw_units *u)
+{
+   const struct draw_capture dc = {
+      .ds = ds,
+      .draw = draw,
+      .p = p,
+      .urb = urb,
+      .curbe = curbe,
+      .b = b,
+      .ind_bo = ind != NULL ? ind->bo : NULL,
+      .ind_offset = ind != NULL ? ind->offset : 0,
+      .ind_count = ind != NULL ? ind->count : 0,
+      .ind_stride = ind != NULL ? ind->stride : 0,
+      .count_bo = ind != NULL ? ind->count_bo : NULL,
+      .count_offset = ind != NULL ? ind->count_offset : 0,
+      .params_vb = u->params_vb,
+      .sf_cull_mode = translate_cull_mode(ds->cull_mode),
+      .thread_dispatch = d->writes_color || d->writes_depth ||
+                         p->fs_pd->uses_kill,
+      .writes_depth = d->writes_depth,
+      .depth_bias = d->depth_bias,
+   };
+   genX(capture_draw)(cmd, &dc);
+}
+
 /* One draw: programs, layouts, indirect state, then the commands.  Every
  * stage that fails has recorded the error on @cmd.
  */
@@ -1982,6 +2015,9 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       emit_primitive(cmd, ds, draw);
    else
       emit_indirect_primitives(cmd, ds, draw, ind, &u);
+
+   if (unlikely(g4vk_debug & G4VK_DEBUG_CAPTURE))
+      capture_draw(cmd, ds, draw, ind, &p, &urb, &curbe, &b, &d, &u);
 }
 
 static void
