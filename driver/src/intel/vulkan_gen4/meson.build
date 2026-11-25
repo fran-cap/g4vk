@@ -183,3 +183,6 @@ endif
 # The EU simulator (host tool; neither linked into the driver nor
 # installed, see sim/meson.build).
 subdir('sim')
+
+# Host-side tools; nothing below is linked into the driver.
+subdir('validate')
