@@ -746,6 +746,12 @@ struct g4vk_descriptor_set {
    struct g4vk_descriptor_pool *pool;
    struct list_head pool_link;
    uint32_t descriptor_count;
+   /* A new process-wide unique value at allocation and at every write or
+    * copy into the set (g4vk_descriptor_set.c): equal (set, serial) means
+    * equal contents, also across a free and an allocation at the same
+    * address (the binding cache, genX_draw_bindings.c).
+    */
+   uint64_t serial;
    struct g4vk_descriptor descriptors[];
 };
 
@@ -1105,6 +1111,97 @@ struct g4vk_prog_cache {
 
 /* ---- End of the program signature cache --------------------------------- */
 
+/* ---- Binding cache (genX_draw_bindings.c, package D) ---------------------
+ *
+ * The binding tables, resource SURFACE_STATEs and sampler arrays of recent
+ * application draws, per stage, and their render-target SURFACE_STATEs.
+ * Everything they point at lives in the current state BO of the current
+ * execbuf: an entry is valid only while its @epoch equals the cache's,
+ * which g4vk_cmd_buffer_invalidate_gfx() bumps (reset, split, state-BO
+ * switch, render context, STATE_BASE_ADDRESS, framebuffer emission).
+ * Internal draws (clears, resolves, blits, depth/stencil copies) neither
+ * look up nor store entries.
+ */
+#define G4VK_BIND_CACHE_ENTRIES 8     /* per stage */
+#define G4VK_BIND_CACHE_TABLES  2     /* FS binding tables per entry */
+#define G4VK_RT_CACHE_ENTRIES   4
+/* Stages with more surfaces, or whose sets have more dynamic offsets, are
+ * not cached (every command buffer carries the cache, also secondaries:
+ * kept small).
+ */
+#define G4VK_BIND_CACHE_SURFACES 16
+#define G4VK_BIND_CACHE_DYN      16
+
+/* Everything a stage's resource SURFACE_STATEs and sampler array are made
+ * from, besides immutable objects: the shader (its bind map), the bound
+ * sets the bind map refers to with their serials (contents) and dynamic
+ * offsets, and the layer of input attachments under multiview (layer
+ * offset + 1, else 0).  Built after a memset of everything before @dyn;
+ * @dyn holds @ndyn offsets, the used sets' in set order.
+ */
+struct g4vk_bind_key {
+   const struct g4vk_shader *shader;
+   uint32_t layer;
+   uint32_t ndyn;
+   struct {
+      const struct g4vk_descriptor_set *set;
+      uint64_t serial;
+   } sets[G4VK_MAX_SETS];
+   uint32_t dyn[G4VK_BIND_CACHE_DYN];
+};
+
+struct g4vk_bind_cache_entry {
+   uint64_t epoch;                  /* 0: never filled */
+   uint32_t lru;
+   struct g4vk_bind_key key;
+   /* Offsets in the state BO: SURFACE_STATE by surface slot, the sampler
+    * array (0: none); buffer sizes by surface slot.
+    */
+   uint32_t ss[G4VK_BIND_CACHE_SURFACES];
+   uint32_t sizes[G4VK_BIND_CACHE_SURFACES];
+   uint32_t samp;
+   /* Binding tables written with these surfaces, most recent first: for
+    * the FS with the render-target surfaces of rt_id (0: no render-target
+    * slots, and the VS).  bt 0: none.
+    */
+   struct {
+      uint64_t rt_id;
+      uint32_t bt;
+   } tables[G4VK_BIND_CACHE_TABLES];
+};
+
+/* Everything emit_rt_surfaces() reads.  Filled after a memset (memcmp). */
+struct g4vk_rt_key {
+   struct {
+      const struct g4vk_image *image;   /* NULL: a null surface */
+      uint32_t format, level, layer;
+      uint8_t write_mask, blend_enable;
+      uint8_t pad[2];
+   } rt[G4VK_MAX_RTS];
+   const struct g4vk_image *ds_image;
+   uint32_t ds_level, ds_layer;
+   uint32_t layer_offset, origin_x, origin_y, width, height, samples;
+   uint8_t count, dual_src, logic_op;
+};
+
+struct g4vk_rt_cache_entry {
+   uint64_t epoch;
+   uint64_t id;                     /* unique within the command buffer */
+   uint32_t lru;
+   struct g4vk_rt_key key;
+   uint32_t ss[G4VK_MAX_RTS];
+};
+
+struct g4vk_bind_cache {
+   uint64_t epoch;
+   uint64_t rt_ids;                 /* the last id handed out */
+   uint32_t clock;                  /* LRU stamps */
+   struct g4vk_bind_cache_entry stage[2][G4VK_BIND_CACHE_ENTRIES];
+   struct g4vk_rt_cache_entry rt[G4VK_RT_CACHE_ENTRIES];
+};
+
+/* ---- End of the binding cache ------------------------------------------- */
+
 /* Pack scratch (g4vk_cmd_buffer_state_commit): state is packed here first,
  * with the relocations of its address dwords pending in cmd->pack.relocs
  * (offsets from the start of the scratch), then committed to the state BO
@@ -1182,6 +1279,11 @@ struct g4vk_cmd_buffer {
        * valid for this recording only.
        */
       struct g4vk_prog_cache prog_cache;
+
+      /* Binding tables, surfaces and samplers of recent draws
+       * (genX_draw_bindings.c); valid within one epoch.
+       */
+      struct g4vk_bind_cache bind_cache;
    } state;
 
    struct {
@@ -1267,6 +1369,10 @@ static inline void
 g4vk_cmd_buffer_invalidate_gfx(struct g4vk_cmd_buffer *cmd)
 {
    cmd->state.emitted.valid = 0;
+   /* The binding cache's offsets point into the same state BO and execbuf
+    * (struct g4vk_bind_cache).
+    */
+   cmd->state.bind_cache.epoch++;
 }
 
 /* Forgets the programs of earlier draws (struct g4vk_prog_cache).  Called

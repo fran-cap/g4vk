@@ -16,7 +16,7 @@
  * the device prints its totals when it is destroyed ("g4vk perf total:").
  * Off, each hook is one predictable branch on a global.
  *
- * Counters whose feature does not exist yet (skip_bindings, NO_RELOC) are
+ * Counters whose feature does not exist yet (NO_RELOC) are
  * listed so that the later work only has to increment them; until then
  * they stay zero and are not printed.
  *
@@ -30,7 +30,8 @@
  *                 templates) and sampler arrays, computes the variant key
  *                 bits of its views and samplers, and the program signature
  *                 cache keeps one application entry valid for one descriptor
- *                 bind (desc_serial).
+ *                 bind (desc_serial).  nostatecache also empties the binding
+ *                 cache before every draw (one invalidation for both).
  */
 
 #ifndef G4VK_STATS_H
@@ -57,8 +58,10 @@
  *
  *   emit_* / skip_*     per emit group of a draw: written, and reused
  *                       because unchanged (the draw state cache in
- *                       genX_draw.c; skip_bindings stays zero until binding
- *                       tables are cached).  viewports = SF + CLIP + CC viewports;
+ *                       genX_draw.c; skip_bindings: draws whose binding
+ *                       tables, surfaces and samplers all came from the
+ *                       binding cache, genX_draw_bindings.c, nothing
+ *                       written).  viewports = SF + CLIP + CC viewports;
  *                       psp = PIPELINED_POINTERS, URB_FENCE, CS_URB_STATE and
  *                       CONSTANT_BUFFER; btp = BINDING_TABLE_POINTERS;
  *                       curbe = CURBE contents; curbe_only = CONSTANT_BUFFER

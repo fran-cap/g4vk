@@ -11,7 +11,9 @@
  * packed at view creation (struct g4vk_surface_template) where the view
  * has one; everything else is packed here.  Surfaces and binding tables
  * are packed in the pack scratch and committed in one write to the
- * write-combined state BO.
+ * write-combined state BO.  Application draws take what an earlier draw
+ * of the same execbuf and state BO wrote from the binding cache (struct
+ * g4vk_bind_cache, at the end of this file) when its inputs are equal.
  */
 
 #include "genX_draw.h"
@@ -643,11 +645,363 @@ emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    return true;
 }
 
-bool
-genX(draw_emit_bindings)(struct g4vk_cmd_buffer *cmd,
-                         const struct draw_state *ds,
-                         const struct draw_programs *p,
-                         struct draw_bindings *out)
+/* ------------------------------------------------------------------------
+ * Binding cache (struct g4vk_bind_cache).  An application draw reuses the
+ * binding table, resource SURFACE_STATEs and sampler array of an earlier
+ * draw of the same stage whose key (struct g4vk_bind_key) is equal, and
+ * the render-target SURFACE_STATEs of an earlier draw with an equal
+ * struct g4vk_rt_key; when only the render targets differ, the FS gets a
+ * new binding table pointing at the cached resource surfaces.  Reused
+ * state is never rewritten, only pointed at again.
+ *
+ * Why the key covers the contents:
+ * - The surfaces and samplers are made from the descriptors in the bound
+ *   sets the bind map refers to, the dynamic offsets of those sets, and
+ *   immutable objects: the shader's bind map, image views, buffer views,
+ *   samplers, buffers and images with their memory binding (bound once,
+ *   before a view is created or a descriptor is used).
+ * - The descriptors are read here, at record time.  A set's contents
+ *   change only through vkUpdateDescriptorSets (writes, copies),
+ *   vkUpdateDescriptorSetWithTemplate and allocation, and each of those
+ *   gives the set a new serial (g4vk_descriptor_set.c); a set freed and a
+ *   new one allocated at the same address get different serials.  Vulkan
+ *   makes a command buffer invalid when a set bound in it is updated or
+ *   freed (no update-after-bind or push descriptors are exposed), so
+ *   within a valid recording (set, serial) never changes anyway; the
+ *   serial makes the invalid cases behave as without the cache too.
+ * - Input attachments under multiview read the layer of the view being
+ *   drawn: part of the key.
+ * - The render-target surfaces depend on the rendering's attachments and
+ *   on the draw's write masks, blend enables, logic op and dual-source
+ *   blending, all in struct g4vk_rt_key.
+ * Validity: the offsets point into the current state BO and execbuf, so
+ * every entry belongs to an epoch that g4vk_cmd_buffer_invalidate_gfx()
+ * ends.  Internal draws (their own descriptor state or internal textures)
+ * take the uncached path and leave the entries alone; their state lands
+ * at new offsets and does not touch what the entries point at.
+ * ------------------------------------------------------------------------ */
+
+static inline bool
+bind_entry_live(const struct g4vk_bind_cache *bc, uint64_t epoch)
+{
+   return epoch != 0 && epoch == bc->epoch;
+}
+
+/* The key of @shader's resources for this draw.  False: not cacheable
+ * (a set the bind map refers to is not bound, and the uncached path then
+ * refuses the draw as before; or more surfaces or dynamic offsets than an
+ * entry holds).
+ */
+static bool
+bind_key(const struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+         const struct g4vk_shader *shader, struct g4vk_bind_key *key)
+{
+   const struct g4vk_bind_map *map = &shader->bind;
+   const struct g4vk_descriptor_state *desc = ds->desc;
+   const struct g4vk_rendering *r = &cmd->state.rendering;
+
+   if (map->surface_count > G4VK_BIND_CACHE_SURFACES)
+      return false;
+   memset(key, 0, offsetof(struct g4vk_bind_key, dyn));
+   key->shader = shader;
+
+   uint32_t sets = 0;
+   bool input_attachment = false;
+   for (uint32_t i = 0; i < map->surface_count; i++) {
+      const struct g4vk_bind_entry *e = &map->surfaces[i];
+      if (e->set >= G4VK_MAX_SETS)
+         return false;
+      sets |= 1u << e->set;
+      input_attachment |= e->kind == G4VK_BIND_INPUT_ATTACHMENT;
+   }
+   for (uint32_t i = 0; i < map->sampler_count; i++) {
+      const struct g4vk_bind_entry *e = &map->samplers[i];
+      if (e->set == G4VK_BIND_SET_INTERNAL)
+         continue;
+      if (e->set >= G4VK_MAX_SETS)
+         return false;
+      sets |= 1u << e->set;
+   }
+   if (input_attachment && r->view_mask != 0)
+      key->layer = r->layer_offset + 1;
+
+   u_foreach_bit(s, sets) {
+      const struct g4vk_descriptor_set *set = desc->sets[s];
+      if (set == NULL)
+         return false;
+      key->sets[s].set = set;
+      key->sets[s].serial = set->serial;
+      /* (vkCmdBindDescriptorSets accepts at most G4VK_MAX_DYNAMIC_BUFFERS
+       * per set.)
+       */
+      const uint32_t n = MIN2(set->layout->vk.dynamic_descriptor_count,
+                              G4VK_MAX_DYNAMIC_BUFFERS);
+      if (key->ndyn + n > G4VK_BIND_CACHE_DYN)
+         return false;
+      memcpy(&key->dyn[key->ndyn], desc->dynamic_offsets[s], n * 4);
+      key->ndyn += n;
+   }
+   return true;
+}
+
+static bool
+bind_key_equal(const struct g4vk_bind_key *a, const struct g4vk_bind_key *b)
+{
+   return memcmp(a, b, offsetof(struct g4vk_bind_key, dyn)) == 0 &&
+          memcmp(a->dyn, b->dyn, a->ndyn * 4) == 0;
+}
+
+static struct g4vk_bind_cache_entry *
+bind_cache_find(struct g4vk_bind_cache *bc, uint32_t stage,
+                const struct g4vk_bind_key *key)
+{
+   for (uint32_t i = 0; i < G4VK_BIND_CACHE_ENTRIES; i++) {
+      struct g4vk_bind_cache_entry *e = &bc->stage[stage][i];
+      if (bind_entry_live(bc, e->epoch) && e->key.shader == key->shader &&
+          bind_key_equal(&e->key, key)) {
+         e->lru = ++bc->clock;
+         return e;
+      }
+   }
+   return NULL;
+}
+
+/* A dead entry, else the least recently used one. */
+static struct g4vk_bind_cache_entry *
+bind_cache_victim(struct g4vk_bind_cache *bc, uint32_t stage)
+{
+   struct g4vk_bind_cache_entry *victim = &bc->stage[stage][0];
+   for (uint32_t i = 0; i < G4VK_BIND_CACHE_ENTRIES; i++) {
+      struct g4vk_bind_cache_entry *e = &bc->stage[stage][i];
+      if (!bind_entry_live(bc, e->epoch))
+         return e;
+      if (e->lru < victim->lru)
+         victim = e;
+   }
+   return victim;
+}
+
+/* The render-target SURFACE_STATEs of the FS's slots, reused when an
+ * earlier draw of this epoch had an equal struct g4vk_rt_key.  *@rt_id
+ * identifies them (unique within the command buffer, never 0); *@reused:
+ * nothing was written.
+ */
+static bool
+emit_rt_surfaces_cached(struct g4vk_cmd_buffer *cmd,
+                        const struct draw_state *ds, uint32_t count,
+                        bool dual_src, uint32_t *rt_ss, uint64_t *rt_id,
+                        bool *reused)
+{
+   struct g4vk_bind_cache *bc = &cmd->state.bind_cache;
+   const struct g4vk_rendering *r = &cmd->state.rendering;
+
+   struct g4vk_rt_key key;
+   memset(&key, 0, sizeof(key));
+   key.count = count;
+   key.dual_src = dual_src;
+   key.logic_op = ds->logic_op_enable;
+   for (uint32_t i = 0; i < count; i++) {
+      /* The slot's attachment as emit_rt_surfaces() selects it. */
+      const struct g4vk_attachment *rt =
+         i < ds->rt_count && ds->rt_src[i] >= 0 &&
+         r->color[ds->rt_src[i]].image != NULL ? &r->color[ds->rt_src[i]]
+                                               : NULL;
+      if (rt == NULL)
+         continue;
+      key.rt[i].image = rt->image;
+      key.rt[i].format = rt->format;
+      key.rt[i].level = rt->level;
+      key.rt[i].layer = rt->layer;
+      key.rt[i].write_mask = ds->write_mask[i];
+      key.rt[i].blend_enable = ds->blend_enable[i];
+   }
+   /* Null surfaces: the depth buffer, the size, the drawing rectangle
+    * origin; every surface: the layer offset.
+    */
+   key.ds_image = r->ds.image;
+   key.ds_level = r->ds.level;
+   key.ds_layer = r->ds.layer;
+   key.layer_offset = r->layer_offset;
+   key.origin_x = r->origin_x;
+   key.origin_y = r->origin_y;
+   key.width = r->width;
+   key.height = r->height;
+   key.samples = r->samples;
+
+   /* Found, or replace a dead entry, else the least recently used. */
+   struct g4vk_rt_cache_entry *victim = NULL;
+   for (uint32_t i = 0; i < G4VK_RT_CACHE_ENTRIES; i++) {
+      struct g4vk_rt_cache_entry *e = &bc->rt[i];
+      if (!bind_entry_live(bc, e->epoch)) {
+         if (victim == NULL || bind_entry_live(bc, victim->epoch))
+            victim = e;
+         continue;
+      }
+      if (memcmp(&e->key, &key, sizeof(key)) == 0) {
+         memcpy(rt_ss, e->ss, count * 4);
+         *rt_id = e->id;
+         e->lru = ++bc->clock;
+         g4vk_stat_cmd(cmd, ss_reused, count);
+         *reused = true;
+         return true;
+      }
+      if (victim == NULL ||
+          (bind_entry_live(bc, victim->epoch) && e->lru < victim->lru))
+         victim = e;
+   }
+
+   *reused = false;
+   if (!emit_rt_surfaces(cmd, ds, count, dual_src, rt_ss))
+      return false;
+   memcpy(&victim->key, &key, sizeof(key));
+   memcpy(victim->ss, rt_ss, count * 4);
+   victim->id = ++bc->rt_ids;
+   victim->epoch = bc->epoch;
+   victim->lru = ++bc->clock;
+   *rt_id = victim->id;
+   return true;
+}
+
+/* The binding table of a cached stage entry for render-target surfaces
+ * @rt_id: one written before (*@reused), else a new one, remembered
+ * first.
+ */
+static bool
+cached_binding_table(struct g4vk_cmd_buffer *cmd,
+                     struct g4vk_bind_cache_entry *e,
+                     const struct g4vk_shader *shader, const uint32_t *rt_ss,
+                     uint64_t rt_id, uint32_t *bt_off, uint32_t *entries,
+                     bool *reused)
+{
+   const struct g4vk_bind_map *map = &shader->bind;
+   const uint32_t count = map->surface_start + map->surface_count;
+   *reused = true;
+   if (count == 0) {
+      /* No table (write_binding_table writes none either). */
+      *bt_off = 0;
+      *entries = 0;
+      return true;
+   }
+   for (uint32_t t = 0; t < G4VK_BIND_CACHE_TABLES; t++) {
+      if (e->tables[t].bt != 0 && e->tables[t].rt_id == rt_id) {
+         *bt_off = e->tables[t].bt;
+         *entries = count;
+         g4vk_stat_cmd(cmd, bt_reused, 1);
+         return true;
+      }
+   }
+   *reused = false;
+   if (!write_binding_table(cmd, shader, rt_ss, e->ss, bt_off, entries))
+      return false;
+   for (uint32_t t = G4VK_BIND_CACHE_TABLES - 1; t > 0; t--)
+      e->tables[t] = e->tables[t - 1];
+   e->tables[0].rt_id = rt_id;
+   e->tables[0].bt = *bt_off;
+   return true;
+}
+
+static bool
+emit_bindings_cached(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                     const struct draw_programs *p, struct draw_bindings *out)
+{
+   struct g4vk_bind_cache *bc = &cmd->state.bind_cache;
+   const struct g4vk_shader *shaders[2] = { ds->vs, ds->fs };
+   uint32_t *sizes[2] = { out->vs_sizes, out->fs_sizes };
+   uint32_t *bt[2] = { &out->vs_bt, &out->fs_bt };
+   uint32_t *bt_count[2] = { &out->vs_bt_count, &out->fs_bt_count };
+   uint32_t *samp[2] = { &out->vs_samp, &out->fs_samp };
+
+   /* Render targets first, as on the uncached path (the refusals come in
+    * the same order).
+    */
+   uint32_t rt_ss[G4VK_MAX_RTS];
+   uint64_t rt_id;
+   bool rt_reused;
+   const uint32_t rt_count = ds->fs->bind.surface_start;
+   assert(rt_count <= G4VK_MAX_RTS);
+   if (!emit_rt_surfaces_cached(cmd, ds, rt_count, p->fs_pd->dual_src_blend,
+                                rt_ss, &rt_id, &rt_reused))
+      return false;
+
+   struct g4vk_bind_key key[2];
+   struct g4vk_bind_cache_entry *hit[2];
+   bool keyed[2];
+   for (uint32_t s = 0; s < 2; s++) {
+      keyed[s] = bind_key(cmd, ds, shaders[s], &key[s]);
+      hit[s] = keyed[s] ? bind_cache_find(bc, s, &key[s]) : NULL;
+   }
+
+   /* The stages not found: surfaces of both, then samplers of both, the
+    * order of the uncached path.  A stage found had none of these
+    * refusals when it was built from the same inputs.
+    */
+   uint32_t ss[2][G4VK_MAX_STAGE_SURFACES];
+   for (uint32_t s = 0; s < 2; s++) {
+      if (hit[s] != NULL)
+         continue;
+      memset(sizes[s], 0, sizeof(out->vs_sizes));
+      if (!emit_stage_surfaces(cmd, ds, shaders[s], ss[s], sizes[s]))
+         return false;
+   }
+   for (uint32_t s = 0; s < 2; s++) {
+      if (hit[s] == NULL && !emit_samplers(cmd, ds, shaders[s], samp[s]))
+         return false;
+   }
+
+   bool all_reused = rt_reused;
+   for (uint32_t s = 0; s < 2; s++) {
+      const struct g4vk_bind_map *map = &shaders[s]->bind;
+      /* The FS table includes the render-target slots. */
+      const uint32_t *table_rt = s == 1 ? rt_ss : NULL;
+      const uint64_t table_rt_id = s == 1 && map->surface_start > 0 ? rt_id : 0;
+      struct g4vk_bind_cache_entry *e = hit[s];
+      if (e != NULL) {
+         /* bind_key: surface_count <= G4VK_BIND_CACHE_SURFACES. */
+         memset(sizes[s], 0, sizeof(out->vs_sizes));
+         memcpy(sizes[s], e->sizes, map->surface_count * 4);
+         *samp[s] = e->samp;
+         g4vk_stat_cmd(cmd, ss_reused, map->surface_count);
+         if (map->sampler_count > 0)
+            g4vk_stat_cmd(cmd, samp_reused, 1);
+         bool reused;
+         if (!cached_binding_table(cmd, e, shaders[s], table_rt, table_rt_id,
+                                   bt[s], bt_count[s], &reused))
+            return false;
+         all_reused &= reused;
+         continue;
+      }
+
+      all_reused = false;
+      if (!write_binding_table(cmd, shaders[s], table_rt, ss[s], bt[s],
+                               bt_count[s]))
+         return false;
+      if (!keyed[s])
+         continue;
+      e = bind_cache_victim(bc, s);
+      memcpy(&e->key, &key[s], offsetof(struct g4vk_bind_key, dyn) +
+                               key[s].ndyn * 4);
+      memcpy(e->ss, ss[s], map->surface_count * 4);
+      memcpy(e->sizes, sizes[s], map->surface_count * 4);
+      e->samp = *samp[s];
+      memset(e->tables, 0, sizeof(e->tables));
+      e->tables[0].rt_id = table_rt_id;
+      e->tables[0].bt = *bt[s];
+      e->epoch = bc->epoch;
+      e->lru = ++bc->clock;
+   }
+   if (all_reused)
+      g4vk_stat_cmd(cmd, skip_bindings, 1);
+   return true;
+}
+
+/* As before the binding cache: everything packed for this draw.  Internal
+ * draws, and every draw with G4VK_DEBUG=nobindcache.
+ */
+static bool
+emit_bindings_uncached(struct g4vk_cmd_buffer *cmd,
+                       const struct draw_state *ds,
+                       const struct draw_programs *p,
+                       struct draw_bindings *out)
 {
    uint32_t rt_ss[G4VK_MAX_RTS];
    uint32_t ss[G4VK_MAX_STAGE_SURFACES];
@@ -665,4 +1019,17 @@ genX(draw_emit_bindings)(struct g4vk_cmd_buffer *cmd,
                               &out->fs_bt_count) &&
           emit_samplers(cmd, ds, ds->vs, &out->vs_samp) &&
           emit_samplers(cmd, ds, ds->fs, &out->fs_samp);
+}
+
+bool
+genX(draw_emit_bindings)(struct g4vk_cmd_buffer *cmd,
+                         const struct draw_state *ds,
+                         const struct draw_programs *p,
+                         struct draw_bindings *out)
+{
+   /* Application draws: the bound descriptor sets, no internal texture. */
+   if (likely(!(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)) &&
+       ds->desc == &cmd->state.desc && ds->internal_tex_ss == 0)
+      return emit_bindings_cached(cmd, ds, p, out);
+   return emit_bindings_uncached(cmd, ds, p, out);
 }
