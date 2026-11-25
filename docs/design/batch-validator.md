@@ -1329,3 +1329,174 @@ bytes, and a cross-execbuf comparison of whole objects would flag every BO-cache
   `g4val_shim_evict_all()`, `g4val_shim_set_busy()` (exported, found with `dlsym`).
 - `validate/meson.build`: the P1 test block (`g4val-shim`, run with the shim in
   `LD_PRELOAD`).
+
+## 11. P4: unit, surface, sampler and BLT rules
+
+The rules of 3.2 U, S, M and B as implemented (`g4val_rules_unit.c`,
+`g4val_rules_surf.c`, `g4val_rules_blt.c`, helpers in `g4val_rules_p4.h`). Every rule was
+re-read at its source; PRM references below are PDF pages of the G45 PRMs under
+`reference/` (the line numbers of 3.2 point into the text extraction, which garbles
+tables).
+
+### 11.1 Draw facts: render targets, sampler pairs, dual source
+
+Several rules need to know which binding-table entries a draw writes as render targets,
+which surface each sampler is used with, and by which message. With an annotation they
+come from `rt_count` and the draw's pairs (a pair flagged SHADOW is a compare message,
+LD an `ld`). Without one (every shim capture until P6) they are decoded from the
+kernels: every SEND of the VS kernel (when VS Enable is set) and of the WM kernel (when
+Thread Dispatch Enable is set), up to the first SEND with End Of Thread, i.e. the extent
+the resolver found. On Gen4 the descriptor is an immediate in DWord 3 (`elk_inst.h`):
+SFID 27:24, message length 23:20, binding-table index 7:0; sampler messages carry the
+sampler index in 11:8 and the G45 message type in 15:12; data-port writes the message
+type in 14:12 (4 = render target write) and the control in 10:8 (2, 3 = SIMD8 dual
+source). The kind of a sampler message follows the G45 message table (V4 p.160: type,
+message length and SIMD mode; SIMD8 `sample_b_c`/`sample_l_c` have 6 registers, SIMD16
+`sample_c` 9, the VS always sends a header). A kernel without End Of Thread in its
+extent, or with a SEND whose descriptor is a register, makes the facts unknown, and a
+rule that needs them says nothing. In an annotated capture an unannotated draw is
+unknown. The facts are computed once per draw (`p4_facts()`).
+
+### 11.2 The four open tables
+
+- **(a) WM dispatch combinations (U-08).** V2 s.8.5.1 Table 8-1, p.283 (notes p.282,
+  p.284), read from the rendered page. Rows as (C64, C32, 32, 16, 8): 00001, 00010,
+  00011, 00110, 00111 are valid on all products ("A"); 00100, 01000, 01100, 01110,
+  10000, 10100, 10110, 11000, 11100, 11110 are marked "B", a letter the PDF does not
+  define; every other combination is "not available on any product". U-08 accepts A and
+  B and flags the rest; with more than one mode p.284 requires a jump table at the
+  kernel start (checked: first instruction JMPI). Gen4 has a single kernel pointer and
+  elk keeps one SIMD width on Gen4, so g4vk always enables exactly one mode.
+- **(b) Surface format capabilities (S-08, M-06, U-11..U-13).** V4 s.4.7.2.1.1,
+  pp.130-135, extracted from the PDF and compared with `isl_format.c` evaluated at
+  verx10 45. They agree except: the PDF does not mark R16G16B16A16_UNORM (080h),
+  R16G16_UNORM (0CCh) and R16_UNORM (10Ah) as alpha-blendable (isl: from G45); the PDF
+  has empty rows (no capability) for L8A8_UNORM_SRGB (118h), P8_UNORM_PALETTE0 (14Bh),
+  L8_UNORM_SRGB (14Ch), P8_UNORM_PALETTE1, P4A4/A4P4_UNORM_PALETTE1 (14Dh-14Fh),
+  DXT1_RGB_SRGB (180h), P2_UNORM_PALETTE0/1 (184h, 185h) where isl has sampling and
+  filtering; chroma key on 140h differs (unused); R32G32_FLOAT_LD (097h) exists only in
+  isl. The rules use isl at 45 with those PDF entries applied (`p4_format()`).
+- **(c) D24_UNORM_X8_UINT.** V2 p.276, 3DSTATE_DEPTH_BUFFER Surface Format value 3:
+  Project "Reserved" on G45 (rendered page). isl asserts it for GFX_VER >= 5 only,
+  crocus maps Z24X8 to D24_UNORM_S8_UINT on Gen4, g4vk does the same
+  (`g4vk_image.c`). The design is right; the rule is C-15 (P3).
+- **(d) Cut index.** V2 pp.85-86 (3DSTATE_INDEX_BUFFER, rendered): Cut Index Enable is
+  allowed (Y) for POINTLIST, LINELIST, LINESTRIP, TRILIST, TRISTRIP, the four _ADJ
+  topologies, TRISTRIP_REVERSE, POINTLIST_BF, LINESTRIP_CONT, LINESTRIP_BF,
+  LINESTRIP_CONT_BF; not allowed (N) for TRIFAN, QUADLIST, QUADSTRIP, POLYGON, RECTLIST,
+  LINELOOP, TRIFAN_NOSTIPPLE. The text extraction is shifted by one row (it shows
+  TRIFAN as Y). Not a P4 rule; for whoever owns the index-buffer check (C rules).
+
+### 11.3 Rule corrections
+
+- **U-01** keeps only what no K rule covers: an annotated kernel at a unit's pointer has
+  that unit's stage. Alignment is the field encoding (KernelStartPointer[31:6]);
+  resolution, relocation and extent are K-03, K-04, K-05. A check for End Of Thread in
+  unannotated kernels was not added: the resolver already bounds the extent at the first
+  EOT, and the golden execbuf's kernels are byte patterns.
+- **U-02** sources now name the WM's own note (V2 p.248). Expected to fire on real g4vk
+  output for pixel shaders without inputs (`SetupURBEntryReadLength =
+  num_varying_inputs * 2`, as crocus); see 11.6.
+- **U-04**: the "allocation sizes within crocus's limits" part is dropped: the PRM
+  allows the whole 5-bit field (V2 p.119 VS, p.168 CLIP, p.228 SF), g4vk deliberately
+  goes past crocus's SF limit of 12 (`genX_draw.c` urb_limits, max_varyings tests). The
+  CLIP/GS minimum is the PRM's (V2 s.2.7.7.2, pp.55-56): threads x handles of the worst
+  object of the topology (3 line strips, triangle lists and rectangles; 4 fans, polygons
+  and quads; 5 triangle strips; not stated for adjacency, not checked).
+- **U-06**: GRF start (4 bits) and GRF count (3 bits) cannot leave their ranges; the
+  rule checks Thread Priority only.
+- **U-07** checks the range of Per-Thread Scratch Space (0..11); base, relocation,
+  extent and the write flag are K-03, K-04, K-05 (the resolver derefs scratch with size
+  x threads) and K-08.
+- **U-09**: "Thread Dispatch Enable when a bound render target writes" needs the
+  colour write masks of the shader, which the stream does not show; replaced by
+  "Computed Depth needs Thread Dispatch Enable".
+- **U-12**: crocus's "alpha test with at most one colour buffer" is crocus practice, not
+  a PRM rule, and is not checked.
+- **U-13**: viewport-pointer alignment is the field encoding and resolution is K-03;
+  the rule keeps scissor <= 8191, AA with integer targets and AA Line Distance Mode
+  (V2 SF_STATE: Manhattan is "available only for debug purposes").
+- **S-02** and **B-03** stay STUB: they are K-04 plus K-08 (and K-03). g4vk sets no
+  relocation write domain, only `EXEC_OBJECT_WRITE` (`g4vk_queue.c`), so "a render
+  target's relocation carries WRITE" does not hold for any correct g4vk output. K-08 can
+  use `p4_facts()` for the render-target set of unannotated draws.
+- **S-04**: the g4vk policy "linear or X" is not a hardware rule and is dropped; the
+  rule is the PRM's (V4 p.115, V1b s.4.5.5 p.87: 128-bpe render targets TileX or
+  linear).
+- **S-05** adds 1D height 1 and the 512-element array limits (V4 pp.122-125); the 8192
+  limit of 2D is the 13-bit field.
+- **S-06**: X/Y Offset are stored as PixelOffset[8:2] and RowOffset[4:1], so the
+  "multiple of 4 / of 2" parts are the encoding; the rule checks the zero cases and the
+  in-tile ranges of V4 pp.128-129.
+- **S-09** runs on SAMPLER, not SURFACE: the clamp mode is a sampler property.
+- **S-11** also names the PRM: V4 p.113 requires all render targets including null ones
+  to match the depth buffer in Width, Height, Depth, LOD and view extent; Minimum Array
+  Element is not in that list and stays the project finding of 8.2. When the render
+  target set is unknown, entry 0 is taken as the render target if it is NULL (g4vk binds
+  render targets first).
+- **M-01** stays STUB: both pointers are 32-byte granular fields; resolution,
+  relocation and allocation are K-03, K-04, K-05.
+- **M-02** works on unannotated captures too (11.1).
+- **M-06**: `sample_c` is the PRM exception (V4 pp.140-141); `ld` and `resinfo` do not
+  use the filters and are ignored.
+- **B-01**: "tiling bits consistent with the pitch unit" is the encoding (the resolver
+  reads the pitch from the bit). The checkable part is the kernel's view: no operand in
+  an object fenced Y, and an object fenced X blitted with the tiling enable (V1b
+  s.4.5.4: fence walk and surface walk agree). Objects without kernel tiling are not
+  checked: g4vk X-tiles images without SET_TILING.
+- **B-02**: "cpp <= 4" is the Color Depth encoding and "rectangle inside the
+  destination" is K-05; X-tiled pitch must be a multiple of 512 (V1b p.197).
+- **B-05** is WARN, not RENDER: V1b s.5.3.10.1 (p.107, rendered) lists "a change of
+  rendering engines (2D to 3D, 3D to 2D)" among the conditions under which the render
+  cache is guaranteed to be flushed. The explicit MI_FLUSH is crocus and g4vk practice.
+- **B-06** source: V1b s.5.3.8 (p.106, "3D color destination buffer used as texture:
+  requires explicit render cache flush") and s.8.6 (p.169, both caches before a BLT
+  destination is reused as a texture). A draw's depth buffer counts as written when CC
+  Depth Buffer Write Enable is set.
+- Hooks: S-09 SAMPLER; B-05 BLT|DRAW; B-06 BLT|SURFACE.
+
+### 11.4 Hardware findings as rules
+
+- U-11 (logic op on non-UNORM, M5a hang table), M-02 (compare on cube/array), M-03
+  (REPEAT on a cube), U-16 (STATUS open item 16) are the measured constructs, without
+  widening. U-16 fires on the internal depth upload as well when it writes a layer != 0
+  (the driver exempts it because the copy tests ran it; the stream cannot tell the two
+  shaders apart): see 11.6.
+- The STATUS note that G45 applies Texture LOD Bias to an explicit LOD (lines
+  1543-1551) matches Vulkan's definition of `textureLod` with `mipLodBias`, so it is not
+  a defect and there is no rule. The only consequence is shader-side (an emulated
+  compare path that computes its own LOD must not add the bias twice), which the
+  command stream does not show.
+
+### 11.5 Contract changes made in P4
+
+- `g4val_rules.def`: the P4 block (status, severity of B-05, hooks of S-09/B-05/B-06,
+  names and sources).
+- `tests/rules/rule_tests.def`: the P4 block.
+- `validate/meson.build`: `g4val_rules_p4.h` in the P4 list.
+- New private header `g4val_rules_p4.h` (`p4_facts()`, `p4_format()`); no change to
+  `g4val_priv.h`, `g4val_fields.def` or other shared headers.
+
+### 11.6 Real g4vk output
+
+346 execbufs captured with `libg4vk_val_drm_shim.so` (no-op GPU, unannotated) from
+dEQP-VK subsets (api.smoke, texture.filtering 2d/2d_array/3d/cube, texture.shadow
+2d/cube/2d_array, api.copy_and_blit image/buffer copies, pipeline render_to_image
+cube/2d_array/mipmap, pipeline depth formats, api.image_clearing depth/stencil,
+multisample 4x, blend dual_source, renderpass2 low_resolution_z) and g4bench draws/fill/
+toggle: 65172 packets, 5219 draws. Every draw with Thread Dispatch Enable had its WM
+kernel decoded (render targets and sampler messages known: 4074 draws; 1145 depth-only
+draws without a dispatched WM); compare messages were seen on 2D surfaces only and
+dual-source writes in the dual_source tests (16 draws). The g4bench captures (first 20
+execbufs per run) hold uploads and copies only.
+
+Only U-16 fires: 255 occurrences (21 distinct sites), all on the internal depth upload
+(`genX_draw.c` ds_write, the exception the driver makes in `emit_wm_unit`):
+api.image_clearing clear_depth_stencil_image writes Minimum Array Element 1..15 with a
+depth-computing pixel shader, texture.shadow uploads depth mip levels 1..6 the same
+way. The rule is the measured construct of STATUS open item 16; the driver comment says
+the copy tests ran the upload at layers without a hang, but the stream does not tell the
+upload shader from an application shader. Ruling needed: confirm on hardware that the
+upload is safe at LOD != 0 as well as at layers (only layers are recorded), then either
+narrow the rule to what distinguishes the two (if anything does) or waive it for the
+upload's sites once P6 annotates them.
