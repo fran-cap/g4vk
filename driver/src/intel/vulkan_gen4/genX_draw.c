@@ -3009,9 +3009,15 @@ genX(cmd_buffer_clear)(struct g4vk_cmd_buffer *cmd,
    /* The clear FS writes FS output 0, i.e. binding-table slot 0: one draw
     * per colour attachment, the first one also clearing depth/stencil.
     */
-   const uint32_t layers = r->view_mask ? r->view_mask :
-      BITFIELD_RANGE(0, MAX2(c->layer_count, 1));
-   u_foreach_bit(l, layers) {
+   /* Every view of the view mask, or every layer: a plain count, since
+    * layer counts go up to maxFramebufferLayers (256) and a 32-bit layer
+    * mask would wrap.
+    */
+   const uint32_t layer_end = r->view_mask ? util_last_bit(r->view_mask) :
+                              MAX2(c->layer_count, 1);
+   for (uint32_t l = 0; l < layer_end; l++) {
+      if (r->view_mask && !(r->view_mask & BITFIELD_BIT(l)))
+         continue;
       set_layer_offset(cmd, r->view_mask ? l : c->base_layer + l);
       uint32_t todo = color_rts;
       bool ds_todo = depth || stencil;
