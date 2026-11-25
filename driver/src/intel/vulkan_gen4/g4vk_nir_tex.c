@@ -763,7 +763,17 @@ g4vk_nir_lower_tex_emu(nir_shader *nir,
       .gk = gk,
       .vs = nir->info.stage == MESA_SHADER_VERTEX,
    };
-   NIR_PASS(_, nir, nir_shader_instructions_pass, lower_instr,
+   bool progress = false;
+   NIR_PASS(progress, nir, nir_shader_instructions_pass, lower_instr,
             nir_metadata_none, &st);
+   /* wrap() (REPEAT, MIRRORED_REPEAT) and the cube-array layer count
+    * create imod and udiv after g4vk_preprocess_nir ran nir_lower_idiv,
+    * which keeps them off elk's Gen4 math-box path (wrong for a uniform
+    * first operand); lower them the same way.
+    */
+   if (progress && st.error == NULL) {
+      const nir_lower_idiv_options idiv_opts = { 0 };
+      NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
+   }
    return st.error;
 }
