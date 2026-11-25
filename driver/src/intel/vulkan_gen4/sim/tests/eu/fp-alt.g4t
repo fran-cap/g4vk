@@ -1,0 +1,14 @@
+# ALT mode (cr0.0 bit 0): results that overflow to infinity are written as
+# the largest finite value of their sign.
+name: eu-fp-alt
+kind: eu
+origin: PRM V4 10.4.2 (ALT floating-point mode)
+fp: alt
+set: g2:f = 3e38, -3e38, 1.0, 0.5, 0.0*4
+set: g3:f = 3e38, 3e38, 2.0, -0.5, 0.0*4
+asm: |
+  add(8)          g4<1>F          g2<8,8,1>F      g2<8,8,1>F      { align1 };
+  mul(8)          g5<1>F          g2<8,8,1>F      g3<8,8,1>F      { align1 };
+expect: g4:f = 0x7f7fffff, 0xff7fffff, 2.0, 1.0, 0.0*4
+expect: g5:f = 0x7f7fffff, 0xff7fffff, 2.0, -0.25, 0.0*4
+expect: no-check

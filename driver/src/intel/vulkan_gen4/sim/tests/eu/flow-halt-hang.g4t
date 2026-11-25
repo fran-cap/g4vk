@@ -1,0 +1,13 @@
+# halt by every channel with a jump count of 0 jumps to itself forever:
+# the step budget runs out and the run reports HANG.
+name: eu-flow-halt-hang
+kind: eu
+origin: PRM V4 instruction reference halt (jump when AMask is empty); g4sim_checks.def HANG
+step-limit: 100
+set: f0.0 = 0x00ff
+asm: |
+  (+f0.0) halt(8) JIP: L0         UIP: L0                         { align1 };
+  L0:
+  mov(8)          g4<1>D          1D                              { align1 };
+expect: status HANG
+expect: check HANG

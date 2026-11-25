@@ -1,0 +1,20 @@
+# cmp and cmpn on floats with NaN operands: cmp makes every condition
+# false except nz; cmpn makes the condition true when src1 is NaN (except
+# nz) and behaves like cmp when only src0 is NaN.
+name: eu-cmp-float-nan
+kind: eu
+origin: PRM V4 instruction reference cmp, cmpn; 10.3.1.1 (NaN in comparisons)
+set: g2:f = 1.0, nan, 3.0, 1.0, 0.0, -0.0, -inf, nan
+set: g3:f = 2.0, 1.0, nan, 1.0, 0.0, 0.0, 1.0, nan
+asm: |
+  cmp.l.f0.0(8)   null<1>F        g2<8,8,1>F      g3<8,8,1>F      { align1 };
+  mov(1)          g4<1>UW         f0.0<0,1,0>UW                   { align1 nomask };
+  cmpn.l.f0.0(8)  null<1>F        g2<8,8,1>F      g3<8,8,1>F      { align1 };
+  mov(1)          g5<1>UW         f0.0<0,1,0>UW                   { align1 nomask };
+  cmp.nz.f0.0(8)  null<1>F        g2<8,8,1>F      g3<8,8,1>F      { align1 };
+  mov(1)          g6<1>UW         f0.0<0,1,0>UW                   { align1 nomask };
+  cmp.z.f0.0(8)   null<1>F        g2<8,8,1>F      g3<8,8,1>F      { align1 };
+expect: g4:uw = 0x0041
+expect: g5:uw = 0x00c5
+expect: g6:uw = 0x00c7
+expect: f0.0 = 0x0038

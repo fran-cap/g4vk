@@ -1,0 +1,14 @@
+# Single program flow: elk lowers WHILE/BREAK to "add ip, ip, imm" with a
+# byte offset relative to the add.  +32 skips one instruction (and is
+# rewritten by the compactor like elk does for a compacted program).
+name: eu-flow-spf-add-ip
+kind: eu
+origin: elk_eu_emit.c elk_WHILE (single_program_flow), elk_eu_compact.c (ADD to IP fix-up)
+spf: 1
+set: g4:d = 0*8
+asm: |
+  add(1)          ip<1>UD         ip<0,1,0>UD     0x20D           { align1 };
+  mov(8)          g4<1>D          1D                              { align1 };
+  mov(8)          g5<1>D          2D                              { align1 };
+expect: g4:d = 0*8
+expect: g5:d = 2*8

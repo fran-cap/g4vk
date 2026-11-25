@@ -1,0 +1,23 @@
+# IF / ELSE / ENDIF with channels split between the branches.  Jump
+# counts as elk emits them for Gen4: IF -> the ELSE, ELSE -> past the
+# ENDIF (pop 1).
+name: eu-flow-if-else
+kind: eu
+origin: PRM V4 instruction reference if/else/endif; jump counts as elk_eu_emit.c patch_IF_ELSE; elk tests/gen4.5/if.asm, else.asm, endif.asm for the syntax
+set: g2:d = 0, 1, 2, 3, 4, 5, 6, 7
+set: g4:d = 0*8
+set: g5:d = 0*8
+asm: |
+  cmp.l.f0.0(8)   null<1>D        g2<8,8,1>D      4D              { align1 };
+  (+f0.0) if(8)   Jump: 3                                         { align1 switch };
+  mov(8)          g4<1>D          1D                              { align1 };
+  mov(8)          g5<1>D          1D                              { align1 };
+  else(8)         Jump: 3         Pop: 1                          { align1 switch };
+  mov(8)          g4<1>D          2D                              { align1 };
+  endif(8)        Pop: 1                                          { align1 switch };
+  mov(8)          g6<1>D          3D                              { align1 };
+expect: g4:d = 1, 1, 1, 1, 2, 2, 2, 2
+expect: g5:d = 1, 1, 1, 1, 0, 0, 0, 0
+expect: g6:d = 3*8
+expect: imsd = 0
+expect: no-check

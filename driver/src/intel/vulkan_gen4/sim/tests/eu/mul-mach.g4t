@@ -1,0 +1,17 @@
+# 32x32 -> 64 bit integer multiply as elk emits it (mul to acc0, then
+# mach): mul D x D multiplies by the low 16 bits of src0 (unsigned) only;
+# mach adds (src0[31:16] * src1) << 16 to the accumulator and returns its
+# high 32 bits; the accumulator keeps the full product (low 32 bits read
+# back by a mov).
+name: eu-mul-mach
+kind: eu
+origin: PRM V4 instruction reference mul (D x D uses 16 bits of src0), mach; elk tests/gen4.5/mach.asm and mul.asm for the syntax
+set: g2:d = 0x00010003, 7, -1, 0x12345678, -100000, 0, 65536, 3
+set: g3:d = 5, 0x10000, 2, 0x10, 300000, 9, 65536, -7
+asm: |
+  mul(8)          acc0<1>D        g2<8,8,1>D      g3<8,8,1>D      { align1 };
+  mach(8)         g4<1>D          g2<8,8,1>D      g3<8,8,1>D      { align1 };
+  mov(8)          g5<1>D          acc0<8,8,1>D                    { align1 };
+expect: g4:ud = 0, 0, 0xffffffff, 1, 0xfffffff9, 0, 1, 0xffffffff
+expect: g5:ud = 0x0005000f, 0x00070000, 0xfffffffe, 0x23456780, 0x03dc5400, 0, 0, 0xffffffeb
+expect: no-check

@@ -1,0 +1,18 @@
+# sechalf: a SIMD8 instruction of a SIMD16 thread executing channels
+# 15:8: the dispatch mask bits 15:8 enable it and the predicate uses flag
+# bits 15:8.  Here dmask 0x0fff leaves channels 12-15 off.
+name: eu-sechalf
+kind: eu
+origin: PRM V4 11.5.1 (SecHalf execution mask); elk tests/gen4.5/add.asm (sechalf forms) for the syntax
+simd: 16
+dmask: 0x0fff
+set: g6:f = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+set: g5:f = 0.0*8
+set: g7:d = 0*8
+set: f0.0 = 0x3500
+asm: |
+  mov(8)          g5<1>F          g6<8,8,1>F                      { align1 sechalf };
+  (+f0.0) mov(8)  g7<1>D          1D                              { align1 sechalf };
+expect: g5:f = 1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0
+expect: g7:d = 1, 0, 1, 0, 0, 0, 0, 0
+expect: no-check

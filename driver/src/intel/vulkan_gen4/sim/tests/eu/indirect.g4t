@@ -1,0 +1,19 @@
+# Register-indirect addressing (align1): 1x1 with the address in a0.0 plus
+# an immediate byte offset, and VxH (one a0 subregister per channel,
+# width 1) as elk uses for dynamic indexing.  a0 holds GRF byte
+# addresses (g10 = 320).
+name: eu-indirect
+kind: eu
+origin: PRM V4 3.3.3 (register-indirect regions); elk tests/gen4.5/mov.asm and add.asm (a0 forms) for the syntax
+set: g10:ud = 100, 101, 102, 103, 104, 105, 106, 107
+set: g11:ud = 110, 111, 112, 113, 114, 115, 116, 117
+set: g12:ud = 120, 121, 122, 123, 124, 125, 126, 127
+set: a0.0 = 320, 352, 388, 384, 356, 324, 412, 392
+asm: |
+  mov(8)          g4<1>UD         g[a0 32]<8,8,1>UD               { align1 };
+  mov(1)          g5<1>UD         g[a0 4]<0,1,0>UD                { align1 nomask };
+  mov(8)          g6<1>UD         g[a0]<1,0>UD                    { align1 };
+expect: g4:ud = 110, 111, 112, 113, 114, 115, 116, 117
+expect: g5:ud = 101
+expect: g6:ud = 100, 110, 121, 120, 111, 101, 127, 122
+expect: no-check

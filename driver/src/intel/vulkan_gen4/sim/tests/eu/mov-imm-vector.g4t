@@ -1,0 +1,21 @@
+# Vector immediates: V (eight signed 4-bit integers, element c from bits
+# 4c+3:4c) and VF (four 8-bit restricted floats, align16, element c % 4).
+# A W immediate fills the low 16 bits of the dword.
+name: eu-mov-imm-vector
+kind: eu
+origin: PRM V4 3.3.1 (immediate types V and VF); elk tests/gen4.5/add.asm and cmp.asm for the syntax and the VF value comments
+set: g4:w = 0*8
+asm: |
+  mov(8)          g4<1>W          0xfedcba98V                     { align1 };
+  mov(8)          g5<1>W          0x76543210V                     { align1 };
+  mov(8)          g6<1>F          0x2020a038VF                    { align16 };
+  mov(8)          g7<1>F          0x74746e64VF                    { align16 };
+  mov(8)          g8<1>D          -3W                             { align1 };
+  mov(8)          g9<1>UD         0x8000UW                        { align1 };
+expect: g4:w = -8, -7, -6, -5, -4, -3, -2, -1
+expect: g5:w = 0, 1, 2, 3, 4, 5, 6, 7
+expect: g6:f = 1.5, -0.5, 0.5, 0.5, 1.5, -0.5, 0.5, 0.5
+expect: g7:f = 10.0, 15.0, 20.0, 20.0, 10.0, 15.0, 20.0, 20.0
+expect: g8:d = -3*8
+expect: g9:ud = 0x8000*8
+expect: no-check

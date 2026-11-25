@@ -1,0 +1,17 @@
+# Dot products (align16, groups of four channels): dp4, dph (xyz dot plus
+# src1.w), dp3, dp2; every channel of the group gets the sum.
+name: eu-dp
+kind: eu
+origin: PRM V4 instruction reference dp4, dph, dp3, dp2; elk tests/gen4.5/dp4.asm, dph.asm, dp3.asm, dp2.asm for the syntax
+set: g2:f = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+set: g3:f = 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0
+asm: |
+  dp4(8)          g4<1>F          g2<4>F          g3<4>F          { align16 };
+  dph(8)          g5<1>F          g2<4>F          g3<4>F          { align16 };
+  dp3(8)          g6<1>F          g2<4>F          g3<4>F          { align16 };
+  dp2(8)          g7<1>F          g2<4>F          g3<4>F          { align16 };
+expect: g4:f = 10.0*4, 52.0*4
+expect: g5:f = 7.0*4, 38.0*4
+expect: g6:f = 6.0*4, 36.0*4
+expect: g7:f = 3.0*4, 22.0*4
+expect: no-check

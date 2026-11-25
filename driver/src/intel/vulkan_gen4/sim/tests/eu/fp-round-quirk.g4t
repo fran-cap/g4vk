@@ -1,0 +1,12 @@
+# Float rounding of arithmetic results: round to nearest even, or toward
+# zero with the quirk fp_round_toward_zero.  1 + 1.5 * 2^-24 lies 0.75 ulp
+# above 1.0.
+name: eu-fp-round-quirk
+kind: eu
+origin: PRM V4 10.4.1 (round to nearest even); g4sim_quirks.def fp_round_toward_zero
+set: g2:f = 1.0, -1.0, 1.0, 0.0*5
+set: g3:f = 0x33c00000, 0xb3c00000, 0x33000000, 0.0*5
+asm: |
+  add(8)          g4<1>F          g2<8,8,1>F      g3<8,8,1>F      { align1 };
+expect[-fp_round_toward_zero]: g4:f = 0x3f800001, 0xbf800001, 1.0, 0.0*5
+expect[+fp_round_toward_zero]: g4:f = 1.0, -1.0, 1.0, 0.0*5

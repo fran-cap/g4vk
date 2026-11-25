@@ -1,0 +1,28 @@
+# SIMD16 compressed instructions run as two halves: the second half reads
+# and writes the next register; a scalar source stays; a word source with
+# horizontal stride 1 under a dword destination advances by 16 bytes (the
+# same register); compr4 sends the second half of an MRF write to m(n+4);
+# a predicated write uses flag bits 15:8 for the second half.
+name: eu-simd16-compr
+kind: eu
+origin: PRM V4 11.5.2 (compressed instructions); elk tests/gen4.5/add.asm, mov.asm, sel.asm for the syntax
+simd: 16
+set: g6:f = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0
+set: g8:f = 0.5*16
+set: g2:f = 0.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+set: g10:uw = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+set: f0.0 = 0x0f0f
+set: g20:d = 0*16
+asm: |
+  add(16)         g12<1>F         g6<8,8,1>F      g8<8,8,1>F      { align1 compr };
+  add(16)         g14<1>F         g6<8,8,1>F      g2.1<0,1,0>F    { align1 compr };
+  add(16)         g16<1>F         g10<8,8,1>UW    -g8<8,8,1>F     { align1 compr };
+  mov(16)         m3<1>F          g6<8,8,1>F                      { align1 compr4 };
+  (+f0.0) mov(16) g20<1>D         1D                              { align1 compr };
+expect: g12:f = 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5, 16.5
+expect: g14:f = 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0, 108.0, 109.0, 110.0, 111.0, 112.0, 113.0, 114.0, 115.0, 116.0
+expect: g16:f = -0.5, 0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5
+expect: m3:f = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+expect: m7:f = 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0
+expect: g20:d = 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0
+expect: no-check

@@ -1,0 +1,18 @@
+# cmp on D: the destination gets all ones or zero per channel, the flag
+# the per-channel condition; l, ge and z, to f0.0 and f0.1.
+name: eu-cmp-int
+kind: eu
+origin: PRM V4 instruction reference cmp, 10.3.1 (conditional modifiers); elk tests/gen4.5/cmp.asm for the syntax
+set: g2:d = 1, 5, -3, 0, 7, 7, -8, 2
+set: g3:d = 2, 5, -4, 0, 6, 8, -8, 3
+asm: |
+  cmp.l.f0.0(8)   g4<1>D          g2<8,8,1>D      g3<8,8,1>D      { align1 };
+  cmp.z.f0.1(8)   null<1>D        g2<8,8,1>D      g3<8,8,1>D      { align1 };
+  cmp.ge.f0.0(8)  g5<1>D          g2<8,8,1>D      g3<8,8,1>D      { align1 };
+  cmp.le.f0.1(8)  g6<1>D          g2<8,8,1>D      g3<8,8,1>D      { align1 };
+expect: g4:d = -1, 0, 0, 0, 0, -1, 0, -1
+expect: g5:d = 0, -1, -1, -1, -1, 0, -1, 0
+expect: g6:d = -1, -1, 0, -1, 0, -1, -1, -1
+expect: f0.0 = 0x005e
+expect: f0.1 = 0x00eb
+expect: check F01_USED

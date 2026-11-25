@@ -1,0 +1,24 @@
+# IFF (an IF without ELSE as elk emits it for Gen4): taken by some
+# channels it pushes like IF; taken by none it jumps past the ENDIF
+# without touching the mask stack.
+name: eu-flow-iff
+kind: eu
+origin: PRM V4 instruction reference iff; jump counts as elk_eu_emit.c patch_IF_ELSE (IFF: endif - iff + 1); elk tests/gen4.5/iff.asm for the syntax
+set: g2:d = 0, 1, 2, 3, 4, 5, 6, 7
+set: g4:d = 0*8
+set: g5:d = 0*8
+asm: |
+  cmp.l.f0.0(8)   null<1>D        g2<8,8,1>D      4D              { align1 };
+  (+f0.0) iff(8)  Jump: 3                                         { align1 switch };
+  mov(8)          g4<1>D          1D                              { align1 };
+  endif(8)        Pop: 1                                          { align1 switch };
+  cmp.l.f0.0(8)   null<1>D        g2<8,8,1>D      0D              { align1 };
+  (+f0.0) iff(8)  Jump: 3                                         { align1 switch };
+  mov(8)          g5<1>D          1D                              { align1 };
+  endif(8)        Pop: 1                                          { align1 switch };
+  mov(8)          g6<1>D          3D                              { align1 };
+expect: g4:d = 1, 1, 1, 1, 0, 0, 0, 0
+expect: g5:d = 0*8
+expect: g6:d = 3*8
+expect: imsd = 0
+expect: no-check

@@ -1,0 +1,17 @@
+# sel: the predicate selects src0 (flag set) or src1 per channel and does
+# not mask the write; inverted predicate; sel.sat on floats.
+name: eu-sel
+kind: eu
+origin: PRM V4 instruction reference sel; elk tests/gen4.5/sel.asm for the syntax
+set: f0.0 = 0x000f
+set: g2:d = 1, 2, 3, 4, 5, 6, 7, 8
+set: g3:d = -1, -2, -3, -4, -5, -6, -7, -8
+set: g6:f = 2.0, -1.0, 0.5, 0.25, 1.5, -3.0, 0.75, 9.0
+asm: |
+  (+f0.0) sel(8)  g4<1>D          g2<8,8,1>D      g3<8,8,1>D      { align1 };
+  (-f0.0) sel(8)  g5<1>D          -g2<8,8,1>D     -1D             { align1 };
+  (+f0.0) sel.sat(8) g7<1>F       g6<8,8,1>F      0x3f000000F     { align1 };
+expect: g4:d = 1, 2, 3, 4, -5, -6, -7, -8
+expect: g5:d = -1, -1, -1, -1, -5, -6, -7, -8
+expect: g7:f = 1.0, 0.0, 0.5, 0.25, 0.5, 0.5, 0.5, 0.5
+expect: no-check
