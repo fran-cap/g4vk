@@ -1074,3 +1074,92 @@ whoever owns that code and the validator is not held back by it.
   the P6 hooks. The quick tier adds a target of ten minutes to each deploy cycle; a laptop
   round trip that finds a state bug costs more than that, and a hang costs a reboot of the
   only test machine.
+
+## 8. Corrections (P0)
+
+Changes to the text above made while P0 was implemented. Where this section and the text
+above disagree, this section applies.
+
+### 8.1 Names (collisions with the EU simulator g4sim)
+
+g4sim reserved `G4VK_DEBUG=capture` (bit 9), `noidivlower` (10), `nofpowlower` (11) and the
+`.g4c` extension. The validator therefore uses:
+
+| Above | Now |
+|---|---|
+| shim `libg4vk_sim_drm_shim.so` | `libg4vk_val_drm_shim.so`, source `validate/shim/g4val_shim.c` |
+| `G4SIM_MOVE`, `G4SIM_SEED`, `G4SIM_BUSY` | `G4VAL_MOVE`, `G4VAL_SEED`, `G4VAL_BUSY` |
+| annotation symbol `g4vk_capture_annotate` | `g4val_annotate` (`G4VAL_ANNOTATE_SYMBOL`) |
+| capture files `.g4cap` | `.g4x` (records stay `.g4rec`) |
+| P8 `G4VK_DEBUG=capture`, `g4vk_capture.c`, `G4VK_CAPTURE_DIR` / `_RING` | `G4VK_DEBUG=dumpexec`, `g4vk_execdump.c`, `G4VK_DUMPEXEC_DIR` / `_RING` |
+
+`G4VK_DEBUG` bits 0-3 and 8 are used by the driver, 9-11 by g4sim. The validator reserves,
+in documentation only (P0 does not edit `g4vk_stats.[ch]`; P6 and P8 add them):
+
+| Bit | Switch | Package |
+|---|---|---|
+| 12 | `annotate` | P6 |
+| 13 | `dumpexec` | P8 |
+| 14 | `smallstate` | P6 |
+| 15 | `smallbatch` | P6 |
+| 16 | `fault_cb` | P6 |
+| 17 | `fault_btp` | P6 |
+| 18 | `fault_reloc` | P6 |
+
+### 8.2 S-11
+
+The source is the driver, not a STATUS entry: `genX_draw_bindings.c`, `emit_rt_surfaces`,
+comment "A null render target at array element 0 with depth at a later layer hangs G45 in
+a depth-only draw (measured; artifacts/m5a/hangs)". `driver/STATUS.md` has no entry for it and
+no directory under `artifacts/m5a/hangs` matches (the five there are the STATUS M5a hangs).
+The rule is distinct from U-16 and reads: a SURFTYPE_NULL render target in a draw with a
+depth buffer has the depth buffer's Width, Height, LOD and Minimum Array Element.
+
+### 8.3 Checked against gen45.xml / gen40.xml
+
+- WM dispatch combinations (U-08): gen45 `WM_STATE` has five enables (8, 16, 32,
+  Contiguous 32, Contiguous 64) in dword 5 bits 0-4, one kernel pointer. Which combinations
+  are valid is not in genxml; still open (section 9).
+- Cut index: `3DSTATE_INDEX_BUFFER` has Cut Index Enable (bit 10) and Index Format
+  BYTE/WORD/DWORD; the cut-value table is not in genxml.
+- Depth buffer: `3DSTATE_DEPTH_BUFFER` is 6 dwords on G45 (5 in gen40.xml). genxml lists
+  D24_UNORM_X8_UINT = 3, which the design calls reserved in the PRM (open, section 9);
+  D32_FLOAT_S8X24_UINT = 0, D32_FLOAT = 1, D24_UNORM_S8_UINT = 2, D16_UNORM = 5.
+- Format capability table (S rules): not in genxml (isl); unchanged.
+- Confirmed: 3DPRIM values skip 0, 0x15 and 0x17 up (C-11); MIPFILTER 0, 1, 3 and
+  MAPFILTER 0, 1, 2, 6 (M-05); `RENDER_SURFACE_STATE` is 6 dwords.
+- `URB_FENCE` also has a VFE fence and VFE reallocation bit; C-02 now names VFE.
+
+### 8.4 Interfaces
+
+- `struct g4val_field`: `hi` may exceed 31 (fields spanning dwords, 64-bit addresses are not
+  used on Gen4); `g4val_get()` returns `uint64_t`.
+- Field handles are listed in `g4val_fields.def` and resolved at load; the self-test resolves
+  every one on gen45.
+- Files added to the list in 5.1: `g4val_priv.h` (internal contract between packages),
+  `g4val_rules.c` (rule table and dispatch), `g4val_print.c` (printer), `g4val_fields.def`,
+  `shim/g4val_shim.h`, `tests/rules/rule_tests.def`, `tests/rules/g4t_rules.h`.
+- Rules carry a STUB/ACTIVE status and a hook bitmask in `g4val_rules.def`; a rule is
+  dispatched only when ACTIVE, and becomes ACTIVE together with a mutation test.
+- The annotation is stored as one `ANN_` chunk of the capture.
+- `g4vk-batchcheck` exit status: 0 pass, 1 findings above WARN or differences, 2 usage or
+  I/O error, 3 not implemented yet.
+
+### 8.5 Build
+
+- `validate/` is built whenever the driver is (static library, tool installed); its tests
+  only with `-Dbuild-tests=true`, suite `g4val`. Nothing in it is linked into
+  `libvulkan_intel_gen4.so`.
+- `DRIVER_SHA` in `build-mesa.sh` hashes all of `driver/`, so a validator-only change
+  renames the tarball although the driver is unchanged (open, section 9).
+
+## 9. Open points (after P0)
+
+- U-08: the valid WM dispatch combinations on CTG (PRM table damaged in the extraction).
+- D24_UNORM_X8_UINT: genxml lists it, the design calls it reserved.
+- O-11: which construct in the golden sequence is expected to fire it, if any.
+- `DRIVER_SHA` excluding `validate/` (toolchain owner).
+- Whether the validator builds by default or behind an option.
+- K-07 mechanism: per-draw content hashes need the shim (P1) and a hook into P3.
+- `G4VK_DEBUG` bit allocation from 12 as in 8.1.
+- Who edits the test lists in `validate/meson.build` (proposal: each package its own block).
