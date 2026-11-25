@@ -120,10 +120,15 @@ g4vk_bo_unref(struct g4vk_device *device, struct g4vk_bo *bo)
    vk_free(&device->vk.alloc, bo);
 }
 
+/* Called from any thread at record time (indirect draws, BC decode, query
+ * copies, compute) and from vkMapMemory on the same object: the first map
+ * is published with a compare-and-swap, and a thread that loses the race
+ * unmaps its own mapping and uses the winner's.
+ */
 VkResult
 g4vk_bo_map(struct g4vk_device *device, struct g4vk_bo *bo)
 {
-   if (bo->map)
+   if (p_atomic_read(&bo->map) != NULL)
       return VK_SUCCESS;
 
    int err = 0;
@@ -134,8 +139,13 @@ g4vk_bo_map(struct g4vk_device *device, struct g4vk_bo *bo)
                        "%s failed: %s", step, strerror(-err));
    }
 
+   void *prev = p_atomic_cmpxchg_ptr(&bo->map, NULL, map);
+   if (prev != NULL) {
+      munmap(map, bo->size);
+      return VK_SUCCESS;
+   }
+
    VG(VALGRIND_MALLOCLIKE_BLOCK(map, bo->size, 0, 1));
-   bo->map = map;
    return VK_SUCCESS;
 }
 
