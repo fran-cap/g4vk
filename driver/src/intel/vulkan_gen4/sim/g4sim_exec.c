@@ -299,9 +299,15 @@ sfid_fn(const struct g4_env *env, unsigned sfid)
 
 /* The implied move: "mov (exec_size) m(n)<post_dest region>:<post_dest
  * type> src0", every write enable on (PRM V4 14.2.44 L25828-25835).
+ *
+ * Definedness (ruling B): the move is not subject to EMask, but the shared
+ * function uses the enabled channels only (PRM V4 2.6.7 L1980-1983), so the
+ * read check covers the channels of check_mask (the SEND's EMask for this
+ * half) and not the disabled ones.
  */
 static enum g4_status
-implied_move(struct g4_thread *t, const struct g4_insn *in, unsigned half)
+implied_move(struct g4_thread *t, const struct g4_insn *in, unsigned half,
+             uint16_t check_mask)
 {
    const struct g4_operand *s = &in->src[0];
    if (s->file == ELK_ARCHITECTURE_REGISTER_FILE && (s->nr & 0xf0) == ELK_ARF_NULL)
@@ -337,7 +343,7 @@ implied_move(struct g4_thread *t, const struct g4_insn *in, unsigned half)
    const uint16_t all = (uint16_t)((1u << n) - 1);
    struct g4_vals a, b, r;
    memset(&b, 0, sizeof(b));
-   enum g4_status st = g4_fetch_src(t, &mv, 0, half, all, &a);
+   enum g4_status st = g4_fetch_src(t, &mv, 0, half, check_mask & all, &a);
    if (st == G4_OK)
       st = g4_exec_alu(t, &mv, half, &a, &b, &r);
    if (st == G4_OK)
@@ -378,15 +384,15 @@ exec_send(struct g4_thread *t, const struct g4_insn *in)
       if (math16) {
          emask = (uint16_t)(g4_evaluate(t, in, 0, 0) |
                             (g4_evaluate(t, in, 1, 0) << 8));
-         st = implied_move(t, in, 0);
+         st = implied_move(t, in, 0, emask & 0xff);
          if (st == G4_OK)
-            st = implied_move(t, in, 1);
+            st = implied_move(t, in, 1, emask >> 8);
       } else {
          emask = g4_evaluate(t, in, h, 0);
          /* A dword post_dest forwards the low 8 enables only. */
          if (op_type_size(d->type) == 4)
             emask &= 0xff;
-         st = implied_move(t, in, h);
+         st = implied_move(t, in, h, emask);
       }
       if (st != G4_OK)
          return st;
