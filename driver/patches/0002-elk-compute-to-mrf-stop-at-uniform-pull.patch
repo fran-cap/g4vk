@@ -1,0 +1,53 @@
+elk: stop compute-to-MRF at a not-yet-lowered uniform pull on Gen4-6
+
+On ver < 7 a varying pull-constant load sends its offsets in
+FIRST_PULL_LOAD_MRF + 1, the register that a uniform pull-constant load
+gets as its header only in lower_uniform_pull_constant_loads(), after
+the compute_to_mrf() passes.  Until then the uniform pull has mlen 0 and
+base_mrf -1, so compute_to_mrf() moved a varying pull offset computation
+into that MRF above the uniform pull, whose header then overwrote it
+(GM45: dEQP-VK.glsl.struct.uniform.struct_array_dynamic_index_fragment,
+"shl(16) m14 ..." followed by "mov(8) m14, g0").  Stop the scan there.
+
+Applied by toolchain/build-mesa.sh after mesa-wiring.patch.
+
+diff -ru a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+--- a/src/intel/compiler/elk/elk_fs.cpp	2026-11-24 18:29:14.789507700 -0500
++++ b/src/intel/compiler/elk/elk_fs.cpp	2026-11-24 18:29:14.835144700 -0500
+@@ -2739,6 +2739,18 @@
+             break;
+          }
+ 
++         if (devinfo->ver < 7 &&
++             scan_inst->opcode == ELK_FS_OPCODE_UNIFORM_PULL_CONSTANT_LOAD &&
++             regions_overlap(elk_fs_reg(MRF, FIRST_PULL_LOAD_MRF(devinfo->ver) + 1),
++                             REG_SIZE, inst->dst, inst->size_written)) {
++            /* lower_uniform_pull_constant_loads() gives this instruction its
++             * message register (FIRST_PULL_LOAD_MRF + 1) only later, so
++             * base_mrf and mlen do not show it yet.  Writing our MRF above it
++             * would let its header overwrite the value.
++             */
++            break;
++         }
++
+          if (scan_inst->mlen > 0 && scan_inst->base_mrf != -1 &&
+              regions_overlap(elk_fs_reg(MRF, scan_inst->base_mrf), scan_inst->mlen * REG_SIZE,
+                              inst->dst, inst->size_written)) {
+diff -ru a/src/intel/compiler/elk/elk_lower_logical_sends.cpp b/src/intel/compiler/elk/elk_lower_logical_sends.cpp
+--- a/src/intel/compiler/elk/elk_lower_logical_sends.cpp	2026-11-24 18:29:14.794556700 -0500
++++ b/src/intel/compiler/elk/elk_lower_logical_sends.cpp	2026-11-24 18:29:21.339494800 -0500
+@@ -1939,9 +1939,11 @@
+       } else {
+          assert(surface_handle.file == BAD_FILE);
+          /* Before register allocation, we didn't tell the scheduler about the
+-          * MRF we use.  We know it's safe to use this MRF because nothing
+-          * else does except for register spill/unspill, which generates and
+-          * uses its MRF within a single IR instruction.
++          * MRF we use.  Register spill/unspill generates and uses its MRF
++          * within a single IR instruction; on Gen4-6 this MRF is also the
++          * first offset register of a varying pull, and compute_to_mrf()
++          * stops at this instruction so that no offset is written into it
++          * across the header.
+           */
+          inst->base_mrf = FIRST_PULL_LOAD_MRF(devinfo->ver) + 1;
+          inst->mlen = 1;

@@ -1205,7 +1205,7 @@ and `graphicsfuzz`; the shadow change touches only cube depth compares.
   | `renderpasses` | 1/1 | 23301 | 8 | | 7 `renderpass{1,2}.suballocation.*` FS storage writes/atomics, refused (CTS omission); `renderpass2.suballocation.low_resolution_z.fuzz.4`: computed depth into layer 1, refused (missing item 16) |
   | `spirv_assembly` | 1/1 | 1776 | 0 | | |
   | `synchronization` | 1/1 | 1932 | 0 | | (sweep 1: 1364 Pass, 373 Fail, 195 Crash) |
-  | `glsl` | 1/1 | 15774 | 171 | | 98 cube `texture_gather.*` (missing item 10) and 4 integer `textureLod`/`textureGrad` of a cube in the VS (missing item 11), refused; 66 `derivate.*.texture.msaa4.*`: the 4x emulation renders a 2W x 2H surface, so derivatives span the samples of one pixel and a NEAREST texture gives dFdx 0; `crash_test.divbyzero_vert` and `logical_copy.initialized_struct`: amber VS storage writes without a feature requirement (CTS omission); `struct.uniform.struct_array_dynamic_index_fragment`: intermittent, an elk message-register hazard on m14 (below) |
+  | `glsl` | 1/1 | 15774 | 171 | | 98 cube `texture_gather.*` (missing item 10) and 4 integer `textureLod`/`textureGrad` of a cube in the VS (missing item 11), refused; 66 `derivate.*.texture.msaa4.*`: the 4x emulation renders a 2W x 2H surface, so derivatives span the samples of one pixel and a NEAREST texture gives dFdx 0; `crash_test.divbyzero_vert` and `logical_copy.initialized_struct`: amber VS storage writes without a feature requirement (CTS omission); `struct.uniform.struct_array_dynamic_index_fragment`: intermittent, an elk message-register hazard on m14 (below; fixed after acceptance by an elk patch) |
   | `texture` | 1/1 | 4769 | 260 | | all in the M5b baseline: 235 `filtering.cube.*` (cube seams), 12 `shadow.cube.linear_mipmap_linear.*` (missing item 9), 10 `explicit_lod.2d.sizes.*_repeat` (NPOT + REPEAT), 3 `mipmap.cubemap.*` |
   | `multiview` | 1/1 | 214 | 128 | | renderpass1 and renderpass2 variants: 32 `multisample*` (standard sample locations assumed; `standardSampleLocations` is false), 96 `queries`/`non_precise_queries*` (`vkCmdWriteTimestamp` refused) |
   | `graphicsfuzz` | 1/1 | 735 | 7 | 7 Timeout | 7 refused by the mask-stack scan (missing item 17); the 7 Timeouts are compile time (also over 300 s under the no-op shim, without GPU work: elk register allocation on fully unrolled fragment shaders, `spv-copy-object` about 21k instructions) |
@@ -1236,24 +1236,30 @@ and `graphicsfuzz`; the shadow change touches only cube depth compares.
   storage writes in the FS (the CTS does not check
   `fragmentStoresAndAtomics`). That attribution is to be re-checked
   against the driver log (open item).
-* `glsl.struct.uniform.struct_array_dynamic_index_fragment` (FS, SIMD16;
-  failed 3 of 6 runs alone before the texture-cache fix, 1 of 6 after; in
-  the sweeps: Fail in sweep 1, the final sweep and the d5176330 re-run,
-  Pass in one intermediate re-run): the shader reads three uniform
-  buffers with uniform offsets (OWord Block Reads through m14, header
-  `mov m14, g0` + `mov m14.2, 0`) and then makes three varying-offset
-  pulls (sampler `ld`, `send(16) 13`, mlen 3: m13 header, offsets in
-  m14-m15). elk computes the second varying pull's offset straight into
-  the message register (`shl(16) m14<1>D g4<0,1,0>D 0x4`, compute-to-MRF)
-  and then schedules the third uniform-pull header (`mov(8) m14, g0`) and
-  the first two varying pulls' payload moves (`mov(16) m14, g2`,
-  `mov(16) m14, g6`) after it, so that pull is sent with the previous
-  pull's offsets. The hazard is in elk's post-register-allocation code
-  (MRF dependency tracking between compute-to-MRF and scheduling;
-  third_party, not patched). The dump is from a passing run; why the
-  same code passes in some runs and fails in others is not root-caused. It is not the "Register spilling not
-  supported with m14 used" compile failure (a FS that spills and pulls
-  uniforms fails to compile; not seen in the M6 sweeps).
+* `glsl.struct.uniform.struct_array_dynamic_index_fragment` (FS, SIMD16):
+  an elk bug, fixed after M6 acceptance by
+  `driver/patches/0002-elk-compute-to-mrf-stop-at-uniform-pull.patch`
+  (applied by `toolchain/build-mesa.sh` after `mesa-wiring.patch`;
+  third_party stays pristine). On Gen4-6 a varying-offset pull (sampler
+  `ld`, `send(16) 13`, mlen 3) sends its offsets in m14-m15, and a
+  uniform-offset pull (OWord Block Read) builds its header in m14
+  (`mov(8) m14, g0`, `mov(1) m14.2, 0`); the uniform pull gets that MRF
+  only in `lower_uniform_pull_constant_loads()`, after the
+  `compute_to_mrf()` passes, so until then it shows no MRF use.
+  `compute_to_mrf()` therefore moved a varying pull's offset computation
+  (`shl(16) m14<1>D g4<0,1,0>D 0x4`) above a uniform pull whose header
+  then overwrote it: the varying pull was sent with m14 holding a copy of
+  g0, the thread payload header, which changes from run to run, hence
+  the intermittent result. The patch stops the scan at a not yet lowered
+  uniform pull on ver < 7. INTEL_DEBUG=fs dumps before and after:
+  `artifacts/m6/m14/`. Measured on the X200: before (d5176330), 9 of 20
+  runs alone pass (3 of 6 and 1 of 6 earlier; Fail in 3 of 4 sweep runs);
+  with the patch (4beeb562), 50 of 50 pass, `glsl.struct.*` 80/80 and
+  `ubo.*` 2141/2141 (11099 Not supported), error state clear. Under the
+  shim `spirv_assembly`, `texture` and `graphicsfuzz` show no Pass ->
+  non-Pass. It is not the "Register spilling not supported with m14 used"
+  compile failure (a FS that spills and pulls uniforms fails to compile;
+  not seen in the M6 sweeps).
 * Driver bugs found by the sweeps and fixed in M6:
   * `vkQueueSubmit` without fences passed a stale `cliprects_ptr`, which
     i915 rejects (EINVAL) without `I915_EXEC_FENCE_ARRAY`:

@@ -92,6 +92,11 @@ overlay_reset() {
   [ -f "$SRC/$OVERLAY_MARKER" ] || return 0
   log "removing previous driver overlay from $SRC"
   git -C "$SRC" checkout -q -- "${OVERLAY_FILES[@]}"
+  # Files changed by <driver>/patches/*.patch, listed in the marker.
+  local f
+  while read -r f; do
+    if [ -n "$f" ]; then git -C "$SRC" checkout -q -- "$f"; fi
+  done < "$SRC/$OVERLAY_MARKER"
   rm -rf "${SRC:?}/$OVERLAY_DIR"
   rm -f "$SRC/$OVERLAY_MARKER"
 }
@@ -108,6 +113,17 @@ overlay_apply() {
   rm -rf "${SRC:?}/$OVERLAY_DIR"
   cp -r "$DRIVER/$OVERLAY_DIR" "$SRC/$OVERLAY_DIR"
   : > "$SRC/$OVERLAY_MARKER"
+  # Small fixes to Mesa outside the driver (third_party stays pristine),
+  # applied in name order after the wiring patch; the files they touch are
+  # recorded in the marker so that overlay_reset() puts them back.
+  local p
+  for p in "$DRIVER"/patches/*.patch; do
+    [ -f "$p" ] || continue
+    ! grep -qI $'\r' "$p" || die "CRLF line endings in: $p"
+    log "applying $(basename "$p")"
+    git -C "$SRC" apply --numstat "$p" | cut -f3 >> "$SRC/$OVERLAY_MARKER"
+    git -C "$SRC" apply --whitespace=nowarn "$p"
+  done
 }
 
 if [ -d "$SRC/.git" ]; then overlay_reset; fi
