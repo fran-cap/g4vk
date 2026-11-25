@@ -28,9 +28,10 @@
  * the cost per draw / dispatch / Mpixel and the rate per second, and a
  * checksum of the final frame.
  *
- * Environment: G4B_WARMUP (frames before timing, default 5); G4B_DUMP=<file>
- * writes the final frame of draws and fill as a binary PPM (P6, alpha
- * dropped) for image comparison between drivers or builds.
+ * Environment: G4B_WARMUP (frames before timing, default 5); G4B_LINEAR_RT=1
+ * (render target with linear tiling); G4B_DUMP=<file> writes the final
+ * frame of draws and fill as a binary PPM (P6, alpha dropped) for image
+ * comparison between drivers or builds.
  * Exit 0 = ran, 2 = API error.
  */
 #define _GNU_SOURCE
@@ -125,6 +126,11 @@ make_image(VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels,
    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
    ii.usage = usage;
    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   /* G4B_LINEAR_RT=1: colour attachments with linear tiling, as swapchain
+    * images are on g4vk.
+    */
+   if ((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && getenv("G4B_LINEAR_RT"))
+      ii.tiling = VK_IMAGE_TILING_LINEAR;
    VkImage img;
    CHECK(vkCreateImage(dev, &ii, NULL, &img));
    VkMemoryRequirements req;
