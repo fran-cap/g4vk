@@ -1,0 +1,10 @@
+# A construct outside the model (a conditional modifier on sel, which is
+# Gen6+ min/max and not emitted by elk for Gen4) stops the run with
+# UNIMPLEMENTED instead of being guessed.
+name: eu-unimplemented
+kind: eu
+origin: docs/design/eu-simulator.md (unimplemented constructs are reported, never guessed)
+asm: |
+  mov(8)          g4<1>D          1D                              { align1 };
+  sel.l(8)        g5<1>D          g4<8,8,1>D      2D              { align1 };
+expect: status UNIMPLEMENTED

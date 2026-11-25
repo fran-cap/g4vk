@@ -1,0 +1,24 @@
+# SEND with a GRF source: the implied move copies src0 into m(mrf) with
+# the source region, every channel written regardless of the execution
+# mask (dmask 0x0f here); the message is recorded and, for a non-math
+# SFID, answered by the runner with a zeroed response.  The EOT send ends
+# the thread.
+name: eu-send-implied-move
+kind: eu
+origin: PRM V4 instruction reference send (implied move); elk tests/gen4.5/send.asm for the syntax
+dmask: 0x000f
+end: eot
+set: g0:ud = 9*8
+set: g2:ud = 1, 2, 3, 4, 5, 6, 7, 8
+set: g8:ud = 0xdead*8
+asm: |
+  send(8) 1       g8<1>UD         g2<8,8,1>UD     0x04110000
+                  read MsgDesc: OWord Block Read MsgCtrl = 0x0 Surface = 0 mlen 1 rlen 1 { align1 };
+  send(8) 2       null<1>UD       g0<8,8,1>UD     0x86100000
+                  urb MsgDesc: 0 urb_write mlen 1 rlen 0          { align1 EOT };
+expect: send[0] sfid=4 mlen=1 rlen=1 mrf=1
+expect: send[0].m0:ud = 1, 2, 3, 4, 5, 6, 7, 8
+expect: g8:ud = 0*8
+expect: m1:ud = 1, 2, 3, 4, 5, 6, 7, 8
+expect: m2:ud = 9*8
+expect: send[1] sfid=6 mlen=1 rlen=0 mrf=2 eot

@@ -1,0 +1,23 @@
+# mov between types: int -> float (round to nearest even on the host),
+# float -> int (toward zero, NaN -> 0, clamped), int -> narrower int
+# (truncated, or clamped with saturation).  The byte destination uses
+# stride 2, the packed-byte destination region being restricted.
+name: eu-mov-convert
+kind: eu
+origin: PRM V4 10.4 (type conversion), Table 13-4 (saturation); elk tests/gen4.5/mov.asm for the syntax
+set: g2:d = 1, -2, 3, -4, 2147483647, -2147483648, 100, 16777217
+set: g6:f = 1.5, -1.5, 2.9, -2.9, 3e9, -3e9, nan, 0.0
+set: g7:uw = 0*16
+set: g9:d = 70000, -70000, 32767, -32769, 0, 1, -1, 65535
+asm: |
+  mov(8)          g4<1>F          g2<8,8,1>D                      { align1 };
+  mov(8)          g5<1>D          g6<8,8,1>F                      { align1 };
+  mov.sat(8)      g7<2>UB         g2<8,8,1>D                      { align1 };
+  mov(8)          g8<1>W          g9<8,8,1>D                      { align1 };
+  mov.sat(8)      g10<1>W         g9<8,8,1>D                      { align1 };
+expect: g4:f = 1.0, -2.0, 3.0, -4.0, 2147483648.0, -2147483648.0, 100.0, 16777216.0
+expect: g5:d = 1, -1, 2, -2, 2147483647, -2147483648, 0, 0
+expect: g7:uw = 1, 0, 3, 0, 255, 0, 100, 255
+expect: g8:w = 4464, -4464, 32767, 32767, 0, 1, -1, -1
+expect: g10:w = 32767, -32768, 32767, -32768, 0, 1, -1, 32767
+expect: check INT_TO_FLOAT_ROUNDING

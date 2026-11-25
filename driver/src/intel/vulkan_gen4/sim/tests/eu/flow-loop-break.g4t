@@ -1,0 +1,25 @@
+# DO / WHILE with a BREAK inside an IFF: channel c leaves the loop in
+# iteration c + 1; BREAK pops the IF level it sits in when the last
+# channel leaves (pop count = IF depth inside the loop).
+name: eu-flow-loop-break
+kind: eu
+origin: PRM V4 instruction reference do/while/break; jump counts as elk_eu_emit.c elk_WHILE and elk_patch_break_cont (break: while - break + 1); elk tests/gen4.5/break.asm, while.asm for the syntax
+set: g2:d = 1, 2, 3, 4, 5, 6, 7, 8
+asm: |
+  mov(8)          g4<1>D          0D                              { align1 };
+  mov(8)          g5<1>D          0D                              { align1 };
+  do(8)                                                           { align1 };
+  add(8)          g4<1>D          g4<8,8,1>D      1D              { align1 };
+  cmp.ge.f0.0(8)  null<1>D        g4<8,8,1>D      g2<8,8,1>D      { align1 };
+  (+f0.0) iff(8)  Jump: 3                                         { align1 switch };
+  break(8)        Jump: 4         Pop: 1                          { align1 };
+  endif(8)        Pop: 1                                          { align1 switch };
+  add(8)          g5<1>D          g5<8,8,1>D      1D              { align1 };
+  while(8)        Jump: -6                                        { align1 };
+  mov(8)          g6<1>D          3D                              { align1 };
+expect: g4:d = 1, 2, 3, 4, 5, 6, 7, 8
+expect: g5:d = 0, 1, 2, 3, 4, 5, 6, 7
+expect: g6:d = 3*8
+expect: imsd = 0
+expect: lmsd = 0
+expect: no-check

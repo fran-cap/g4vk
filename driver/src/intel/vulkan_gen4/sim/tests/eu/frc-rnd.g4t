@@ -1,0 +1,25 @@
+# frc and the round instructions.  rnd* write floor(src) to the
+# destination; with .r the flag gets the per-channel increment that
+# completes the rounding, applied by a predicated add (the sequence elk
+# emits for rnde/rndz on Gen4).  rndu is not accepted by elk_asm.
+name: eu-frc-rnd
+kind: eu
+origin: PRM V4 instruction reference frc, rndd, rnde, rndz (round increment); elk tests/gen4.5/frc.asm, rndd.asm for the syntax
+# The 16-bit flag copy reads bits 15:8, never written in SIMD8.
+allow: FLAG_UNINIT
+set: g2:f = 1.5, -1.5, 2.0, -0.25, 0.75, -2.5, 3.5, 0.0
+asm: |
+  frc(8)          g3<1>F          g2<8,8,1>F                      { align1 };
+  rndd(8)         g4<1>F          g2<8,8,1>F                      { align1 };
+  rndz.r.f0.0(8)  g5<1>F          g2<8,8,1>F                      { align1 };
+  mov(1)          g10<1>UW        f0.0<0,1,0>UW                   { align1 nomask };
+  (+f0.0) add(8)  g5<1>F          g5<8,8,1>F      0x3f800000F     { align1 };
+  rnde.r.f0.0(8)  g6<1>F          g2<8,8,1>F                      { align1 };
+  (+f0.0) add(8)  g6<1>F          g6<8,8,1>F      0x3f800000F     { align1 };
+expect: g3:f = 0.5, 0.5, 0.0, 0.75, 0.75, 0.5, 0.5, 0.0
+expect: g4:f = 1.0, -2.0, 2.0, -1.0, 0.0, -3.0, 3.0, 0.0
+expect: g10:uw = 0x002a
+expect: g5:f = 1.0, -1.0, 2.0, 0.0, 0.0, -2.0, 3.0, 0.0
+expect: f0.0 = 0x0079
+expect: g6:f = 2.0, -2.0, 2.0, 0.0, 1.0, -2.0, 4.0, 0.0
+expect: no-check

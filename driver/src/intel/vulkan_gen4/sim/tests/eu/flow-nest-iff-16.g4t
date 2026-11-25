@@ -1,0 +1,54 @@
+# 16 nested IFFs taken by channels 0-3 only (generated; see the
+# commit that added it).  Channels 4-7 are disabled at every level:
+# their mask-stack counters reach n-1 (the first push saves the
+# all-enabled mask).  g6 is written right after the innermost ENDIF,
+# where only channels 0-3 must be enabled.
+name: eu-flow-nest-iff-16
+kind: eu
+origin: PRM V4 instruction reference iff/endif and the mask stack; driver/STATUS.md (16 IF levels); jump counts as elk_eu_emit.c patch_IF_ELSE
+set: g2:d = 0, 1, 2, 3, 4, 5, 6, 7
+set: g4:d = 0*8
+set: g5:d = 0*8
+set: g6:d = 0*8
+asm: |
+  cmp.l.f0.0(8)   null<1>D        g2<8,8,1>D      4D              { align1 };
+  (+f0.0) iff(8)  Jump: 34                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 32                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 30                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 28                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 26                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 24                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 22                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 20                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 18                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 16                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 14                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 12                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 10                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 8                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 6                                         { align1 switch };
+  (+f0.0) iff(8)  Jump: 3                                         { align1 switch };
+  add(8)          g4<1>D          g4<8,8,1>D      1D              { align1 };
+  endif(8)        Pop: 1                                          { align1 switch };
+  add(8)          g6<1>D          g6<8,8,1>D      1D              { align1 };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  endif(8)        Pop: 1                                          { align1 switch };
+  mov(8)          g5<1>D          1D                              { align1 };
+expect: g4:d = 1, 1, 1, 1, 0, 0, 0, 0
+expect: g6:d = 1, 1, 1, 1, 0, 0, 0, 0
+expect: no-check
+expect: g5:d = 1*8
+expect: imsd = 0

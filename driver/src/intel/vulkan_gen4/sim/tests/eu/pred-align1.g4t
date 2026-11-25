@@ -1,0 +1,26 @@
+# align1 predicates: normal, inverted, any2h / all2h / any4h / all4h over
+# groups of channels of f0.0, anyv / allv combining f0.0 and f0.1 per
+# channel.  Each mov writes 1 into the enabled channels of a zeroed row.
+name: eu-pred-align1
+kind: eu
+origin: PRM V4 10.2 (predication, PredCtrl values for align1)
+set: f0.0 = 0x0063
+set: f0.1 = 0x00f0
+set: g4:d = 0*64
+asm: |
+  (+f0.0) mov(8)  g4<1>D          1D                              { align1 };
+  (-f0.0) mov(8)  g5<1>D          1D                              { align1 };
+  (+f0.0.any2h) mov(8) g6<1>D     1D                              { align1 };
+  (+f0.0.all2h) mov(8) g7<1>D     1D                              { align1 };
+  (+f0.0.any4h) mov(8) g8<1>D     1D                              { align1 };
+  (+f0.1.all4h) mov(8) g9<1>D     1D                              { align1 };
+  (+f0.0.anyv) mov(8) g10<1>D     1D                              { align1 };
+  (+f0.0.allv) mov(8) g11<1>D     1D                              { align1 };
+expect: g4:d = 1, 1, 0, 0, 0, 1, 1, 0
+expect: g5:d = 0, 0, 1, 1, 1, 0, 0, 1
+expect: g6:d = 1, 1, 0, 0, 1, 1, 1, 1
+expect: g7:d = 1, 1, 0, 0, 0, 0, 0, 0
+expect: g8:d = 1*8
+expect: g9:d = 0, 0, 0, 0, 1, 1, 1, 1
+expect: g10:d = 1, 1, 0, 0, 1, 1, 1, 1
+expect: g11:d = 0, 0, 0, 0, 0, 1, 1, 0

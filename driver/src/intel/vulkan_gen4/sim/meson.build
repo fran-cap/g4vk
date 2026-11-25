@@ -120,3 +120,75 @@ if with_tests
   test('g4sim p2 test files', g4sim, args : ['selftest', g4sim_p2_eu_tests],
        suite : ['g4sim'])
 endif
+
+# P1: the instruction-level tests (every tests/eu file, P2's included) and
+# the decode cross-check over elk's gen4.5 assembler tests, both run by
+# "g4sim eu" with the elk_asm built here.
+g4sim_p1_eu_tests = files(
+  'tests/eu/add-float-mods.g4t',
+  'tests/eu/add-float.g4t',
+  'tests/eu/add-int-sat.g4t',
+  'tests/eu/align16-swizzle.g4t',
+  'tests/eu/avg-lzd.g4t',
+  'tests/eu/check-cmp-high-bits.g4t',
+  'tests/eu/check-mrf-clobber.g4t',
+  'tests/eu/check-mrf-header-idiom.g4t',
+  'tests/eu/check-uninit.g4t',
+  'tests/eu/cmod-alu.g4t',
+  'tests/eu/cmp-float-nan.g4t',
+  'tests/eu/cmp-int.g4t',
+  'tests/eu/dp.g4t',
+  'tests/eu/flow-halt-hang.g4t',
+  'tests/eu/flow-halt.g4t',
+  'tests/eu/flow-if-else.g4t',
+  'tests/eu/flow-if-uniform.g4t',
+  'tests/eu/flow-iff.g4t',
+  'tests/eu/flow-jmpi.g4t',
+  'tests/eu/flow-loop-break.g4t',
+  'tests/eu/flow-loop-cont.g4t',
+  'tests/eu/flow-nest-iff-16.g4t',
+  'tests/eu/flow-nest-iff-17.g4t',
+  'tests/eu/flow-nest-loop-8.g4t',
+  'tests/eu/flow-nest-loop-9.g4t',
+  'tests/eu/flow-spf-add-ip.g4t',
+  'tests/eu/fp-alt.g4t',
+  'tests/eu/fp-ieee-denorm.g4t',
+  'tests/eu/fp-round-quirk.g4t',
+  'tests/eu/frc-rnd.g4t',
+  'tests/eu/indirect.g4t',
+  'tests/eu/line-pln.g4t',
+  'tests/eu/logic-shift.g4t',
+  'tests/eu/math-functions.g4t',
+  'tests/eu/math-int-div.g4t',
+  'tests/eu/math-scalar-group.g4t',
+  'tests/eu/math-scalar-idiv.g4t',
+  'tests/eu/math-simd16.g4t',
+  'tests/eu/mov-convert.g4t',
+  'tests/eu/mov-imm-vector.g4t',
+  'tests/eu/mul-mach.g4t',
+  'tests/eu/mul-types.g4t',
+  'tests/eu/pred-align1.g4t',
+  'tests/eu/pred-align16.g4t',
+  'tests/eu/sechalf.g4t',
+  'tests/eu/sel.g4t',
+  'tests/eu/send-implied-move.g4t',
+  'tests/eu/simd16-compr.g4t',
+  'tests/eu/unimplemented.g4t',
+)
+
+g4sim_p1_decode_tests = []
+foreach t : ['add', 'and', 'asr', 'break', 'cmp', 'cont', 'do', 'dp2', 'dp3',
+             'dp4', 'dph', 'else', 'endif', 'frc', 'if', 'iff', 'jmpi', 'mach',
+             'mov', 'mul', 'not', 'or', 'pln', 'rndd', 'sel', 'send', 'shl',
+             'shr', 'while', 'xor']
+  g4sim_p1_decode_tests += files('../../compiler/elk/tests/gen4.5/' + t + '.asm')
+endforeach
+
+if with_tests and with_intel_tools
+  test('g4sim eu', g4sim,
+       args : ['eu', '--elk-asm', elk_asm_tool, g4sim_p1_eu_tests],
+       suite : ['g4sim'])
+  test('g4sim eu decode', g4sim,
+       args : ['eu', '--elk-asm', elk_asm_tool, '--decode', g4sim_p1_decode_tests],
+       suite : ['g4sim'])
+endif

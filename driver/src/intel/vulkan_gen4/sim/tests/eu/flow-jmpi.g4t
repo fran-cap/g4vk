@@ -1,0 +1,21 @@
+# jmpi: a taken jump goes to ip + 16 * (index + 1), so index 1 skips one
+# instruction; not taken when
+# the predicate of channel 0 is false.  Assembled uncompacted: elk's
+# compactor does not adjust jmpi offsets.
+name: eu-flow-jmpi
+kind: eu
+origin: PRM V4 instruction reference jmpi (Jump(index + 1)); elk tests/gen4.5/jmpi.asm for the syntax
+compact: no
+set: f0.0 = 0x0001
+set: g4:d = 0*8
+set: g5:d = 0*8
+set: g6:d = 0*8
+asm: |
+  (+f0.0) jmpi(1) 0x00000001UD                                    { align1 nomask };
+  mov(8)          g4<1>D          1D                              { align1 };
+  mov(8)          g5<1>D          1D                              { align1 };
+  (-f0.0) jmpi(1) 0x00000000UD                                    { align1 nomask };
+  mov(8)          g6<1>D          1D                              { align1 };
+expect: g4:d = 0*8
+expect: g5:d = 1*8
+expect: g6:d = 1*8

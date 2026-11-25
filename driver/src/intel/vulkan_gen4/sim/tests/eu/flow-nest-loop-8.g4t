@@ -1,0 +1,31 @@
+# 8 nested DO/WHILE loops, each run once (WHILE predicated on
+# f0.0 = 0).  Every DO pushes LMask and CMask: depth 2n (generated).
+name: eu-flow-nest-loop-8
+kind: eu
+origin: PRM V4 instruction reference do/while and the mask stack; driver/STATUS.md (8 loop levels); jump counts as elk_eu_emit.c elk_WHILE
+set: f0.0 = 0
+set: g4:d = 0*8
+set: g5:d = 0*8
+asm: |
+  do(8)                                                           { align1 };
+  do(8)                                                           { align1 };
+  do(8)                                                           { align1 };
+  do(8)                                                           { align1 };
+  do(8)                                                           { align1 };
+  do(8)                                                           { align1 };
+  do(8)                                                           { align1 };
+  do(8)                                                           { align1 };
+  add(8)          g4<1>D          g4<8,8,1>D      1D              { align1 };
+  (+f0.0) while(8) Jump: -1                                     { align1 };
+  (+f0.0) while(8) Jump: -3                                     { align1 };
+  (+f0.0) while(8) Jump: -5                                     { align1 };
+  (+f0.0) while(8) Jump: -7                                     { align1 };
+  (+f0.0) while(8) Jump: -9                                     { align1 };
+  (+f0.0) while(8) Jump: -11                                     { align1 };
+  (+f0.0) while(8) Jump: -13                                     { align1 };
+  (+f0.0) while(8) Jump: -15                                     { align1 };
+  mov(8)          g5<1>D          1D                              { align1 };
+expect: g4:d = 1*8
+expect: g5:d = 1*8
+expect: lmsd = 0
+expect: no-check

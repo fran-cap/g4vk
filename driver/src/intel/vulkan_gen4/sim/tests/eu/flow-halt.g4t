@@ -1,0 +1,15 @@
+# halt by some channels: they leave AMask and later instructions do not
+# write them.  elk_asm encodes the jump count of a Gen4 halt as 0 (label
+# form), which is harmless while channels stay active.
+name: eu-flow-halt
+kind: eu
+origin: PRM V4 instruction reference halt (AMask); elk tests/gen4.5 halt forms of elk's tests for the syntax
+set: g2:d = 0, 1, 2, 3, 4, 5, 6, 7
+set: g4:d = 0*8
+asm: |
+  cmp.l.f0.0(8)   null<1>D        g2<8,8,1>D      4D              { align1 };
+  (+f0.0) halt(8) JIP: L0         UIP: L0                         { align1 };
+  L0:
+  mov(8)          g4<1>D          1D                              { align1 };
+expect: g4:d = 0, 0, 0, 0, 1, 1, 1, 1
+expect: amask = 0x00f0

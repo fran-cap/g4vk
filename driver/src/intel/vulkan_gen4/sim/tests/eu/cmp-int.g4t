@@ -1,0 +1,25 @@
+# cmp on D: the destination gets all ones or zero per channel, the flag
+# the per-channel condition (l, ge, z, le; each flag value saved by a
+# mov).  elk_asm encodes the conditional-modifier flag register only for
+# Gen7+, so every cmp here writes f0.0.
+name: eu-cmp-int
+kind: eu
+origin: PRM V4 instruction reference cmp, 10.3.1 (conditional modifiers); elk tests/gen4.5/cmp.asm for the syntax
+# The 16-bit flag copies read bits 15:8, never written in SIMD8.
+allow: FLAG_UNINIT
+set: g2:d = 1, 5, -3, 0, 7, 7, -8, 2
+set: g3:d = 2, 5, -4, 0, 6, 8, -8, 3
+asm: |
+  cmp.l.f0.0(8)   g4<1>D          g2<8,8,1>D      g3<8,8,1>D      { align1 };
+  mov(1)          g10<1>UW        f0.0<0,1,0>UW                   { align1 nomask };
+  cmp.ge.f0.0(8)  g5<1>D          g2<8,8,1>D      g3<8,8,1>D      { align1 };
+  mov(1)          g10.1<1>UW      f0.0<0,1,0>UW                   { align1 nomask };
+  cmp.z.f0.0(8)   null<1>D        g2<8,8,1>D      g3<8,8,1>D      { align1 };
+  mov(1)          g10.2<1>UW      f0.0<0,1,0>UW                   { align1 nomask };
+  cmp.le.f0.0(8)  g6<1>D          g2<8,8,1>D      g3<8,8,1>D      { align1 };
+expect: g4:d = -1, 0, 0, 0, 0, -1, 0, -1
+expect: g5:d = 0, -1, -1, -1, -1, 0, -1, 0
+expect: g6:d = -1, -1, 0, -1, 0, -1, -1, -1
+expect: g10:uw = 0x00a1, 0x005e, 0x004a
+expect: f0.0 = 0x00eb
+expect: no-check

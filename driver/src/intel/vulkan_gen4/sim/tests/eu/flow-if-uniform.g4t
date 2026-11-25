@@ -1,0 +1,31 @@
+# IF / ELSE / ENDIF taken uniformly.  All channels false: IF jumps to the
+# ELSE, which enables every channel.  With the predicate inverted all are
+# true: the ELSE finds no channel and jumps past the ENDIF, popping.
+name: eu-flow-if-uniform
+kind: eu
+origin: PRM V4 instruction reference if/else/endif; jump counts as elk_eu_emit.c patch_IF_ELSE
+set: g2:d = 4, 5, 6, 7, 8, 9, 10, 11
+set: g4:d = 0*8
+set: g5:d = 0*8
+set: g7:d = 0*8
+asm: |
+  cmp.l.f0.0(8)   null<1>D        g2<8,8,1>D      4D              { align1 };
+  (+f0.0) if(8)   Jump: 3                                         { align1 switch };
+  mov(8)          g4<1>D          1D                              { align1 };
+  mov(8)          g5<1>D          1D                              { align1 };
+  else(8)         Jump: 3         Pop: 1                          { align1 switch };
+  mov(8)          g4<1>D          2D                              { align1 };
+  endif(8)        Pop: 1                                          { align1 switch };
+  (-f0.0) if(8)   Jump: 2                                         { align1 switch };
+  mov(8)          g6<1>D          5D                              { align1 };
+  else(8)         Jump: 3         Pop: 1                          { align1 switch };
+  mov(8)          g7<1>D          6D                              { align1 };
+  endif(8)        Pop: 1                                          { align1 switch };
+  mov(8)          g8<1>D          7D                              { align1 };
+expect: g4:d = 2*8
+expect: g5:d = 0*8
+expect: g6:d = 5*8
+expect: g7:d = 0*8
+expect: g8:d = 7*8
+expect: imsd = 0
+expect: no-check

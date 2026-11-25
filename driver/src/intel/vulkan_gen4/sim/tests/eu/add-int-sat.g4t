@@ -1,0 +1,19 @@
+# Integer add: the result is computed with extra precision and truncated
+# to the destination type, or clamped with .sat; a W add.
+name: eu-add-int-sat
+kind: eu
+origin: PRM V4 instruction reference add; Table 13-4 (integer saturation)
+set: g2:d = 2147483647, -2147483648, 5, -5, 0, 0, 0, 0
+set: g3:d = 1, -1, -10, 10, 0, 0, 0, 0
+set: g8:w = 32767, -32768, 100, -100, 1, 2, 3, 4, 0*8
+set: g9:w = 1, -1, 23, 50, 1, 2, 3, 4, 0*8
+asm: |
+  add(8)          g4<1>D          g2<8,8,1>D      g3<8,8,1>D      { align1 };
+  add.sat(8)      g5<1>D          g2<8,8,1>D      g3<8,8,1>D      { align1 };
+  add(8)          g6<1>W          g8<8,8,1>W      g9<8,8,1>W      { align1 };
+  add.sat(8)      g7<1>W          g8<8,8,1>W      g9<8,8,1>W      { align1 };
+expect: g4:ud = 0x80000000, 0x7fffffff, 0xfffffffb, 5, 0, 0, 0, 0
+expect: g5:d = 2147483647, -2147483648, -5, 5, 0, 0, 0, 0
+expect: g6:w = -32768, 32767, 123, -50, 2, 4, 6, 8
+expect: g7:w = 32767, -32768, 123, -50, 2, 4, 6, 8
+expect: no-check

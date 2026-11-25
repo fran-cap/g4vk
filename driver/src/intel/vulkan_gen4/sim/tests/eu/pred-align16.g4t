@@ -1,0 +1,21 @@
+# align16 predicates: .x/.y/.z/.w replicate one flag bit of each group of
+# four channels, any4h / all4h combine the four bits of the group.
+name: eu-pred-align16
+kind: eu
+origin: PRM V4 10.2 (predication, PredCtrl values for align16); elk tests/gen4.5/mov.asm and sel.asm for the syntax
+set: f0.0 = 0x00e1
+set: g4:d = 0*48
+asm: |
+  (+f0.0.x) mov(8) g4<1>D         1D                              { align16 };
+  (+f0.0.y) mov(8) g5<1>D         1D                              { align16 };
+  (+f0.0.w) mov(8) g6<1>D         1D                              { align16 };
+  (+f0.0.any4h) mov(8) g7<1>D     1D                              { align16 };
+  (+f0.0.all4h) mov(8) g8<1>D     1D                              { align16 };
+  (-f0.0.all4h) mov(8) g9<1>D     1D                              { align16 };
+expect: g4:d = 1, 1, 1, 1, 0, 0, 0, 0
+expect: g5:d = 0, 0, 0, 0, 1, 1, 1, 1
+expect: g6:d = 0, 0, 0, 0, 1, 1, 1, 1
+expect: g7:d = 1*8
+expect: g8:d = 0*8
+expect: g9:d = 1*8
+expect: no-check
