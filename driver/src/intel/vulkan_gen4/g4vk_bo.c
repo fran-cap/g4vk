@@ -393,11 +393,17 @@ g4vk_bo_cache_put(struct g4vk_device *device, struct g4vk_bo *bo)
    if (bo == NULL)
       return;
 
+   /* Only batch, state and temporary BOs come here; a BO with kernel
+    * tiling (swapchain memory) must never be handed out again.  Without
+    * asserts it goes back to the kernel below.
+    */
+   assert(g4vk_bo_is_reusable(bo));
+
    /* Another reference (a CPU job, say) may outlive the caller's: the BO
     * then goes back to the kernel with the last unref instead.
     */
    const int b = bucket_index(bo->size);
-   if (b < 0 || bucket_size(b) != bo->size ||
+   if (b < 0 || bucket_size(b) != bo->size || !g4vk_bo_is_reusable(bo) ||
        p_atomic_read(&bo->refcount) != 1) {
       g4vk_bo_unref(device, bo);
       return;
