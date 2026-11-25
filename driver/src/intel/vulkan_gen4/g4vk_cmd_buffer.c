@@ -165,6 +165,7 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    memset(cmd->state.push, 0, sizeof(cmd->state.push));
    memset(&cmd->stats, 0, sizeof(cmd->stats));
    g4vk_cmd_buffer_invalidate_gfx(cmd);
+   g4vk_cmd_buffer_invalidate_programs(cmd);
    g4vk_cmd_buffer_pack_reset(cmd);
 }
 
