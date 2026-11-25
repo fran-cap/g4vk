@@ -17,7 +17,7 @@ mkdir -p "$OUT/cache" "$OUT/nocache"
 [ -x "$HERE/g4bench" ] || "$HERE/build.sh"
 rc=0
 for c in viewport scissor blendconst bias pc vb ib desc pipe stencil cull \
-         clear indirect all; do
+         clear indirect descalt descupd all; do
   G4VK_PERF=${G4VK_PERF:-1} G4B_DUMP="$OUT/cache/toggle-$c.ppm" \
     "$HERE/g4bench" toggle "$c" "$FRAMES" > "$OUT/cache/toggle-$c.txt" 2>&1
   r1=$?

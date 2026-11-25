@@ -22,7 +22,7 @@ mkdir -p "$OUT"
   echo "G4VK_DEBUG=${G4VK_DEBUG:-}"
 } > "$OUT/info.txt"
 rc=0
-for v in same pc ubo vb pipe texsame tex all one; do
+for v in same pc ubo vb pipe texsame tex all one rebind; do
   G4VK_PERF=${G4VK_PERF:-1} G4B_DUMP="$OUT/draws-$v.ppm" \
     "$HERE/g4bench" draws "$N" "$v" "$FRAMES" > "$OUT/draws-$v.txt" 2>&1
   r=$?

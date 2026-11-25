@@ -16,6 +16,11 @@
  *        tex      textured pipeline, alternate two descriptor sets
  *        all      pipeline + set + push constants + vertex buffer per draw
  *        one      a single vkCmdDraw of all N triangles (GPU yardstick)
+ *        rebind   textured pipeline, the same set bound again before
+ *                 every draw
+ *        G4B_SETS=<K> (2 to 16, default 2): ubo, tex and all cycle through
+ *        K descriptor sets, each with its own uniform buffer and texture
+ *        (sets 0 and 1 as with K = 2).
  *   g4bench fill <W> <H> <layers> flat|tex|tex4 [frames] [uvscale]
  *        <layers> blended full-target triangles; tex samples one 1024x1024
  *        mipmapped trilinear texture, tex4 four of them.
@@ -31,9 +36,19 @@
  *        value.  <class> fills all 16 rows with that class, "all" gives
  *        each class one row (each row starts from the same base state).
  *        Classes: viewport scissor blendconst bias pc vb ib desc pipe
- *        stencil cull clear indirect.  Run twice with G4B_DUMP, once with
- *        G4VK_DEBUG=nostatecache, and compare the images: any difference
- *        is a missed invalidation (or a stale compare) in the driver.
+ *        stencil cull clear indirect descalt descupd.  Run twice with
+ *        G4B_DUMP, once with G4VK_DEBUG=nostatecache (run-toggle.sh) or
+ *        nobindcache (run-bindcache.sh), and compare the images: any
+ *        difference is a missed invalidation (or a stale compare) in the
+ *        driver.  descalt cycles a textured pipeline through four sets, the
+ *        last with the same contents as the first; descupd rewrites the
+ *        texture of one set with vkUpdateDescriptorSets every other draw
+ *        and binds it again.  That update is outside valid usage (a set
+ *        bound in a recording command buffer must not be updated; the
+ *        command buffer becomes invalid), and a driver that reads
+ *        descriptors at execution shows the last update everywhere: the
+ *        class only compares g4vk with itself, which reads them when the
+ *        draw is recorded.
  *
  * Output per run: ms per frame (record, submit, wait), CPU time per frame,
  * the cost per draw / dispatch / Mpixel and the rate per second, and a
@@ -379,6 +394,8 @@ run_frames(const char *label, int frames, record_fn rec, void *ctx,
 /* ------------------------------------------------------------------ */
 /* Graphics                                                            */
 
+#define G4B_MAX_SETS 16
+
 struct gfx {
    uint32_t w, h;
    VkImage rt;
@@ -386,18 +403,23 @@ struct gfx {
    VkFramebuffer fb;
    VkPipelineLayout layout;
    VkPipeline flat, flat_blend, tex, tex_blend, tex4_blend;
-   VkDescriptorSet sets[2];
+   VkDescriptorSetLayout dsl;
+   /* G4B_SETS of them (2 to G4B_MAX_SETS). */
+   uint32_t nsets;
+   VkDescriptorSet sets[G4B_MAX_SETS];
    VkBuffer vb[2], big;
-   float *ubo[2];
+   float *ubo[G4B_MAX_SETS];
    /* workload */
    uint32_t n;
    int variant;
    VkPipeline fill_pipe;
 };
 
-enum { V_SAME, V_PC, V_UBO, V_VB, V_PIPE, V_TEXSAME, V_TEX, V_ALL, V_ONE };
-static const char *const variant_names[] = {
-   "same", "pc", "ubo", "vb", "pipe", "texsame", "tex", "all", "one" };
+enum { V_SAME, V_PC, V_UBO, V_VB, V_PIPE, V_TEXSAME, V_TEX, V_ALL, V_ONE,
+       V_REBIND, V_COUNT };
+static const char *const variant_names[V_COUNT] = {
+   "same", "pc", "ubo", "vb", "pipe", "texsame", "tex", "all", "one",
+   "rebind" };
 
 struct vertex { float x, y, u, v; };
 
@@ -528,8 +550,8 @@ gfx_init(struct gfx *g, uint32_t w, uint32_t h, uint32_t ntri, int need_tex)
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
    li.bindingCount = 5;
    li.pBindings = binds;
-   VkDescriptorSetLayout dsl;
-   CHECK(vkCreateDescriptorSetLayout(dev, &li, NULL, &dsl));
+   CHECK(vkCreateDescriptorSetLayout(dev, &li, NULL, &g->dsl));
+   const VkDescriptorSetLayout dsl = g->dsl;
    const VkPushConstantRange pcr = { VK_SHADER_STAGE_VERTEX_BIT, 0, 32 };
    VkPipelineLayoutCreateInfo pli = {
       VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -539,13 +561,22 @@ gfx_init(struct gfx *g, uint32_t w, uint32_t h, uint32_t ntri, int need_tex)
    pli.pPushConstantRanges = &pcr;
    CHECK(vkCreatePipelineLayout(dev, &pli, NULL, &g->layout));
 
+   /* G4B_SETS: the number of descriptor sets ubo, tex and all cycle
+    * through.
+    */
+   const char *ns = getenv("G4B_SETS");
+   g->nsets = ns ? (uint32_t)atoi(ns) : 2;
+   if (g->nsets < 2 || g->nsets > G4B_MAX_SETS) {
+      fprintf(stderr, "G4B_SETS must be 2 to %d\n", G4B_MAX_SETS);
+      exit(2);
+   }
    const VkDescriptorPoolSize sizes[2] = {
-      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 },
-      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 },
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, g->nsets },
+      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * g->nsets },
    };
    VkDescriptorPoolCreateInfo dpi = {
       VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-   dpi.maxSets = 2;
+   dpi.maxSets = g->nsets;
    dpi.poolSizeCount = 2;
    dpi.pPoolSizes = sizes;
    VkDescriptorPool dpool;
@@ -567,16 +598,28 @@ gfx_init(struct gfx *g, uint32_t w, uint32_t h, uint32_t ntri, int need_tex)
    for (uint32_t i = 0; i < 4; i++)
       tv[i] = i < ntex ? make_texture(tsize, i + 1) : tv[i % ntex];
 
-   for (uint32_t s = 0; s < 2; s++) {
+   for (uint32_t s = 0; s < g->nsets; s++) {
       VkDescriptorSetAllocateInfo dai = {
          VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, dpool, 1, &dsl };
       CHECK(vkAllocateDescriptorSets(dev, &dai, &g->sets[s]));
       void *map;
       VkBuffer ub = host_buffer(32, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &map);
       g->ubo[s] = map;
-      const float u[8] = { 1.0f, s ? 0.5f : 1.0f, s ? 1.0f : 0.5f, 0.5f,
-                           0.0f, 0.0f, 1.0f, 1.0f };
+      /* Sets 0 and 1 as before G4B_SETS; the others with tints of their
+       * own.
+       */
+      const float u[8] = {
+         s < 2 ? 1.0f : 0.4f + 0.04f * s,
+         s & 1 ? 0.5f : 1.0f,
+         s & 1 ? 1.0f : 0.5f,
+         0.5f,
+         0.0f, 0.0f, 1.0f, 1.0f };
       memcpy(map, u, sizeof(u));
+      /* Binding 1 (the one fs_tex samples): a texture of its own for each
+       * set past the first ntex.
+       */
+      const VkImageView t1 = s < 2 || s < ntex ? tv[s]
+                                               : make_texture(tsize, s + 1);
       const VkDescriptorBufferInfo binfo = { ub, 0, 32 };
       VkDescriptorImageInfo iinfo[4];
       VkWriteDescriptorSet wr[5];
@@ -588,7 +631,8 @@ gfx_init(struct gfx *g, uint32_t w, uint32_t h, uint32_t ntri, int need_tex)
       wr[0].pBufferInfo = &binfo;
       for (uint32_t i = 0; i < 4; i++) {
          iinfo[i] = (VkDescriptorImageInfo) {
-            samp, tv[(i + s) % 4], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            samp, i == 0 ? t1 : tv[(i + s) % 4],
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
          wr[1 + i] = (VkWriteDescriptorSet) {
             VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
          wr[1 + i].dstSet = g->sets[s];
@@ -654,7 +698,7 @@ record_draws(VkCommandBuffer cmd, void *ctx)
    const VkDeviceSize zero = 0;
    float pc[8] = { 1, 1, 0, 0, 1, 1, 1, 1 };
    VkPipeline pipes[2];
-   if (v == V_TEX || v == V_TEXSAME || v == V_ALL) {
+   if (v == V_TEX || v == V_TEXSAME || v == V_ALL || v == V_REBIND) {
       pipes[0] = g->tex;
       pipes[1] = g->tex_blend;
    } else {
@@ -674,7 +718,11 @@ record_draws(VkCommandBuffer cmd, void *ctx)
          vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[i & 1]);
       if (v == V_UBO || v == V_TEX || v == V_ALL)
          vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                 g->layout, 0, 1, &g->sets[i & 1], 0, NULL);
+                                 g->layout, 0, 1, &g->sets[i % g->nsets], 0,
+                                 NULL);
+      if (v == V_REBIND)
+         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                 g->layout, 0, 1, &g->sets[0], 0, NULL);
       if (v == V_PC || v == V_ALL) {
          pc[4] = (i & 7) / 7.0f;
          vkCmdPushConstants(cmd, g->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32,
@@ -758,11 +806,12 @@ checksum(struct gfx *g)
 
 enum {
    T_VIEWPORT, T_SCISSOR, T_BLENDCONST, T_BIAS, T_PC, T_VB, T_IB, T_DESC,
-   T_PIPE, T_STENCIL, T_CULL, T_CLEAR, T_INDIRECT, T_COUNT
+   T_PIPE, T_STENCIL, T_CULL, T_CLEAR, T_INDIRECT, T_DESCALT, T_DESCUPD,
+   T_COUNT
 };
 static const char *const toggle_names[T_COUNT] = {
    "viewport", "scissor", "blendconst", "bias", "pc", "vb", "ib", "desc",
-   "pipe", "stencil", "cull", "clear", "indirect" };
+   "pipe", "stencil", "cull", "clear", "indirect", "descalt", "descupd" };
 
 #define TG_GRID  16                       /* cells per row and column */
 #define TG_CELLS (TG_GRID * TG_GRID)
@@ -779,6 +828,12 @@ struct toggle {
    VkFramebuffer fb;
    VkPipeline base, blendc, bias, stencil, tex, cull_ccw, cull_cw;
    VkBuffer vb[2], ib16, ib32, indirect;
+   /* descalt: four sets, textures A B C A; descupd: one set whose texture
+    * is rewritten, from upd_tex.
+    */
+   VkDescriptorSet alt[4], upd;
+   VkImageView upd_tex[3];
+   VkSampler samp;
 };
 
 struct tpipe_opts {
@@ -923,6 +978,91 @@ toggle_vb(float inset)
    return b;
 }
 
+/* Points binding 1 of @set (the texture fs_tex samples) at @view. */
+static void
+toggle_write_tex(struct toggle *t, VkDescriptorSet set, VkImageView view)
+{
+   const VkDescriptorImageInfo ii = {
+      t->samp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+   VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+   wr.dstSet = set;
+   wr.dstBinding = 1;
+   wr.descriptorCount = 1;
+   wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+   wr.pImageInfo = &ii;
+   vkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
+}
+
+/* A set of the gfx layout: an untinted uniform buffer @ub and @view at
+ * every image binding.
+ */
+static VkDescriptorSet
+toggle_set(struct toggle *t, VkDescriptorPool dpool, VkBuffer ub,
+           VkImageView view)
+{
+   VkDescriptorSetAllocateInfo dai = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, dpool, 1,
+      &t->g.dsl };
+   VkDescriptorSet set;
+   CHECK(vkAllocateDescriptorSets(dev, &dai, &set));
+   const VkDescriptorBufferInfo bi = { ub, 0, 32 };
+   VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+   wr.dstSet = set;
+   wr.dstBinding = 0;
+   wr.descriptorCount = 1;
+   wr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+   wr.pBufferInfo = &bi;
+   vkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
+   for (uint32_t b = 1; b < 5; b++) {
+      const VkDescriptorImageInfo ii = {
+         t->samp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkWriteDescriptorSet wi = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+      wi.dstSet = set;
+      wi.dstBinding = b;
+      wi.descriptorCount = 1;
+      wi.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+      wi.pImageInfo = &ii;
+      vkUpdateDescriptorSets(dev, 1, &wi, 0, NULL);
+   }
+   return set;
+}
+
+/* The descalt and descupd sets: textures A, B, C (seeds of their own). */
+static void
+toggle_init_sets(struct toggle *t)
+{
+   VkSamplerCreateInfo si = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+   si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+   si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+   si.addressModeU = si.addressModeV = si.addressModeW =
+      VK_SAMPLER_ADDRESS_MODE_REPEAT;
+   si.maxLod = 1000.0f;
+   CHECK(vkCreateSampler(dev, &si, NULL, &t->samp));
+
+   for (uint32_t i = 0; i < 3; i++)
+      t->upd_tex[i] = make_texture(64, 11 + i);
+   void *map;
+   VkBuffer ub = host_buffer(32, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &map);
+   const float u[8] = { 1, 1, 1, 1, 0, 0, 1, 1 };
+   memcpy(map, u, sizeof(u));
+
+   const VkDescriptorPoolSize sizes[2] = {
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 5 },
+      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 20 },
+   };
+   VkDescriptorPoolCreateInfo dpi = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+   dpi.maxSets = 5;
+   dpi.poolSizeCount = 2;
+   dpi.pPoolSizes = sizes;
+   VkDescriptorPool dpool;
+   CHECK(vkCreateDescriptorPool(dev, &dpi, NULL, &dpool));
+   /* A B C A: the last set has the contents of the first. */
+   for (uint32_t i = 0; i < 4; i++)
+      t->alt[i] = toggle_set(t, dpool, ub, t->upd_tex[i % 3]);
+   t->upd = toggle_set(t, dpool, ub, t->upd_tex[0]);
+}
+
 static void
 toggle_init(struct toggle *t)
 {
@@ -1056,6 +1196,7 @@ toggle_init(struct toggle *t)
    VkDrawIndirectCommand *ic = map;
    for (uint32_t c = 0; c < TG_CELLS; c++)
       ic[c] = (VkDrawIndirectCommand) { 6, 1, c * 6, 0 };
+   toggle_init_sets(t);
 }
 
 static void
@@ -1196,6 +1337,25 @@ toggle_draw(struct toggle *t, VkCommandBuffer cmd, int cls, uint32_t k,
       indirect = k & 1;
       break;
    }
+   case T_DESCALT:
+      /* Textures A B C A: sets 0 and 3 differ in identity only. */
+      if (k == 0)
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->tex);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              t->g.layout, 0, 1, &t->alt[k % 4], 0, NULL);
+      break;
+   case T_DESCUPD:
+      /* Outside valid usage (see the header): the set was bound earlier
+       * in this recording.  Even draws rewrite its texture (A, B, C in
+       * turn), odd draws only bind it again.
+       */
+      if (k == 0)
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->tex);
+      if ((k & 1) == 0)
+         toggle_write_tex(t, t->upd, t->upd_tex[(k / 2) % 3]);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              t->g.layout, 0, 1, &t->upd, 0, NULL);
+      break;
    }
    if (indexed)
       vkCmdDrawIndexed(cmd, 6, 1, 0, (int32_t)first, 0);
@@ -1420,7 +1580,7 @@ main(int argc, char **argv)
       struct gfx g = { 0 };
       g.n = (uint32_t)atoi(argv[2]);
       g.variant = -1;
-      for (int i = 0; i < 9; i++)
+      for (int i = 0; i < V_COUNT; i++)
          if (strcmp(argv[3], variant_names[i]) == 0)
             g.variant = i;
       if (g.variant < 0)
@@ -1428,7 +1588,11 @@ main(int argc, char **argv)
       const int frames = argc > 4 ? atoi(argv[4]) : 100;
       gfx_init(&g, 256, 256, g.n, 1);
       char label[96];
-      snprintf(label, sizeof(label), "draws %s n=%u", argv[3], g.n);
+      if (g.nsets == 2)
+         snprintf(label, sizeof(label), "draws %s n=%u", argv[3], g.n);
+      else
+         snprintf(label, sizeof(label), "draws %s n=%u sets=%u", argv[3],
+                  g.n, g.nsets);
       run_frames(label, frames, record_draws, &g, g.n, "draw");
       checksum(&g);
    } else if (strcmp(argv[1], "fill") == 0 && argc >= 6) {
