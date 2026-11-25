@@ -49,11 +49,45 @@ struct g4_vals {
    uint32_t raw[16];            /* source bit pattern (raw moves, VF/V expansion) */
    uint16_t undef;              /* channel read undefined bytes */
    uint16_t poison;             /* channel read poisoned bytes */
+   uint16_t taint;              /* channel read CMP_HIGH_BITS-tainted bytes (raw moves carry it) */
 };
 
 /* Evaluate() flags (PRM V4 14.1.3). */
 #define G4_EVAL_NO_PMASK (1u << 0)   /* sel: predicate is a source select */
 #define G4_EVAL_NO_CMASK (1u << 1)   /* while */
+#define G4_EVAL_NO_CHECK (1u << 2)   /* recompute only: no flag-read check, no report */
+
+/* g4sim_mask.c.  The predication mask PMask of insn for half h (same bit
+ * convention as g4_evaluate), after PredInv; 0xffff without predication.
+ * With check, calls g4_chk_flag_read for the flag bits it reads and
+ * reports F01_USED.
+ */
+uint16_t g4_pmask(struct g4_thread *t, const struct g4_insn *in,
+                  unsigned half, bool check);
+
+/* g4sim_region.c.  Channel c of r converted to the destination type of in
+ * (saturation included), as the number the destination receives:
+ * *is_float selects *f (float value) or *i (the integer as the
+ * destination type holds it, sign- or zero-extended).  Used for the
+ * conditional modifier of non-compare opcodes (design 3.4).
+ */
+void g4_dst_value(const struct g4_insn *in, const struct g4_vals *r,
+                  unsigned c, bool *is_float, double *f, int64_t *i);
+
+/* g4sim_region.c.  g4_store_dst() with extra g4_chk_write() flags
+ * (G4_WR_IMPLIED for the implied move of a send).
+ */
+enum g4_status g4_store_dst_flags(struct g4_thread *t,
+                                  const struct g4_insn *in, unsigned half,
+                                  const struct g4_vals *r, uint16_t emask,
+                                  unsigned wr_flags);
+
+/* g4sim_exec.c.  Reports an instruction or mode outside the model on
+ * stderr ("g4sim: UNIMPLEMENTED ..." with the disassembly) and returns
+ * G4_ERR_UNIMPLEMENTED.  No checker id exists for it (design 3).
+ */
+enum g4_status g4_unimplemented(struct g4_thread *t, const struct g4_insn *in,
+                                const char *fmt, ...) PRINTFLIKE(3, 4);
 
 /* g4sim_mask.c.  EMask of insn for half h (0, or 1 for the second half of a
  * compressed instruction) per design 3.4, as a 16-bit channel mask of the
