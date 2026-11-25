@@ -56,43 +56,30 @@
 #include "util/u_math.h"
 #include "vk_drm_syncobj.h"
 
-struct g4vk_execbuf {
-   struct g4vk_device *device;
-   uint64_t serial;
-
-   struct util_dynarray objects;   /* struct drm_i915_gem_exec_object2 */
-   struct util_dynarray bos;       /* struct g4vk_bo * */
-   struct util_dynarray relocs;    /* struct drm_i915_gem_relocation_entry */
-   struct util_dynarray fences;    /* struct drm_i915_gem_exec_fence */
-};
-
+/* struct g4vk_execbuf lives in the queue (g4vk_private.h): its arrays keep
+ * their storage from one execbuf and one submission to the next, so a
+ * steady state allocates nothing here.
+ */
 static void
-execbuf_init(struct g4vk_execbuf *eb, struct g4vk_device *device)
+execbuf_reset(struct g4vk_execbuf *eb, struct g4vk_device *device)
 {
-   *eb = (struct g4vk_execbuf) { .device = device };
-   util_dynarray_init(&eb->objects, NULL);
-   util_dynarray_init(&eb->bos, NULL);
-   util_dynarray_init(&eb->relocs, NULL);
-   util_dynarray_init(&eb->fences, NULL);
-}
-
-static void
-execbuf_reset(struct g4vk_execbuf *eb)
-{
+   eb->device = device;
    util_dynarray_clear(&eb->objects);
    util_dynarray_clear(&eb->bos);
    util_dynarray_clear(&eb->relocs);
    util_dynarray_clear(&eb->fences);
-   eb->serial = ++eb->device->exec_serial;
+   eb->serial = ++device->exec_serial;
 }
 
-static void
-execbuf_finish(struct g4vk_execbuf *eb)
+void
+g4vk_queue_finish_exec(struct g4vk_queue *queue)
 {
+   struct g4vk_execbuf *eb = &queue->exec;
    util_dynarray_fini(&eb->objects);
    util_dynarray_fini(&eb->bos);
    util_dynarray_fini(&eb->relocs);
    util_dynarray_fini(&eb->fences);
+   util_dynarray_fini(&queue->units);
 }
 
 static uint32_t
@@ -171,37 +158,33 @@ execbuf_add_cmd_buffer(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
 {
    if (!execbuf_add_bo(eb, first->bo, false))
       return false;
+   uint32_t total = 0;
    cmd_foreach_reloc_bo(cmd, b) {
       if (!execbuf_add_bo(eb, (*b)->bo, false))
          return false;
-   }
-   cmd_foreach_reloc_bo(cmd, b) {
-      util_dynarray_foreach(&(*b)->relocs, struct g4vk_reloc, r) {
-         if (!execbuf_add_bo(eb, r->target, r->write))
-            return false;
-      }
+      total += util_dynarray_num_elements(&(*b)->relocs, struct g4vk_reloc);
    }
 
-   /* Reserve first so the per-object pointers below stay valid. */
-   uint32_t total = 0;
-   cmd_foreach_reloc_bo(cmd, b)
-      total += util_dynarray_num_elements(&(*b)->relocs, struct g4vk_reloc);
-   /* (util_dynarray_resize() returns NULL when growing by zero.) */
+   /* The entries are reserved up front so that relocs_ptr stays valid; the
+    * objects array may still grow while the targets are added, so the
+    * owning object is looked up by index after each list.
+    * (util_dynarray_resize() returns NULL when growing by zero.)
+    */
    if (total > 0 &&
        !util_dynarray_resize(&eb->relocs, struct drm_i915_gem_relocation_entry,
                              total))
       return false;
 
+   /* One walk over the relocations: add each target to the validation list
+    * (its index is then known) and write the kernel's entry.
+    */
    struct drm_i915_gem_relocation_entry *out = eb->relocs.data;
    uint64_t mismatch = 0;
    cmd_foreach_reloc_bo(cmd, b) {
-      uint32_t n = util_dynarray_num_elements(&(*b)->relocs, struct g4vk_reloc);
-      struct drm_i915_gem_exec_object2 *obj =
-         execbuf_object(eb, (*b)->bo->exec_index);
-      obj->relocation_count = n;
-      obj->relocs_ptr = (uintptr_t)out;
-
+      struct drm_i915_gem_relocation_entry *list = out;
       util_dynarray_foreach(&(*b)->relocs, struct g4vk_reloc, r) {
+         if (!execbuf_add_bo(eb, r->target, r->write))
+            return false;
          *out++ = (struct drm_i915_gem_relocation_entry) {
             .target_handle = r->target->exec_index,
             .delta = r->delta,
@@ -211,6 +194,10 @@ execbuf_add_cmd_buffer(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
          if (unlikely(g4vk_perf))
             mismatch += r->presumed != r->target->presumed_offset;
       }
+      struct drm_i915_gem_exec_object2 *obj =
+         execbuf_object(eb, (*b)->bo->exec_index);
+      obj->relocation_count = out - list;
+      obj->relocs_ptr = (uintptr_t)list;
    }
    g4vk_stat_dev(eb->device, exec_relocs, total);
    g4vk_stat_dev(eb->device, exec_presumed_mismatch, mismatch);
@@ -520,8 +507,8 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
        submit->signal_count == 0)
       return VK_SUCCESS;
 
-   struct util_dynarray units;
-   util_dynarray_init(&units, NULL);
+   struct util_dynarray *units = &queue->units;
+   util_dynarray_clear(units);
    bool ok = true;
    for (uint32_t c = 0; ok && c < submit->command_buffer_count; c++) {
       struct g4vk_cmd_buffer *cmd =
@@ -537,22 +524,19 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                               1);
       for (uint32_t s = 0; ok && s < n; s++) {
          const struct exec_unit u = { cmd, s };
-         ok = g4vk_dynarray_push(&units, struct exec_unit, u);
+         ok = g4vk_dynarray_push(units, struct exec_unit, u);
       }
    }
    if (ok && submit->command_buffer_count == 0) {
       const struct exec_unit u = { NULL, 0 };
-      ok = g4vk_dynarray_push(&units, struct exec_unit, u);
+      ok = g4vk_dynarray_push(units, struct exec_unit, u);
    }
-   if (!ok) {
-      util_dynarray_fini(&units);
+   if (!ok)
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
    const uint32_t exec_count =
-      util_dynarray_num_elements(&units, struct exec_unit);
+      util_dynarray_num_elements(units, struct exec_unit);
 
-   struct g4vk_execbuf eb;
-   execbuf_init(&eb, device);
+   struct g4vk_execbuf *eb = &queue->exec;
 
    /* Set once an execbuf of this submission has reached the kernel: from
     * then on the wait semaphores are consumed and part of the work has run,
@@ -563,7 +547,7 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    for (uint32_t e = 0; e < exec_count; e++) {
       const struct exec_unit *u =
-         util_dynarray_element(&units, struct exec_unit, e);
+         util_dynarray_element(units, struct exec_unit, e);
       struct g4vk_cmd_buffer *cmd = u->cmd;
       struct g4vk_batch_bo *first = NULL;
 
@@ -603,11 +587,11 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                         struct g4vk_batch_bo *, first_batch);
       }
 
-      execbuf_reset(&eb);
+      execbuf_reset(eb, device);
       if (cmd != NULL)
-         ok = execbuf_add_cmd_buffer(&eb, cmd, first);
+         ok = execbuf_add_cmd_buffer(eb, cmd, first);
       else
-         ok = execbuf_add_bo(&eb, device->trivial_batch_bo, false);
+         ok = execbuf_add_bo(eb, device->trivial_batch_bo, false);
 
       /* Binary syncobjs only (the sync type has no TIMELINE feature): the
        * wait/signal values are always 0.
@@ -615,14 +599,14 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       if (e == 0) {
          for (uint32_t i = 0; ok && i < submit->wait_count; i++) {
             assert(submit->waits[i].wait_value == 0);
-            ok = execbuf_add_fence(&eb, submit->waits[i].sync,
+            ok = execbuf_add_fence(eb, submit->waits[i].sync,
                                    I915_EXEC_FENCE_WAIT);
          }
       }
       if (e == exec_count - 1) {
          for (uint32_t i = 0; ok && i < submit->signal_count; i++) {
             assert(submit->signals[i].signal_value == 0);
-            ok = execbuf_add_fence(&eb, submit->signals[i].sync,
+            ok = execbuf_add_fence(eb, submit->signals[i].sync,
                                    I915_EXEC_FENCE_SIGNAL);
          }
       }
@@ -632,7 +616,7 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          break;
       }
 
-      result = execbuf_submit(queue, &eb, cmd, first);
+      result = execbuf_submit(queue, eb, cmd, first);
       if (result != VK_SUCCESS)
          break;
       submitted_any = true;
@@ -651,8 +635,6 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                  "partial execution: %d", result);
    }
 
-   execbuf_finish(&eb);
-   util_dynarray_fini(&units);
    if (unlikely(g4vk_perf))
       g4vk_stats_tick(device);
    return result;
