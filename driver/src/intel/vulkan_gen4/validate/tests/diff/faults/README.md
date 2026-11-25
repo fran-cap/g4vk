@@ -7,7 +7,8 @@ directory, never to the tree that is committed or deployed:
 ```sh
 # in the toolchain container (toolchain/run.ps1 -Action shell)
 bash /driver/src/intel/vulkan_gen4/validate/tests/diff/run-diff.sh \
-     fault 1 fault 2 fault 3 fault 4 restore
+     faults 1 2 3 4
+bash /driver/src/intel/vulkan_gen4/validate/tests/diff/run-diff.sh restore
 ```
 
 `run-diff.sh fault N` copies `/driver` to `/work/tmp/val-p5/driver-fault-N`,
@@ -19,27 +20,115 @@ fault's workloads twice under the validating shim: caches on (A) and
 tree under `/work/stage` is overwritten by each build, so the run ends with
 `restore`: the clean tree built into the normal build directory again, with
 the sha256 of `libvulkan_intel_gen4.so` printed for comparison with the
-value before the experiments.
+value before the experiments. Until then a marker records that the stage
+holds a fault driver, also when the container is stopped during a fault
+phase, and the phases that measure the clean driver (`real`, `progs`,
+`attrib`, `perf`) refuse to run: one such run, after an interrupted
+fault 7, once reported fault 7's difference as a finding on the clean
+driver.
 
 | Patch | Fault | Workloads | Result (2026-11-25, toolchain container) |
 |---|---|---|---|
 | `1-curbe-after-urb-fence.patch` | CONSTANT_BUFFER is not sent after URB_FENCE when the CURBE contents did not change | `g4bench draws 64 pipe`, `toggle pipe`, `toggle all` | DIFF on the CURBE in all three (126, 255, 142 draws): no CONSTANT_BUFFER since the last URB_FENCE, so none in force |
 | `2-*.patch` + `2b-*.patch` | the binding cache keeps its epoch across a state-BO switch, so binding tables and SURFACE_STATEs of the old state BO are named by offset in the new one | `g4bench draws 4096 pc`, `draws 4096 all` with `G4B_SETS=16` | DIFF on the VS/PS binding tables and surfaces from the first draw after the switch (draw 1301 of `pc`) to the end |
 | `3-no-invalidate-at-framebuffer.patch` | `emit_framebuffer` does not call `g4vk_cmd_buffer_invalidate_gfx()` | `toggle clear`, `toggle all`, dEQP clear_color_image, depth compare_ops | EQUAL: every group the invalidation forgets is compared by content again, so the call is conservative for the resolved state |
-| `4-signature-without-stencil-test.patch` | the program signature omits the stencil test, an input of the WM key (`iz_lookup`) | `toggle stencil`, `toggle all` | EQUAL: the stencil-only pipeline reuses the WM program of the base pipeline, and the kernel and WM_STATE are the same bytes |
-| `5-signature-without-fs.patch` | the program signature omits the fragment shader | `toggle pipe`, `toggle all` | EQUAL: the descriptor words of the cache key (`desc_words`) already tell the flat and the textured FS apart, so no entry is shared |
-| `6-signature-without-depth-test.patch` | the program signature omits the depth test and depth-bias enable | `toggle bias`, `toggle all` | EQUAL |
+## Program signature faults (4 to 28)
 
-Faults 4 to 6 are not detected, and it is open why. Either the omitted
-inputs change no byte of the programs these workloads use (the Gen4 WM
-kernel and WM_STATE the same with and without the depth or stencil bits
-of `iz_lookup`), or the program cache is not hit on the draws where the
-signatures collide. The `signature_hits` counter would tell, but
-G4VK_PERF printed nothing under the shim (the totals come at device
-destruction). Settling it needs a workload with two pipelines that
-differ only in an input known to change the WM kernel, or the counter
-under the shim. Until then, the differential mode has shown sensitivity
-to emission faults (1, 2), not to program-cache faults.
+Faults 4 to 28 each leave one input out of the program signature
+(`program_signature()` in `genX_draw_programs.c`, `struct
+g4vk_prog_sig`), so that a draw whose programs depend on that input can
+reuse the programs of an earlier draw that differs only there. Each runs
+`g4bench toggle` classes that change the input between consecutive draws
+with everything else equal (`fault_classes` in `run-diff.sh`), then
+`toggle progs` (every program class, one row each) and `toggle all`.
+
+The first runs of faults 4 to 6 were EQUAL because the cache was never
+hit: g4vk has no device-internal shader cache and g4bench created its
+pipelines without a pipeline cache, so every pipeline had its own shader
+objects, which the signature compares by pointer. g4bench now creates
+every toggle pipeline through one `VkPipelineCache`, as an application
+with a pipeline cache does, and pipelines with the same shaders share
+the shader objects (`G4B_NOPCACHE=1`: the old behaviour). The results
+below are with the shared cache (2026-11-26, toolchain container); on
+the clean driver every class is EQUAL.
+
+| Patch | Field left out | Classes | Result: what the collision changes |
+|---|---|---|---|
+| 4 | `stencil_test` | `stenciltest`, `progs`, `all` | DIFF: COLOR_CALC_STATE Stencil Test Enable (`draw_programs.stencil_test`) |
+| 5 | `fs` | `fsswap`, `pipe` | EQUAL, redundant: see below |
+| 6 | `depth_test` and `depth_bias` | `depthtest`, `progs`, `all` | DIFF: COLOR_CALC_STATE Depth Test Enable |
+| 7 | `stencil_write` | `stenciltest`, `progs` | DIFF: COLOR_CALC_STATE Stencil Buffer Write Enable |
+| 8 | `depth_test` | `depthtest`, `progs` | DIFF: COLOR_CALC_STATE Depth Test Enable |
+| 9 | `depth_write` | `depthtest`, `progs` | DIFF: COLOR_CALC_STATE Depth Buffer Write Enable |
+| 10 | `depth_bias` | `biasline`, `bias`, `cullline` | EQUAL, redundant: see below |
+| 11 | bias constant, slope, clamp | `biasline`, `progs` | DIFF: CLIP kernel (depth offset of unfilled triangles) |
+| 12 | viewport size and depth range | `biasline`, `progs` | DIFF: CLIP kernel |
+| 13 | `ds_format` | `subpass`, `progs` | DIFF: CLIP kernel (D16 against D24 offset units) |
+| 14 | `polygon_mode` | `polymode`, `progs` | DIFF: VS kernel (edge flag), CLIP_STATE and kernels |
+| 15 | `cull_mode` | `cullline`, `cullfb`, `progs` | DIFF: CLIP kernel (unfilled), CLIP_STATE Clip Mode REJECT_ALL |
+| 16 | `front_ccw` | `cullline`, `progs` | DIFF: CLIP kernel (unfilled winding) |
+| 17 | `flip_y` | `flipline`, `progs` | DIFF: CLIP kernel (unfilled winding under a negative viewport height) |
+| 18 | `sample_mask` | `samplemask`, `progs` | DIFF: WM_STATE Pixel Shader Kills Pixel, WM kernel |
+| 19 | `alpha_to_coverage` | `samplemask`, `progs` | DIFF: WM_STATE Pixel Shader Kills Pixel, WM kernel |
+| 20 | `statistics` | `stats`, `progs` | EQUAL, not detectable with these classes: see below |
+| 21 | `rt_valid` | `subpass` | EQUAL, not detectable with these classes: see below |
+| 22 | `reduced` (primitive class) | `prim`, `progs` | DIFF: CLIP_STATE and the CLIP/SF kernels |
+| 23 | `internal_swizzle` | `blitswz`, `progs` | DIFF: the blit's WM kernel (swizzle in the texture key) |
+| 24 | `internal_tex` | `blitswz`, `clear`, `progs` | EQUAL, redundant: see below |
+| 25 | `has_depth` | `subpass` | EQUAL, redundant: see below |
+| 26 | `has_stencil` | `subpass`, `progs` | DIFF: COLOR_CALC_STATE stencil fields (X8_D24 after D24S8) |
+| 27 | `samples` | `subpass` | EQUAL, not detectable with these classes: see below |
+| 28 | `vs` | `vsswap`, `progs` | EQUAL, redundant: see below |
+
+Fields whose omission is EQUAL, and why (redundant: no workload can
+detect it; not detected: these classes do not reach a case that would):
+
+- **`fs` (5) and `vs` (28): each redundant given the other.** The Vulkan
+  runtime compiles the stages of a monolithic pipeline together, under
+  one cache key over all of them (`vk_pipeline.c`): two pipelines with
+  different fragment shaders never share a vertex shader object, and the
+  other way round. Either pointer alone identifies the pair. They would
+  stop being redundant with pipeline libraries or shader objects, which
+  g4vk does not expose.
+- **`depth_bias` (10): redundant.** `get_programs()` reads it only for
+  unfilled triangles with a depth aspect, and there the bias block of the
+  signature is filled, with a nonzero `ds_format`, only when it is set; for
+  every other draw the field changes nothing.
+- **`internal_tex` (24): redundant given `fs`.** Only internal draws
+  have an internal texture, and each internal fragment shader is used
+  either always with one (blits, copies) or never (clears, depth/stencil
+  writes); application shaders never are. The signature hit counts of
+  `blitswz` are those of the clean driver: no collision happens.
+- **`has_depth` (25): redundant with render passes.** A pipeline used
+  without a depth attachment was created for a subpass without one, and
+  the runtime then leaves its depth state out, so `depth_test`,
+  `depth_write` and the bias block are already zero.
+- **`rt_valid` (21): not detected.** The `subpass` class has one colour
+  attachment, UNUSED in subpass B. With no colour attachment format the
+  pipeline has no colour blend state, so the colour write mask is zero,
+  no colour is written and the PS is not dispatched either way; the
+  FS variant the collision selects is then never in force. A collision
+  that matters needs two colour attachments with one UNUSED (an FS
+  writing both locations); g4bench has no such FS yet.
+- **`samples` (27): not detected.** With a full sample mask, no alpha to
+  coverage and an FS that reads no sample state, the 1-sample and
+  4-sample variants of the flat FS are the same kernel (4x MSAA is
+  supersampling; the sample count reaches the FS only through the
+  sample mask lowering). A 4x subpass with a partial `pSampleMask` would
+  tell them apart.
+- **`statistics` (20): not detected.** `stats_wm` changes the WM kernel
+  only for the windower workaround of an FS that kills pixels in a
+  promoted early-depth mode (`elk_fs_thread_payload.cpp`); the flat FS of
+  the `stats` class kills nothing, so the variants are the same kernel,
+  and COLOR_CALC_STATE takes its Statistics Enable from the draw state,
+  not from the programs. Detecting it needs the occlusion query around a
+  depth-tested draw with discard, sample mask or alpha to coverage.
+
+Over-specified fields (they cause misses, not wrong programs):
+`cull_mode`, `front_ccw` and `flip_y` for filled triangles (except
+FRONT_AND_BACK, which selects REJECT_ALL), `polygon_mode` for points and
+lines, `depth_write` while the depth test is off, `stencil_write` while
+the stencil test is off.
 
 Fault 2 needs both patches: `g4vk_cmd_buffer_state_reserve` and the
 STATE_BASE_ADDRESS that follows it each end the binding-cache epoch, and

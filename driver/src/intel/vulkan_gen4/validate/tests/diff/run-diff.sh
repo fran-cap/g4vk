@@ -262,8 +262,14 @@ phase_fault() {
   # of the clean tree (phase build or restore) replaces it.
   echo "fault $n" > "$STAGED_FAULT"
   log "fault $n: build $FAULT_BUILD"
-  X200_OUT=$TMP/out-fault build_tree "$drv" "$FAULT_BUILD" "$RES/build-fault-$n.log" ||
-    { log "fault $n: build FAILED"; return 1; }
+  # build-mesa.sh rewrites files of the Mesa tree just before meson runs,
+  # which meson sometimes takes for clock skew: one retry after a pause.
+  if ! X200_OUT=$TMP/out-fault build_tree "$drv" "$FAULT_BUILD" "$RES/build-fault-$n.log"; then
+    grep -q "Clock skew detected" "$RES/build-fault-$n.log" &&
+      { log "fault $n: clock skew, retrying"; sleep 3; } &&
+      X200_OUT=$TMP/out-fault build_tree "$drv" "$FAULT_BUILD" "$RES/build-fault-$n.log" ||
+      { log "fault $n: build FAILED"; return 1; }
+  fi
   echo "== fault $n $(date -u +%FT%TZ)" >> "$SUMMARY"
   build_g4bench || return 1
   case $n in
