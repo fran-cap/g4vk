@@ -1,6 +1,10 @@
 # g4sim: a shader-level simulator for the Gen4.5 execution unit
 
 Status: design, 2026-11-25. No code exists. Nothing here has run.
+Package P0 (interfaces and build skeleton) is in the tree under
+`driver/src/intel/vulkan_gen4/sim/`; the owner's rulings and the
+corrections found while writing it are in section 10, which overrides the
+sections above where they differ.
 
 Purpose: execute, on the build host, the EU machine code that elk emits for
 g4vk's shaders, with enough thread model to produce shader outputs, compare
@@ -1167,3 +1171,90 @@ Laptop time needed before step 4: none.
    shipped driver, or should they exist only in a `-DG4VK_EXPERIMENT` build?
 4. One laptop session for the probe shaders listed under "It encodes the
    documentation": before P6 or after?
+
+---
+
+## 10. Rulings and corrections
+
+Added with work package P0 (interfaces, 2026-11-25). The sections above are
+the design as written; where this section disagrees, this section holds.
+The P0 contract (`driver/src/intel/vulkan_gen4/sim/g4sim.h`,
+`g4sim_private.h`, `g4sim_capture_format.h`, `g4sim_checks.def`,
+`g4sim_quirks.def`, `tests/README.md`) follows this section.
+
+### 10.1 Rulings on the open questions
+
+1. Regression fixtures for kernels the normal build no longer produces are
+   stored as elk_asm text where the assembler round-trips them, otherwise as
+   a small binary `.g4c` (grammar: `tests/README.md` section 5).
+2. `sim/` is excluded from the driver hash in `build-mesa.sh` (P4 makes the
+   change). Exception found in P0: `sim/g4sim_capture_format.h` is compiled
+   into the driver by the capture hook and stays in the hash.
+3. `capture`, `noidivlower`, `nofpowlower` are ordinary `G4VK_DEBUG` bits
+   of the shipped driver: bits 9, 10, 11 (bits 0-3 and 8 are taken).
+4. The hardware probe session comes after tier-1 acceptance (P6).
+
+### 10.2 Corrections from the cross-check against elk and the PRM
+
+Every `[PRM-recon]` element that went into the P0 headers was compared with
+the elk definitions at the pinned commit (`elk_inst.h`, `elk_eu_defines.h`,
+`elk_reg.h`, `elk_eu.c`, `elk_eu_compact.c`, `elk_eu_emit.c`) and, where elk
+has no definition, re-read in the PRM text.
+
+Confirmed (no change): the DW0 fields of 3.2 other than bit 28; the SEND
+descriptor of 3.2 (EOT 127, SFID 123:120, mlen 119:116, rlen 115:112,
+function control 111:96; `elk_inst_send_desc` returns bits 119:96, without
+SFID and EOT); the SFID numbers of 3.8 (`enum elk_message_target`); the
+extended math descriptor (`elk_inst_math_msg_*`: data type 7, saturate 6,
+precision 5, signed 4, function 3:0; function codes `ELK_MATH_FUNCTION_*`);
+the render-target write fields (`rt_last` bit 11, `rt_message_type` 10:8,
+`dp_write_msg_type` 14:12 = 4, `ELK_DATAPORT_RENDER_TARGET_WRITE_*`); the
+URB write fields (`urb_complete` 15, `urb_used` 14, `urb_allocate` 13,
+`urb_swizzle_control` 11:10, `urb_global_offset` 9:4, `urb_opcode` 3:0);
+the G45 data port read fields (`dp_read_target_cache` 15:14,
+`dp_read_msg_type` 13:11 with `G45_DATAPORT_READ_MESSAGE_*` 0 OWord block,
+2 OWord dual block, 6 DWord scattered, `dp_read_msg_control` 10:8); the
+sampler fields on G45 (`sampler_msg_type` 15:12, four bits, sampler 11:8,
+binding table index 7:0; no SIMD-mode field before Gen5, the return-format
+field exists on the 965 only); every opcode number of 3.6 (`opcode_descs`
+in `elk_eu.c`; `endif` is 37 = 0x25, `nenop` 125 is G45-only, `pln` G45+);
+the jump-count fields (`elk_inst_gfx4_jump_count` 111:96,
+`elk_inst_gfx4_pop_count` 115:112, units of 16-byte instructions on G45,
+`elk_jump_scale` = 1); `jmpi` relative to the next instruction
+(`elk_eu_emit.c` `elk_land_fwd_jump`: count = target - jmpi - 1); sr0.1
+holding DMask (`elk_fs_generator.cpp:257-260`); `FlagSubRegNum` at bit 89.
+cr0.0 bits 0 (FP mode), 1 (accumulator disable) and 2 (single program flow)
+were re-read in V4 L16484-16700: the field descriptions appear in the order
+FPMode, Accumulator Disable, SPF from the bottom of the table, consistent
+with the design, but the text is still column-scrambled and elk has no
+definition to compare against.
+
+Corrections:
+
+| # | Section | Design | Correct | Source |
+|---|---|---|---|---|
+| C1 | 3.2 | DW0 bit 28 not listed | bit 28 is **MaskCtrlEx** on G45 (`elk_inst_mask_control_ex`, also in the compacted form, bit 23). `[MaskCtrlEx, MaskCtrl]`: 00 normal, 01 NoMask, 1x reserved. The interpreter stops with `UNIMPLEMENTED` on 1x | `elk_inst.h:164`, `elk_eu_compact.c:1137`; PRM V4 L20588-20591, L20776-20789 |
+| C2 | 3.5, 3.9 | single program flow: push/pop inhibited, "SF and CLIP kernels run with it" [RECALLED] | Only the **CLIP** kernel is compiled with `single_program_flow` (`elk_compile_clip.c:26`); the driver sets the SPF bit only in CLIP_STATE (`genX_draw.c:989`). In SPF mode elk emits **no if/else/endif/do/while**: they become predicated `add ip, ip, imm` with a byte offset relative to the address of the `add` itself (IF: `(-f0) add ip, ip, (else - if + 1) * 16`, ELSE: `add ip, ip, (endif - else) * 16`, WHILE: `add ip, ip, (do - while) * 16`). The interpreter must therefore implement ARF `ip` as a source (reads the current instruction's IP) and as an ALU destination (sets the next IP, no further increment). Compaction adjusts these immediates (`elk_eu_compact.c:1704-1720`) | `elk_eu_emit.c` `convert_IF_ELSE_to_ADD`, `elk_WHILE`, `elk_DO` |
+| C3 | 3.5 | not stated | A non-SPF `if` on Gen4 carries Thread Control = Switch (`ELK_THREAD_SWITCH`); the interpreter ignores thread control | `elk_eu_emit.c:1176` |
+| C4 | 3.2, 4 | `nenop` pads | `nenop` pads before an uncompacted instruction to reach 16-byte alignment; the padding at the **end** of a program is a compacted `nop` | `elk_eu_compact.c:1622`, `:1736-1742` |
+| C5 | 2.2, 6.5 | 36 `tests/gen4.5/*.asm` | **30** files (add, and, asr, break, cmp, cont, do, dp2, dp3, dp4, dph, else, endif, frc, if, iff, jmpi, mach, mov, mul, not, or, pln, rndd, sel, send, shl, shr, while, xor) | `src/intel/compiler/elk/tests/gen4.5/` |
+| C6 | 6.2 | KERN carries `total_grf` for every stage | `struct elk_fs_prog_data` has no `total_grf`; the FS register count is `reg_blocks_8` / `reg_blocks_16` (elk-encoded blocks of 16), and the driver programs only Kernel Start Pointer 0 (`elk_fs_prog_data_reg_blocks(fs, wm, 0)`) | `elk_compiler.h` `struct elk_fs_prog_data`; `genX_draw.c:1137-1143` |
+| C7 | 7.1 | `uint32_t cr0[3], sr0[2]` | cr0 has four subregisters (cr0.3 reserved), sr0 at least four (`elk_vmask_reg()` is sr0.3): `cr0[4], sr0[4]` | PRM V4 11.3.4.11; `elk_reg.h:983-986` |
+| C8 | 7.1 | `acc_i[2][8]` | word-typed SIMD16 instructions are not compressed and use 16 accumulator channels: `[2][16]` | PRM V4 11.3.4.5 (W/UW 33-bit channels) |
+| C9 | 7.1 | `mrf_writer_ip` "0 = consumed" | IP 0 is a valid instruction: sentinel `G4_MRF_NO_WRITER` (UINT32_MAX) | `g4sim.h` `struct g4_mrf_track` |
+| C10 | 7.1 | `g4_insn.opcode` holds the 3.6 numbers | `elk_inst_opcode()` returns `enum elk_opcode` (IR numbering, not the hardware one); the hardware number is kept as `hw_opcode` | `elk_isa_info.h` `elk_opcode_decode` |
+| C11 | 3.8 | data port write descriptor: type and control only | bit 15 is **Send Write Commit** on G45 (`elk_inst_dp_write_commit`); a write with it set returns one register | `elk_inst.h:565-570` |
+| C12 | 3.9, 6.2 | floating-point mode not stated per stage | CLIP and SF run in ALT mode (driver: `FLOATING_POINT_MODE_Alternate`), VS and FS per `prog_data->use_alt_mode`; the UNIT chunk carries it | `genX_draw.c:937`, `:988`, `:1044`, `:1169` |
+| C13 | 6.4 | `vs: fullscreen   # built-in ...` | the test grammar has no end-of-line comments (`origin:` values contain `#`); comments are whole lines | `tests/README.md` section 2 |
+| C14 | 6.1 | the hash exclusion covers all of `sim/` | `sim/g4sim_capture_format.h` stays in the hash (ruling 2) | this section |
+
+Also changed in the contract against 7.1, without a source conflict: the
+report sink takes a `struct g4_report_event`; `g4_report()` takes the kernel
+for static (lint) reports; shared functions return `enum g4_status`; the
+definedness and poison shadows are `uint32_t` byte masks per register
+instead of `g4_reg`; a `CMP_HIGH_BITS` taint shadow, flag/accumulator
+definedness and the per-byte MRF tracking are explicit fields.
+
+Toolchain finding: `toolchain/run.ps1` started the build container without
+a memory cap although `CLAUDE.md` requires one; P0 added `-Memory` (default
+6g) and made `default_jobs` follow the cgroup limit.
