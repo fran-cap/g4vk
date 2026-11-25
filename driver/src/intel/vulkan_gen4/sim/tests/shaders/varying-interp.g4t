@@ -1,0 +1,35 @@
+# Interpolated varyings over the whole target (P5 acceptance, design 7.5):
+# smooth, noperspective and flat inputs through the C setup (plane
+# coefficients per VUE slot, flat from the provoking vertex) and the pln
+# interpolation of the kernel.  All positions and values are dyadic, so
+# the plane evaluation is exact and the image must match bit for bit.
+name: varying-interp
+kind: shader
+origin: docs/design/eu-simulator.md section 7.5, P5 acceptance
+target: 32x32 r32g32b32a32_sfloat
+vs: |
+  #version 450
+  layout(location = 0) in vec4 g4_position;
+  layout(location = 0) out vec2 v_uv;
+  layout(location = 1) noperspective out float v_np;
+  layout(location = 2) flat out float v_flat;
+  void main()
+  {
+     v_uv = g4_position.xy * 0.5 + 0.5;
+     v_np = g4_position.x * 4.0 - g4_position.y * 2.0;
+     v_flat = float(gl_VertexIndex) + 0.5;
+     gl_Position = g4_position;
+  }
+fs: |
+  #version 450
+  layout(location = 0) in vec2 v_uv;
+  layout(location = 1) noperspective in float v_np;
+  layout(location = 2) flat in float v_flat;
+  layout(location = 0) out vec4 o;
+  void main()
+  {
+     o = vec4(v_uv * 32.0, v_np, v_flat);
+  }
+tolerance: exact
+expect: pass
+expect-with: INTEL_SIMD_DEBUG=fs8 -> pass

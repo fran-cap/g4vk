@@ -1,0 +1,26 @@
+# gl_FragCoord.xy at the pixel centre (P5 acceptance, design 7.5 test
+# list).  The driver once read the pixel corner because
+# nir_lower_wpos_center ran before nir_lower_system_values had produced
+# load_frag_coord.  The replay delivers the subspan origins of the hardware
+# sample grid (destination origin bias 0.5), so a shader that forgets the
+# +0.5 shows corner values here.
+name: fragcoord-centre
+kind: shader
+origin: driver/STATUS.md M5a "Driver bugs fixed during the gate", gl_FragCoord.xy read the pixel corner
+target: 32x32 r32g32b32a32_sfloat
+vs: fullscreen
+fs: |
+  #version 450
+  layout(location = 0) out vec4 o;
+  void main()
+  {
+     o = vec4(gl_FragCoord.xy, fract(gl_FragCoord.xy));
+  }
+tolerance: exact
+probe: 0,0 = 0.5,0.5,0.5,0.5
+probe: 1,0 = 1.5,0.5,0.5,0.5
+probe: 0,1 = 0.5,1.5,0.5,0.5
+probe: 17,5 = 17.5,5.5,0.5,0.5
+probe: 31,31 = 31.5,31.5,0.5,0.5
+expect: pass
+expect-with: INTEL_SIMD_DEBUG=fs8 -> pass
