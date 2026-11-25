@@ -448,6 +448,23 @@ exec_alu(struct g4_thread *t, const struct g4_insn *in, unsigned half,
    if (in->opcode == ELK_OPCODE_AND || in->opcode == ELK_OPCODE_OR ||
        in->opcode == ELK_OPCODE_XOR || in->opcode == ELK_OPCODE_NOT)
       r->taint = a->taint | (two ? b->taint : 0);
+   /* The taint stands for bits 31:1 of a cmp result, undefined by PRM V4
+    * 14.2.6 ("the LSB ... contains the flag value ... The other bits are
+    * undefined"; software must mask them out).  An AND whose other operand
+    * is untainted and has bits 31:1 clear in that channel clears exactly
+    * those bits: the result is defined (elk's Gen4/5 boolean resolve,
+    * "and dst, cmp, 1D").  A channel stays tainted when both operands are
+    * tainted or the mask keeps any of bits 31:1, so a consumer that still
+    * sees the undefined bits is reported.
+    */
+   if (in->opcode == ELK_OPCODE_AND && two) {
+      for (unsigned c = 0; c < n; c++) {
+         const uint16_t bit = (uint16_t)(1u << c);
+         const bool ta = (a->taint & bit) != 0, tb = (b->taint & bit) != 0;
+         if (ta != tb && ((ta ? ival(b, c) : ival(a, c)) & ~(int64_t)1) == 0)
+            r->taint &= (uint16_t)~bit;
+      }
+   }
 
    /* Implicit accumulator update (not for an explicit accumulator
     * destination, which g4_store_dst writes; mach above).  cr0.0 bit 1

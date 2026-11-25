@@ -114,6 +114,7 @@ g4sim_p2_eu_tests = files(
   'tests/eu/check-mrf-header-idiom.g4t',
   'tests/eu/check-cmp-high-bits.g4t',
   'tests/eu/check-uninit.g4t',
+  'tests/eu/check-cmp-and-resolve.g4t',
 )
 
 if with_tests
@@ -131,6 +132,7 @@ g4sim_p1_eu_tests = files(
   'tests/eu/add-int-sat.g4t',
   'tests/eu/align16-swizzle.g4t',
   'tests/eu/avg-lzd.g4t',
+  'tests/eu/check-cmp-and-resolve.g4t',
   'tests/eu/check-cmp-high-bits.g4t',
   'tests/eu/check-mrf-clobber.g4t',
   'tests/eu/check-mrf-header-idiom.g4t',
