@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <xf86drm.h>
 
+#include "drm-uapi/i915_drm.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "vk_util.h"
@@ -69,6 +70,31 @@ g4vk_AllocateMemory(VkDevice _device,
    if (result != VK_SUCCESS) {
       vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
       return result;
+   }
+
+   /* The dedicated memory of an X-tiled swapchain image carries the kernel
+    * tiling, with ISL's row pitch, for the X server's dma-buf import
+    * (crocus reads it with GET_TILING).  Set here, before WSI exports the
+    * BO (g4vk_GetMemoryFdKHR) or binds the image, as hasvk does in
+    * anv_AllocateMemory; g4vk_BindImageMemory2 refuses any other memory for
+    * such an image.  The allocation fails if the kernel does not return
+    * X with that stride.
+    */
+   const VkMemoryDedicatedAllocateInfo *dedicated_info =
+      vk_find_struct_const(pAllocateInfo->pNext,
+                           MEMORY_DEDICATED_ALLOCATE_INFO);
+   if (dedicated_info != NULL && dedicated_info->image != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(g4vk_image, image, dedicated_info->image);
+      if (image->vk.wsi_legacy_scanout &&
+          image->surf.tiling == ISL_TILING_X) {
+         result = g4vk_bo_set_tiling(device, mem->bo, I915_TILING_X,
+                                     image->surf.row_pitch_B);
+         if (result != VK_SUCCESS) {
+            g4vk_bo_unref(device, mem->bo);
+            vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+            return result;
+         }
+      }
    }
 
    if (p_atomic_add_return(heap_used, mem->bo->size) > heap_size) {

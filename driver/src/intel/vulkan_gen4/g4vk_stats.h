@@ -28,6 +28,8 @@
  *   forcereloc    never set I915_EXEC_NO_RELOC: the kernel walks every
  *                 relocation list on every execbuf (it still skips entries
  *                 whose presumed offset is current).
+ *   linearscanout lay out native swapchain images linear, as before X-tiled
+ *                 scanout (g4vk_image.c), for A/B runs.
  */
 
 #ifndef G4VK_STATS_H
@@ -148,6 +150,7 @@ extern uint32_t g4vk_debug;
 #define G4VK_DEBUG_NOSTATECACHE (1u << 0)
 #define G4VK_DEBUG_NOPROGCACHE  (1u << 1)
 #define G4VK_DEBUG_FORCERELOC   (1u << 2)
+#define G4VK_DEBUG_LINEARSCANOUT (1u << 8)
 
 struct g4vk_cmd_stats {
    uint64_t v[G4VK_STAT_CMD_COUNT];

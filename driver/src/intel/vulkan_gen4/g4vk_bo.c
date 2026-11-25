@@ -468,3 +468,99 @@ out:
    gem_close(fd, handle);
    return result;
 }
+
+/* ------------------------------------------------------------------------
+ * Kernel tiling (legacy I915_GEM_SET_TILING), for X-tiled swapchain images
+ * ------------------------------------------------------------------------ */
+
+/* *tiling and *stride in: the request; out: what the kernel set.  Returns
+ * a negative errno.  The kernel overwrites the arguments on its error path
+ * (crocus_bufmgr.c bo_set_tiling_internal), so they are rebuilt for every
+ * retry instead of going through intel_ioctl.
+ */
+static int
+gem_set_tiling(int fd, uint32_t handle, uint32_t *tiling, uint32_t *stride)
+{
+   struct drm_i915_gem_set_tiling arg;
+   int ret;
+   do {
+      arg = (struct drm_i915_gem_set_tiling) {
+         .handle = handle,
+         .tiling_mode = *tiling,
+         .stride = *stride,
+      };
+      ret = ioctl(fd, DRM_IOCTL_I915_GEM_SET_TILING, &arg);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+   if (ret == -1)
+      return -errno;
+   *tiling = arg.tiling_mode;
+   *stride = arg.stride;
+   return 0;
+}
+
+VkResult
+g4vk_bo_set_tiling(struct g4vk_device *device, struct g4vk_bo *bo,
+                   uint32_t tiling, uint32_t stride)
+{
+   uint32_t got_tiling = tiling, got_stride = stride;
+   int ret = gem_set_tiling(device->fd, bo->gem_handle, &got_tiling,
+                            &got_stride);
+   if (ret) {
+      return g4vk_loud_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                              "SET_TILING(%u, stride %u) failed: %s", tiling,
+                              stride, strerror(-ret));
+   }
+
+   /* What the kernel now holds, whether or not it is what was asked. */
+   bo->tiling = got_tiling;
+   bo->tiling_stride = got_stride;
+
+   if (got_tiling != tiling ||
+       (tiling != I915_TILING_NONE && got_stride != stride)) {
+      return g4vk_loud_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                              "SET_TILING(%u, stride %u) returned mode %u, "
+                              "stride %u", tiling, stride, got_tiling,
+                              got_stride);
+   }
+   return VK_SUCCESS;
+}
+
+bool
+g4vk_probe_set_tiling(int fd)
+{
+   struct drm_i915_gem_create create = { .size = 64 * 1024 };
+   if (intel_ioctl(fd, DRM_IOCTL_I915_GEM_CREATE, &create)) {
+      mesa_logw("g4vk: tiling probe: GEM_CREATE failed: %s; swapchain "
+                "images stay linear", strerror(errno));
+      return false;
+   }
+
+   const uint32_t want_stride = 512;
+   uint32_t tiling = I915_TILING_X, stride = want_stride;
+   bool ok = false;
+   int ret = gem_set_tiling(fd, create.handle, &tiling, &stride);
+   if (ret) {
+      mesa_logw("g4vk: tiling probe: SET_TILING(X, %u) failed: %s; "
+                "swapchain images stay linear", want_stride, strerror(-ret));
+   } else if (tiling != I915_TILING_X || stride != want_stride) {
+      mesa_logw("g4vk: tiling probe: SET_TILING(X, %u) returned mode %u, "
+                "stride %u; swapchain images stay linear", want_stride,
+                tiling, stride);
+   } else {
+      /* What another process (the X server's dma-buf import) will read. */
+      struct drm_i915_gem_get_tiling get = { .handle = create.handle };
+      if (intel_ioctl(fd, DRM_IOCTL_I915_GEM_GET_TILING, &get)) {
+         mesa_logw("g4vk: tiling probe: GET_TILING failed: %s; swapchain "
+                   "images stay linear", strerror(errno));
+      } else if (get.tiling_mode != I915_TILING_X) {
+         mesa_logw("g4vk: tiling probe: GET_TILING returned mode %u after "
+                   "SET_TILING(X); swapchain images stay linear",
+                   get.tiling_mode);
+      } else {
+         ok = true;
+      }
+   }
+
+   gem_close(fd, create.handle);
+   return ok;
+}
