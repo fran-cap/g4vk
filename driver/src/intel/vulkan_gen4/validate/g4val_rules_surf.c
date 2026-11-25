@@ -39,20 +39,19 @@ g45_devinfo_init(void)
 }
 
 /* Where the G45 PRM's table (V4 s.4.7.2.1.1, PDF pp.130-135, read from the
- * PDF) and isl's table at verx10 45 disagree, the PRM applies:
- *    - no Alpha Blend Render Target for R16G16B16A16_UNORM (080h),
- *      R16G16_UNORM (0CCh), R16_UNORM (10Ah) (isl: blending from G45);
- *    - empty rows (no capability at all) for L8A8_UNORM_SRGB (118h),
+ * PDF) and isl's table at verx10 45 disagree:
+ *    - the PDF has no Alpha Blend Render Target for R16G16B16A16_UNORM
+ *      (080h), R16G16_UNORM (0CCh), R16_UNORM (10Ah); isl has blending from
+ *      G45.  isl applies (ruling P7): the hardware results decide, and the
+ *      M6 and M7 sweeps ran 431 dEQP-VK.pipeline.monolithic.blend cases on
+ *      these three formats on a GM45, all Pass, no GPU hang;
+ *    - the PRM applies to the empty rows (no capability at all) for
+ *      L8A8_UNORM_SRGB (118h),
  *      P8_UNORM_PALETTE0 (14Bh), L8_UNORM_SRGB (14Ch), the palette1 forms
  *      14Dh-14Fh, DXT1_RGB_SRGB (180h), P2_UNORM_PALETTE0/1 (184h, 185h)
  *      (isl: sampling and filtering).
  * The Chroma Key column also differs (140h); no rule reads it.
  */
-static bool
-pdf_no_blend(uint32_t f)
-{
-   return f == 0x080 || f == 0x0CC || f == 0x10A;
-}
 
 static bool
 pdf_empty_row(uint32_t f)
@@ -81,7 +80,7 @@ p4_format(uint32_t format, struct p4_format *out)
    out->filter = isl_format_supports_filtering(&g45_devinfo, f) && !pdf_empty_row(format);
    out->render = isl_format_supports_rendering(&g45_devinfo, f) && !pdf_empty_row(format);
    out->blend = isl_format_supports_alpha_blending(&g45_devinfo, f) &&
-                !pdf_no_blend(format) && !pdf_empty_row(format);
+                !pdf_empty_row(format);
    out->integer = isl_format_has_int_channel(f);
 
    const struct isl_channel_layout *ch[] = {

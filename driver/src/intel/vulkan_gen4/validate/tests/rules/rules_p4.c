@@ -339,13 +339,14 @@ g4t_mutate_s07_rt_lod_differs(struct g4t_mutation *m)
    m->cap->bos[m->info.obj[G4T_OBJ_TEXTURE]].exec_flags |= 1ull << 2;  /* EXEC_OBJECT_WRITE */
 }
 
-/* S-08: blending on R16G16B16A16_UNORM (blendable for isl, not in the G45
- * table).
+/* S-08: blending on R8G8B8A8_UINT (0CBh), which neither the G45 table nor
+ * isl allows (integer formats never blend).  R16G16B16A16_UNORM, which only
+ * the PDF table excludes, is blendable since the P7 ruling.
  */
 void
-g4t_mutate_s08_blend_rgba16_unorm(struct g4t_mutation *m)
+g4t_mutate_s08_blend_rgba8_uint(struct g4t_mutation *m)
 {
-   st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, FORMAT), 0x080);
+   st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, FORMAT), 0x0CB);
    st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, BLEND_ENABLE), 1);
 }
 

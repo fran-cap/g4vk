@@ -243,8 +243,8 @@ G4VAL_RULE(S_07, "S-07", "", UNDEFINED, G4VAL_ON_DRAW, "P4", ACTIVE,
    "the render targets of a draw agree in type, LOD and Depth, and in size unless non-array 1D/2D at LOD 0",
    "PRM-G45 V4 p.113 L5799-5818, pp.122-125 L6238-6318 (depth versus RTs: C-16)")
 G4VAL_RULE(S_08, "S-08", "", RENDER, G4VAL_ON_SURFACE, "P4", ACTIVE,
-   "render target format render-capable on G45; Color Blend Enable only on blendable formats (G45 table: not R16G16B16A16/R16G16/R16_UNORM); integer never blends",
-   "PRM-G45 V4 s.4.7.2.1.1 pp.130-135 (format table, read from the PDF); isl_format.c at verx10 45")
+   "render target format render-capable on G45; Color Blend Enable only on blendable formats (isl at G45; the PDF table, which omits R16G16B16A16/R16G16/R16_UNORM, is overruled by hardware results); integer never blends",
+   "PRM-G45 V4 s.4.7.2.1.1 pp.130-135 (format table, read from the PDF); isl_format.c at verx10 45; ruling P7: for R16G16B16A16/R16G16/R16_UNORM the PDF says not blendable, isl says blendable from G45, and hardware results decide (M6/M7 sweeps: 431 pipeline.monolithic.blend cases on these formats pass)")
 G4VAL_RULE(S_09, "S-09", "", UNDEFINED, G4VAL_ON_SAMPLER, "P4", ACTIVE,
    "a cube sampled with TEXCOORDMODE_CLAMP on any axis has Cube Face Enables 111111b",
    "PRM-G45 V4 p.120 L6155-6174")

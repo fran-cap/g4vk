@@ -1454,7 +1454,11 @@ unknown. The facts are computed once per draw (`p4_facts()`).
   L8_UNORM_SRGB (14Ch), P8_UNORM_PALETTE1, P4A4/A4P4_UNORM_PALETTE1 (14Dh-14Fh),
   DXT1_RGB_SRGB (180h), P2_UNORM_PALETTE0/1 (184h, 185h) where isl has sampling and
   filtering; chroma key on 140h differs (unused); R32G32_FLOAT_LD (097h) exists only in
-  isl. The rules use isl at 45 with those PDF entries applied (`p4_format()`).
+  isl. The rules use isl at 45 with the PDF's empty rows applied (`p4_format()`).
+  Ruling (P7): for the three R16 UNORM formats isl applies, not the PDF: the M6 and
+  M7 hardware sweeps ran 431 `pipeline.monolithic.blend` cases on them on a GM45, all
+  Pass, without a hang, so hardware results decide. The S-08 mutation test uses
+  R8G8B8A8_UINT, which neither source allows to blend.
 - **(c) D24_UNORM_X8_UINT.** V2 p.276, 3DSTATE_DEPTH_BUFFER Surface Format value 3:
   Project "Reserved" on G45 (rendered page). isl asserts it for GFX_VER >= 5 only,
   crocus maps Z24X8 to D24_UNORM_S8_UINT on Gen4, g4vk does the same
