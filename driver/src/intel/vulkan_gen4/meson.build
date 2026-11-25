@@ -179,3 +179,6 @@ if with_symbols_check
     suite : ['intel'],
   )
 endif
+
+# Host-side tools; nothing below is linked into the driver.
+subdir('validate')
