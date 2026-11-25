@@ -1,0 +1,89 @@
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
+# g4sim: host-side simulator of the Gen4.5 EU (docs/design/eu-simulator.md).
+# Entered from the driver's meson.build (subdir('sim'), after the driver
+# library).  Nothing here is linked into libvulkan_intel_gen4.so or
+# installed: the targets are built with the driver (so that they stay
+# warning-free) and used from the build directory.
+#
+# File ownership per work package: tests/README.md, "Packages".  A package
+# adds files only to its own list entry below.
+
+g4sim_files = files(
+  # P0 interfaces
+  'g4sim.h',
+  'g4sim_private.h',
+  'g4sim_capture_format.h',
+  'g4sim_util.c',
+  'g4sim_testfile.c',
+  # P1 decode + interpreter
+  'g4sim_decode.c',
+  'g4sim_region.c',
+  'g4sim_alu.c',
+  'g4sim_mask.c',
+  'g4sim_exec.c',
+  'g4sim_eutest.c',
+  # P2 checkers, quirks, math, lint
+  'g4sim_check.c',
+  'g4sim_quirks.c',
+  'g4sim_sf_math.c',
+  'g4sim_lint.c',
+  # P3 capture reader
+  'g4sim_capture_read.c',
+  # P5 shared functions, payload, replay
+  'g4sim_sf_dp.c',
+  'g4sim_sf_urb.c',
+  'g4sim_payload.c',
+  'g4sim_setup.c',
+  'g4sim_rast.c',
+  'g4sim_replay.c',
+)
+
+g4sim_deps = [idep_mesautil, idep_intel_dev, idep_intel_compiler_elk,
+              dep_thread, dep_m]
+
+libg4sim = static_library(
+  'g4sim',
+  g4sim_files,
+  include_directories : [inc_include, inc_src, inc_intel],
+  dependencies : g4sim_deps,
+  c_args : [no_override_init_args],
+  gnu_symbol_visibility : 'hidden',
+  install : false,
+)
+
+g4sim = executable(
+  'g4sim',
+  'g4sim_main.c',
+  include_directories : [inc_include, inc_src, inc_intel],
+  link_with : [libg4sim, libintel_common],
+  dependencies : g4sim_deps,
+  c_args : [no_override_init_args],
+  gnu_symbol_visibility : 'hidden',
+  install : false,
+)
+
+# P4: Vulkan headers come from inc_include; the ICD is dlopen'ed.
+g4sim_vkrun = executable(
+  'g4sim_vkrun',
+  'g4sim_vkrun.c',
+  include_directories : [inc_include, inc_src, inc_intel],
+  link_with : [libg4sim, libintel_common],
+  dependencies : g4sim_deps + [dep_dl],
+  c_args : [no_override_init_args],
+  gnu_symbol_visibility : 'hidden',
+  install : false,
+)
+
+g4sim_example_tests = files(
+  'tests/eu/add-float.g4t',
+  'tests/eu/math-scalar-group.g4t',
+  'tests/bugs/math-scalar-pow.g4t',
+  'tests/bugs/m14-mixed-pulls.g4t',
+)
+
+if with_tests
+  test('g4sim selftest', g4sim, args : ['selftest', g4sim_example_tests],
+       suite : ['g4sim'])
+endif

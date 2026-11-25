@@ -179,3 +179,7 @@ if with_symbols_check
     suite : ['intel'],
   )
 endif
+
+# The EU simulator (host tool; neither linked into the driver nor
+# installed, see sim/meson.build).
+subdir('sim')

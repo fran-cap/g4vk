@@ -1,0 +1,16 @@
+# Example of kind: eu (P0, grammar of tests/README.md section 3).
+# Plain float add, SIMD8, align1; the accumulator is not the destination,
+# so only g4 is compared.  With dmask 0x0f the upper four channels are
+# disabled and g4 keeps its initial contents there.
+name: eu-add-float
+kind: eu
+origin: PRM V4 14.2.1 (add); elk tests/gen4.5/add.asm for the syntax
+simd: 8
+dmask: 0x000f
+set: g2:f = 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+set: g3:f = 0.5*8
+set: g4:f = -1.0*8
+asm: |
+  add(8)          g4<1>F          g2<8,8,1>F      g3<8,8,1>F      { align1 };
+expect: g4:f = 1.5, 2.5, 3.5, 4.5, -1.0, -1.0, -1.0, -1.0
+expect: no-check

@@ -1,0 +1,22 @@
+# Example of kind: shader (P0, grammar of tests/README.md section 4) and
+# first-acceptance item 1 of the design (P6).  pow() with a uniform base
+# and a per-pixel exponent: with the driver's pow lowering switched off,
+# elk emits a scalar-structure math SEND and 3 of 4 pixels of every
+# subspan carry the first pixel's result.
+name: math-scalar-pow
+kind: shader
+origin: docs/research/08 #1; driver/STATUS.md "After M6 acceptance" hand test
+target: 32x32 r32g32b32a32_sfloat
+vs: fullscreen
+push: f32 0.5
+fs: |
+  #version 450
+  layout(push_constant) uniform P { float base; } pc;
+  layout(location = 0) out vec4 o;
+  void main()
+  {
+     o = vec4(pow(pc.base, mod(floor(gl_FragCoord.x), 4.0)), 0.0, 0.0, 1.0);
+  }
+tolerance: rel 2e-4
+expect: pass
+expect-with: G4VK_DEBUG=nofpowlower -> check MATH_SCALAR_NONUNIFORM

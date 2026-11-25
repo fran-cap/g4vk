@@ -1,0 +1,63 @@
+/*
+ * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * g4sim hardware-quirk registry (P0; design docs/design/eu-simulator.md
+ * section 5.1).  The host-side record of hardware discoveries: a new
+ * measurement on the X200s adds a line here and a test under tests/bugs/ in
+ * the same commit.  X-macro list, included with G4SIM_QUIRK defined:
+ *
+ *   G4SIM_QUIRK(name, default, evidence, mode, reference, description)
+ *
+ *   name        field of struct g4_quirks (bool), enum g4_quirk value
+ *               G4_QUIRK_<name>; selected with G4SIM_QUIRKS=+name,-name or
+ *               --quirk +name,-name (g4_quirks_parse()).
+ *   default     true/false.
+ *   evidence    PRM: documented behaviour; the switch exists to turn the
+ *                 documented behaviour off for experiments.
+ *               PRM_CONFLICT: the documentation contradicts itself; the
+ *                 default is what elk relies on.  Every replay also runs
+ *                 with the quirk flipped (QUIRK_MISMATCH differential).
+ *               MEASURED: X200s observation; the reference names the
+ *                 driver/STATUS.md entry (mandatory).
+ *               GUESS: not allowed to default to true.
+ *   mode        MODEL: on, the simulator behaves as the hardware was
+ *                 measured/documented to behave.
+ *               POISON: on, the result is marked poisoned (shadow bit per
+ *                 byte) instead of modelled; a poisoned byte reaching a
+ *                 render-target or URB write reports POISON_USED.
+ *   reference   where the behaviour is stated or was measured.
+ *   description one line, printed by "g4sim quirks".
+ *
+ * Which code consults which quirk: the comment after each entry
+ * (P1 = interpreter, P2 = math, P5 = payload/replay, P7 = sampler/tier 2).
+ */
+
+G4SIM_QUIRK(math_scalar_group, true, PRM, MODEL, "PRM V4 6.1.1.1 L12004-12016",
+            "math source structure scalar: per group of 4 channels, channel 0's operands are the input and the result is broadcast to the enabled channels")
+            /* P2, g4sim_sf_math.c */
+G4SIM_QUIRK(maskstack_persist, false, MEASURED, MODEL,
+            "driver/STATUS.md M6 (glsl.discard.dynamic_loop_*, demote in a loop); PRM V4 L16182-16187 states it for DevBW/DevCL only",
+            "mask stack counters and depths are not reset at thread dispatch: a thread starts with the previous thread's stacks")
+            /* P5: the replay copies istack/lstack/imsd/lmsd from the previous thread of the stage after g4_thread_init() */
+G4SIM_QUIRK(flag_write_all, false, PRM_CONFLICT, MODEL, "PRM V4 11.3.4.6 L15896-15899 against 14.2.6 L22868-22941",
+            "a conditional modifier writes the flag bits of disabled channels too (cmp pseudocode) instead of the enabled channels only")
+            /* P1, g4sim_mask.c */
+G4SIM_QUIRK(fp_round_toward_zero, false, PRM, MODEL, "PRM V4 10.3.1 L14337-14751",
+            "float arithmetic rounds toward zero (fesetround(FE_TOWARDZERO)) as the IEEE-mode text says, instead of the host's round to nearest")
+            /* P1, g4sim_alu.c */
+G4SIM_QUIRK(math_fuzz, false, PRM, MODEL, "PRM V4 6.3 L12366-12595",
+            "math function results are perturbed inside the documented precision (inv/sqrt/rsq 1 ULP, log/exp 2^-21 rel, pow 2^-15 rel, sin/cos 0.0008 abs)")
+            /* P2, g4sim_sf_math.c; deterministic: seeded from env->seed, ip and channel */
+G4SIM_QUIRK(resinfo_1d_array_zero, true, MEASURED, MODEL, "driver/STATUS.md, Texture functions",
+            "resinfo on a one-layer 1D array surface returns 0 layers")
+            /* P7 */
+G4SIM_QUIRK(resinfo_buffer_vs_one, true, MEASURED, MODEL, "driver/STATUS.md, Storage buffers",
+            "resinfo on a buffer surface from the vertex shader returns 1")
+            /* P7 */
+G4SIM_QUIRK(vs_sample_l_lod_wrong, true, MEASURED, POISON, "driver/STATUS.md, Textures / Refused",
+            "SIMD4x2 sample_l in the vertex shader returns wrong texels at LOD > 0")
+            /* P7 */
+G4SIM_QUIRK(int_border_garbage, true, MEASURED, POISON, "driver/STATUS.md, Samplers",
+            "border colour on integer formats returns garbage")
+            /* P7 */

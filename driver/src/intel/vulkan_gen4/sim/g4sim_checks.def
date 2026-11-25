@@ -1,0 +1,121 @@
+/*
+ * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * g4sim checker table (P0; design docs/design/eu-simulator.md section 5.2).
+ * X-macro list, included with G4SIM_CHECK defined:
+ *
+ *   G4SIM_CHECK(id, severity, tier, raised_by, description)
+ *
+ *   id          identifier; enum g4_check value G4_CHECK_<id>, name "<id>"
+ *               in reports, allow lists (allow: <id>[@ip=0x..]) and
+ *               results.csv.  Never renumbered silently: results and
+ *               baselines use the name, not the number.
+ *   severity    ERROR: a defect in the kernel or in the driver's lowering;
+ *               the test result becomes Check (or Hang for HANG).
+ *               WARN: a construct whose hardware behaviour is not
+ *               documented; printed, the result stays Pass unless the test
+ *               says "expect: check <id>".
+ *               FATAL: execution of the thread stops (g4_report() returns
+ *               true); the result becomes Hang (HANG) or Check.
+ *   tier        0: also detected statically by g4_lint_kernel() (P2);
+ *               1: needs execution (interpreter, tier-1 shared functions);
+ *               2: needs the tier-2 data port reads or sampler (P7);
+ *               3: needs the tier-3 fixed function (P8).
+ *   raised_by   the package whose code calls g4_report() for it.  Every
+ *               package may call g4_report(); this column says who is
+ *               responsible for the condition being detected.
+ *               P1 = decode/interpreter, P2 = checker helpers/math/lint,
+ *               P5 = shared functions/payload/replay, P7 = tier 2.
+ *   description one line, printed by "g4sim checks".
+ *
+ * Definitions of "read", "written", "enabled channel" and the shadow state
+ * the conditions refer to: g4sim.h, struct g4_thread, and the g4_chk_*
+ * prototypes in g4sim_private.h.
+ */
+
+/* --- register file use ----------------------------------------------- */
+G4SIM_CHECK(GRF_UNINIT, ERROR, 1, P2,
+            "read of GRF bytes not written since dispatch and not part of the payload, in an enabled channel")
+G4SIM_CHECK(GRF_RANGE, ERROR, 0, P2,
+            "GRF register number >= the unit state's GRF register count (16 x blocks)")
+G4SIM_CHECK(REGION_BOUNDS, ERROR, 1, P1,
+            "region rules of PRM V4 11.3.10 violated at run time (row across a register, source beyond two registers, destination beyond one, indirect address outside the GRF)")
+G4SIM_CHECK(COMPR_RULE, ERROR, 0, P1,
+            "compressed instruction outside the rules of PRM V4 11.5.3 (align16, odd register, jmpi/send/do/while)")
+G4SIM_CHECK(FLAG_UNINIT, ERROR, 1, P2,
+            "predication on, or a read of, flag channels never written since dispatch")
+G4SIM_CHECK(F01_USED, WARN, 0, P1,
+            "f0.1 (FlagSubRegNum = 1) used: underspecified for CTG, elk uses f0.0 only")
+G4SIM_CHECK(ACC_UNINIT, ERROR, 1, P2,
+            "read of accumulator channels never written since dispatch")
+G4SIM_CHECK(ACC_DISABLED_CHANNEL, ERROR, 1, P2,
+            "read of an accumulator channel last written while that channel was disabled (unpredictable, PRM V4 11.3.4.5)")
+G4SIM_CHECK(CMP_HIGH_BITS, ERROR, 1, P2,
+            "use of bits 31:1 of a cmp/cmpn destination (undefined, PRM V4 14.2.6) other than through and-with-1 or a compare")
+G4SIM_CHECK(MUL_DD_DST, WARN, 0, P1,
+            "mul with two D/UD sources and a non-accumulator destination (destination contents not stated by the PRM)")
+G4SIM_CHECK(INT_TO_FLOAT_ROUNDING, WARN, 1, P1,
+            "int-to-float conversion of a value with more than 24 significant bits (rounding underspecified, PRM V4 10.4)")
+G4SIM_CHECK(POISON_USED, ERROR, 1, P5,
+            "a poisoned value (quirk in poison mode) reaches a render-target or URB write")
+
+/* --- message registers and SEND -------------------------------------- */
+G4SIM_CHECK(MRF_UNINIT, ERROR, 0, P2,
+            "SEND consumes payload bytes no instruction wrote since dispatch")
+G4SIM_CHECK(MRF_CLOBBER, ERROR, 0, P2,
+            "MRF bytes written by a non-header instruction are overwritten before a SEND consumed them")
+G4SIM_CHECK(MRF_STALE, ERROR, 1, P2,
+            "SEND consumes an MRF whose last writer ran before an earlier SEND of another message kind consumed it")
+G4SIM_CHECK(MRF_WRAP, ERROR, 0, P2,
+            "SEND payload m(n)..m(n+mlen-1) extends past m15")
+G4SIM_CHECK(SEND_EOT_DST, ERROR, 0, P2,
+            "SEND with EOT has a non-null destination, or EOT to the math function or sampler")
+G4SIM_CHECK(SEND_DESC, ERROR, 0, P2,
+            "message descriptor inconsistent: response or message length wrong for the message type, unknown function, sampler (type, mlen) pair not in the table")
+G4SIM_CHECK(MATH_SCALAR_NONUNIFORM, ERROR, 1, P2,
+            "math SEND with scalar source structure whose operands differ between enabled channels of a group of four")
+
+/* --- control flow ---------------------------------------------------- */
+G4SIM_CHECK(MASKSTACK_WRAP, ERROR, 0, P1,
+            "a 4-bit mask stack counter or depth wraps, or a pop goes below zero (static: nesting deeper than 16 if / 8 loop levels)")
+G4SIM_CHECK(MASKSTACK_AT_EOT, ERROR, 1, P2,
+            "at EOT: a mask stack counter or depth is non-zero, or IMask/LMask/CMask is not all-ones")
+G4SIM_CHECK(AMASK_AT_EOT, ERROR, 1, P2,
+            "at EOT after a halt: AMask differs from DMask (elk restores it with mov amask, sr0.1)")
+G4SIM_CHECK(HANG, FATAL, 1, P1,
+            "instruction budget of the thread exceeded (env->step_limit, default 1000000)")
+G4SIM_CHECK(NO_EOT, FATAL, 0, P1,
+            "IP leaves the kernel or lands between instructions, or illegal is executed")
+G4SIM_CHECK(DRIVER_SCAN_MISMATCH, ERROR, 0, P2,
+            "the driver's mask stack scan (g4vk_shader.c mask_stack_overflow) and the independent depth scan disagree")
+G4SIM_CHECK(ELK_VALIDATE, ERROR, 0, P2,
+            "elk_validate_instructions() rejects the kernel")
+
+/* --- shader outputs -------------------------------------------------- */
+G4SIM_CHECK(RT_NOT_LAST, ERROR, 1, P5,
+            "pixel thread ends without a render-target write carrying EOT and Last Render Target Select")
+G4SIM_CHECK(RT_HEADER, ERROR, 1, P5,
+            "render-target write header has m0.0[31:16] (dispatched pixel enables) modified")
+G4SIM_CHECK(URB_PROTOCOL, ERROR, 1, P5,
+            "URB use outside the protocol: no complete+used+EOT, write beyond the allocation, handle not owned")
+G4SIM_CHECK(VUE_CLIPCODES, ERROR, 1, P5,
+            "user clip codes in the VUE header disagree with the signs of the written clip distances")
+G4SIM_CHECK(SETUP_SLOT_UNSET, ERROR, 1, P5,
+            "the pixel shader reads a setup register the setup step did not fill")
+
+/* --- tier 2: data port reads and sampler ----------------------------- */
+G4SIM_CHECK(SURFACE_OOB, ERROR, 2, P7,
+            "message addresses a surface outside its bounds where the PRM does not define the result")
+G4SIM_CHECK(SAMPLER_KNOWN_HANG, ERROR, 2, P7,
+            "message/surface combination recorded as hanging the GM45 (sample_c on array or cube surfaces, REPEAT on a cube)")
+G4SIM_CHECK(SAMPLER_UNSUPPORTED, ERROR, 2, P7,
+            "message/surface combination the PRM excludes (UINT/SINT with sample_l or sample_g, ...)")
+
+/* --- differentials (section 6.3) ------------------------------------- */
+G4SIM_CHECK(SIMD_MISMATCH, ERROR, 1, P5,
+            "the SIMD8 and SIMD16 kernels of one variant give different pixels")
+G4SIM_CHECK(NOISE_MISMATCH, ERROR, 1, P5,
+            "two runs with different opaque payload fields, uninitialised GRF contents or subspan order disagree")
+G4SIM_CHECK(QUIRK_MISMATCH, ERROR, 1, P5,
+            "results differ between PRM_CONFLICT quirks on and off")
