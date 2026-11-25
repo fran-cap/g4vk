@@ -1426,6 +1426,15 @@ oom:
 out:
    for (uint32_t i = 0; i < shader->tex_count; i++)
       pipe_sampler_view_reference(&views[i], NULL);
+   /* Unbind before deleting: llvmpipe keeps the bound pointers and reads
+    * every slot below its sampler count at the next launch, so a later job
+    * with fewer samplers read freed sampler states (a segfault in
+    * lp_csctx_set_sampler_state when the memory had been unmapped).
+    */
+   if (shader->samp_count) {
+      ctx->bind_sampler_states(ctx, MESA_SHADER_COMPUTE, 0,
+                               shader->samp_count, NULL);
+   }
    for (uint32_t i = 0; i < shader->samp_count; i++) {
       if (samplers[i] != NULL)
          ctx->delete_sampler_state(ctx, samplers[i]);
