@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# usage: run-toggle.sh <outdir> [frames]
+#
+# The draw state cache test: every "g4bench toggle" class plus "all", once
+# with the cache and once with G4VK_DEBUG=nostatecache, frames in
+# <outdir>/{cache,nocache}/toggle-<class>.ppm and the outputs (counters with
+# G4VK_PERF=1 on stderr) next to them.  Prints one line per class: "same"
+# or "DIFFERS".  A difference is a missed invalidation or a stale compare
+# in the driver.  The environment selects the driver (on the X200s:
+# X200_VK=gen4 source ~/x200-mesa/x200-env.sh).  Exit 1 if any image
+# differs or a run failed.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+OUT=${1:?usage: run-toggle.sh <outdir> [frames]}
+FRAMES=${2:-1}
+mkdir -p "$OUT/cache" "$OUT/nocache"
+[ -x "$HERE/g4bench" ] || "$HERE/build.sh"
+rc=0
+for c in viewport scissor blendconst bias pc vb ib desc pipe stencil cull \
+         clear indirect all; do
+  G4VK_PERF=${G4VK_PERF:-1} G4B_DUMP="$OUT/cache/toggle-$c.ppm" \
+    "$HERE/g4bench" toggle "$c" "$FRAMES" > "$OUT/cache/toggle-$c.txt" 2>&1
+  r1=$?
+  G4VK_DEBUG=nostatecache G4VK_PERF=${G4VK_PERF:-1} \
+    G4B_DUMP="$OUT/nocache/toggle-$c.ppm" \
+    "$HERE/g4bench" toggle "$c" "$FRAMES" > "$OUT/nocache/toggle-$c.txt" 2>&1
+  r2=$?
+  if [ $r1 -ne 0 ] || [ $r2 -ne 0 ]; then
+    echo "$c: run failed (rc $r1 / $r2)"
+    rc=1
+  elif cmp -s "$OUT/cache/toggle-$c.ppm" "$OUT/nocache/toggle-$c.ppm"; then
+    echo "$c: same $(grep 'check:' "$OUT/cache/toggle-$c.txt")"
+  else
+    echo "$c: DIFFERS"
+    rc=1
+  fi
+done
+exit $rc
