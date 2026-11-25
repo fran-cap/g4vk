@@ -1,0 +1,15 @@
+Fault 5: the program signature omits the fragment shader, so a draw
+after a pipeline switch that changes only the FS reuses the previous
+WM program.
+
+--- a/src/intel/vulkan_gen4/genX_draw_programs.c
++++ b/src/intel/vulkan_gen4/genX_draw_programs.c
+@@ -344,7 +344,7 @@
+ 
+    memset(sig, 0, sizeof(*sig));
+    sig->vs = ds->vs;
+-   sig->fs = ds->fs;
++   /* FAULT 5 (g4val P5): the fragment shader left out of the signature. */
+ 
+    /* texture_key(): with an internal texture, only its swizzle. */
+    sig->internal_tex = ds->internal_tex_ss != 0;

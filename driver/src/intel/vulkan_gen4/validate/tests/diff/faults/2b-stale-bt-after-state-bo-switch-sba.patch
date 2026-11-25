@@ -1,0 +1,15 @@
+Fault 2 (part 2 of 2): the STATE_BASE_ADDRESS that follows the switch
+does not end the binding-cache epoch either (it would mask part 1).
+
+--- a/src/intel/vulkan_gen4/genX_draw.c
++++ b/src/intel/vulkan_gen4/genX_draw.c
+@@ -434,7 +434,8 @@
+     * STATE_BASE_ADDRESS.  Every place that clears sba_valid invalidates
+     * already; this keeps the rule independent of them.
+     */
+-   g4vk_cmd_buffer_invalidate_gfx(cmd);
++   /* FAULT 2 (g4val P5): the bind cache epoch survives the switch. */
++   cmd->state.emitted.valid = 0;
+    g4vk_stat_cmd(cmd, emit_sba, 1);
+ }
+ 
