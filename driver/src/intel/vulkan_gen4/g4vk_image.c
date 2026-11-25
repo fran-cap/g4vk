@@ -54,6 +54,15 @@ g4vk_CreateImage(VkDevice _device,
                                                pCreateInfo, pImage);
    }
 
+   /* No sparse or protected memory (the features are not advertised), as
+    * in g4vk_CreateBuffer.
+    */
+   if (pCreateInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                             VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+                             VK_IMAGE_CREATE_PROTECTED_BIT))
+      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+
    /* Only single-sampled images are reported (sampleCounts is 1 for
     * every format, an under-claim recorded in STATUS.md), so anything else
     * is invalid usage.  Modifiers are not exposed; the only external
