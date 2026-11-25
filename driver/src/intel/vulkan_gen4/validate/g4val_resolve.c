@@ -28,8 +28,10 @@
  *    CURBE: (Buffer Length + 1) x 64.
  *    scratch: (1 KiB << Per-Thread Scratch Space) x (Maximum Threads + 1).
  *    surface / depth memory: LOD 0 rows from the base (tiled: whole tile
- *       rows; linear: pitch x (height - 1) + min(width, pitch); BUFFER:
- *       entries x pitch), EXTENT_UNKNOWN: a lower bound.
+ *       rows; linear: pitch x (rows - 1) + min(width, pitch); BUFFER:
+ *       entries x pitch), EXTENT_UNKNOWN: a lower bound.  A row of a
+ *       block-compressed format (DXT1-5, FXT1) is a row of blocks:
+ *       rows = height / block height, rounded up.
  *    vertex buffer: Max Index x pitch + the largest Source Element Offset
  *       + 1 (Max Index 0 = unchecked: the largest offset + 1),
  *       EXTENT_UNKNOWN.
@@ -41,6 +43,8 @@
 #include "g4val_priv.h"
 
 #include <inttypes.h>
+
+#include "isl/isl.h"
 
 #include "util/ralloc.h"
 
@@ -225,7 +229,14 @@ surface_extent(const struct g4val_ctx *ctx, const uint32_t *ss)
       const uint32_t hb = field_width(F(RENDER_SURFACE_STATE, HEIGHT));
       return ((w | h << wb | d << (wb + hb)) + 1) * pitch;
    }
-   const uint64_t rows = h + 1;
+   /* Rows of blocks: a 4x4 block of a compressed format is one row of the
+    * pitch (an unknown format counts as one pixel high).
+    */
+   const uint32_t format = (uint32_t)g4val_get(ss, F(RENDER_SURFACE_STATE, FORMAT));
+   uint32_t bh = 1;
+   if (format < ISL_NUM_FORMATS && isl_format_is_valid((enum isl_format)format))
+      bh = MAX2(isl_format_get_layout((enum isl_format)format)->bh, 1);
+   const uint64_t rows = DIV_ROUND_UP(h + 1, bh);
    if (g4val_get_bool(ss, F(RENDER_SURFACE_STATE, TILED)))
       return tiled_extent(pitch, rows,
                           g4val_get(ss, F(RENDER_SURFACE_STATE, TILE_WALK)) != 0);
