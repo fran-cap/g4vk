@@ -61,22 +61,22 @@ reports success for work that was not done.
 | Queue family properties | implemented | 1 family, 1 queue, GRAPHICS, COMPUTE and TRANSFER, timestampValidBits 0 |
 | WSI surface queries | implemented | common WSI, syncobj-based |
 | vkCreateDevice / DestroyDevice / GetDeviceQueue(2) | implemented | own render-node fd, one GEM context per device |
-| vkCreateImage / DestroyImage / GetImageMemoryRequirements(2) | implemented | ISL layout; 1 or 4 samples (a 4-sample image is a single-sample surface of 2W x 2H, see "Multisampling"); colour linear or X-tiled, depth Y-tiled; 24-bit depth always laid out as D24_UNORM_S8_UINT (docs/research/07 D5); WSI scanout images linear; images bound to swapchain memory through `wsi_common_create_swapchain_image`. A cube-compatible image gets the Gen4 cube layout (isl `GFX4_3D`: faces are not reduced per mip, G45 PRM Vol 1a 6.17.4.1) only with exactly 6 layers (ISL asserts it); with more layers it is a 2D array |
+| vkCreateImage / DestroyImage / GetImageMemoryRequirements(2) | implemented | ISL layout; 1 or 4 samples (a 4-sample image is a single-sample surface of 2W x 2H, see "Multisampling"); colour linear or X-tiled, depth Y-tiled; 24-bit depth always laid out as D24_UNORM_S8_UINT (docs/research/07 D5); WSI scanout images linear; images bound to swapchain memory through `wsi_common_create_swapchain_image`. A cube-compatible image gets the Gen4 cube layout (isl `GFX4_3D`: faces are not reduced per mip, G45 PRM Vol 1a 6.17.4.1) only with exactly 6 layers (ISL asserts it); with more layers it is a 2D array. Since M7a an image larger than one allocation (1 GiB, `maxMemoryAllocationSize`; for emulated BC6H/BC7 including the decoded shadow) fails with `VK_ERROR_OUT_OF_DEVICE_MEMORY` (`maxResourceSize` stays 2^31, the spec minimum), and sparse and protected create flags are refused with `VK_ERROR_FEATURE_NOT_PRESENT` |
 | Image binding, views, `vkGetImageSubresourceLayout` | implemented | ISL offsets/pitches; `VkBindImageMemorySwapchainInfoKHR`. Views with level/layer subsets and component swizzles (see Textures) |
-| Memory allocation, map/unmap, flush/invalidate, commitment | implemented | one GEM object per allocation, WC mmap through `MMAP_OFFSET` (see Memory); imports refused; 1 GiB per allocation; dma-buf export for WSI |
+| Memory allocation, map/unmap, flush/invalidate, commitment | implemented | one GEM object per allocation, WC mmap through `MMAP_OFFSET` (see Memory); imports refused; 1 GiB per allocation; allocations are counted against the heap size (since M7a: GEM_CREATE is lazy and never fails for lack of memory, so past the heap `vkAllocateMemory` returns `VK_ERROR_OUT_OF_DEVICE_MEMORY` instead of a later SIGBUS, OOM kill or failed execbuf; internal BOs are not counted); the first map of a BO is published with a compare-and-swap; dma-buf export for WSI |
 | `vkGetMemoryFdKHR` | implemented (WSI only) | `DRM_IOCTL_PRIME_HANDLE_TO_FD`; reached by the common WSI code through the unchecked dispatch, `VK_KHR_external_memory_fd` is not advertised |
 | Buffers, buffer views, memory requirements, bind (1 and 2) | implemented | alignment 64; sparse/protected refused with `VK_ERROR_FEATURE_NOT_PRESENT` |
 | Samplers | implemented | SAMPLER_STATE packed per draw from the create info (see Textures) |
 | Shader modules, pipeline layouts, pipeline caches, render passes, framebuffers, descriptor update templates | implemented (objects) | common runtime |
 | Descriptor set layouts, pools, sets, updates and copies | implemented | 1024 descriptors per layout; read at draw time (see Descriptors) |
 | Events | implemented | state in host memory: `vkSetEvent`/`vkResetEvent`/`vkGetEventStatus` on the host; since M6 `vkCmdSetEvent`/`vkCmdResetEvent`/`vkCmdWaitEvents` (1 and 2) are CPU jobs (see "Compute on the CPU", Dispatch) on the same state: set and reset run once everything recorded before them has executed; a wait polls the state (20 us sleeps), then emits the full barrier. Gen4 has no command that waits on memory. Inside a render pass a wait is only the barrier (only events set by earlier device commands may be waited on there, and the jobs' order satisfies them). A wait on an event that is never set (for example one the submitting thread would set after `vkQueueSubmit` returns, which it cannot do while the submission blocks it) fails the submission with `VK_ERROR_DEVICE_LOST` after 10 s |
-| Query pools | implemented (occlusion) | see "Occlusion queries" under Graphics. Pipeline-statistics and timestamp pools are objects only: `vkCmdBeginQuery`, `vkCmdWriteTimestamp(2)`, resets and copies on them put the command buffer into the error state (`pipelineStatisticsQuery` false, `timestampValidBits` 0). `vkResetQueryPool` (`VK_EXT_host_query_reset`) clears the slots on the CPU |
+| Query pools | implemented (occlusion) | at most 2^20 queries per pool (`VK_ERROR_OUT_OF_DEVICE_MEMORY` above; slot offsets in 64 bits); see "Occlusion queries" under Graphics. Pipeline-statistics and timestamp pools are objects only: `vkCmdBeginQuery`, `vkCmdWriteTimestamp(2)`, resets and copies on them put the command buffer into the error state (`pipelineStatisticsQuery` false, `timestampValidBits` 0). `vkResetQueryPool` (`VK_EXT_host_query_reset`) clears the slots on the CPU |
 | Graphics pipelines | implemented | see Graphics |
 | Compute pipelines, `vkCmdDispatch`, `vkCmdDispatchBase`, `vkCmdDispatchIndirect` | implemented (CPU) | see "Compute on the CPU" |
 | Command pools, command buffers (primary), begin/end/reset | implemented | batches emitted into WC-mapped GEM objects, chained with `MI_BATCH_BUFFER_START` (8 KiB, doubling to 1 MiB); split into segments around host operations (indirect draws, CPU jobs; see Indirect draws); temporaries of transfers live until reset |
 | Secondary command buffers / `vkCmdExecuteCommands` | implemented | recorded into a common `vk_cmd_queue` and replayed into the primary by `vk_common_CmdExecuteCommands` (the inherited framebuffer may be `VK_NULL_HANDLE`, so they are emitted once the primary's attachments are known); 6050 CTS cases pass in the M6 sweep |
 | `vkCmdPipelineBarrier(2)` | implemented | conservative `MI_FLUSH` (render-cache flush, state/instruction cache invalidate), then a `PIPE_CONTROL` with Texture Cache Flush Enable: on the G45 MI_FLUSH does not invalidate the sampler cache (crocus uses the PIPE_CONTROL bit on G4X; the kernel's G4X flush between batches leaves the cache alone too). Every segment's first draw also invalidates it after `PIPELINE_SELECT`. Before M6 only MI_FLUSH was emitted, on the assumption (docs/research/07 E4) that holds for the 965 |
-| vkQueueSubmit / vkQueueSubmit2 | implemented | one `execbuffer2` per command buffer segment on the render ring and the device's GEM context (non-recoverable): relocations with presumed offsets, `I915_EXEC_HANDLE_LUT`, no `NO_RELOC`; waits on the first execbuf, signals on the last, via `I915_EXEC_FENCE_ARRAY` (an execbuf without fences passes a zero `cliprects_ptr`: before M6 the next segment after a semaphore wait reused the cleared array's pointer, i915 rejected it with EINVAL and the device was lost, `synchronization.*.binary_semaphore.*` with compute readers); a submit with no command buffers but with semaphores or a fence runs an 8-byte trivial batch; a failed execbuf other than ENOMEM/ENOSPC marks the device lost |
+| vkQueueSubmit / vkQueueSubmit2 | implemented | one `execbuffer2` per command buffer segment on the render ring and the device's GEM context (non-recoverable): relocations with presumed offsets, `I915_EXEC_HANDLE_LUT`, no `NO_RELOC`; waits on the first execbuf, signals on the last, via `I915_EXEC_FENCE_ARRAY` (an execbuf without fences passes a zero `cliprects_ptr`: before M6 the next segment after a semaphore wait reused the cleared array's pointer, i915 rejected it with EINVAL and the device was lost, `synchronization.*.binary_semaphore.*` with compute readers); a submit with no command buffers but with semaphores or a fence runs an 8-byte trivial batch; a failed execbuf other than ENOMEM/ENOSPC marks the device lost; since M7a any failure after an execbuf of the same submit has reached the kernel also marks the device lost (the earlier segments have run and the signal semaphores and fence were never attached, so an out-of-memory code would leave waiters blocked), and a failed execbuf invalidates the presumed offsets of the command buffer's relocations |
 | Fences, binary semaphores | implemented | common runtime on DRM syncobj, signalled by the kernel when the batch completes |
 | Timeline semaphores | not claimed | (1.2) the syncobj type has the timeline feature masked, so the common runtime submits immediately |
 | vkQueueWaitIdle / vkDeviceWaitIdle | implemented | common runtime (submits the trivial batch and waits on it) |
@@ -180,8 +180,14 @@ Advertised: the extension, and the features `vulkanMemoryModel`,
 * Between the CPU and the GPU, ordering and visibility come from the job
   boundaries: the GPU work before a dispatch has finished (GEM_WAIT,
   render cache flushed by `MI_FLUSH`) before the job reads, and the job's
-  writes are fenced (`sfence` on the write-combined maps) before the next
-  execbuf. Image shadows are copied in and out by the GPU around the job.
+  writes reach memory before the next execbuf: the `sfence` after the
+  grid fences the stores of the submitting thread (the image write-back
+  into the staging BOs, and the shader's stores when llvmpipe runs the
+  grid on that thread); the shader's stores on llvmpipe's worker threads
+  are ordered by each worker's locked instruction on the pool mutex after
+  its last iteration, before the wait returns (write-combining buffers are
+  per core, so the submitting thread's `sfence` does not cover them).
+  Image shadows are copied in and out by the GPU around the job.
 * VS/FS have no storage writes, so their memory barriers are removed.
 * CTS on the X200: `memory_model.*` 711 pass, 0 fail, 17819 not supported
   (cases that need optional features that are not claimed).
@@ -291,8 +297,12 @@ buffers (read-only, see Graphics), each (set, binding, array element) once, in
 first-use order (a UBO array indexed dynamically takes all of its
 elements). Texture instructions carry the binding-table index of their
 image and the index of their sampler in the stage's SAMPLER_STATE array
-(one entry per (set, binding, element), at most 16: the sampler index is 4
-bits). Push constants are not in the binding table (CURBE). The VS gets a
+(one entry per (set, binding, element) and texture dimensionality class,
+cube, 1D or other, since M7a: the cube and 1D address-mode overrides of
+`emit_samplers` then apply only to the lookups of that class, so a sampler
+shared by a cube and a 2D lookup takes two entries; at most 16 entries,
+the sampler index is 4 bits, and a stage with more (sampler, class) pairs
+is refused at pipeline creation). Push constants are not in the binding table (CURBE). The VS gets a
 SAMPLER_STATE pointer but `SamplerCount` 0 (crocus leaves it 0 on Gen4);
 the WM gets `SamplerCount` = ceil(n/4).
 
@@ -1408,3 +1418,95 @@ on the laptop.
   `wsi.xcb.swapchain.render.*` 95 Pass, 1 Not supported; vkcube 300
   frames, exit 0; error state clear. The sweep figures in the M6 section
   are from d5176330 and 972f42fe.
+
+## Verification at M7a (review fixes)
+
+Three read-only reviews of the driver (core objects; GPU command
+generation; shaders, NIR lowering and CPU compute; reports in
+`artifacts/review/`, git-ignored) produced fixes on three branches, one
+commit per finding, written without building or running. They were merged
+into main in that order (`Merge review fixes: core objects`, `... GPU
+state`, `... shaders and compute`), each built and run on the X200 against
+`driver/ci/g4vk-gm45-fails.txt` with deqp-runner (-j 1, 120 s per test),
+the sysctl safety net, the `ulimit -v` cap and a synced `dmesg -w`. Every
+build was warning-free in `vulkan_gen4`; no commit needed a build fix, no
+group had an unexpected result, and no commit was reverted. After every
+group the error state read "No error state collected"; no GPU hang and no
+segfault was logged during M7a (dmesg counts unchanged from before:
+2 segfaults, 20 hang lines, all from M6). Outputs:
+`artifacts/m7a/` (git-ignored). One network outage (the Wi-Fi adapter's RF
+kill toggling at 00:27, journal) interrupted nothing.
+
+* Core objects (build 1fbf08626351): `memory.*` 2612 Pass; `api.device_init.*`
+  and `api.info.*` 6175 Pass; `api.object_management.*` (1/2) 213 Pass,
+  1 QualityWarning; `info.*` 20 Pass; `image.*` (1/3) 4498 Pass, 63
+  expected; `texture.compressed*` 192 Pass; `synchronization.*` (1/2) 967
+  Pass; `query_pool.*` 400 Pass; `wsi.xcb.swapchain.*` 26 Pass;
+  `draw.*indirect*` 556 Pass; `compute.*` 89 Pass.
+* GPU state (build 3ff435dba13d): `api.image_clearing.*` 13404 Pass;
+  `draw.*` 948 Pass; `query_pool.*` 400 Pass;
+  `pipeline.monolithic.multisample.*` 73 Pass, 4 expected;
+  `renderpasses.*` 23301 Pass, 8 expected; `glsl.texture_functions.*`
+  2335 Pass, 4 expected; `api.copy_and_blit.*` 33629 Pass; `texture.*`
+  4769 Pass, 260 expected (shadow cube included, no hang);
+  `binding_model.*` (1/2) 6951 Pass, 61 expected; `pipeline.*.sampler.*`
+  17017 Pass. No pipeline was refused for more than 16 (sampler, class)
+  pairs, and no "invalid usage or driver bug" result appeared.
+* Shaders and compute (build 731d514262c5, the final build):
+  `compute.*` 89 Pass; `image.*` 13175 Pass, 194 expected;
+  `spirv_assembly.instruction.compute.*` 986 Pass; `memory_model.*` 711
+  Pass; `pipeline.monolithic.multisample.*` 73 Pass, 4 expected;
+  `renderpasses.*input_att*` 2 Pass, 2 expected; `graphicsfuzz.*` 735
+  Pass, 14 expected (the extra `nir_lower_idiv` in the texture emulation
+  refuses nothing new at the mask-stack limit); `pipeline.*.sampler.*`
+  17017 Pass. `glsl.texture_functions`, `glsl.texture_gather`,
+  `texture.shadow` and binding-model compute access ran in the final
+  groups below on the same build.
+* Final groups on 731d514262c5: `glsl.*` 15775 Pass, 170 expected;
+  `texture.*` 4769 Pass, 260 expected; `binding_model.*` 14085 Pass, 124
+  expected; `api.*` 55591 Pass, 2 expected, 4 QualityWarning;
+  `pipeline.*` (1/2) 28669 Pass, 21 expected. Identical to the M6 figures
+  (`binding_model`: the M6 Flake passes). Baseline unchanged (925 entries).
+* Hand tests (`artifacts/m7a/m7-hand/`):
+  * Compute staging (one command buffer, 300 dispatches over a 768 x 768
+    R32_UINT storage image, each adding 1): before the fix (1fbf08626351)
+    +680 MiB of shmem, 15.3 ms per dispatch; with it +7 MiB, 9.4 ms per
+    dispatch; every texel 300 in both.
+  * The empty zero-grid job that makes llvmpipe drop a job's bindings:
+    one-invocation dispatches cost 19.9-20.2 us each against 18.2-19.2 us
+    without it (three runs each), about 1.5 us per dispatch.
+  * Core limits: 4096 x 4096 RGBA32F arrays of 3 and 5 layers (1027 and
+    1797 MiB with the Gen4 array spacing, sizes d5176330 accepted and no
+    allocation could hold) now fail with `VK_ERROR_OUT_OF_DEVICE_MEMORY`;
+    256 MiB allocations stop after 6 (the 1536 MiB heap; d5176330 took 64,
+    16 GiB) and fit again after frees; a query pool of 2^20 + 1 queries
+    fails, 2^20 succeeds; sparse and protected image flags are refused.
+* Hardware questions of the shader review:
+  * Item 3: the G45 applies the sampler's `mipLodBias` to an explicit LOD
+    (`textureLod` at LOD 0 and 1 through samplers with bias 0 and 1 reads
+    levels 0, 1, 1, 2). So plain `textureLod` is right, and the emulated
+    LINEAR-mipmap shadow lookup on 2D arrays (`shadow_lambda` adds the
+    bias in the shader, then samples the two levels with `txl`) applies a
+    non-zero bias twice. Open; the fix route is to sample the two levels
+    at `l - bias` or through an internal SAMPLER_STATE copy without bias
+    and LOD clamps. Whether any CTS case combines the two was not checked;
+    the `texture.shadow.*` cases all pass.
+  * Item 11: `log2(0)` on the Gen4 math box returns NaN, not -inf; the
+    `max(lambda, minLod)` clamp then returns the non-NaN operand, so the
+    blend factor is 0 and the result is the level-0 compare (measured:
+    0.25 blended to 64 of 255 as expected, with lambda NaN). No fix needed.
+* Not exercised on hardware: the failure paths of the core fixes
+  (device lost after a partial submission, presumed-offset invalidation
+  after a failed execbuf, the compare-and-swap race of the first map,
+  the relocation error instead of UNREACHABLE), the per-class sampler
+  split with a sampler actually shared by a cube and a 2D lookup (whether
+  a CTS case does this was not checked), integer-border `txl` offsets at a level above 0,
+  `copy_deref` reaching llvmpipe, alpha-to-coverage with an output array,
+  and single-sample input attachments in a 4-sample per-sample subpass.
+  Shader review item 12 (unwritten non-generic FS inputs) was not tested.
+* Not run in M7a: the rest of vk-main (no full sweep); `pipeline.*`
+  outside the 1/2 subset apart from `pipeline.*.sampler.*`.
+* Deployed as current: g4vk-731d514262c5 (main at
+  `Merge review fixes: shaders and compute`): hand tests above, `api.smoke`
+  triangles and `wsi.xcb.swapchain.render.basic` pass, vkcube 300 frames,
+  error state clear.
