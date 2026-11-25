@@ -53,6 +53,7 @@
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { \
    fprintf(stderr, "%s:%d: %s = %d\n", __FILE__, __LINE__, #x, r_); exit(2); } } while (0)
 
+static VkInstance inst;
 static VkPhysicalDevice pdev;
 static VkDevice dev;
 static VkQueue queue;
@@ -85,7 +86,6 @@ init(void)
    app.apiVersion = VK_API_VERSION_1_1;
    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
    ici.pApplicationInfo = &app;
-   VkInstance inst;
    CHECK(vkCreateInstance(&ici, NULL, &inst));
    uint32_t n = 1;
    VkResult r = vkEnumeratePhysicalDevices(inst, &n, &pdev);
@@ -864,6 +864,19 @@ run_compute(uint32_t n, const char *variant, int frames, uint32_t size)
    return 0;
 }
 
+/* Destroys the command pool (its command buffers' BOs go back to the
+ * driver), the device and the instance, so that the driver prints its
+ * G4VK_PERF totals.  The other objects are left to process exit.
+ */
+static void
+finish(void)
+{
+   CHECK(vkDeviceWaitIdle(dev));
+   vkDestroyCommandPool(dev, pool, NULL);
+   vkDestroyDevice(dev, NULL);
+   vkDestroyInstance(inst, NULL);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -909,11 +922,14 @@ main(int argc, char **argv)
                  "Mpixel");
       checksum(&g);
    } else if (strcmp(argv[1], "compute") == 0) {
-      return run_compute((uint32_t)atoi(argv[2]), argv[3],
-                         argc > 4 ? atoi(argv[4]) : 50,
-                         argc > 5 ? (uint32_t)atoi(argv[5]) : 0);
+      const int rc = run_compute((uint32_t)atoi(argv[2]), argv[3],
+                                 argc > 4 ? atoi(argv[4]) : 50,
+                                 argc > 5 ? (uint32_t)atoi(argv[5]) : 0);
+      if (rc != 0)
+         return rc;
    } else {
       return 2;
    }
+   finish();
    return 0;
 }
