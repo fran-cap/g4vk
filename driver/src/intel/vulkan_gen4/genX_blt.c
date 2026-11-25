@@ -154,8 +154,12 @@ copy_rect(struct g4vk_cmd_buffer *cmd, uint32_t cpp,
             };
             x2 = y2 = 0;
          }
+         /* XY_SRC_COPY_BLT coordinates are signed 16-bit (the exclusive
+          * X2/Y2 included).
+          */
          if (!blt_surf_ok(&s1, cpp) || !blt_surf_ok(&d1, cpp) ||
-             x1 + cw > UINT16_MAX || x2 + cw > UINT16_MAX) {
+             x1 + cw > INT16_MAX || x2 + cw > INT16_MAX ||
+             y1 + 1 > INT16_MAX || y2 + 1 > INT16_MAX) {
             refuse(cmd, "a pitch or offset outside the BLT limits");
             return false;
          }
