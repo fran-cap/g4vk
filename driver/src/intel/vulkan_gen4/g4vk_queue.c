@@ -35,13 +35,14 @@
  * CPU job that fails loses the device.  The submit call blocks for as long
  * as that takes.
  *
- * Relocations are processed by the kernel on every execbuf: no
- * I915_EXEC_NO_RELOC yet (correctness first).  Each relocation carries the
- * address its dword holds (g4vk_reloc::presumed): the kernel skips the
- * rewrite when that matches the target's placement, so it must describe the
- * memory, not the target's latest known offset.  It is refreshed after
- * every successful execbuf that passes its BO and invalidated after a
- * failed one.
+ * Each relocation carries the address its dword holds
+ * (g4vk_reloc::presumed): the kernel skips the rewrite when that matches
+ * the target's placement, so it must describe the memory, not the target's
+ * latest known offset.  It is refreshed after every successful execbuf that
+ * passes its BO and invalidated after a failed one.  When every relocation
+ * of an execbuf already holds its target's last reported placement, the
+ * execbuf carries I915_EXEC_NO_RELOC (execbuf_submit); the relocation lists
+ * are passed complete either way.
  */
 
 #include "g4vk_private.h"
@@ -223,12 +224,22 @@ segment_range(const struct g4vk_cmd_buffer *cmd, uint32_t s)
  * moved, and the targets stay busy for as long as the BO holding their
  * addresses executes.  Relocation entries are written with validation list
  * indices (I915_EXEC_HANDLE_LUT), one contiguous array per BO.
+ *
+ * *@relocs_current is set if I915_EXEC_NO_RELOC may be used: every passed
+ * relocation's presumed value (the address its dword holds) equals its
+ * target's presumed_offset, which is also the execobject.offset passed for
+ * the target (execbuf_add_bo; presumed_offset does not change while the
+ * list is built), and no target is unbound (presumed_offset 0, the value of
+ * a BO no execbuf has placed yet; as in hasvk, NO_RELOC is only used to
+ * echo placements the kernel reported).  The lists are complete and valid
+ * whatever is decided here.
  */
 static bool
 execbuf_add_cmd_buffer(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
                        const struct reloc_range *range,
-                       struct g4vk_batch_bo *first)
+                       struct g4vk_batch_bo *first, bool *relocs_current)
 {
+   *relocs_current = false;
    if (!execbuf_add_bo(eb, first->bo, false))
       return false;
    uint32_t total = 0;
@@ -253,6 +264,7 @@ execbuf_add_cmd_buffer(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
     */
    struct drm_i915_gem_relocation_entry *out = eb->relocs.data;
    uint64_t mismatch = 0;
+   bool unbound = false;
    range_foreach_reloc_bo(cmd, range, b) {
       struct drm_i915_gem_relocation_entry *list = out;
       util_dynarray_foreach(&(*b)->relocs, struct g4vk_reloc, r) {
@@ -264,14 +276,15 @@ execbuf_add_cmd_buffer(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
             .offset = r->offset,
             .presumed_offset = r->presumed,
          };
-         if (unlikely(g4vk_perf))
-            mismatch += r->presumed != r->target->presumed_offset;
+         mismatch += r->presumed != r->target->presumed_offset;
+         unbound |= r->target->presumed_offset == 0;
       }
       struct drm_i915_gem_exec_object2 *obj =
          execbuf_object(eb, (*b)->bo->exec_index);
       obj->relocation_count = out - list;
       obj->relocs_ptr = (uintptr_t)list;
    }
+   *relocs_current = total > 0 && mismatch == 0 && !unbound;
    g4vk_stat_dev(eb->device, exec_relocs, total);
    g4vk_stat_dev(eb->device, exec_presumed_mismatch, mismatch);
    return true;
@@ -438,10 +451,30 @@ decode_execbuf(struct g4vk_execbuf *eb, struct g4vk_cmd_buffer *cmd,
 static VkResult
 execbuf_submit(struct g4vk_queue *queue, struct g4vk_execbuf *eb,
                struct g4vk_cmd_buffer *cmd, const struct reloc_range *range,
-               struct g4vk_batch_bo *first)
+               struct g4vk_batch_bo *first, bool relocs_current)
 {
    struct g4vk_device *device =
       container_of(queue->vk.base.device, struct g4vk_device, vk);
+
+   /* I915_EXEC_NO_RELOC (i915_drm.h: "the command stream and auxiliary
+    * state buffers already holds the correct presumed addresses and so the
+    * relocation process may be skipped if no buffers need to be moved"),
+    * on the contract crocus and hasvk state: the address in each relocated
+    * dword equals the relocation's presumed_offset, which equals its
+    * target's execobject.offset (execbuf_add_cmd_buffer checks both), and
+    * every object the batch writes carries EXEC_OBJECT_WRITE (r->write).
+    * If an object has to be moved anyway (evicted from the shared GTT by
+    * another client since, or a placement the kernel does not keep), the
+    * kernel is expected to fall back to processing the relocation lists,
+    * which are complete; crocus relies on the same fallback for every new
+    * BO.  Batches are never patched in userspace: under SIMULTANEOUS_USE a
+    * batch may be executing.  G4VK_DEBUG=forcereloc never sets the flag.
+    */
+   const bool has_relocs =
+      util_dynarray_num_elements(&eb->relocs,
+                                 struct drm_i915_gem_relocation_entry) > 0;
+   const bool no_reloc = relocs_current && has_relocs &&
+                         !(g4vk_debug & G4VK_DEBUG_FORCERELOC);
 
    uint32_t batch_len;
    if (cmd != NULL) {
@@ -461,6 +494,7 @@ execbuf_submit(struct g4vk_queue *queue, struct g4vk_execbuf *eb,
       .batch_len = batch_len,
       .flags = I915_EXEC_RENDER | I915_EXEC_HANDLE_LUT |
                I915_EXEC_BATCH_FIRST |
+               (no_reloc ? I915_EXEC_NO_RELOC : 0) |
                (fence_count ? I915_EXEC_FENCE_ARRAY : 0),
       .rsvd1 = device->context_id,
       /* Without I915_EXEC_FENCE_ARRAY i915 rejects a non-zero cliprects_ptr
@@ -503,6 +537,10 @@ execbuf_submit(struct g4vk_queue *queue, struct g4vk_execbuf *eb,
    g4vk_stat_dev(device, execbufs, 1);
    if (unlikely(g4vk_perf))
       g4vk_stats_exec_objects(device, execbuf_bo_count(eb));
+   if (no_reloc)
+      g4vk_stat_dev(device, exec_no_reloc, 1);
+   else if (has_relocs && !(g4vk_debug & G4VK_DEBUG_FORCERELOC))
+      g4vk_stat_dev(device, exec_no_reloc_refused, 1);
 
    /* Kernel placement for the next submission's presumed offsets. */
    for (uint32_t i = 0; i < execbuf_bo_count(eb); i++) {
@@ -682,8 +720,9 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       }
 
       execbuf_reset(eb, device);
+      bool relocs_current = false;
       if (cmd != NULL)
-         ok = execbuf_add_cmd_buffer(eb, cmd, &range, first);
+         ok = execbuf_add_cmd_buffer(eb, cmd, &range, first, &relocs_current);
       else
          ok = execbuf_add_bo(eb, device->trivial_batch_bo, false);
 
@@ -710,7 +749,7 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          break;
       }
 
-      result = execbuf_submit(queue, eb, cmd, &range, first);
+      result = execbuf_submit(queue, eb, cmd, &range, first, relocs_current);
       if (result != VK_SUCCESS)
          break;
       submitted_any = true;

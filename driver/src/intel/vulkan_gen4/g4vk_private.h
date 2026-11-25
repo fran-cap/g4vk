@@ -655,7 +655,8 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_descriptor_pool, base, VkDescriptorPool,
  * Command buffers: commands go straight into batch BOs (no software command
  * list).  When a batch BO fills up, it is chained to a new, larger one with
  * MI_BATCH_BUFFER_START.  Every address written into a batch is recorded as
- * a relocation; the kernel processes them on every execbuf (no NO_RELOC).
+ * a relocation; the kernel processes them unless the execbuf can carry
+ * I915_EXEC_NO_RELOC (g4vk_queue.c).
  * ------------------------------------------------------------------------ */
 
 struct g4vk_reloc {

@@ -17,12 +17,15 @@
  * Off, each hook is one predictable branch on a global.
  *
  * Counters whose feature does not exist yet (state-cache skips, signature
- * hits, the BO cache, NO_RELOC) are listed so that the later work only has
+ * hits, the BO cache) are listed so that the later work only has
  * to increment them; until then they stay zero and are not printed.
  *
  * G4VK_DEBUG is a comma-separated list:
  *   nostatecache  forget the emitted 3D state before every draw (the draw
  *                 state cache, once there is one, then re-emits everything).
+ *   forcereloc    never set I915_EXEC_NO_RELOC: the kernel walks every
+ *                 relocation list on every execbuf (it still skips entries
+ *                 whose presumed offset is current).
  */
 
 #ifndef G4VK_STATS_H
@@ -97,8 +100,9 @@
  *                       target's last known placement (a proxy for the
  *                       relocations the kernel rewrites)
  *   exec_no_reloc, exec_no_reloc_refused   execbufs with I915_EXEC_NO_RELOC,
- *                       and those where it could not be set (zero until it
- *                       is used)
+ *                       and those with relocations where it could not be
+ *                       set (a stale presumed value or an unbound target;
+ *                       G4VK_DEBUG=forcereloc counts neither)
  *   execbuf_ns          inside the execbuf ioctl
  *   gem_waits, gem_wait_ns
  *   cpu_job_ns          host operations run at submit time
@@ -133,6 +137,7 @@ extern int g4vk_perf;
 extern uint32_t g4vk_debug;
 
 #define G4VK_DEBUG_NOSTATECACHE (1u << 0)
+#define G4VK_DEBUG_FORCERELOC   (1u << 1)
 
 struct g4vk_cmd_stats {
    uint64_t v[G4VK_STAT_CMD_COUNT];
