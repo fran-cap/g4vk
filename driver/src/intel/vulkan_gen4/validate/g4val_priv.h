@@ -442,9 +442,22 @@ void g4val_dispatch(struct g4val_ctx *ctx, const struct g4val_event *ev);
 
 /* --- session and per-execbuf context ----------------------------------- */
 
+/* What a waiver line's selector matches (g4val_waivers_load). */
+enum g4val_waiver_kind {
+   G4VAL_WAIVE_SITE = 0,      /* glob over "file:line func" ("?" without) */
+   G4VAL_WAIVE_INTERNAL_DRAW, /* "draw:internal": the finding's draw is
+                               * annotated G4VAL_ANN_DRAW_INTERNAL */
+   G4VAL_WAIVE_CASE,          /* "case:GLOB": the workload name (option
+                               * workload, G4VAL_WORKLOAD) or the capture
+                               * label; the runner also applies these to
+                               * the dEQP case it attributes a finding to */
+};
+
 struct g4val_waiver {
    enum g4val_rule_id rule;
-   const char *glob;
+   enum g4val_waiver_kind kind;
+   const char *glob;          /* the selector as written */
+   const char *pattern;       /* fnmatch pattern (SITE, CASE) */
    const char *reason;
    uint32_t hits;
 };

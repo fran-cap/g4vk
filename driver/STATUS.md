@@ -560,12 +560,34 @@ requirements), with the planned route. Closed items keep their number.
     optional features (`vertexPipelineStoresAndAtomics`,
     `fragmentStoresAndAtomics`) and not claimed.
 15. (closed in M6: `textureCompressionBC`, BC6H/BC7 decoded on the CPU.)
-16. A pixel shader computing depth into a depth array layer or mip level
-    other than 0 is refused at draw time: measured, it hangs the G45 (see
-    "Verification at M6"); the cause is not known. Route: a minimal draw
-    to isolate it (3DSTATE_DEPTH_BUFFER Minimum Array Element and LOD
-    against the computed-depth path), else render such draws into a
-    temporary single-layer depth surface and copy it back.
+16. An application pixel shader computing depth into a depth array layer
+    or mip level other than 0 is refused at draw time (`emit_wm_unit`).
+    Measured to hang (M6, `renderpass2.suballocation.low_resolution_z.
+    fuzz.4`, GPU HANG ecode 4:1:fdfffffd, the 3DPRIMITIVE never retires):
+    an application FS writing `gl_FragDepth` and a colour output, into
+    Minimum Array Element 1 of a 1024x1024, 3-layer D24S8 image. It still
+    hung with early depth test off, depth function ALWAYS, depth writes
+    off, or thread dispatch forced on; it did not hang at layer 0, nor at
+    layer 1 with a shader that does not compute depth. Rendering the layer
+    through Depth Coordinate Offset instead hung the internal depth upload
+    (`api.image_clearing.dedicated_allocation.clear_depth_stencil_image.
+    2d.multiple_layers.d24_unorm_s8_uint_separate_layouts_depth_64x11`).
+    No hang at LOD != 0 was measured: the refusal of mip levels is by
+    analogy. Known not to hang: the driver's internal depth write
+    (`ds_write`: a depth-only FS without colour targets, depth test
+    ALWAYS with writes) at Minimum Array Element 1-15
+    (`api.image_clearing.*clear_depth_stencil_image.*multiple_layers*`, 70
+    cases passed in the M7 sweep) and at LOD 1-6 (`texture.shadow.*mipmap*`
+    uploads, 372 passed, 12 expected failures of the compare filter), which
+    run in every hardware sweep without a GPU hang. Open question: which difference
+    between the two makes one hang. The sources record several (a colour
+    target bound with the depth buffer, the image size, the application's
+    render-area and attachment geometry) and no measurement that separates
+    them. Validator: rule U-16 reports both; the internal path is waived
+    by test case in `driver/ci/g4val-waivers.txt` until the driver hooks
+    (P6) annotate internal draws (`draw:internal`). Route: a minimal draw
+    to isolate it (each of those differences in turn), else render such
+    draws into a temporary single-layer depth surface and copy it back.
 17. Shaders whose generated code nests IF deeper than 16 or loops deeper
     than 8 are refused (VS/FS): the EU's mask stacks hold 16 entries and
     deeper nesting needs a mask-stack overflow system routine (PRM G45

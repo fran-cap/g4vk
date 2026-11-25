@@ -98,6 +98,10 @@ void g4val_rules_print(FILE *out, bool markdown);
 #define G4VAL_OPT_QUIET        (1u << 2)  /* no stderr line per new finding */
 #define G4VAL_OPT_DUMP_CONTEXT (1u << 3)  /* decoded packet neighbourhood in
                                            * text findings */
+#define G4VAL_OPT_EVERY        (1u << 4)  /* no de-duplication: one finding
+                                           * per occurrence, so that each
+                                           * keeps its execbuf (the runner
+                                           * attributes them to test cases) */
 
 struct g4val_options {
    uint32_t pci_id;            /* 0: 0x2a42 */
@@ -117,6 +121,10 @@ struct g4val_options {
    const char *only;
    uint64_t aperture_limit;    /* K-12, bytes; G4VAL_APERTURE in MiB;
                                 * 0: 256 MiB */
+   /* G4VAL_WORKLOAD: name of the workload (test case, g4bench run) the
+    * captures come from, matched by "case:" waivers; NULL = unknown.
+    */
+   const char *workload;
 };
 
 /* Defaults, then the G4VAL_* environment variables listed above. */
@@ -186,10 +194,19 @@ int g4val_report_jsonl(const struct g4val *v, FILE *out);
 /* Counts per rule and severity, waived findings with their reasons. */
 int g4val_report_summary(const struct g4val *v, FILE *out);
 
-/* Waiver file: lines "rule-id  site-glob  reason", '#' comments.  The glob
- * (fnmatch) is matched against the site string "file:line func", or "?"
- * for findings without a site.  Loaded by g4val_create() from
- * opts->waivers_path; may be called again to add a file.
+/* Waiver file: lines "rule-id  selector  reason", '#' comments; a reason
+ * is required.  Selectors:
+ *    GLOB            fnmatch over the site string "file:line func" of the
+ *                    offending packet, or "?" for findings without a site
+ *                    (annotation needed for a site)
+ *    draw:internal   the finding's draw is annotated as a driver-internal
+ *                    draw (G4VAL_ANN_DRAW_INTERNAL: clear, blit, copy,
+ *                    depth/stencil write)
+ *    case:GLOB       fnmatch over the workload name (opts->workload,
+ *                    G4VAL_WORKLOAD) or the capture label; findings of
+ *                    other workloads are not waived
+ * Loaded by g4val_create() from opts->waivers_path; may be called again to
+ * add a file.
  */
 int g4val_waivers_load(struct g4val *v, const char *path,
                        char *err, size_t err_size);

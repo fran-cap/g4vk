@@ -1579,3 +1579,14 @@ upload shader from an application shader. Ruling needed: confirm on hardware tha
 upload is safe at LOD != 0 as well as at layers (only layers are recorded), then either
 narrow the rule to what distinguishes the two (if anything does) or waive it for the
 upload's sites once P6 annotates them.
+
+**Ruling (P7).** The rule stays as it is. The exact dEQP cases that take the internal
+path at layers 1-15 and at LOD 1-6 run in every hardware sweep without a hang, so the
+internal path counts as hardware-checked. Waiver selectors (`g4val_waivers_load`):
+besides a site glob, `draw:internal` (a draw annotated `G4VAL_ANN_DRAW_INTERNAL`, from
+P6 on) and `case:GLOB` (the workload name: `--workload` / `G4VAL_WORKLOAD`, the capture
+label, and in `validate.sh` the dEQP case each execbuf is attributed to). Internal and
+application draws are kept apart in de-duplication, so that one waiver cannot cover
+both. `driver/ci/g4val-waivers.txt` waives U-16 for `draw:internal` and, until P6, for
+the `clear_depth_stencil_image` and `texture.shadow` cases. STATUS open item 16 states
+what was measured to hang and what not, and that the difference is an open question.

@@ -11,7 +11,9 @@
  * whose expected rule is still a STUB prints "stub" and does not fail.
  */
 
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "util/ralloc.h"
 
@@ -96,6 +98,89 @@ run(const struct g4val_spec *spec, const struct rule_test *t)
    return r;
 }
 
+/* Waiver selectors (g4val_waivers_load): the U-16 mutation checked with a
+ * waiver line, the draw annotated internal or not, a workload name or not.
+ * Returns the number of failed expectations.
+ */
+static unsigned
+waiver_case(const struct g4val_spec *spec, const char *line, bool internal,
+            const char *workload, bool expect_waived)
+{
+   void *ctx = ralloc_context(NULL);
+   struct g4t_mutation m;
+   memset(&m, 0, sizeof(m));
+   m.mem_ctx = ctx;
+   m.spec = spec;
+   g4t_golden_opts_default(&m.opts);
+   m.cap = g4t_build_golden(ctx, &m.opts, &m.info);
+   unsigned fail = 0;
+   char path[] = "/tmp/g4val-waivers-XXXXXX";
+   const int fd = mkstemp(path);
+   FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+   if (m.cap == NULL || m.cap->ann == NULL || m.cap->ann->draw_count == 0 || f == NULL) {
+      fprintf(stderr, "waivers: setup failed\n");
+      if (f != NULL)
+         fclose(f);
+      ralloc_free(ctx);
+      return 1;
+   }
+   fprintf(f, "# test\n%s\n", line);
+   fclose(f);
+   g4t_mutate_u16_computed_depth_layer1(&m);
+   g4t_sync_relocs(m.cap);
+   if (internal)
+      ((struct g4val_cap_ann_draw *)m.cap->ann->draws)[0].flags |= G4VAL_ANN_DRAW_INTERNAL;
+
+   struct g4val_options opts;
+   g4val_options_init(&opts);
+   opts.pci_id = m.cap->pci_id;
+   opts.flags = G4VAL_OPT_QUIET;
+   opts.waivers_path = path;
+   opts.workload = workload;
+   char err[256] = "";
+   struct g4val *v = g4val_create(&opts, err, sizeof(err));
+   unlink(path);
+   if (v == NULL) {
+      fprintf(stderr, "waivers: %s\n", err);
+      ralloc_free(ctx);
+      return 1;
+   }
+   g4val_check_execbuf(v, m.cap, NULL);
+   bool seen = false, waived = false;
+   for (uint32_t i = 0; i < g4val_finding_count(v); i++) {
+      const struct g4val_finding *x = g4val_finding_get(v, i);
+      if (x->rule == G4VAL_RULE_U_16) {
+         seen = true;
+         waived |= x->waived;
+      }
+   }
+   if (!seen || waived != expect_waived || g4val_gate_failed(v) == expect_waived) {
+      fprintf(stderr, "waivers: \"%s\" internal=%d workload=%s: U-16 %s, %s, gate %s\n",
+              line, internal, workload ? workload : "-", seen ? "reported" : "missing",
+              waived ? "waived" : "not waived", g4val_gate_failed(v) ? "fails" : "passes");
+      fail = 1;
+   }
+   g4val_destroy(v);
+   ralloc_free(ctx);
+   return fail;
+}
+
+static unsigned
+waiver_tests(const struct g4val_spec *spec)
+{
+   unsigned fail = 0;
+   const char *internal = "U-16 draw:internal internal depth write (test)";
+   const char *by_case = "U-16 case:dEQP-VK.api.image_clearing.* clears (test)";
+   fail += waiver_case(spec, internal, true, NULL, true);
+   fail += waiver_case(spec, internal, false, NULL, false);
+   fail += waiver_case(spec, by_case, false, "dEQP-VK.api.image_clearing.core.x", true);
+   fail += waiver_case(spec, by_case, false, "dEQP-VK.draw.x", false);
+   fail += waiver_case(spec, by_case, false, NULL, false);
+   fail += waiver_case(spec, "U-16 g4t_builder.c:* site glob (test)", false, NULL, true);
+   fail += waiver_case(spec, "U-16 nowhere.c:* site glob (test)", false, NULL, false);
+   return fail;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -128,6 +213,11 @@ main(int argc, char **argv)
          stubs++;
       else
          failed++;
+   }
+   if (argc < 2) {
+      const unsigned wf = waiver_tests(spec);
+      printf("%-40s %s\n", "waiver selectors", wf == 0 ? "pass" : "FAIL");
+      failed += wf;
    }
    printf("%u passed, %u stub, %u failed\n", passed, stubs, failed);
    g4val_spec_destroy(spec);

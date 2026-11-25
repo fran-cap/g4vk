@@ -1,0 +1,27 @@
+# Waiver baseline of the command-stream validator (g4val), read by
+# `g4vk-batchcheck check --waivers` and by toolchain/validate.sh.
+#
+# One line per waiver:   RULE-ID  SELECTOR  REASON
+#
+#   SELECTOR  GLOB           site "file:line func" of the offending packet
+#                            (needs G4VK_DEBUG=annotate, package P6)
+#             draw:internal  the draw is annotated as driver-internal (P6)
+#             case:GLOB      the dEQP case or g4bench workload the finding is
+#                            attributed to (validate.sh attributes each
+#                            execbuf to the case that was running)
+#   REASON    required: the ruling and its evidence, one line
+#
+# A waived finding is counted and listed in summary.txt, never dropped.
+# Updated in the change that alters behaviour, like g4vk-gm45-fails.txt.
+
+# U-16 (computed depth into a depth layer or LOD != 0, STATUS open item 16):
+# the driver's internal depth write (genX cmd_buffer_ds_write, the exception
+# in emit_wm_unit) writes depth layers 1-15 for depth/stencil clears and
+# copies and mip levels 1-6 for depth uploads; those cases run in every
+# hardware sweep without a hang (M7: 70 multi-layer clears, 372 shadow mipmap
+# cases).  The stream does not tell the internal FS from an application FS;
+# once P6 annotates internal draws the draw:internal line replaces the case
+# lines.
+U-16 draw:internal internal depth write (ds_write), hardware-checked in every sweep (STATUS open item 16)
+U-16 case:dEQP-VK.api.image_clearing.*clear_depth_stencil_image* internal ds_write at layers 1-15; M7 sweep: 70 multi-layer cases pass, no GPU hang (STATUS open item 16)
+U-16 case:dEQP-VK.texture.shadow.* internal ds_write upload of depth mip levels 1-6; M7 sweep: 372 mipmap cases pass, no GPU hang (STATUS open item 16)

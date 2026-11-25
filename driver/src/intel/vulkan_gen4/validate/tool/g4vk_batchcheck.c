@@ -9,7 +9,11 @@
  *    g4vk-batchcheck selftest [--pci 0x2a42]
  *    g4vk-batchcheck rules [--markdown]
  *    g4vk-batchcheck check [--waivers F] [--rules SPEC] [--jsonl F]
+ *                          [--workload NAME] [--every] [--brief]
  *                          [--summary] FILE.g4x...
+ *                          (--every: one finding per occurrence, no
+ *                          de-duplication; --brief: no text report;
+ *                          --workload: the name "case:" waivers match)
  *    g4vk-batchcheck diff A.g4rec B.g4rec [--jsonl F]
  *    g4vk-batchcheck record [--debug STR] [--rules] OUT.g4rec FILE.g4x...
  *                          (P5: canonical records of shim captures, in
@@ -45,6 +49,7 @@ usage(FILE *out)
          "  g4vk-batchcheck selftest [--pci ID]\n"
          "  g4vk-batchcheck rules [--markdown]\n"
          "  g4vk-batchcheck check [--waivers F] [--rules SPEC] [--jsonl F]\n"
+         "                        [--workload NAME] [--every] [--brief]\n"
          "                        [--summary] FILE.g4x...\n"
          "  g4vk-batchcheck diff A.g4rec B.g4rec [--jsonl F]\n"
          "  g4vk-batchcheck record [--debug STR] [--rules] OUT.g4rec FILE.g4x...\n",
@@ -176,7 +181,7 @@ cmd_check(int argc, char **argv)
    g4val_options_init(&opts);
    opts.flags |= G4VAL_OPT_QUIET;
    const char *jsonl = NULL;
-   bool summary = false;
+   bool summary = false, brief = false;
    int first = argc;
    for (int i = 0; i < argc; i++) {
       if (strcmp(argv[i], "--waivers") == 0 && i + 1 < argc) {
@@ -185,6 +190,12 @@ cmd_check(int argc, char **argv)
          opts.rules = argv[++i];
       } else if (strcmp(argv[i], "--jsonl") == 0 && i + 1 < argc) {
          jsonl = argv[++i];
+      } else if (strcmp(argv[i], "--workload") == 0 && i + 1 < argc) {
+         opts.workload = argv[++i];
+      } else if (strcmp(argv[i], "--every") == 0) {
+         opts.flags |= G4VAL_OPT_EVERY;
+      } else if (strcmp(argv[i], "--brief") == 0) {
+         brief = true;
       } else if (strcmp(argv[i], "--summary") == 0) {
          summary = true;
       } else if (argv[i][0] == '-') {
@@ -242,7 +253,8 @@ cmd_check(int argc, char **argv)
    if (v == NULL)
       return status ? status : EXIT_USAGE;
 
-   g4val_report_text(v, stdout);
+   if (!brief)
+      g4val_report_text(v, stdout);
    if (summary)
       g4val_report_summary(v, stdout);
    if (jsonl != NULL) {

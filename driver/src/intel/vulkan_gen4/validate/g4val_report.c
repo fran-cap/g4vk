@@ -58,6 +58,8 @@ g4val_options_from_env(struct g4val_options *opts)
       opts->only = s;
    if ((s = getenv("G4VAL_APERTURE")) != NULL && s[0])
       opts->aperture_limit = strtoull(s, NULL, 0) << 20;
+   if ((s = getenv("G4VAL_WORKLOAD")) != NULL && s[0])
+      opts->workload = s;
 }
 
 char *
@@ -148,6 +150,7 @@ g4val_create(const struct g4val_options *opts, char *err, size_t err_size)
    COPY(capture_dir);
    COPY(rules);
    COPY(only);
+   COPY(workload);
 #undef COPY
    if (v->opts.aperture_limit == 0)
       v->opts.aperture_limit = 256ull << 20;
@@ -285,11 +288,39 @@ g4val_packet_site(struct g4val_ctx *ctx, uint32_t seq, char *buf, size_t size)
    return g4val_capture_site_string(ctx->cap, p->site, buf, size);
 }
 
+/* Whether the draw being checked is annotated as a driver-internal draw. */
+static bool
+internal_draw(const struct g4val_ctx *ctx)
+{
+   const struct g4val_cap_ann *ann = ctx->cap->ann;
+   return ctx->draw != NULL && ann != NULL && ctx->draw->ann_draw != G4VAL_NONE &&
+          ctx->draw->ann_draw < ann->draw_count &&
+          (ann->draws[ctx->draw->ann_draw].flags & G4VAL_ANN_DRAW_INTERNAL);
+}
+
 static const struct g4val_waiver *
-find_waiver(struct g4val *v, enum g4val_rule_id rule, const char *site)
+find_waiver(struct g4val *v, const struct g4val_ctx *ctx,
+            enum g4val_rule_id rule, const char *site)
 {
    util_dynarray_foreach(&v->waivers, struct g4val_waiver, w) {
-      if (w->rule == rule && fnmatch(w->glob, site ? site : "?", 0) == 0) {
+      if (w->rule != rule)
+         continue;
+      bool match = false;
+      switch (w->kind) {
+      case G4VAL_WAIVE_SITE:
+         match = fnmatch(w->pattern, site ? site : "?", 0) == 0;
+         break;
+      case G4VAL_WAIVE_INTERNAL_DRAW:
+         match = internal_draw(ctx);
+         break;
+      case G4VAL_WAIVE_CASE:
+         match = (v->opts.workload != NULL &&
+                  fnmatch(w->pattern, v->opts.workload, 0) == 0) ||
+                 (ctx->cap->label != NULL &&
+                  fnmatch(w->pattern, ctx->cap->label, 0) == 0);
+         break;
+      }
+      if (match) {
          w->hits++;
          return w;
       }
@@ -323,9 +354,14 @@ g4val_finding(struct g4val_ctx *ctx, enum g4val_rule_id rule,
    char *message = ralloc_vasprintf(v->mem_ctx, fmt, args);
    va_end(args);
 
-   char *key = ralloc_asprintf(v->mem_ctx, "%s|%s|%s|%s", info->id,
+   /* Internal and application draws are kept apart: a waiver can take one
+    * and not the other although both are emitted from the same site.
+    */
+   char *key = ralloc_asprintf(v->mem_ctx, "%s|%s|%s|%s|%d", info->id,
                                site ? site : "", conflict ? conflict : "",
-                               site ? "" : message);
+                               site ? "" : message, internal_draw(ctx));
+   if (v->opts.flags & G4VAL_OPT_EVERY)
+      ralloc_asprintf_append(&key, "|%u", g4val_finding_count(v));
    struct hash_entry *e = _mesa_hash_table_search(v->dedupe, key);
    struct g4val_finding *f;
    bool is_new = false;
@@ -355,7 +391,7 @@ g4val_finding(struct g4val_ctx *ctx, enum g4val_rule_id rule,
       f->label = ctx->cap->label ? ralloc_strdup(v->mem_ctx, ctx->cap->label)
                                  : NULL;
       f->count = 1;
-      const struct g4val_waiver *w = find_waiver(v, rule, f->site);
+      const struct g4val_waiver *w = find_waiver(v, ctx, rule, f->site);
       f->waived = w != NULL;
       f->waiver_reason = w ? w->reason : NULL;
       const uintptr_t index =
@@ -445,10 +481,24 @@ g4val_waivers_load(struct g4val *v, const char *path, char *err,
       }
       const struct g4val_rule_info *r = id ? g4val_rule_find(id) : NULL;
       if (r == NULL || glob == NULL || reason == NULL || *reason == '\0') {
-         snprintf(err, err_size, "%s:%u: expected \"rule-id site-glob reason\"",
+         snprintf(err, err_size, "%s:%u: expected \"rule-id selector reason\"",
                   path, lineno);
          ret = G4VAL_ERR_FORMAT;
          break;
+      }
+      enum g4val_waiver_kind kind = G4VAL_WAIVE_SITE;
+      const char *pattern = glob;
+      if (strncmp(glob, "draw:", 5) == 0) {
+         if (strcmp(glob + 5, "internal") != 0) {
+            snprintf(err, err_size, "%s:%u: unknown selector \"%s\" (draw:internal)",
+                     path, lineno, glob);
+            ret = G4VAL_ERR_FORMAT;
+            break;
+         }
+         kind = G4VAL_WAIVE_INTERNAL_DRAW;
+      } else if (strncmp(glob, "case:", 5) == 0 && glob[5] != '\0') {
+         kind = G4VAL_WAIVE_CASE;
+         pattern = glob + 5;
       }
       struct g4val_waiver *w = util_dynarray_grow(&v->waivers,
                                                   struct g4val_waiver, 1);
@@ -457,7 +507,9 @@ g4val_waivers_load(struct g4val *v, const char *path, char *err,
          break;
       }
       w->rule = r->rule;
+      w->kind = kind;
       w->glob = ralloc_strdup(v->mem_ctx, glob);
+      w->pattern = w->glob + (pattern - glob);
       w->reason = ralloc_strdup(v->mem_ctx, reason);
       w->hits = 0;
    }
