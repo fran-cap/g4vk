@@ -136,6 +136,24 @@ alpha_to_coverage(nir_builder *b, struct msaa_state *st, nir_def *color,
    nir_terminate_if(b, nir_inot(b, covered));
 }
 
+/* Whether @intr, a store to the output @var at location 0, writes colour
+ * output 0: for an output array (layout(location = 0) out vec4 c[2]) only
+ * element 0 is, c[1] is output 1 and must not feed alpha-to-coverage.
+ */
+static bool
+stores_color0(nir_intrinsic_instr *intr, const nir_variable *var)
+{
+   if (!glsl_type_is_array(var->type))
+      return true;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (deref->deref_type != nir_deref_type_array)
+      return false;
+   nir_deref_instr *parent = nir_deref_instr_parent(deref);
+   return parent != NULL && parent->deref_type == nir_deref_type_var &&
+          nir_src_is_const(deref->arr.index) &&
+          nir_src_as_uint(deref->arr.index) == 0;
+}
+
 bool
 g4vk_nir_lower_fs_msaa(nir_shader *nir, const struct g4vk_fs_key *key)
 {
@@ -239,7 +257,8 @@ g4vk_nir_lower_fs_msaa(nir_shader *nir, const struct g4vk_fs_key *key)
                nir_instr_remove(instr);
             } else if (key->alpha_to_coverage &&
                        var->data.location == FRAG_RESULT_DATA0 &&
-                       var->data.index == 0) {
+                       var->data.index == 0 &&
+                       stores_color0(intr, var)) {
                b.cursor = nir_after_instr(instr);
                alpha_to_coverage(&b, &st, intr->src[1].ssa,
                                  nir_intrinsic_write_mask(intr));

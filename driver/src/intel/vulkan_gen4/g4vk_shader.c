@@ -227,6 +227,40 @@ struct int_border_keys {
    const struct g4vk_tex_key *gk;
 };
 
+/* The size of the level @tex reads, to turn its texel offsets into
+ * normalized units.  txl: the NEAREST level of the explicit LOD (integer
+ * formats are not linearly filterable, so their mipmapping is NEAREST),
+ * d' = ceil(d + 0.5) - 1 clamped to the view's levels; the sampler's
+ * mipLodBias, minLod and maxLod are not in this key and are not applied.
+ * tex, txb, txd: the level is not known in the shader, level 0 is used (an
+ * approximation for minified integer lookups with offsets).
+ */
+static nir_def *
+int_border_level_size(nir_builder *b, nir_tex_instr *tex)
+{
+   const int l = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   if (tex->op != nir_texop_txl || l < 0)
+      return nir_get_texture_size(b, tex);
+
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *lod = tex->src[l].src.ssa;
+   nir_def *levels =
+      nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
+                              nir_type_int32, false, false);
+   nir_def *level = nir_f2i32(b, nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(
+                                                 b, lod, 0.5f)), -1.0f));
+   level = nir_imin(b, nir_imax(b, level, nir_imm_int(b, 0)),
+                    nir_iadd_imm(b, levels, -1));
+   /* A txs with LOD 0, then pointed at the level. */
+   nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs,
+                                           nir_tex_instr_dest_size(tex),
+                                           nir_type_int32, false, true);
+   nir_tex_instr *query = nir_def_as_tex(size);
+   const int ql = nir_tex_instr_src_index(query, nir_tex_src_lod);
+   nir_src_rewrite(&query->src[ql].src, level);
+   return size;
+}
+
 static bool
 lower_int_border_instr(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -258,7 +292,7 @@ lower_int_border_instr(nir_builder *b, nir_instr *instr, void *data)
    const int offs = nir_tex_instr_src_index(tex, nir_tex_src_offset);
    const uint32_t dims = glsl_get_sampler_dim_coordinate_components(
       tex->sampler_dim);
-   nir_def *size = offs >= 0 ? nir_i2f32(b, nir_get_texture_size(b, tex))
+   nir_def *size = offs >= 0 ? nir_i2f32(b, int_border_level_size(b, tex))
                              : NULL;
    nir_def *oob = nir_imm_false(b);
    for (uint32_t a = 0; a < dims && a < 3; a++) {
@@ -645,6 +679,8 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
    v->key = ralloc_memdup(v, key, key_bytes);
    if (v->prog_data == NULL || v->key == NULL ||
        _mesa_hash_table_insert(cache->table, v->key, v) == NULL) {
+      if (v->scratch_bo != NULL)
+         g4vk_bo_unref(device, v->scratch_bo);
       g4vk_bo_unref(device, bo);
       ralloc_free(v);
       v = NULL;
@@ -1034,8 +1070,16 @@ g4vk_get_nir_options(struct vk_physical_device *vk_pdevice,
 {
    struct g4vk_physical_device *pdevice =
       container_of(vk_pdevice, struct g4vk_physical_device, vk);
-   if (stage == MESA_SHADER_COMPUTE)
-      return g4vk_cs_nir_options(pdevice);
+   if (stage == MESA_SHADER_COMPUTE) {
+      /* If the llvmpipe screen cannot be created, spirv_to_nir still needs
+       * options (it dereferences them); elk's are used and
+       * g4vk_cs_compile refuses the shader.
+       */
+      const struct nir_shader_compiler_options *cs_options =
+         g4vk_cs_nir_options(pdevice);
+      return cs_options != NULL ? cs_options
+                                : pdevice->compiler->nir_options[stage];
+   }
    return pdevice->compiler->nir_options[stage];
 }
 

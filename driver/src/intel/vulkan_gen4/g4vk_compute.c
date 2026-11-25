@@ -131,8 +131,13 @@ g4vk_cpu_device_init(struct g4vk_device *device)
 void
 g4vk_cpu_device_finish(struct g4vk_device *device)
 {
-   if (device->cpu_ctx != NULL)
+   if (device->cpu_ctx != NULL) {
+      if (device->cpu_release_cs != NULL) {
+         device->cpu_ctx->delete_compute_state(device->cpu_ctx,
+                                               device->cpu_release_cs);
+      }
       device->cpu_ctx->destroy(device->cpu_ctx);
+   }
    simple_mtx_destroy(&device->cpu_mtx);
 }
 
@@ -631,6 +636,14 @@ cs_lower(struct pipe_screen *screen, nir_shader *nir,
    cs_optimize(nir);
    NIR_PASS(_, nir, nir_opt_algebraic_late);
    NIR_PASS(_, nir, nir_opt_dce);
+   /* As lavapipe (lvp_shader_optimize): copy_deref left on variables that
+    * nir_lower_vars_to_ssa could not remove (dynamically indexed function
+    * temporaries, OpCopyMemory) becomes loads and stores; llvmpipe has no
+    * code for copy_deref and drops it.
+    */
+   NIR_PASS(_, nir, nir_lower_var_copies);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+   NIR_PASS(_, nir, nir_opt_dce);
    /* llvmpipe's own lowering (lp_build_opt_nir: nir_lower_pack, fp16
     * casts, subgroups...), as lavapipe runs it before creating the state:
     * without it pack/unpackHalf2x16 reach the backend unlowered.
@@ -768,6 +781,17 @@ g4vk_cs_compile(struct g4vk_device *device,
                 struct vk_shader **out)
 {
    nir_shader *nir = info->nir;
+
+   /* Without a screen the NIR was built with the fallback options of
+    * g4vk_get_nir_options and cannot be lowered for llvmpipe.
+    */
+   struct pipe_screen *screen = cpu_screen(device->physical);
+   if (screen == NULL) {
+      ralloc_free(nir);
+      return g4vk_loud_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
+                              "llvmpipe screen creation failed");
+   }
+
    struct g4vk_cs_shader *shader =
       vk_shader_zalloc(&device->vk, &g4vk_cs_shader_ops, MESA_SHADER_COMPUTE,
                        pAllocator, sizeof(*shader));
@@ -784,7 +808,7 @@ g4vk_cs_compile(struct g4vk_device *device,
    }
 
    const char *unsupported =
-      cs_lower(cpu_screen(device->physical), nir, info, shader);
+      cs_lower(screen, nir, info, shader);
    if (unsupported != NULL) {
       ralloc_free(nir);
       vk_shader_free(&device->vk, pAllocator, &shader->vk);
@@ -1407,7 +1431,17 @@ cs_job_run(struct pipe_context *ctx, struct cs_job *job,
          result = VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 #if defined(__i386__) || defined(__x86_64__)
-   /* The BO maps are write-combined. */
+   /* The BO maps are write-combined, and write-combining buffers are per
+    * core.  This sfence covers the stores made on this thread: the
+    * write-back memcpy into the staging BOs above, and the shader's own
+    * stores when llvmpipe runs the grid on the calling thread
+    * (LP_NUM_THREADS=0).  The shader's stores to SSBOs and storage texel
+    * buffers made on llvmpipe's compute pool threads are not fenced here:
+    * each worker takes the pool mutex (a LOCK-prefixed instruction, which
+    * evicts that core's WC buffers) after its last iteration and before
+    * lp_cs_tpool_wait_for_task can return, which orders them before the
+    * next execbuf.
+    */
    __builtin_ia32_sfence();
 #endif
 
@@ -1444,6 +1478,46 @@ out:
    for (uint32_t i = 0; i < shadow_count; i++)
       pipe_resource_reference(&shadows[i], NULL);
    return result;
+}
+
+/* llvmpipe copies the bound views, images and constant buffers into its
+ * compute context (with references: csctx current_tex[], images[].current,
+ * constants[]) only in launch_grid, so unbinding them after a job does not
+ * release them: the job's shadow textures stayed allocated until the next
+ * dispatch on the device.  A launch of an empty grid with an empty shader
+ * (which binds nothing, so its one llvmpipe variant is compiled once)
+ * makes llvmpipe re-derive the bindings and drop the references; nothing
+ * runs, llvmpipe_launch_grid skips the thread pool for zero tasks.  Called
+ * with cpu_mtx held, after everything is unbound.
+ */
+static void
+cs_release_bindings(struct g4vk_device *device, struct pipe_context *ctx)
+{
+   if (device->cpu_release_cs == NULL) {
+      struct pipe_screen *screen = ctx->screen;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, screen->nir_options[MESA_SHADER_COMPUTE],
+         "g4vk release bindings");
+      b.shader->info.workgroup_size[0] = 1;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      screen->finalize_nir(screen, b.shader, true);
+      const struct pipe_compute_state state = {
+         .ir_type = PIPE_SHADER_IR_NIR,
+         .prog = b.shader,
+      };
+      device->cpu_release_cs = ctx->create_compute_state(ctx, &state);
+      if (device->cpu_release_cs == NULL) {
+         ralloc_free(b.shader);
+         return;
+      }
+   }
+   ctx->bind_compute_state(ctx, device->cpu_release_cs);
+   const struct pipe_grid_info info = {
+      .work_dim = 3,
+      .block = { 1, 1, 1 },
+   };
+   ctx->launch_grid(ctx, &info);
 }
 
 static VkResult
@@ -1497,6 +1571,7 @@ cs_job_execute(struct g4vk_device *device, void *data)
    }
    const VkResult result = cs_job_run(ctx, job, &info);
    ctx->set_constant_buffer(ctx, MESA_SHADER_COMPUTE, 0, NULL);
+   cs_release_bindings(device, ctx);
    pipe_resource_reference(&cbuf, NULL);
    simple_mtx_unlock(&device->cpu_mtx);
    return result;
@@ -1509,6 +1584,37 @@ cs_job_destroy(struct g4vk_device *device, void *data)
    if (job->indirect_bo != NULL)
       g4vk_bo_unref(device, job->indirect_bo);
    free(job);
+}
+
+/* The staging BO an earlier dispatch of @cmd used for (@image, @aspect), or
+ * NULL.  Reusing it is safe because its content is dead once that
+ * dispatch's job and copy-back have run, and they run before this
+ * dispatch's copy-in: every dispatch records its copy-in before its job and
+ * its copy-back right after it, jobs and segments execute strictly in
+ * recording order, and in genX(cmd_buffer_copy_buffer_image) every BLT
+ * that writes the BO follows an MI_FLUSH, so the copy-in's writes to it
+ * cannot overtake the BLT reads of an earlier copy-back in the same
+ * segment.  The BO is only accessed by the BLT and the CPU.  Without this every dispatch held a new
+ * full-image BO until the command buffer was reset.  The size check only
+ * guards against an image destroyed during recording and another one
+ * created at the same address (such a command buffer is invalid anyway).
+ */
+static struct g4vk_bo *
+cs_find_staging(struct g4vk_cmd_buffer *cmd, const struct g4vk_image *image,
+                VkImageAspectFlags aspect, uint64_t size)
+{
+   util_dynarray_foreach_reverse(&cmd->host_ops, struct g4vk_host_op, op) {
+      if (op->kind != G4VK_HOST_OP_CPU_JOB ||
+          op->job.execute != cs_job_execute)
+         continue;
+      const struct cs_job *job = op->job.data;
+      for (uint32_t i = 0; i < job->shadow_count; i++) {
+         const struct cs_shadow *o = &job->shadows[i];
+         if (o->image == image && o->aspect == aspect && o->bo->size >= size)
+            return o->bo;
+      }
+   }
+   return NULL;
 }
 
 /* Checks that @v's image view can be shadowed (its aspect's bits are a
@@ -1537,6 +1643,29 @@ cs_add_image_view(struct g4vk_cmd_buffer *cmd, struct cs_job *job,
                       !util_format_is_compressed(vf) &&
                       util_format_get_blocksize(vf) ==
                          util_format_get_blocksize(pf);
+
+   /* Per view: also for the second and later views of a shadowed (image,
+    * aspect).
+    */
+   struct pipe_screen *screen = device->physical->cpu_screen;
+   const unsigned bind = storage ? PIPE_BIND_SHADER_IMAGE
+                                 : PIPE_BIND_SAMPLER_VIEW;
+   if (pf == PIPE_FORMAT_NONE || vf == PIPE_FORMAT_NONE ||
+       image->vk.mip_levels > CS_MAX_LEVELS ||
+       util_format_get_blocksize(vf) != util_format_get_blocksize(pf) ||
+       (!block &&
+        (util_format_get_blockwidth(vf) != util_format_get_blockwidth(pf) ||
+         util_format_get_blockheight(vf) != util_format_get_blockheight(pf))) ||
+       (block && iview->vk.level_count != 1) ||
+       (image->vk.image_type == VK_IMAGE_TYPE_3D &&
+        iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D) ||
+       !screen->is_format_supported(screen, vf,
+                                    cs_view_target(iview->vk.view_type),
+                                    0, 0, bind)) {
+      cmd_refuse_cs(cmd, "this image view format in a compute shader");
+      return false;
+   }
+
    for (uint32_t i = 0; i < job->shadow_count; i++) {
       const struct cs_shadow *o = &job->shadows[i];
       if (o->image != image || o->aspect != aspect)
@@ -1555,23 +1684,21 @@ cs_add_image_view(struct g4vk_cmd_buffer *cmd, struct cs_job *job,
       return true;
    }
 
+   /* The shadow resource itself (cs_shadow_create) is in @bf, which is not
+    * the view format for a mutable-format image: refuse it at record time
+    * instead of reaching llvmpipe with a format it does not handle at
+    * submit time.  llvmpipe's resource_create checks neither the format
+    * nor the bind flags; sampler-view support is what it needs to store
+    * and fetch texels of the resource format.
+    */
    const enum pipe_format bf = block ? vf : pf;
-   struct pipe_screen *screen = device->physical->cpu_screen;
-   const unsigned bind = storage ? PIPE_BIND_SHADER_IMAGE
-                                 : PIPE_BIND_SAMPLER_VIEW;
-   if (pf == PIPE_FORMAT_NONE || vf == PIPE_FORMAT_NONE ||
-       image->vk.mip_levels > CS_MAX_LEVELS ||
-       util_format_get_blocksize(vf) != util_format_get_blocksize(pf) ||
-       (!block &&
-        (util_format_get_blockwidth(vf) != util_format_get_blockwidth(pf) ||
-         util_format_get_blockheight(vf) != util_format_get_blockheight(pf))) ||
-       (block && iview->vk.level_count != 1) ||
-       (image->vk.image_type == VK_IMAGE_TYPE_3D &&
-        iview->vk.view_type != VK_IMAGE_VIEW_TYPE_3D) ||
-       !screen->is_format_supported(screen, vf,
-                                    cs_view_target(iview->vk.view_type),
-                                    0, 0, bind)) {
-      cmd_refuse_cs(cmd, "this image view format in a compute shader");
+   const enum pipe_texture_target res_target =
+      image->vk.image_type == VK_IMAGE_TYPE_1D ? PIPE_TEXTURE_1D_ARRAY :
+      image->vk.image_type == VK_IMAGE_TYPE_2D ? PIPE_TEXTURE_2D_ARRAY :
+                                                 PIPE_TEXTURE_3D;
+   if (!screen->is_format_supported(screen, bf, res_target, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW)) {
+      cmd_refuse_cs(cmd, "this image format in a compute shader");
       return false;
    }
 
@@ -1592,7 +1719,9 @@ cs_add_image_view(struct g4vk_cmd_buffer *cmd, struct cs_job *job,
       size = align64(size + cs_shadow_slice_size(sh, l) *
                             cs_level_layers(image, l), 64);
    }
-   sh->bo = g4vk_cmd_buffer_temp_bo(cmd, size);
+   sh->bo = cs_find_staging(cmd, image, aspect, size);
+   if (sh->bo == NULL)
+      sh->bo = g4vk_cmd_buffer_temp_bo(cmd, size);
    if (sh->bo == NULL)
       return false;
    VkResult result = g4vk_bo_map(device, sh->bo);

@@ -371,6 +371,10 @@ struct g4vk_device {
     */
    simple_mtx_t cpu_mtx;
    struct pipe_context *cpu_ctx;
+   /* An empty compute state of cpu_ctx, launched with an empty grid after
+    * each job so that llvmpipe drops the job's bindings.
+    */
+   void *cpu_release_cs;
 
    int fd;
    uint32_t context_id;
