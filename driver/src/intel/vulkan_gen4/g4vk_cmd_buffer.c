@@ -16,6 +16,9 @@
  * second stream of 64 KiB state BOs with their own relocation lists.  The
  * current state BO is the Surface State Base Address; moving to a new one
  * invalidates STATE_BASE_ADDRESS (re-emitted by the next draw).
+ *
+ * Batch, state and temporary BOs come from the device's BO cache
+ * (g4vk_bo_cache_get) and go back to it at reset and free.
  */
 
 #include "g4vk_private.h"
@@ -47,30 +50,29 @@ batch_bo_create(struct g4vk_cmd_buffer *cmd, uint32_t size,
    if (batch == NULL)
       return vk_error(cmd, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   VkResult result = g4vk_bo_create(device, size, &batch->bo);
-   if (result != VK_SUCCESS)
-      goto fail_alloc;
-
-   result = g4vk_bo_map(device, batch->bo);
-   if (result != VK_SUCCESS)
-      goto fail_bo;
+   /* From the device's BO cache: stale contents do not matter, a batch is
+    * executed up to @used and state is only reached through pointers
+    * written in this recording.
+    */
+   VkResult result = g4vk_bo_cache_get(device, size, true, &batch->bo);
+   if (result != VK_SUCCESS) {
+      vk_free(&cmd->vk.pool->alloc, batch);
+      return result;
+   }
 
    util_dynarray_init(&batch->relocs, NULL);
    *out = batch;
    return VK_SUCCESS;
-
-fail_bo:
-   g4vk_bo_unref(device, batch->bo);
-fail_alloc:
-   vk_free(&cmd->vk.pool->alloc, batch);
-   return result;
 }
 
+/* The BO goes back to the device's BO cache: the command buffer is not
+ * pending when it is reset or freed (see g4vk_bo_cache_put).
+ */
 static void
 batch_bo_destroy(struct g4vk_cmd_buffer *cmd, struct g4vk_batch_bo *batch)
 {
    util_dynarray_fini(&batch->relocs);
-   g4vk_bo_unref(cmd_device(cmd), batch->bo);
+   g4vk_bo_cache_put(cmd_device(cmd), batch->bo);
    vk_free(&cmd->vk.pool->alloc, batch);
 }
 
@@ -87,8 +89,11 @@ cmd_buffer_free_batches(struct g4vk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->state_bos);
    cmd->state_bo = NULL;
 
+   /* Compute staging BOs among them: their CPU jobs ran inside the
+    * vkQueueSubmit that executed them.
+    */
    util_dynarray_foreach(&cmd->temp_bos, struct g4vk_bo *, b)
-      g4vk_bo_unref(cmd_device(cmd), *b);
+      g4vk_bo_cache_put(cmd_device(cmd), *b);
    util_dynarray_clear(&cmd->temp_bos);
 
    util_dynarray_clear(&cmd->segments);
@@ -107,14 +112,18 @@ g4vk_cmd_buffer_temp_bo(struct g4vk_cmd_buffer *cmd, uint64_t size)
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
 
+   /* Unmapped unless a cached one still has its map (g4vk_bo_map then
+    * returns it).  Contents are stale, not zero: every user writes the
+    * temporary (BLT or copy-in) before reading it.
+    */
    struct g4vk_bo *bo;
-   VkResult result = g4vk_bo_create(cmd_device(cmd), align64(size, 4096), &bo);
+   VkResult result = g4vk_bo_cache_get(cmd_device(cmd), size, false, &bo);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return NULL;
    }
    if (!g4vk_dynarray_push(&cmd->temp_bos, struct g4vk_bo *, bo)) {
-      g4vk_bo_unref(cmd_device(cmd), bo);
+      g4vk_bo_cache_put(cmd_device(cmd), bo);
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return NULL;
    }
@@ -547,8 +556,13 @@ g4vk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
       container_of(vk_cmd, struct g4vk_cmd_buffer, vk);
 
    vk_command_buffer_reset(&cmd->vk);
-   /* No BO cache yet, so RELEASE_RESOURCES and a plain reset are the same:
-    * the batch BOs go back to the kernel.
+   /* Either way the BOs go back to the device's BO cache, which stands in
+    * for the pool.  RELEASE_RESOURCES is what the runtime passes when it
+    * recycles a freed command buffer (vk_command_buffer_recycle) and what
+    * vkResetCommandPool's flag becomes, so bypassing the cache for it would
+    * defeat the cache for every application that frees its command buffers
+    * per frame; the cache's cap and idle trimming return the memory to the
+    * kernel instead.  A command buffer keeps no BO across a reset.
     */
    cmd_buffer_free_batches(cmd);
    cmd_buffer_reset_state(cmd);

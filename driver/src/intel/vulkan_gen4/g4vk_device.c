@@ -1006,6 +1006,7 @@ g4vk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    device->physical = pdevice;
    g4vk_stats_device_init(device);
+   g4vk_bo_cache_init(device);
    g4vk_cpu_device_init(device);
    device->vk.command_buffer_ops = &g4vk_cmd_buffer_ops;
    device->vk.shader_ops = &g4vk_device_shader_ops;
@@ -1083,6 +1084,8 @@ fail_fd:
 fail_device:
    vk_device_finish(&device->vk);
    g4vk_cpu_device_finish(device);
+   /* Empty here: nothing has put a BO yet. */
+   g4vk_bo_cache_finish(device);
    simple_mtx_destroy(&device->stats.lock);
 fail_alloc:
    vk_free(&device->vk.alloc, device);
@@ -1113,6 +1116,10 @@ g4vk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     */
    vk_device_finish(&device->vk);
    g4vk_cpu_device_finish(device);
+   /* The application has freed its command buffers (their BOs are cached
+    * now); close the cached BOs while the fd is still open.
+    */
+   g4vk_bo_cache_finish(device);
    close(device->fd);
    vk_free(&device->vk.alloc, device);
 }
