@@ -631,6 +631,14 @@ cs_lower(struct pipe_screen *screen, nir_shader *nir,
    cs_optimize(nir);
    NIR_PASS(_, nir, nir_opt_algebraic_late);
    NIR_PASS(_, nir, nir_opt_dce);
+   /* As lavapipe (lvp_shader_optimize): copy_deref left on variables that
+    * nir_lower_vars_to_ssa could not remove (dynamically indexed function
+    * temporaries, OpCopyMemory) becomes loads and stores; llvmpipe has no
+    * code for copy_deref and drops it.
+    */
+   NIR_PASS(_, nir, nir_lower_var_copies);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+   NIR_PASS(_, nir, nir_opt_dce);
    /* llvmpipe's own lowering (lp_build_opt_nir: nir_lower_pack, fp16
     * casts, subgroups...), as lavapipe runs it before creating the state:
     * without it pack/unpackHalf2x16 reach the backend unlowered.
