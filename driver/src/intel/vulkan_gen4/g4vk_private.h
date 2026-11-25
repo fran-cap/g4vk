@@ -844,7 +844,7 @@ struct g4vk_segment {
 };
 
 /* The 3D state the last draw left in the batch, for the draw state cache
- * (not used yet): the offsets in the current state BO of the last emitted
+ * (genX_draw.c): the offsets in the current state BO of the last emitted
  * copy of each group and, for the compare, the packed bytes and relocation
  * targets.  A group is known only while its G4VK_EMIT_* bit is set in
  * @valid; g4vk_cmd_buffer_invalidate_gfx() clears them all.
@@ -861,11 +861,18 @@ struct g4vk_segment {
 #define G4VK_EMIT_VB          (1u << 8)
 #define G4VK_EMIT_IB          (1u << 9)
 
-/* One packed state structure: its dwords and the relocations in it. */
+/* One packed state structure: its dwords and the relocations in it (dword
+ * index with bit 7 the write flag, target, delta), in the order they were
+ * recorded.  ndw 0: no copy to compare with.  Bytes alone are not enough:
+ * two kernel BOs that were never submitted both have presumed offset 0.
+ */
+#define G4VK_PACKED_MAX_DWORDS 12
+#define G4VK_PACKED_MAX_RELOCS 4
 struct g4vk_packed {
-   uint32_t dw[12];
-   struct g4vk_bo *target[2];
-   uint32_t delta[2];
+   uint32_t dw[G4VK_PACKED_MAX_DWORDS];
+   struct g4vk_bo *target[G4VK_PACKED_MAX_RELOCS];
+   uint32_t delta[G4VK_PACKED_MAX_RELOCS];
+   uint8_t reloc_dw[G4VK_PACKED_MAX_RELOCS];
    uint8_t nreloc, ndw;
 };
 
@@ -873,31 +880,42 @@ struct g4vk_urb_key {
    uint32_t nr[5], vsize, sfsize, csize;
 };
 
+/* One VERTEX_BUFFER_STATE as packed: everything the packet encodes. */
+struct g4vk_vb_key {
+   struct g4vk_bo *bo;
+   uint64_t offset;
+   uint32_t pitch;
+   uint32_t max_index;
+   bool inst;
+};
+
 struct g4vk_gfx_emitted {
    uint32_t valid;                  /* G4VK_EMIT_* */
-   /* Offsets in cmd->state_bo of the last emitted copy. */
-   uint32_t sf_vp, clip_vp, cc_vp, vs, gs, clip, sf, wm, cc, curbe;
-   uint32_t vs_bt, fs_bt;           /* last BINDING_TABLE_POINTERS */
-   /* Last packed bytes and relocation targets, for the compare: the six
-    * units (VS, GS, CLIP, SF, WM, CC) and the three viewports (SF, CLIP,
-    * CC).
+   /* Offsets in cmd->state_bo of the last committed copy, and the copy:
+    * the three viewports (SF, CLIP, CC, G4VK_EMIT_VP) and the six units
+    * (VS, GS, CLIP, SF, WM, CC, G4VK_EMIT_UNITS).
     */
-   struct g4vk_packed unit[6], vp[3];
-   uint32_t curbe_len;
-   uint32_t curbe_data[32 * 16];
+   uint32_t vp_off[3], unit_off[6];
+   struct g4vk_packed vp[3], unit[6];
+   uint32_t vs_bt, fs_bt;           /* last BINDING_TABLE_POINTERS */
+   /* The pointed-at URB layout and CURBE size (G4VK_EMIT_PSP). */
    struct g4vk_urb_key urb;
-   float blend_constants[4];
-   float bias_clamp;
-   bool bias_clamp_valid;
-   uint32_t ve_dw[1 + 2 * 18], ve_len;      /* packed VERTEX_ELEMENTS */
-   struct {
-      struct g4vk_bo *bo;
-      uint64_t offset, size;
-      uint32_t stride;
-      bool inst;
-   } vb[17];
+   /* Last CURBE contents, curbe_len units of 16 dwords (G4VK_EMIT_CURBE). */
+   uint32_t curbe, curbe_len;
+   uint32_t curbe_data[32 * 16];
+   float blend_constants[4];        /* G4VK_EMIT_CC_COLOR */
+   float bias_clamp;                /* G4VK_EMIT_BIAS_CLAMP */
+   /* Packed 3DSTATE_VERTEX_ELEMENTS: header + 2 dwords per element, up to
+    * MESA_VK_MAX_VERTEX_ATTRIBUTES (32) plus the two system-value elements.
+    */
+   uint32_t ve_dw[1 + 2 * 34], ve_len;
+   /* Application vertex buffers the batch holds (vb_mask, by binding up
+    * to MESA_VK_MAX_VERTEX_BINDINGS, 32), with the values they were packed
+    * with.  The draw-parameter buffer (VB 16) is not cached.
+    */
+   struct g4vk_vb_key vb[32];
    uint32_t vb_mask;
-   struct g4vk_ib_binding ib;
+   struct g4vk_ib_binding ib;       /* G4VK_EMIT_IB */
    bool ib_restart;
 };
 

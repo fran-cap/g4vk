@@ -416,6 +416,11 @@ emit_state_base_address(struct g4vk_cmd_buffer *cmd)
       sba.IndirectObjectAccessUpperBoundModifyEnable = true;
    }
    cmd->state.sba_valid = true;
+   /* A2: PIPELINED_POINTERS and BINDING_TABLE_POINTERS follow every
+    * STATE_BASE_ADDRESS.  Every place that clears sba_valid invalidates
+    * already; this keeps the rule independent of them.
+    */
+   g4vk_cmd_buffer_invalidate_gfx(cmd);
    g4vk_stat_cmd(cmd, emit_sba, 1);
 }
 
@@ -553,6 +558,13 @@ emit_framebuffer(struct g4vk_cmd_buffer *cmd)
       rect.DrawingRectangleOriginY = r->origin_y;
    }
    cmd->state.fb_emitted = true;
+   /* Conservative, not a documented rule: after the MI_FLUSH and the
+    * non-pipelined depth buffer and drawing rectangle the next draw emits
+    * every group again.  Once per render pass (and per view and internal
+    * draw), and the viewports and units change with the framebuffer size
+    * anyway.
+    */
+   g4vk_cmd_buffer_invalidate_gfx(cmd);
    g4vk_stat_cmd(cmd, emit_fb, 1);
 }
 
@@ -586,6 +598,8 @@ struct draw_units {
    /* Draw parameters on VB params_vb (16), or params_vb UINT32_MAX. */
    uint32_t params;
    uint32_t params_vb;
+   /* A unit state was committed (not reused from an earlier draw). */
+   bool units_changed;
 };
 
 /* Unit state the WM, CC and command stages share. */
@@ -707,6 +721,96 @@ emit_draw_prologue(struct g4vk_cmd_buffer *cmd)
       emit_framebuffer(cmd);
 }
 
+/* ------------------------------------------------------------------------
+ * Draw state cache (struct g4vk_gfx_emitted, design: pack, compare,
+ * commit).  Indirect state is packed into cmd->pack.scratch, its address
+ * dwords' relocations pending, and compared with the last committed copy:
+ * bytes, and the relocation targets, deltas and places (bytes alone are
+ * not enough: two kernel BOs never submitted both have presumed offset 0,
+ * so two different programs can pack to the same dwords).  Equal and still
+ * valid: the copy's offset is used again and the pending relocations are
+ * dropped.  Otherwise the packed bytes go to a new offset, never over the
+ * old copy (Gen4 units may still be reading it).
+ *
+ * The emitted copies and the commands referring to them are valid only
+ * within one execbuf and one state BO: g4vk_cmd_buffer_invalidate_gfx()
+ * runs at reset, at every split, at every state BO switch, in
+ * emit_render_context, emit_state_base_address and emit_framebuffer.  A
+ * skipped command relies on the earlier one in the same execbuf, whose
+ * relocations the kernel applies to that execbuf like any other; objects
+ * do not move during an execbuf.
+ * ------------------------------------------------------------------------ */
+
+static bool
+packed_equal(const struct g4vk_packed *a, const struct g4vk_packed *b)
+{
+   if (a->ndw != b->ndw || a->nreloc != b->nreloc ||
+       memcmp(a->dw, b->dw, a->ndw * 4) != 0)
+      return false;
+   for (uint32_t i = 0; i < a->nreloc; i++) {
+      if (a->target[i] != b->target[i] || a->delta[i] != b->delta[i] ||
+          a->reloc_dw[i] != b->reloc_dw[i])
+         return false;
+   }
+   return true;
+}
+
+/* Before packing into cmd->pack.scratch: nothing may be pending there. */
+static void *
+pack_scratch(struct g4vk_cmd_buffer *cmd)
+{
+   if (cmd->pack.reloc_count != 0) {
+      /* A driver bug: relocations of something never committed. */
+      g4vk_cmd_invalid(cmd);
+      g4vk_cmd_buffer_pack_reset(cmd);
+   }
+   return cmd->pack.scratch;
+}
+
+/* @ndw dwords just packed at pack_scratch(), with their pending
+ * relocations: the copy in @last at *@last_off again if equal and @valid,
+ * else committed to the current state BO at @alignment and remembered in
+ * @last.  *@offset receives the offset used.  Returns whether it was
+ * committed.
+ */
+static bool
+pack_commit(struct g4vk_cmd_buffer *cmd, bool valid, uint32_t ndw,
+            uint32_t alignment, struct g4vk_packed *last, uint32_t *last_off,
+            uint32_t *offset)
+{
+   struct g4vk_packed cur;
+   memset(&cur, 0, sizeof(cur));
+   const uint32_t nreloc = cmd->pack.reloc_count;
+   const bool cacheable = ndw <= G4VK_PACKED_MAX_DWORDS &&
+                          nreloc <= G4VK_PACKED_MAX_RELOCS;
+   if (cacheable) {
+      cur.ndw = ndw;
+      cur.nreloc = nreloc;
+      memcpy(cur.dw, cmd->pack.scratch, ndw * 4);
+      for (uint32_t i = 0; i < nreloc; i++) {
+         const struct g4vk_reloc *r = &cmd->pack.relocs[i];
+         cur.reloc_dw[i] = (r->offset / 4) | (r->write ? 0x80 : 0);
+         cur.target[i] = r->target;
+         cur.delta[i] = r->delta;
+      }
+   }
+   if (valid && cacheable && last->ndw != 0 && packed_equal(&cur, last)) {
+      g4vk_cmd_buffer_pack_reset(cmd);
+      *offset = *last_off;
+      return false;
+   }
+
+   *offset = 0;
+   if (!g4vk_cmd_buffer_state_commit(cmd, cmd->pack.scratch, ndw * 4,
+                                     alignment, offset)) {
+      last->ndw = 0;
+      return true;
+   }
+   *last = cur;     /* ndw 0 if not cacheable: never reused */
+   *last_off = *offset;
+   return true;
+}
+
 /* Viewports (crocus SF_CL_VIEWPORT / CC_VIEWPORT, Gen4 split form). */
 static void
 emit_viewports(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
@@ -718,8 +822,11 @@ emit_viewports(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    const VkViewport *vp = &ds->viewport;
    const float m00 = vp->width / 2.0f, m30 = vp->x + vp->width / 2.0f;
    const float m11 = vp->height / 2.0f, m31 = vp->y + vp->height / 2.0f;
+   struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   const bool valid = e->valid & G4VK_EMIT_VP;
+   bool changed = false;
 
-   g4vk_state(cmd, GENX(SF_VIEWPORT), 32, &u->sf_vp, v) {
+   g4vk_pack(cmd, GENX(SF_VIEWPORT), pack_scratch(cmd), v) {
       v.ViewportMatrixElementm00 = m00;
       v.ViewportMatrixElementm11 = m11;
       v.ViewportMatrixElementm22 = vp->maxDepth - vp->minDepth;
@@ -750,22 +857,51 @@ emit_viewports(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          v.ScissorRectangle.ScissorRectangleYMax = y1 - 1;
       }
    }
+   changed |= pack_commit(cmd, valid, GENX(SF_VIEWPORT_length), 32,
+                          &e->vp[0], &e->vp_off[0], &u->sf_vp);
 
    float gb_xmin, gb_xmax, gb_ymin, gb_ymax;
    intel_calculate_guardband_size(0, fb_w, 0, fb_h, m00, m11, m30, m31,
                                   &gb_xmin, &gb_xmax, &gb_ymin, &gb_ymax);
-   g4vk_state(cmd, GENX(CLIP_VIEWPORT), 32, &u->clip_vp, v) {
+   g4vk_pack(cmd, GENX(CLIP_VIEWPORT), pack_scratch(cmd), v) {
       v.XMinClipGuardband = gb_xmin;
       v.XMaxClipGuardband = gb_xmax;
       v.YMinClipGuardband = gb_ymin;
       v.YMaxClipGuardband = gb_ymax;
    }
+   changed |= pack_commit(cmd, valid, GENX(CLIP_VIEWPORT_length), 32,
+                          &e->vp[1], &e->vp_off[1], &u->clip_vp);
 
-   g4vk_state(cmd, GENX(CC_VIEWPORT), 32, &u->cc_vp, v) {
+   g4vk_pack(cmd, GENX(CC_VIEWPORT), pack_scratch(cmd), v) {
       v.MinimumDepth = MIN2(vp->minDepth, vp->maxDepth);
       v.MaximumDepth = MAX2(vp->minDepth, vp->maxDepth);
    }
-   g4vk_stat_cmd(cmd, emit_viewports, 1);
+   changed |= pack_commit(cmd, valid, GENX(CC_VIEWPORT_length), 32,
+                          &e->vp[2], &e->vp_off[2], &u->cc_vp);
+
+   /* All three are known now (committed or equal to the known copy). */
+   e->valid |= G4VK_EMIT_VP;
+   if (changed)
+      g4vk_stat_cmd(cmd, emit_viewports, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_viewports, 1);
+}
+
+/* Unit state @i (VS, GS, CLIP, SF, WM, CC) of @ndw dwords just packed at
+ * pack_scratch(): reused or committed (pack_commit).
+ */
+enum { UNIT_VS, UNIT_GS, UNIT_CLIP, UNIT_SF, UNIT_WM, UNIT_CC };
+
+static bool
+commit_unit(struct g4vk_cmd_buffer *cmd, uint32_t i, uint32_t ndw,
+            uint32_t alignment, struct draw_units *u, uint32_t *offset)
+{
+   struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   const bool committed =
+      pack_commit(cmd, e->valid & G4VK_EMIT_UNITS, ndw, alignment,
+                  &e->unit[i], &e->unit_off[i], offset);
+   u->units_changed |= committed;
+   return committed;
 }
 
 /* VS_STATE (crocus INIT_THREAD_DISPATCH_FIELDS + GFX_VER < 6). */
@@ -779,7 +915,7 @@ emit_vs_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       &g4vk_cmd_buffer_device(cmd)->physical->info;
    const struct elk_vue_prog_data *vue = &p->vs_pd->base;
 
-   g4vk_state(cmd, GENX(VS_STATE), 32, &u->vs, vs) {
+   g4vk_pack(cmd, GENX(VS_STATE), pack_scratch(cmd), vs) {
       vs.KernelStartPointer = g4vk_ro(p->vs->bo, 0);
       vs.GRFRegisterCount = DIV_ROUND_UP(vue->total_grf, 16) - 1;
       vs.FloatingPointMode = vue->base.use_alt_mode;
@@ -806,18 +942,24 @@ emit_vs_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          vs.SamplerStatePointer = g4vk_state_addr(cmd, b->vs_samp);
       vs.Enable = true;
    }
-   g4vk_stat_cmd(cmd, emit_vs, 1);
+   if (commit_unit(cmd, UNIT_VS, GENX(VS_STATE_length), 32, u, &u->vs))
+      g4vk_stat_cmd(cmd, emit_vs, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_vs, 1);
 }
 
 /* GS_STATE, disabled (no ff_gs kernel is needed for Vulkan topologies). */
 static void
 emit_gs_unit(struct g4vk_cmd_buffer *cmd, struct draw_units *u)
 {
-   g4vk_state(cmd, GENX(GS_STATE), 32, &u->gs, gs) {
+   g4vk_pack(cmd, GENX(GS_STATE), pack_scratch(cmd), gs) {
       gs.DispatchGRFStartRegisterForURBData = 1;
       gs.MaximumVPIndex = 0;
    }
-   g4vk_stat_cmd(cmd, emit_gs, 1);
+   if (commit_unit(cmd, UNIT_GS, GENX(GS_STATE_length), 32, u, &u->gs))
+      g4vk_stat_cmd(cmd, emit_gs, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_gs, 1);
 }
 
 static void
@@ -825,7 +967,7 @@ emit_clip_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                const struct draw_programs *p, const struct urb_layout *urb,
                const struct curbe_layout *curbe, struct draw_units *u)
 {
-   g4vk_state(cmd, GENX(CLIP_STATE), 32, &u->clip, clip) {
+   g4vk_pack(cmd, GENX(CLIP_STATE), pack_scratch(cmd), clip) {
       clip.KernelStartPointer = g4vk_ro(p->clip->bo, 0);
       clip.FloatingPointMode = FLOATING_POINT_MODE_Alternate;
       clip.SingleProgramFlow = true;
@@ -868,7 +1010,10 @@ emit_clip_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       clip.ClipMode = p->clip_pd->clip_mode;
       clip.NegativeWClipTestEnable = true;
    }
-   g4vk_stat_cmd(cmd, emit_clip, 1);
+   if (commit_unit(cmd, UNIT_CLIP, GENX(CLIP_STATE_length), 32, u, &u->clip))
+      g4vk_stat_cmd(cmd, emit_clip, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_clip, 1);
 }
 
 static void
@@ -878,7 +1023,7 @@ emit_sf_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
 {
    const uint32_t sc = g4vk_rendering_scale(&cmd->state.rendering);
 
-   g4vk_state(cmd, GENX(SF_STATE), 32, &u->sf, sf) {
+   g4vk_pack(cmd, GENX(SF_STATE), pack_scratch(cmd), sf) {
       sf.KernelStartPointer = g4vk_ro(p->sf->bo, 0);
       sf.FloatingPointMode = FLOATING_POINT_MODE_Alternate;
       sf.GRFRegisterCount = DIV_ROUND_UP(p->sf_pd->total_grf, 16) - 1;
@@ -912,7 +1057,10 @@ emit_sf_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       sf.TriangleStripListProvokingVertexSelect = 0;
       sf.LineStripListProvokingVertexSelect = 0;
    }
-   g4vk_stat_cmd(cmd, emit_sf, 1);
+   if (commit_unit(cmd, UNIT_SF, GENX(SF_STATE_length), 32, u, &u->sf))
+      g4vk_stat_cmd(cmd, emit_sf, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_sf, 1);
 }
 
 static void
@@ -966,7 +1114,7 @@ emit_wm_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                   "layer or mip level other than 0 (hangs the G45)");
       return false;
    }
-   g4vk_state(cmd, GENX(WM_STATE), 32, &u->wm, wm) {
+   g4vk_pack(cmd, GENX(WM_STATE), pack_scratch(cmd), wm) {
       wm._8PixelDispatchEnable = fs->dispatch_8;
       wm._16PixelDispatchEnable = fs->dispatch_16;
       wm._32PixelDispatchEnable = fs->dispatch_32;
@@ -1016,7 +1164,10 @@ emit_wm_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                                 fs->uses_kill;
       wm.PixelShaderComputedDepth = d->writes_depth;
    }
-   g4vk_stat_cmd(cmd, emit_wm, 1);
+   if (commit_unit(cmd, UNIT_WM, GENX(WM_STATE_length), 32, u, &u->wm))
+      g4vk_stat_cmd(cmd, emit_wm, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_wm, 1);
    return true;
 }
 
@@ -1035,7 +1186,7 @@ emit_cc_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       refuse(cmd, "advanced blend operations");
       return false;
    }
-   g4vk_state(cmd, GENX(COLOR_CALC_STATE), 64, &u->cc, cc) {
+   g4vk_pack(cmd, GENX(COLOR_CALC_STATE), pack_scratch(cmd), cc) {
       cc.AlphaTestFormat = ALPHATEST_FLOAT32;
       /* Vulkan clamps the source colour of fixed-point attachments before
        * blending (and the result after): RTFORMAT clamps UNORM to [0, 1],
@@ -1110,11 +1261,16 @@ emit_cc_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       cc.StatisticsEnable = ds->statistics;
       cc.CCViewportStatePointer = g4vk_state_addr(cmd, u->cc_vp);
    }
-   g4vk_stat_cmd(cmd, emit_cc, 1);
+   if (commit_unit(cmd, UNIT_CC, GENX(COLOR_CALC_STATE_length), 64, u, &u->cc))
+      g4vk_stat_cmd(cmd, emit_cc, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_cc, 1);
    return true;
 }
 
-/* The six unit states, in this order (VS, GS, CLIP, SF, WM, CC). */
+/* The six unit states, in this order (VS, GS, CLIP, SF, WM, CC), each
+ * reused when equal to the copy the last draw committed or pointed at.
+ */
 static bool
 emit_units(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
            const struct draw_programs *p, const struct urb_layout *urb,
@@ -1125,8 +1281,12 @@ emit_units(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    emit_gs_unit(cmd, u);
    emit_clip_unit(cmd, ds, p, urb, curbe, u);
    emit_sf_unit(cmd, ds, p, urb, u);
-   return emit_wm_unit(cmd, ds, p, curbe, b, d, u) &&
-          emit_cc_unit(cmd, ds, p, d, u);
+   if (!emit_wm_unit(cmd, ds, p, curbe, b, d, u) ||
+       !emit_cc_unit(cmd, ds, p, d, u))
+      return false;
+   /* All six are known now. */
+   cmd->state.emitted.valid |= G4VK_EMIT_UNITS;
+   return true;
 }
 
 /* CURBE: FS parameters, clip planes, VS parameters. */
