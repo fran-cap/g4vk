@@ -5,10 +5,14 @@
  * VkImage and VkImageView objects, laid out by ISL for Gen4.5: creation,
  * memory requirements, binding and the linear subresource layout.
  * Swapchain images come from the common WSI code: created here with
- * wsi_image_create_info::scanout (laid out linear, which the X server
- * scans out or composites without tiling information) and dma-buf export,
- * or for vkCreateImage with VkImageSwapchainCreateInfoKHR, through
- * wsi_common_create_swapchain_image().
+ * wsi_image_create_info::scanout and exported as dma-bufs, or for
+ * vkCreateImage with VkImageSwapchainCreateInfoKHR, through
+ * wsi_common_create_swapchain_image() with the same create info.  Without
+ * modifiers the X server learns the tiling of such an image from the
+ * kernel only, so they are X-tiled with I915_GEM_SET_TILING on their
+ * dedicated BO (g4vk_AllocateMemory) when the kernel honours it
+ * (g4vk_probe_set_tiling), and linear otherwise or with
+ * G4VK_DEBUG=linearscanout.
  *
  * Tiling follows crocus on Gen4/5 (crocus_resource.c): colour surfaces are
  * linear or X-tiled, depth/stencil is Y-tiled (isl_gfx4.c enforces it),
@@ -19,6 +23,7 @@
 
 #include <inttypes.h>
 
+#include "drm-uapi/i915_drm.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
 #include "util/streaming-load-memcpy.h"
@@ -114,14 +119,22 @@ g4vk_CreateImage(VkDevice _device,
       if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                    VK_IMAGE_USAGE_TRANSFER_DST_BIT))
          isl_usage |= ISL_SURF_USAGE_RENDER_TARGET_BIT;
-      /* WSI scanout images are linear: without modifiers the X server
-       * only learns the tiling from the kernel (I915_GEM_SET_TILING),
-       * which g4vk does not set.
+      /* WSI scanout images: without modifiers the X server only learns
+       * the tiling from the kernel, so X only where g4vk_AllocateMemory
+       * can set it (I915_GEM_SET_TILING with ISL's row pitch, checked);
+       * linear otherwise.  Rendering to a linear target costs about 3x
+       * the fill rate of an X-tiled one.  ISL_SURF_USAGE_DISPLAY_BIT is
+       * not needed (X is display-capable on Gen4) and would only change
+       * the linear pitch alignment.
        */
-      tiling_flags = (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
-                      image->vk.wsi_legacy_scanout) ?
-                     ISL_TILING_LINEAR_BIT :
-                     (ISL_TILING_LINEAR_BIT | ISL_TILING_X_BIT);
+      const bool scanout_x =
+         pdevice->scanout_x_tiled &&
+         !(g4vk_debug & G4VK_DEBUG_LINEARSCANOUT);
+      if (pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR ||
+          (image->vk.wsi_legacy_scanout && !scanout_x))
+         tiling_flags = ISL_TILING_LINEAR_BIT;
+      else
+         tiling_flags = ISL_TILING_LINEAR_BIT | ISL_TILING_X_BIT;
    }
    /* Storage images are read in VS/FS through a sampled view (txf). */
    if (usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -244,7 +257,9 @@ g4vk_GetImageMemoryRequirements2(VkDevice _device,
    const struct g4vk_physical_device *pdevice = device->physical;
 
    /* Every memory type is backed by the same kind of GEM BO; tiling lives
-    * in surface state, so any type can hold any image.
+    * in surface state, so any type can hold any image.  (The exception,
+    * the kernel tiling of X-tiled swapchain images, is set per dedicated
+    * allocation, below.)
     */
    const uint32_t type_bits = BITFIELD_MASK(pdevice->memory.type_count);
 
@@ -261,8 +276,12 @@ g4vk_GetImageMemoryRequirements2(VkDevice _device,
       switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *req = (void *)ext;
-         req->prefersDedicatedAllocation = false;
-         req->requiresDedicatedAllocation = false;
+         /* The kernel tiling of a swapchain image is a property of its BO,
+          * set by g4vk_AllocateMemory for the dedicated image (as hasvk,
+          * anv_image.c).  Common WSI always allocates them dedicated.
+          */
+         req->prefersDedicatedAllocation = image->vk.wsi_legacy_scanout;
+         req->requiresDedicatedAllocation = image->vk.wsi_legacy_scanout;
          break;
       }
       default:
@@ -270,6 +289,28 @@ g4vk_GetImageMemoryRequirements2(VkDevice _device,
          break;
       }
    }
+}
+
+/* A legacy-scanout image laid out X-tiled is only valid on a BO whose kernel
+ * tiling says so with the same stride: the X server reads the BO through
+ * that tiling.  WSI binds such an image to its own dedicated allocation
+ * (tiled by g4vk_AllocateMemory), and an image created with
+ * VkImageSwapchainCreateInfoKHR to the memory of a swapchain image created
+ * from the same create info, so this holds on every path the common code
+ * takes.  Anything else (memory not allocated dedicated for a scanout
+ * image) is refused rather than silently giving the X server a tiled
+ * layout on an untiled BO: the layout is fixed at vkCreateImage and cannot
+ * fall back to linear here.
+ */
+static bool
+image_bo_tiling_ok(const struct g4vk_image *image, const struct g4vk_bo *bo)
+{
+   if (!image->vk.wsi_legacy_scanout)
+      return true;
+   if (image->surf.tiling != ISL_TILING_X)
+      return bo->tiling == I915_TILING_NONE;
+   return bo->tiling == I915_TILING_X &&
+          bo->tiling_stride == image->surf.row_pitch_B;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -287,6 +328,9 @@ VKAPI_ATTR VkResult VKAPI_CALL
 g4vk_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount,
                       const VkBindImageMemoryInfo *pBindInfos)
 {
+   VK_FROM_HANDLE(g4vk_device, device, _device);
+   VkResult result = VK_SUCCESS;
+
    for (uint32_t i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(g4vk_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(g4vk_image, image, pBindInfos[i].image);
@@ -303,6 +347,23 @@ g4vk_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount,
             wsi_common_get_memory(swapchain_info->swapchain,
                                   swapchain_info->imageIndex);
          mem = g4vk_device_memory_from_handle(wsi_mem);
+      }
+
+      VkResult bind_result = VK_SUCCESS;
+      if (!image_bo_tiling_ok(image, mem->bo)) {
+         bind_result = g4vk_loud_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                                        "swapchain image (ISL tiling %d, "
+                                        "pitch %u) bound to memory with "
+                                        "kernel tiling %u, stride %u; "
+                                        "it needs its own dedicated "
+                                        "allocation",
+                                        (int)image->surf.tiling,
+                                        image->surf.row_pitch_B,
+                                        mem->bo->tiling,
+                                        mem->bo->tiling_stride);
+         result = bind_result;
+      } else if (swapchain_info != NULL &&
+                 swapchain_info->swapchain != VK_NULL_HANDLE) {
          image->bo = mem->bo;
          image->offset = 0;
       } else {
@@ -313,9 +374,9 @@ g4vk_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount,
       const VkBindMemoryStatusKHR *status =
          vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
       if (status != NULL && status->pResult != NULL)
-         *status->pResult = VK_SUCCESS;
+         *status->pResult = bind_result;
    }
-   return VK_SUCCESS;
+   return result;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -328,7 +389,10 @@ g4vk_GetImageSubresourceLayout2KHR(VkDevice _device, VkImage _image,
    const struct isl_surf *surf = &image->surf;
 
    /* Only meaningful for linear images, the only ones an application may
-    * access through a mapping.
+    * access through a mapping.  Common WSI also reads rowPitch of level 0
+    * of a swapchain image, linear or X-tiled, as the pixmap stride it
+    * passes to the X server; for X it is the tiled pitch, the stride the
+    * BO's kernel tiling was set with.
     */
    const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
    uint64_t offset_B;

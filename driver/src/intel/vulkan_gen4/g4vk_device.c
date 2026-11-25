@@ -793,6 +793,14 @@ g4vk_physical_device_try_create(struct vk_instance *vk_instance,
    if (debug_get_bool_option("G4VK_DEBUG_WC_PROBE", false))
       mesa_logi("g4vk: write-combined mmap probe passed on %s", path);
 
+   /* X-tiled swapchain images need the kernel tiling set on their BO for
+    * the X server (g4vk_bo_set_tiling).  The kernel turns SET_TILING into
+    * NONE when it cannot handle the bit-6 swizzle, so the returned mode is
+    * checked once here; without it swapchain images stay linear.
+    */
+   pdevice->scanout_x_tiled = devinfo.has_tiling_uapi &&
+                              g4vk_probe_set_tiling(fd);
+
    g4vk_physical_device_init_memory(pdevice);
 
    result = g4vk_physical_device_init_uuids(pdevice);

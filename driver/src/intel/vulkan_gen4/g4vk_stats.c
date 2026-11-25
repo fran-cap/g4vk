@@ -25,6 +25,7 @@ static const char *const stat_names[G4VK_STAT_COUNT] = {
 
 static const struct debug_control debug_control[] = {
    { "nostatecache", G4VK_DEBUG_NOSTATECACHE },
+   { "linearscanout", G4VK_DEBUG_LINEARSCANOUT },
    { NULL, 0 },
 };
 

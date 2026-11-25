@@ -41,6 +41,13 @@ struct g4vk_bo {
     */
    uint32_t exec_index;
    uint64_t exec_serial;
+
+   /* Kernel tiling of the object (I915_TILING_*, zero is NONE) and its
+    * stride, set only through g4vk_bo_set_tiling().  Non-zero only for the
+    * dedicated memory of an X-tiled swapchain image.
+    */
+   uint32_t tiling;
+   uint32_t tiling_stride;
 };
 
 VkResult g4vk_bo_create(struct g4vk_device *device, uint64_t size,
@@ -59,5 +66,36 @@ VkResult g4vk_bo_map(struct g4vk_device *device, struct g4vk_bo *bo);
  * coherent HOST_VISIBLE memory type on this non-LLC GPU.
  */
 VkResult g4vk_probe_wc_mmap(int fd, void *log_obj);
+
+/* ------------------------------------------------------------------------
+ * Kernel tiling (legacy I915_GEM_SET_TILING), for X-tiled swapchain images
+ * ------------------------------------------------------------------------ */
+
+/* Without modifiers the X server (crocus' dma-buf import) learns the tiling
+ * of a shared BO only from the kernel (DRM_IOCTL_I915_GEM_GET_TILING), so an
+ * X-tiled swapchain image needs the same tiling and stride set on its BO,
+ * before the BO is exported or used.  @tiling is I915_TILING_*.  Fails with
+ * VK_ERROR_OUT_OF_DEVICE_MEMORY, BO unchanged as far as g4vk knows, if the
+ * ioctl fails or the kernel returns another mode or stride (it silently
+ * degrades to NONE when it cannot handle the bit-6 swizzle).
+ */
+VkResult g4vk_bo_set_tiling(struct g4vk_device *device, struct g4vk_bo *bo,
+                            uint32_t tiling, uint32_t stride);
+
+/* A BO with kernel tiling must never be handed out again for another use
+ * (a BO cache would give a tiled object to a linear user): only untiled BOs
+ * may be recycled.
+ */
+static inline bool
+g4vk_bo_is_reusable(const struct g4vk_bo *bo)
+{
+   return bo->tiling == 0;
+}
+
+/* Probe used at physical-device creation: SET_TILING(X, 512) on a fresh
+ * object, then GET_TILING.  True only if both report X with that stride.
+ * Never fails the device: without it swapchain images stay linear.
+ */
+bool g4vk_probe_set_tiling(int fd);
 
 #endif /* G4VK_BO_H */

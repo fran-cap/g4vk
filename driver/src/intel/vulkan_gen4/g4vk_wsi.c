@@ -4,9 +4,12 @@
  *
  * Common WSI glue (pattern: src/intel/vulkan_hasvk/anv_wsi.c).  Swapchains
  * are the common code's: native images (same GPU as the X server) are
- * linear scanout images exported as dma-bufs (g4vk_image.c,
- * g4vk_GetMemoryFdKHR); presentation synchronisation is the kernel's
- * implicit fencing of the BOs written by the render target relocations.
+ * legacy scanout images exported as dma-bufs (g4vk_image.c,
+ * g4vk_GetMemoryFdKHR), X-tiled with the kernel tiling set on their
+ * dedicated BO (g4vk_AllocateMemory) when the kernel honours
+ * I915_GEM_SET_TILING, linear otherwise; presentation synchronisation is
+ * the kernel's implicit fencing of the BOs written by the render target
+ * relocations.
  */
 
 #include "g4vk_private.h"
@@ -36,7 +39,11 @@ g4vk_init_wsi(struct g4vk_physical_device *pdevice)
    if (result != VK_SUCCESS)
       return result;
 
-   /* Scanout on Gen4 is linear or X-tiled only; modifiers are not exposed. */
+   /* Modifiers are not exposed (no VK_EXT_image_drm_format_modifier), so
+    * native images take the legacy scanout path (wsi_common_drm.c): one
+    * dedicated allocation per image, tiling told to the X server through
+    * the kernel's GET_TILING.
+    */
    pdevice->wsi_device.supports_modifiers = false;
 
    pdevice->vk.wsi_device = &pdevice->wsi_device;

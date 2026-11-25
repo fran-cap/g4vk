@@ -105,6 +105,12 @@ struct g4vk_physical_device {
 
    uint64_t gtt_size;
 
+   /* The kernel honours I915_GEM_SET_TILING(X) (g4vk_probe_set_tiling):
+    * native swapchain images may be X-tiled (g4vk_image.c), unless
+    * G4VK_DEBUG=linearscanout.
+    */
+   bool scanout_x_tiled;
+
    struct {
       uint32_t type_count;
       struct g4vk_memory_type types[G4VK_MAX_MEMORY_TYPES];

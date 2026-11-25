@@ -23,6 +23,8 @@
  * G4VK_DEBUG is a comma-separated list:
  *   nostatecache  forget the emitted 3D state before every draw (the draw
  *                 state cache, once there is one, then re-emits everything).
+ *   linearscanout lay out native swapchain images linear, as before X-tiled
+ *                 scanout (g4vk_image.c), for A/B runs.
  */
 
 #ifndef G4VK_STATS_H
@@ -133,6 +135,7 @@ extern int g4vk_perf;
 extern uint32_t g4vk_debug;
 
 #define G4VK_DEBUG_NOSTATECACHE (1u << 0)
+#define G4VK_DEBUG_LINEARSCANOUT (1u << 8)
 
 struct g4vk_cmd_stats {
    uint64_t v[G4VK_STAT_CMD_COUNT];
