@@ -44,6 +44,8 @@ version above 2.35.
 | `toolchain/build-mesa.sh` | Mesa: configure, build, DESTDIR install, tarball |
 | `toolchain/build-cts.sh` | Vulkan CTS `deqp-vk` |
 | `toolchain/build-vulkan-tools.sh` | `vkcube`, `vkcubepp`, `vulkaninfo` (+ a newer Vulkan loader, optional) |
+| `toolchain/simtest.sh` | g4sim routine step: unit tests, generated corpus, corpus run (section 9) |
+| `toolchain/shim-gate.sh` | Gate B: vulkaninfo and dEQP-VK on the no-op drm-shim, compared with a reference run (section 9) |
 | `toolchain/run.ps1` | Windows entry point (Docker Desktop) |
 | `toolchain/run-wsl.sh` | Alternative entry point inside WSL (chroot, docker-in-WSL, native) |
 | `scripts/deploy-to-x200.ps1` | Copy artifacts to the laptop and unpack into a private prefix |
@@ -489,3 +491,119 @@ memory limit of half the host RAM (16 GB), cold ccache.
 | CTS disk use | 20-40 GB in the volume | source + externals + build tree |
 
 Replace this table with measured numbers after the first successful run.
+
+## 9. Host test actions: `simtest` and `shim-gate`
+
+Both run in the build container against what the last `-Action mesa` left in
+the shared volume, after checking that it was built from the same checkout
+(the volume is shared by every worktree; a mismatch stops the action with a
+message instead of testing another tree). One container at a time, as for
+builds.
+
+```
+.\toolchain\run.ps1 -Action simtest                                  # g4sim routine step
+.\toolchain\run.ps1 -Action simtest -ScriptArgs '--reference-only'   # corpus on lavapipe only
+.\toolchain\run.ps1 -Action simtest -ScriptArgs '--deqp','glsl.operator'
+.\toolchain\run.ps1 -Action shim-gate                                # gate B, smoke set
+.\toolchain\run.ps1 -Action shim-gate -ScriptArgs '--full'           # gate B, milestone groups
+.\toolchain\run.ps1 -Action shim-gate -ScriptArgs '--groups','api.smoke,glsl.loops','--against','/out/shim-gate/<build>/<time>'
+```
+
+Exit status of both: 0 pass, 1 fail, 2 setup error (passed through by
+`run.ps1`).
+
+Measured on 2026-11-25 (container with the 6 GiB cap, 12 jobs, replay and
+cmp still stubs): `simtest` 23-26 s, of which the corpus run (825 generated
+cases plus `tests/bugs`: every shader compiled by glslang, rendered on
+lavapipe and drawn on g4vk under the shim) 22-25 s wall, about 0.33 s of
+lavapipe per case; `shim-gate` smoke set 10 s, with counts equal to
+STATUS M1/M2 (`info` 20/0/3, `api.version_check` 2/0/1, `api.device_init`
+239/0/13, `memory.allocation` 202/0/0).
+
+The build directory and stage tree in the volume are shared with every
+other checkout and may be replaced by another build between two
+containers. When that matters, run the build and the test in one
+container:
+
+```
+.\toolchain\run.ps1 -Action shell -ScriptArgs 'bash /toolchain/build-mesa.sh && bash /toolchain/simtest.sh'
+```
+
+### `simtest` (`toolchain/simtest.sh`, design `docs/design/eu-simulator.md` 6.8)
+
+1. `meson test --suite g4sim` when the build was configured with `--tests`,
+   otherwise `g4sim selftest` over the example test files.
+2. `sim/gen-corpus.py --seed 1` writes the generated corpus (operators,
+   built-ins, control flow; about 800 cases) to `/work/sim/<build>/gen`.
+3. `sim/run-corpus.py` over `sim/tests/bugs`, `sim/tests/shaders` (if
+   present) and the generated corpus, against `driver/ci/g4sim-fails.txt`
+   (no file: empty baseline). Per shader test: reference render on
+   lavapipe, probes, draw on g4vk under the no-op shim with
+   `G4VK_DEBUG=capture`, `g4sim replay`, `g4sim cmp`. A step whose program
+   is still a stub ("not implemented (P<n>)") or a missing capture while the
+   driver has no capture hook is reported as `Unimplemented` with checker
+   `STUB`; STUB results are counted in the summary and do not fail the run
+   unless `--stub-fails` is given.
+4. With `--deqp GROUPS`: `deqp-vk` under the shim with `G4VK_DEBUG=capture`,
+   then `g4sim lint` over the captures.
+
+Results: `artifacts\sim\g4vk-<hash>\` (`summary.txt`,
+`corpus-results.csv`, `corpus-failures.csv`); work directories of
+non-passing tests in `/work/sim/g4vk-<hash>/corpus/work/`.
+`g4sim_vkrun` can also be run alone, e.g. against lavapipe:
+
+```
+B=/work/build/mesa-core2
+$B/src/intel/vulkan_gen4/sim/g4sim_vkrun --icd $B/src/gallium/targets/lavapipe/libvulkan_lvp.so \
+    --out /tmp/ref /driver/src/intel/vulkan_gen4/sim/tests/bugs/math-scalar-pow.g4t
+$B/src/intel/vulkan_gen4/sim/g4sim_vkrun --icd $B/src/intel/vulkan_gen4/libvulkan_intel_gen4.so \
+    --shim $B/src/intel/tools/libintel_noop_drm_shim.so --capture-dir /tmp/cap \
+    /driver/src/intel/vulkan_gen4/sim/tests/bugs/math-scalar-pow.g4t
+```
+
+The environment it sets is listed at the top of `sim/g4sim_vkrun.c`
+(`MESA_SHADER_CACHE_DISABLE=true`; with `--capture-dir`
+`G4VK_DEBUG=...,capture`, `G4VK_CAPTURE_DIR`, `G4VK_CAPTURE_FILTER=app`,
+`G4VK_CAPTURE_MAX=1`, `G4VK_CAPTURE_NOTE=<test name>`; with `--shim`
+`LD_PRELOAD=<shim>` and `INTEL_STUB_GPU_PLATFORM=g4x`, applied by
+re-executing itself once).
+
+### `shim-gate` (`toolchain/shim-gate.sh`, "gate B")
+
+The scripted form of the pre-check that `driver/STATUS.md` records for every
+milestone and that was run by hand until now, on the stage tree of the last
+build (`/work/stage/mesa-<march>`):
+
+1. `vulkaninfo --summary`, plain and `--show-formats --show-promoted-structs`
+   with only the gen4 ICD under the shim (`INTEL_STUB_GPU_PLATFORM=g4x`):
+   exit 0, GM45 listed.
+2. The shim as `hsw`, `ilk`, `brw`: refused, no crash.
+3. `deqp-runner` (`/work/tools/deqp-runner`, 0.20.3, installed in the volume
+   with cargo; not part of the image) over the named groups of the vk-main
+   mustpass with `--renderer-check GM45`, then a per-case comparison with
+   the newest earlier PASS run (or `--against DIR`, `--against none`). FAIL
+   on any Pass -> non-Pass (Flake reported, not counted) and on any Crash,
+   Timeout or Missing that the reference does not have, apart from the
+   recorded shim classes listed in the script (occlusion-query WAIT cases,
+   the device-lost image case after them, the CTS's NULL
+   `vkCreateRenderPass2` call).
+
+Default groups: `info`, `api.version_check`, `api.device_init`, `api.smoke`,
+`api.object_management.single`, `memory.allocation`,
+`draw.renderpass.simple_draw`, `glsl.builtin.function.common`. `--full`: the
+M6 groups. Results: `artifacts\shim-gate\g4vk-<hash>\<UTC time>\`
+(`summary.txt`, `VERDICT`, vulkaninfo logs, per group `results.csv`); the raw
+deqp-runner output of the last run stays in `/work/shim-gate/last/`.
+
+### `build-mesa.sh` options for the simulator
+
+- The driver hash in the artifact name leaves out `sim/` except
+  `sim/g4sim_capture_format.h` (compiled into the driver): a simulator-only
+  change does not rename the driver build.
+- `--skip-patches`: experiment build without `driver/patches/*.patch` (for
+  fixtures from the unpatched elk). It builds into
+  `/work/build/mesa-<march>-nopatches` (refuses the normal build directory),
+  stages into `/work/stage/mesa-<march>-nopatches`, records
+  `g4vk_patches=SKIPPED` in `X200-BUILD-INFO.txt`, and names the artifact
+  `x200-mesa-<version>-<sha>-g4vk-<hash>-EXPERIMENT-nopatches-<march>.tar.zst`.
+  The next normal build re-applies the patches to the shared source tree.
