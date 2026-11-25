@@ -7,9 +7,10 @@
 # in <outdir>/{cache,nocache}/toggle-<class>.ppm and the outputs (counters
 # with G4VK_PERF=1 on stderr) next to them.  Prints one line per class:
 # "same" or "DIFFERS".  A difference is a missed invalidation, a stale
-# compare or a program signature that misses an input.  The stats and
-# subpass classes have parts without a visible effect (an occlusion query,
-# a 4x target that is not resolved): those parts are covered by the
+# compare or a program signature that misses an input.  The stats,
+# statskill, subpass, rtunused and msmask classes have parts without a
+# visible effect (an occlusion query, a second or a 4x target that is not
+# resolved): those parts are covered by the
 # differential mode of g4val only.  The environment selects the driver (on the X200s:
 # X200_VK=gen4 source ~/x200-mesa/x200-env.sh).  Exit 1 if any image
 # differs or a run failed.
@@ -23,7 +24,8 @@ rc=0
 for c in viewport scissor blendconst bias pc vb ib desc pipe stencil cull \
          clear indirect descalt descupd all \
          stenciltest depthtest biasline polymode cullfb cullline flipline \
-         samplemask stats prim fsswap vsswap subpass blitswz progs; do
+         samplemask stats prim fsswap vsswap subpass blitswz \
+         statskill rtunused msmask progs; do
   G4VK_PERF=${G4VK_PERF:-1} G4B_DUMP="$OUT/cache/toggle-$c.ppm" \
     "$HERE/g4bench" toggle "$c" "$FRAMES" > "$OUT/cache/toggle-$c.txt" 2>&1
   r1=$?

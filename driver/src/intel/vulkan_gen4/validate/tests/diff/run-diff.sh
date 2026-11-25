@@ -102,7 +102,7 @@ build_g4bench() {   # once per invocation, from /driver/tools/g4bench
   # $RES/gen for committing.
   local h v s
   mkdir -p "$RES/gen"
-  for h in fs_flat2:fs_flat2_spv:flat2.frag vs2:vs2_spv:b2.vert vs_ps:vs_ps_spv:bps.vert; do
+  for h in fs_flat2:fs_flat2_spv:flat2.frag vs2:vs2_spv:b2.vert vs_ps:vs_ps_spv:bps.vert fs_mrt2:fs_mrt2_spv:mrt2.frag; do
     IFS=: read -r h v s <<< "$h"
     [ -f "$TMP/g4bench/$h.h" ] && continue
     (cd "$TMP/g4bench" && glslangValidator -V --target-env vulkan1.1 --vn "$v" \
@@ -210,7 +210,7 @@ phase_real() {
   done
 }
 
-PROG_CLASSES="stenciltest depthtest biasline polymode cullfb cullline flipline samplemask stats prim fsswap vsswap subpass blitswz"
+PROG_CLASSES="stenciltest depthtest biasline polymode cullfb cullline flipline samplemask stats prim fsswap vsswap subpass blitswz statskill rtunused msmask"
 
 # The toggle classes in which consecutive draws differ in the input that
 # signature fault N leaves out (tests/diff/faults/README.md).
@@ -222,13 +222,15 @@ fault_classes() {
     8|9) echo depthtest ;;
     10) echo biasline bias cullline ;;
     11|12) echo biasline ;;
-    13|21|25|26|27) echo subpass ;;
+    13|25|26) echo subpass ;;
+    21) echo rtunused subpass ;;
+    27) echo msmask subpass ;;
     14) echo polymode ;;
     15) echo cullline cullfb ;;
     16) echo cullline ;;
     17) echo flipline ;;
     18|19) echo samplemask ;;
-    20) echo stats ;;
+    20) echo statskill stats ;;
     22) echo prim ;;
     23) echo blitswz ;;
     24) echo blitswz clear ;;

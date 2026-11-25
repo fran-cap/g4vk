@@ -62,7 +62,12 @@
  *        do not tell apart), subpass (render target unused, depth and
  *        stencil aspects, 4 samples, depth format, one subpass per draw),
  *        blitswz (blits from a swizzled and an unswizzled source between
- *        application draws).  Compare with
+ *        application draws), statskill (occlusion query around a
+ *        depth-tested draw whose FS kills: alpha to coverage), rtunused
+ *        (two colour attachments, the second UNUSED in every other
+ *        subpass, an FS writing both), msmask (1x and 4x subpasses with
+ *        the same FS and sample mask 0x5).  "progs" has more rows than the
+ *        target: the last draws over row 0.  Compare with
  *        G4VK_DEBUG=nostatecache,noprogcache.
  *
  * Output per run: ms per frame (record, submit, wait), CPU time per frame,
@@ -93,6 +98,7 @@
 #include "fs_tex.h"
 #include "fs_tex4.h"
 #include "fs_flat2.h"
+#include "fs_mrt2.h"
 #include "vs2.h"
 #include "vs_ps.h"
 #include "cs_ssbo.h"
@@ -852,7 +858,7 @@ enum {
    T_PIPE, T_STENCIL, T_CULL, T_CLEAR, T_INDIRECT, T_DESCALT, T_DESCUPD,
    T_STENCILTEST, T_DEPTHTEST, T_BIASLINE, T_POLYMODE, T_CULLFB, T_CULLLINE,
    T_FLIPLINE, T_SAMPLEMASK, T_STATS, T_PRIM, T_FSSWAP, T_VSSWAP,
-   T_SUBPASS, T_BLITSWZ,
+   T_SUBPASS, T_BLITSWZ, T_STATSKILL, T_RTUNUSED, T_MSMASK,
    T_COUNT
 };
 #define T_FIRST_PROG T_STENCILTEST
@@ -861,7 +867,7 @@ static const char *const toggle_names[T_COUNT] = {
    "pipe", "stencil", "cull", "clear", "indirect", "descalt", "descupd",
    "stenciltest", "depthtest", "biasline", "polymode", "cullfb", "cullline",
    "flipline", "samplemask", "stats", "prim", "fsswap", "vsswap",
-   "subpass", "blitswz" };
+   "subpass", "blitswz", "statskill", "rtunused", "msmask" };
 
 #define TG_GRID  16                       /* cells per row and column */
 #define TG_CELLS (TG_GRID * TG_GRID)
@@ -870,6 +876,23 @@ static const char *const toggle_names[T_COUNT] = {
 #define TG_REGION_B ((VkDeviceSize)TG_CELLS * 6 * sizeof(struct vertex))
 
 #define TG_SUBPASSES TG_GRID             /* subpass class: one per draw */
+
+/* Cell of draw @k in @row.  "progs" has more rows than the target: rows
+ * from TG_GRID on draw over row 0 again (only classes without occlusion
+ * queries are that far down the list).
+ */
+#define TG_CELL(row, k) ((((row) * TG_GRID) + (k)) % TG_CELLS)
+
+/* A render pass of TG_SUBPASSES subpasses that alternate between two
+ * attachment configurations (rtunused, msmask), one pipeline per subpass,
+ * one draw each.  ok false: an attachment property is missing.
+ */
+struct altpass {
+   int ok;
+   VkRenderPass rp;
+   VkFramebuffer fb;
+   VkPipeline pipe[TG_SUBPASSES];
+};
 
 struct toggle {
    struct gfx g;                 /* layout, sets, colour target */
@@ -897,6 +920,15 @@ struct toggle {
    /* blitswz: blits from an unswizzled and a swizzled source. */
    int blit_ok;
    VkImage blit_src[2];
+   /* statskill: alpha to coverage (a killing FS) with the depth test, every
+    * other draw inside an occlusion query.
+    */
+   VkPipeline a2c_depth;
+   /* rtunused: two colour attachments, the second UNUSED in odd subpasses,
+    * an FS writing both; msmask: 1x and 4x subpasses with the same FS and
+    * a partial sample mask.
+    */
+   struct altpass rtunused, msmask;
    VkBuffer vb[2], ib16, ib32, indirect;
    /* descalt: four sets, textures A B C A; descupd: one set whose texture
     * is rewritten, from upd_tex.
@@ -922,6 +954,8 @@ struct tpipe_opts {
    uint32_t stencil_write;       /* write mask */
    VkStencilOp stencil_pass;     /* 0 = KEEP */
    int sample_mask_zero, alpha_to_coverage;
+   uint32_t sample_mask;         /* nonzero: pSampleMask (unless zero mask) */
+   uint32_t rt_count;            /* colour attachments, 0: 1 */
    VkSampleCountFlagBits samples;   /* 0: 1 sample */
    VkRenderPass rp;              /* 0: the toggle render pass */
    uint32_t subpass;
@@ -974,8 +1008,11 @@ make_toggle_pipeline(struct toggle *t, VkShaderModule vsm,
       VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
    ms.rasterizationSamples = o->samples ? o->samples : VK_SAMPLE_COUNT_1_BIT;
    const VkSampleMask zero_mask = 0;
+   const VkSampleMask part_mask = o->sample_mask;
    if (o->sample_mask_zero)
       ms.pSampleMask = &zero_mask;
+   else if (o->sample_mask)
+      ms.pSampleMask = &part_mask;
    ms.alphaToCoverageEnable = o->alpha_to_coverage ? VK_TRUE : VK_FALSE;
    VkPipelineDepthStencilStateCreateInfo dss = {
       VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
@@ -999,21 +1036,22 @@ make_toggle_pipeline(struct toggle *t, VkShaderModule vsm,
       dss.front = st;
       dss.back = st;
    }
-   VkPipelineColorBlendAttachmentState cba = { 0 };
-   cba.colorWriteMask = 0xf;
+   VkPipelineColorBlendAttachmentState cba[2] = { { 0 }, { 0 } };
+   cba[0].colorWriteMask = 0xf;
    if (o->blend_const) {
-      cba.blendEnable = VK_TRUE;
-      cba.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
-      cba.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
-      cba.colorBlendOp = VK_BLEND_OP_ADD;
-      cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-      cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-      cba.alphaBlendOp = VK_BLEND_OP_ADD;
+      cba[0].blendEnable = VK_TRUE;
+      cba[0].srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+      cba[0].dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+      cba[0].colorBlendOp = VK_BLEND_OP_ADD;
+      cba[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+      cba[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+      cba[0].alphaBlendOp = VK_BLEND_OP_ADD;
    }
+   cba[1] = cba[0];
    VkPipelineColorBlendStateCreateInfo cb = {
       VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
-   cb.attachmentCount = 1;
-   cb.pAttachments = &cba;
+   cb.attachmentCount = o->rt_count == 2 ? 2 : 1;
+   cb.pAttachments = cba;
    const VkDynamicState dyn[] = {
       VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
       VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS,
@@ -1355,6 +1393,194 @@ toggle_init_subpass(struct toggle *t, VkShaderModule vsm, VkShaderModule flat,
    t->sub_ok = 1;
 }
 
+/* A TG_SIZE square colour attachment of its own (never sampled or read). */
+static VkImageView
+alt_image(VkFormat fmt, VkSampleCountFlagBits samples)
+{
+   VkImageCreateInfo ii = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+   ii.imageType = VK_IMAGE_TYPE_2D;
+   ii.format = fmt;
+   ii.extent = (VkExtent3D) { TG_SIZE, TG_SIZE, 1 };
+   ii.mipLevels = 1;
+   ii.arrayLayers = 1;
+   ii.samples = samples;
+   ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+   ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   VkImage img;
+   CHECK(vkCreateImage(dev, &ii, NULL, &img));
+   VkMemoryRequirements req;
+   vkGetImageMemoryRequirements(dev, img, &req);
+   VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL,
+                               req.size, mem_type(req.memoryTypeBits, 0) };
+   VkDeviceMemory m;
+   CHECK(vkAllocateMemory(dev, &ai, NULL, &m));
+   CHECK(vkBindImageMemory(dev, img, m, 0));
+   VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+   vi.image = img;
+   vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+   vi.format = fmt;
+   vi.subresourceRange = (VkImageSubresourceRange) {
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+   VkImageView view;
+   CHECK(vkCreateImageView(dev, &vi, NULL, &view));
+   return view;
+}
+
+/* An altpass over the toggle colour target (attachment 0, continued from
+ * the toggle pass) and attachment 1 of its own (@samples1 samples).  Even
+ * subpasses use the colour references @even[0..count), odd ones @odd
+ * (VK_ATTACHMENT_UNUSED allowed); attachments a subpass does not use are
+ * preserved.  @pe / @po: the pipelines of even / odd subpasses (render
+ * pass and subpass filled in here).
+ */
+static void
+toggle_init_altpass(struct toggle *t, struct altpass *a,
+                    VkSampleCountFlagBits samples1, uint32_t count,
+                    const uint32_t *even, const uint32_t *odd,
+                    VkShaderModule vsm, struct tpipe_opts pe,
+                    struct tpipe_opts po)
+{
+   VkAttachmentDescription att[2];
+   memset(att, 0, sizeof(att));
+   for (uint32_t i = 0; i < 2; i++) {
+      att[i].format = VK_FORMAT_R8G8B8A8_UNORM;
+      att[i].samples = i == 0 ? VK_SAMPLE_COUNT_1_BIT : samples1;
+      att[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      att[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      att[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      att[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      att[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      att[i].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+   }
+   /* The colour target continues from the toggle render pass. */
+   att[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   att[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+   att[0].initialLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+   att[0].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+   const VkImageView views[2] = {
+      make_view(t->g.rt, VK_FORMAT_R8G8B8A8_UNORM, 1),
+      alt_image(VK_FORMAT_R8G8B8A8_UNORM, samples1) };
+
+   VkSubpassDescription sub[TG_SUBPASSES];
+   VkAttachmentReference cref[TG_SUBPASSES][2];
+   uint32_t preserve[TG_SUBPASSES][2];
+   VkSubpassDependency dep[TG_SUBPASSES];
+   memset(sub, 0, sizeof(sub));
+   memset(dep, 0, sizeof(dep));
+   for (uint32_t k = 0; k < TG_SUBPASSES; k++) {
+      const uint32_t *refs = (k & 1) ? odd : even;
+      uint32_t used = 0, np = 0;
+      for (uint32_t i = 0; i < count; i++) {
+         cref[k][i] = (VkAttachmentReference) {
+            refs[i], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+         if (refs[i] != VK_ATTACHMENT_UNUSED)
+            used |= 1u << refs[i];
+      }
+      for (uint32_t i = 0; i < 2; i++) {
+         if (!(used & (1u << i)))
+            preserve[k][np++] = i;
+      }
+      sub[k].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+      sub[k].colorAttachmentCount = count;
+      sub[k].pColorAttachments = cref[k];
+      sub[k].preserveAttachmentCount = np;
+      sub[k].pPreserveAttachments = preserve[k];
+      dep[k].srcSubpass = k == 0 ? VK_SUBPASS_EXTERNAL : k - 1;
+      dep[k].dstSubpass = k;
+      dep[k].srcStageMask = k == 0 ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT :
+         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+      dep[k].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+      dep[k].srcAccessMask = k == 0 ? VK_ACCESS_MEMORY_WRITE_BIT :
+         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      dep[k].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+   }
+   VkRenderPassCreateInfo rpi = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+   rpi.attachmentCount = 2;
+   rpi.pAttachments = att;
+   rpi.subpassCount = TG_SUBPASSES;
+   rpi.pSubpasses = sub;
+   rpi.dependencyCount = TG_SUBPASSES;
+   rpi.pDependencies = dep;
+   CHECK(vkCreateRenderPass(dev, &rpi, NULL, &a->rp));
+   VkFramebufferCreateInfo fi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+   fi.renderPass = a->rp;
+   fi.attachmentCount = 2;
+   fi.pAttachments = views;
+   fi.width = TG_SIZE;
+   fi.height = TG_SIZE;
+   fi.layers = 1;
+   CHECK(vkCreateFramebuffer(dev, &fi, NULL, &a->fb));
+   for (uint32_t k = 0; k < TG_SUBPASSES; k++) {
+      struct tpipe_opts o = (k & 1) ? po : pe;
+      o.rp = a->rp;
+      o.subpass = k;
+      a->pipe[k] = make_toggle_pipeline(t, vsm, &o);
+   }
+   a->ok = 1;
+}
+
+/* The rtunused and msmask classes (program signature fields rt_valid and
+ * samples, faults 21 and 27 of the validator's differential mode).
+ */
+static void
+toggle_init_alt(struct toggle *t, VkShaderModule vsm, VkShaderModule flat,
+                VkShaderModule mrt2)
+{
+   const VkFrontFace ccw = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+   /* rtunused: colour attachments {target, own} and {target, UNUSED}: the
+    * FS writes both locations, the valid render-target mask is 3 and 1.
+    */
+   const uint32_t both[2] = { 0, 1 }, first[2] = { 0, VK_ATTACHMENT_UNUSED };
+   const struct tpipe_opts two = { .fs = mrt2, .front = ccw, .rt_count = 2 };
+   toggle_init_altpass(t, &t->rtunused, VK_SAMPLE_COUNT_1_BIT, 2, both, first,
+                       vsm, two, two);
+
+   /* msmask: the target (1x) and a 4x attachment of its own (invisible),
+    * both drawn with sample mask 0x5: a partial mask at 4x (discards
+    * samples in the FS), the full mask of one sample at 1x.
+    */
+   VkPhysicalDeviceProperties props;
+   vkGetPhysicalDeviceProperties(pdev, &props);
+   if (!(props.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT)) {
+      printf("toggle: no 4x colour attachments: msmask skipped\n");
+      return;
+   }
+   const uint32_t one[1] = { 0 }, four[1] = { 1 };
+   const struct tpipe_opts m1 = { .fs = flat, .front = ccw, .sample_mask = 0x5 };
+   struct tpipe_opts m4 = m1;
+   m4.samples = VK_SAMPLE_COUNT_4_BIT;
+   toggle_init_altpass(t, &t->msmask, VK_SAMPLE_COUNT_4_BIT, 1, one, four,
+                       vsm, m1, m4);
+}
+
+static void toggle_base_state(struct toggle *t, VkCommandBuffer cmd);
+
+/* rtunused, msmask: one draw per subpass of @a (outside the toggle pass). */
+static void
+toggle_alt_row(struct toggle *t, const struct altpass *a, VkCommandBuffer cmd,
+               uint32_t row)
+{
+   VkClearValue cv[2];
+   memset(cv, 0, sizeof(cv));
+   cv[1].color.float32[3] = 1.0f;
+   VkRenderPassBeginInfo bi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+   bi.renderPass = a->rp;
+   bi.framebuffer = a->fb;
+   bi.renderArea = (VkRect2D) { { 0, 0 }, { TG_SIZE, TG_SIZE } };
+   bi.clearValueCount = 2;
+   bi.pClearValues = cv;
+   vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+   toggle_base_state(t, cmd);
+   for (uint32_t k = 0; k < TG_SUBPASSES; k++) {
+      if (k > 0)
+         vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, a->pipe[k]);
+      vkCmdDraw(cmd, 6, 1, TG_CELL(row, k) * 6, 0);
+   }
+   vkCmdEndRenderPass(cmd);
+}
+
 /* The blitswz class: two 16x16 blit sources, R8G8B8A8_UNORM (no shader
  * swizzle) and B4G4R4A4_UNORM_PACK16 (sampled through a swizzle in the
  * blit program's key, g4vk_formats.c sfmt).
@@ -1571,6 +1797,10 @@ toggle_init(struct toggle *t)
       .fs = flat, .front = ccw, .sample_mask_zero = 1 });
    t->a2c = make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
       .fs = flat, .front = ccw, .alpha_to_coverage = 1 });
+   /* statskill: z = 0 passes LESS against the cleared 0.01. */
+   t->a2c_depth = make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
+      .fs = flat, .front = ccw, .alpha_to_coverage = 1, .depth = 1,
+      .depth_op = VK_COMPARE_OP_LESS });
    t->flat2 = make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
       .fs = flat2_m, .front = ccw });
    t->vs2 = make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
@@ -1615,6 +1845,7 @@ toggle_init(struct toggle *t)
    CHECK(vkCreateQueryPool(dev, &qpi, NULL, &t->queries));
    toggle_init_subpass(t, vsm, flat, dfmt);
    toggle_init_blit(t);
+   toggle_init_alt(t, vsm, flat, module(fs_mrt2_spv, sizeof(fs_mrt2_spv)));
 
    t->vb[0] = toggle_vb(0.1f);
    t->vb[1] = toggle_vb(0.25f);
@@ -1886,6 +2117,20 @@ toggle_draw(struct toggle *t, VkCommandBuffer cmd, int cls, uint32_t k,
        */
       query = k & 1;
       break;
+   case T_STATSKILL:
+      /* As stats, with an FS that kills (alpha to coverage, alpha 0.6:
+       * drawn) under the depth test: the windower statistics workaround
+       * of a promoted early-depth kill (elk_fs_thread_payload.cpp) is then
+       * in the WM kernel, so the occlusion query selects another program.
+       */
+      if (k == 0) {
+         const float pc[8] = { 1, 1, 0, 0, 1, 1, 1, 0.6f };
+         vkCmdPushConstants(cmd, t->g.layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                            32, pc);
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->a2c_depth);
+      }
+      query = k & 1;
+      break;
    case T_PRIM:
       /* Triangles, lines, points of the same six vertices. */
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->prim[k % 3]);
@@ -2028,37 +2273,51 @@ static int
 toggle_row_class(const struct toggle *t, uint32_t row)
 {
    if (t->cls >= 0)
-      return t->cls;
+      return row < TG_GRID ? t->cls : -1;
    const int first = t->cls == -1 ? 0 : T_FIRST_PROG;
    const int end = t->cls == -1 ? T_FIRST_PROG : T_COUNT;
    return first + (int)row < end ? first + (int)row : -1;
+}
+
+/* Rows of the run: TG_GRID for one class, one per class for all / progs. */
+static uint32_t
+toggle_rows(const struct toggle *t)
+{
+   return t->cls == -1 ? T_FIRST_PROG :
+          t->cls == -3 ? T_COUNT - T_FIRST_PROG : TG_GRID;
 }
 
 static void
 record_toggle(VkCommandBuffer cmd, void *ctx)
 {
    struct toggle *t = ctx;
-   if (t->cls == T_STATS || t->cls == -3)
+   if (t->cls == T_STATS || t->cls == T_STATSKILL || t->cls == -3)
       vkCmdResetQueryPool(cmd, t->queries, 0, TG_CELLS);
    toggle_begin_pass(t, cmd, 0);
-   for (uint32_t row = 0; row < TG_GRID; row++) {
+   for (uint32_t row = 0; row < toggle_rows(t); row++) {
       const int cls = toggle_row_class(t, row);
       if (cls < 0)
          break;
-      if (cls == T_SUBPASS || cls == T_BLITSWZ) {
-         if (cls == T_SUBPASS ? !t->sub_ok : !t->blit_ok)
+      if (cls == T_SUBPASS || cls == T_BLITSWZ || cls == T_RTUNUSED ||
+          cls == T_MSMASK) {
+         const struct altpass *a = cls == T_RTUNUSED ? &t->rtunused :
+                                   cls == T_MSMASK ? &t->msmask : NULL;
+         if (cls == T_SUBPASS ? !t->sub_ok : cls == T_BLITSWZ ? !t->blit_ok :
+             !a->ok)
             continue;
          vkCmdEndRenderPass(cmd);
          if (cls == T_SUBPASS)
             toggle_subpass_row(t, cmd, row);
-         else
+         else if (cls == T_BLITSWZ)
             toggle_blit_row(t, cmd, row);
+         else
+            toggle_alt_row(t, a, cmd, row);
          toggle_begin_pass(t, cmd, 1);
          continue;
       }
       toggle_base_state(t, cmd);
       for (uint32_t k = 0; k < TG_GRID; k++)
-         toggle_draw(t, cmd, cls, k, row * TG_GRID + k);
+         toggle_draw(t, cmd, cls, k, TG_CELL(row, k));
    }
    vkCmdEndRenderPass(cmd);
 }
@@ -2085,9 +2344,8 @@ run_toggle(const char *cls, int frames)
    toggle_init(&t);
    char label[96];
    snprintf(label, sizeof(label), "toggle %s", cls);
-   const int rows = t.cls == -1 ? T_FIRST_PROG :
-                    t.cls == -3 ? T_COUNT - T_FIRST_PROG : TG_GRID;
-   run_frames(label, frames, record_toggle, &t, rows * TG_GRID, "draw");
+   run_frames(label, frames, record_toggle, &t, toggle_rows(&t) * TG_GRID,
+              "draw");
    checksum(&t.g);
    return 0;
 }

@@ -70,14 +70,14 @@ the clean driver every class is EQUAL.
 | 17 | `flip_y` | `flipline`, `progs` | DIFF: CLIP kernel (unfilled winding under a negative viewport height) |
 | 18 | `sample_mask` | `samplemask`, `progs` | DIFF: WM_STATE Pixel Shader Kills Pixel, WM kernel |
 | 19 | `alpha_to_coverage` | `samplemask`, `progs` | DIFF: WM_STATE Pixel Shader Kills Pixel, WM kernel |
-| 20 | `statistics` | `stats`, `progs` | EQUAL, not detectable with these classes: see below |
-| 21 | `rt_valid` | `subpass` | EQUAL, not detectable with these classes: see below |
+| 20 | `statistics` | `statskill`, `stats`, `progs` | DIFF in `statskill` and `progs` (2026-11-25): WM kernel, 336 against 352 bytes (the windower statistics workaround of a killing FS under the depth test); `stats` alone stays EQUAL |
+| 21 | `rt_valid` | `rtunused`, `subpass`, `progs` | DIFF in `rtunused` and `progs` (2026-11-25): WM kernel, 400 against 256 bytes (render-target writes of the second location); `subpass` alone stays EQUAL |
 | 22 | `reduced` (primitive class) | `prim`, `progs` | DIFF: CLIP_STATE and the CLIP/SF kernels |
 | 23 | `internal_swizzle` | `blitswz`, `progs` | DIFF: the blit's WM kernel (swizzle in the texture key) |
 | 24 | `internal_tex` | `blitswz`, `clear`, `progs` | EQUAL, redundant: see below |
 | 25 | `has_depth` | `subpass` | EQUAL, redundant: see below |
 | 26 | `has_stencil` | `subpass`, `progs` | DIFF: COLOR_CALC_STATE stencil fields (X8_D24 after D24S8) |
-| 27 | `samples` | `subpass` | EQUAL, not detectable with these classes: see below |
+| 27 | `samples` | `msmask`, `subpass`, `progs` | DIFF in `msmask` and `progs` (2026-11-25): WM_STATE Pixel Shader Kills Pixel and the WM kernel (sample mask 0x5 is partial at 4x only); `subpass` alone stays EQUAL |
 | 28 | `vs` | `vsswap`, `progs` | EQUAL, redundant: see below |
 
 Fields whose omission is EQUAL, and why (redundant: no workload can
@@ -103,26 +103,28 @@ detect it; not detected: these classes do not reach a case that would):
   without a depth attachment was created for a subpass without one, and
   the runtime then leaves its depth state out, so `depth_test`,
   `depth_write` and the bias block are already zero.
-- **`rt_valid` (21): not detected.** The `subpass` class has one colour
+- **`rt_valid` (21): detected by `rtunused` since P7.** The `subpass` class has one colour
   attachment, UNUSED in subpass B. With no colour attachment format the
   pipeline has no colour blend state, so the colour write mask is zero,
   no colour is written and the PS is not dispatched either way; the
   FS variant the collision selects is then never in force. A collision
   that matters needs two colour attachments with one UNUSED (an FS
-  writing both locations); g4bench has no such FS yet.
-- **`samples` (27): not detected.** With a full sample mask, no alpha to
+  writing both locations): the `rtunused` class (FS `shaders/mrt2.frag`).
+- **`samples` (27): detected by `msmask` since P7.** With a full sample mask, no alpha to
   coverage and an FS that reads no sample state, the 1-sample and
   4-sample variants of the flat FS are the same kernel (4x MSAA is
   supersampling; the sample count reaches the FS only through the
-  sample mask lowering). A 4x subpass with a partial `pSampleMask` would
-  tell them apart.
-- **`statistics` (20): not detected.** `stats_wm` changes the WM kernel
+  sample mask lowering). The `msmask` class alternates a 1x and a 4x
+  subpass with the same FS and `pSampleMask` 0x5, which is partial at 4x
+  only.
+- **`statistics` (20): detected by `statskill` since P7.** `stats_wm` changes the WM kernel
   only for the windower workaround of an FS that kills pixels in a
   promoted early-depth mode (`elk_fs_thread_payload.cpp`); the flat FS of
   the `stats` class kills nothing, so the variants are the same kernel,
   and COLOR_CALC_STATE takes its Statistics Enable from the draw state,
-  not from the programs. Detecting it needs the occlusion query around a
-  depth-tested draw with discard, sample mask or alpha to coverage.
+  not from the programs. The `statskill` class puts every other draw of
+  an alpha-to-coverage pipeline (a killing FS) with the depth test inside
+  an occlusion query.
 
 Over-specified fields (they cause misses, not wrong programs):
 `cull_mode`, `front_ccw` and `flip_y` for filled triangles (except
