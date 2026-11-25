@@ -11,6 +11,10 @@
  *    g4vk-batchcheck check [--waivers F] [--rules SPEC] [--jsonl F]
  *                          [--summary] FILE.g4x...
  *    g4vk-batchcheck diff A.g4rec B.g4rec [--jsonl F]
+ *    g4vk-batchcheck record [--debug STR] [--rules] OUT.g4rec FILE.g4x...
+ *                          (P5: canonical records of shim captures, in
+ *                          stream/execbuf order; --debug names the run's
+ *                          G4VK_DEBUG in the header)
  *
  * Exit status: 0 success / gate passed, 1 findings above WARN (check) or
  * differences (diff), 2 usage or I/O error, 3 not implemented yet.
@@ -21,7 +25,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <dirent.h>
+
 #include "util/ralloc.h"
+#include "util/u_dynarray.h"
 
 #include "../g4val.h"
 #include "../g4val_spec.h"
@@ -39,7 +46,9 @@ usage(FILE *out)
          "  g4vk-batchcheck rules [--markdown]\n"
          "  g4vk-batchcheck check [--waivers F] [--rules SPEC] [--jsonl F]\n"
          "                        [--summary] FILE.g4x...\n"
-         "  g4vk-batchcheck diff A.g4rec B.g4rec [--jsonl F]\n", out);
+         "  g4vk-batchcheck diff A.g4rec B.g4rec [--jsonl F]\n"
+         "  g4vk-batchcheck record [--debug STR] [--rules] OUT.g4rec FILE.g4x...\n",
+         out);
 }
 
 static bool
@@ -251,6 +260,166 @@ cmd_check(int argc, char **argv)
    return status;
 }
 
+/* `record`: the canonical record of every execbuf in the files, in
+ * (stream, execbuf) order whatever the order of the arguments (the shim
+ * writes one file per execbuf, exec-<pid>-<stream>-<seq>.g4x).
+ */
+struct record_item {
+   uint64_t stream, seq;
+   const char *path;
+   uint32_t index;
+};
+
+static int
+cmp_record_item(const void *pa, const void *pb)
+{
+   const struct record_item *a = pa, *b = pb;
+   if (a->stream != b->stream)
+      return a->stream < b->stream ? -1 : 1;
+   if (a->seq != b->seq)
+      return a->seq < b->seq ? -1 : 1;
+   return strcmp(a->path, b->path);
+}
+
+static int
+cmd_record(int argc, char **argv)
+{
+   struct g4val_options opts;
+   g4val_options_init(&opts);
+   opts.flags |= G4VAL_OPT_QUIET | G4VAL_OPT_NO_RULES;
+   const char *out = NULL;
+   int first = argc;
+   for (int i = 0; i < argc; i++) {
+      if (strcmp(argv[i], "--debug") == 0 && i + 1 < argc) {
+         setenv("G4VAL_RECORD_DEBUG", argv[++i], 1);
+      } else if (strcmp(argv[i], "--rules") == 0) {
+         opts.flags &= ~G4VAL_OPT_NO_RULES;
+      } else if (argv[i][0] == '-') {
+         usage(stderr);
+         return EXIT_USAGE;
+      } else if (out == NULL) {
+         out = argv[i];
+      } else {
+         first = i;
+         break;
+      }
+   }
+   if (out == NULL || first >= argc) {
+      usage(stderr);
+      return EXIT_USAGE;
+   }
+
+   /* A directory stands for the .g4x files in it (a shim capture
+    * directory can hold more files than a command line).
+    */
+   void *names = ralloc_context(NULL);
+   struct util_dynarray files;
+   util_dynarray_init(&files, names);
+   for (int i = first; i < argc; i++) {
+      DIR *dir = opendir(argv[i]);
+      if (dir == NULL) {
+         util_dynarray_append(&files, (const char *)argv[i]);
+         continue;
+      }
+      const size_t ext_len = strlen(G4VAL_CAPTURE_EXT);
+      for (struct dirent *de; (de = readdir(dir)) != NULL;) {
+         const size_t len = strlen(de->d_name);
+         if (len > ext_len && strcmp(de->d_name + len - ext_len, G4VAL_CAPTURE_EXT) == 0) {
+            const char *p = ralloc_asprintf(names, "%s/%s", argv[i], de->d_name);
+            util_dynarray_append(&files, (const char *)p);
+         }
+      }
+      closedir(dir);
+   }
+
+   /* Pass 1: the order. */
+   const uint32_t max_items = 1u << 22;
+   struct record_item *items = NULL;
+   uint32_t count = 0, cap_items = 0;
+   uint32_t pci = 0;
+   util_dynarray_foreach(&files, const char *, fp) {
+      const char *path = *fp;
+      void *ctx = ralloc_context(NULL);
+      struct g4val_capture **caps = NULL;
+      uint32_t n = 0;
+      const int ret = g4val_capture_read_file(path, ctx, &caps, &n);
+      if (ret != G4VAL_OK) {
+         fprintf(stderr, "%s: %s\n", path, g4val_status_string(ret));
+         ralloc_free(ctx);
+         ralloc_free(names);
+         free(items);
+         return EXIT_USAGE;
+      }
+      for (uint32_t c = 0; c < n && count < max_items; c++) {
+         if (count == cap_items) {
+            cap_items = cap_items ? cap_items * 2 : 256;
+            struct record_item *grown = realloc(items, sizeof(*items) * cap_items);
+            if (grown == NULL) {
+               free(items);
+               ralloc_free(ctx);
+               ralloc_free(names);
+               return EXIT_USAGE;
+            }
+            items = grown;
+         }
+         items[count++] = (struct record_item) {
+            caps[c]->stream, caps[c]->seq, path, c,
+         };
+         if (pci == 0)
+            pci = caps[c]->pci_id;
+      }
+      ralloc_free(ctx);
+   }
+   qsort(items, count, sizeof(*items), cmp_record_item);
+
+   opts.pci_id = pci;
+   opts.record_path = out;
+   char err[256] = "";
+   struct g4val *v = g4val_create(&opts, err, sizeof(err));
+   if (v == NULL) {
+      fprintf(stderr, "g4val: %s\n", err);
+      free(items);
+      ralloc_free(names);
+      return EXIT_USAGE;
+   }
+
+   /* Pass 2: record in order (a file is read again for each of its
+    * execbufs only when it holds several).
+    */
+   int status = 0;
+   const char *loaded = NULL;
+   void *ctx = NULL;
+   struct g4val_capture **caps = NULL;
+   uint32_t n = 0;
+   for (uint32_t k = 0; k < count && status == 0; k++) {
+      if (loaded != items[k].path) {
+         ralloc_free(ctx);
+         ctx = ralloc_context(NULL);
+         if (g4val_capture_read_file(items[k].path, ctx, &caps, &n) != G4VAL_OK) {
+            status = EXIT_USAGE;
+            break;
+         }
+         loaded = items[k].path;
+      }
+      if (items[k].index >= n)
+         continue;
+      const int ret = g4val_check_execbuf(v, caps[items[k].index], NULL);
+      if (ret != G4VAL_OK) {
+         fprintf(stderr, "%s [%u]: %s\n", items[k].path, items[k].index + 1,
+                 g4val_status_string(ret));
+         status = EXIT_USAGE;
+      }
+   }
+   ralloc_free(ctx);
+   if (!(opts.flags & G4VAL_OPT_NO_RULES))
+      g4val_report_text(v, stdout);
+   fprintf(stderr, "record: %u execbufs -> %s\n", count, out);
+   g4val_destroy(v);
+   free(items);
+   ralloc_free(names);
+   return status;
+}
+
 static int
 cmd_diff(int argc, char **argv)
 {
@@ -312,6 +481,8 @@ main(int argc, char **argv)
       return cmd_check(argc, argv);
    if (strcmp(cmd, "diff") == 0)
       return cmd_diff(argc, argv);
+   if (strcmp(cmd, "record") == 0)
+      return cmd_record(argc, argv);
    if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "help") == 0) {
       usage(stdout);
       return 0;
