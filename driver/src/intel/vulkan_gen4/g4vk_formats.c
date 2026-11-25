@@ -613,7 +613,10 @@ get_image_format_properties(struct g4vk_physical_device *pdevice,
       .maxArrayLayers = max_layers,
       .sampleCounts = sample_counts,
       /* Pre-Gen9 surfaces are limited to 2 GiB; the 2 GiB GTT is the
-       * practical limit anyway.
+       * practical limit anyway.  2^31 is also the minimum the spec
+       * allows, so the tighter real bound (one allocation, 1 GiB) is
+       * enforced by vkCreateImage failing with OUT_OF_DEVICE_MEMORY
+       * instead (g4vk_CreateImage).
        */
       .maxResourceSize = 1ull << 31,
    };
