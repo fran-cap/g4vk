@@ -131,8 +131,13 @@ g4vk_cpu_device_init(struct g4vk_device *device)
 void
 g4vk_cpu_device_finish(struct g4vk_device *device)
 {
-   if (device->cpu_ctx != NULL)
+   if (device->cpu_ctx != NULL) {
+      if (device->cpu_release_cs != NULL) {
+         device->cpu_ctx->delete_compute_state(device->cpu_ctx,
+                                               device->cpu_release_cs);
+      }
       device->cpu_ctx->destroy(device->cpu_ctx);
+   }
    simple_mtx_destroy(&device->cpu_mtx);
 }
 
@@ -1465,6 +1470,46 @@ out:
    return result;
 }
 
+/* llvmpipe copies the bound views, images and constant buffers into its
+ * compute context (with references: csctx current_tex[], images[].current,
+ * constants[]) only in launch_grid, so unbinding them after a job does not
+ * release them: the job's shadow textures stayed allocated until the next
+ * dispatch on the device.  A launch of an empty grid with an empty shader
+ * (which binds nothing, so its one llvmpipe variant is compiled once)
+ * makes llvmpipe re-derive the bindings and drop the references; nothing
+ * runs, llvmpipe_launch_grid skips the thread pool for zero tasks.  Called
+ * with cpu_mtx held, after everything is unbound.
+ */
+static void
+cs_release_bindings(struct g4vk_device *device, struct pipe_context *ctx)
+{
+   if (device->cpu_release_cs == NULL) {
+      struct pipe_screen *screen = ctx->screen;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, screen->nir_options[MESA_SHADER_COMPUTE],
+         "g4vk release bindings");
+      b.shader->info.workgroup_size[0] = 1;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      screen->finalize_nir(screen, b.shader, true);
+      const struct pipe_compute_state state = {
+         .ir_type = PIPE_SHADER_IR_NIR,
+         .prog = b.shader,
+      };
+      device->cpu_release_cs = ctx->create_compute_state(ctx, &state);
+      if (device->cpu_release_cs == NULL) {
+         ralloc_free(b.shader);
+         return;
+      }
+   }
+   ctx->bind_compute_state(ctx, device->cpu_release_cs);
+   const struct pipe_grid_info info = {
+      .work_dim = 3,
+      .block = { 1, 1, 1 },
+   };
+   ctx->launch_grid(ctx, &info);
+}
+
 static VkResult
 cs_job_execute(struct g4vk_device *device, void *data)
 {
@@ -1516,6 +1561,7 @@ cs_job_execute(struct g4vk_device *device, void *data)
    }
    const VkResult result = cs_job_run(ctx, job, &info);
    ctx->set_constant_buffer(ctx, MESA_SHADER_COMPUTE, 0, NULL);
+   cs_release_bindings(device, ctx);
    pipe_resource_reference(&cbuf, NULL);
    simple_mtx_unlock(&device->cpu_mtx);
    return result;
