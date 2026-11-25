@@ -219,6 +219,12 @@ bind_descriptor_sets(struct g4vk_cmd_buffer *cmd,
                      struct g4vk_descriptor_state *desc,
                      const VkBindDescriptorSetsInfoKHR *pInfo)
 {
+   /* Descriptor contents cannot change while bound (no push descriptors;
+    * updating a bound set invalidates the command buffer), so a new value
+    * marks every change of what the draws read (draw binding reuse).
+    */
+   cmd->state.desc_serial++;
+
    uint32_t dyn = 0;
    for (uint32_t i = 0; i < pInfo->descriptorSetCount; i++) {
       const uint32_t s = pInfo->firstSet + i;

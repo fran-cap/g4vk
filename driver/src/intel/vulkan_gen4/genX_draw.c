@@ -386,6 +386,7 @@ emit_render_context(struct g4vk_cmd_buffer *cmd)
       vfs.StatisticsEnable = false;
    }
    cmd->state.render_ready = true;
+   g4vk_cmd_buffer_invalidate_gfx(cmd);
    g4vk_stat_cmd(cmd, emit_render_context, 1);
 }
 
@@ -1563,6 +1564,10 @@ static void
 emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                const struct g4vk_draw *draw, const struct draw_indirect *ind)
 {
+   /* G4VK_DEBUG=nostatecache: nothing is reused from earlier draws. */
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NOSTATECACHE))
+      g4vk_cmd_buffer_invalidate_gfx(cmd);
+
    struct draw_state scaled;
    ds = scale_draw_state(&cmd->state.rendering, ds, &scaled);
 

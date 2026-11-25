@@ -142,6 +142,8 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    cmd->state.occlusion_active = 0;
    memset(cmd->state.push, 0, sizeof(cmd->state.push));
    memset(&cmd->stats, 0, sizeof(cmd->stats));
+   g4vk_cmd_buffer_invalidate_gfx(cmd);
+   g4vk_cmd_buffer_pack_reset(cmd);
 }
 
 static VkResult
@@ -218,7 +220,24 @@ g4vk_cmd_buffer_reloc(struct g4vk_cmd_buffer *cmd, void *location,
       b = cmd->current;
    else if (bo_contains(cmd->state_bo, location))
       b = cmd->state_bo;
-   else {
+   else if ((const char *)location >= (const char *)cmd->pack.scratch &&
+            (const char *)location + 4 <=
+               (const char *)cmd->pack.scratch + sizeof(cmd->pack.scratch)) {
+      /* Pending until the packed state is committed (or dropped). */
+      if (cmd->pack.reloc_count >= G4VK_PACK_MAX_RELOCS) {
+         g4vk_cmd_invalid(cmd);
+         return (uint32_t)target->presumed_offset + delta;
+      }
+      struct g4vk_reloc *r = &cmd->pack.relocs[cmd->pack.reloc_count++];
+      *r = (struct g4vk_reloc) {
+         .offset = (char *)location - (char *)cmd->pack.scratch,
+         .delta = delta,
+         .target = target,
+         .presumed = target->presumed_offset,
+         .write = write,
+      };
+      return (uint32_t)r->presumed + delta;
+   } else {
       /* A driver bug (e.g. state packed after a later state_reserve
        * switched BOs): without the relocation the address would be stale,
        * so the command buffer is made unsubmittable instead (logged by
@@ -276,6 +295,10 @@ g4vk_cmd_buffer_state_reserve(struct g4vk_cmd_buffer *cmd, uint32_t size)
    state->used = 64;
    cmd->state_bo = state;
    cmd->state.sba_valid = false;
+   /* The emitted offsets belong to the old BO, and the pointers have to
+    * follow the new STATE_BASE_ADDRESS (docs/research/07 A2).
+    */
+   g4vk_cmd_buffer_invalidate_gfx(cmd);
    g4vk_stat_cmd(cmd, state_bos, 1);
    return true;
 }
@@ -307,6 +330,52 @@ g4vk_cmd_buffer_state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size,
    return p;
 }
 
+bool
+g4vk_cmd_buffer_state_commit(struct g4vk_cmd_buffer *cmd, const void *scratch,
+                             uint32_t size, uint32_t alignment,
+                             uint32_t *offset)
+{
+   const uint32_t reloc_count = cmd->pack.reloc_count;
+   g4vk_cmd_buffer_pack_reset(cmd);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   const char *base = (const char *)cmd->pack.scratch;
+   const uint32_t from = (const char *)scratch - base;
+   struct g4vk_batch_bo *s = cmd->state_bo;
+   const uint32_t start = s != NULL ? align(s->used, alignment) : 0;
+   if ((const char *)scratch < base ||
+       from + (uint64_t)size > sizeof(cmd->pack.scratch) ||
+       s == NULL || start + size > s->bo->size) {
+      /* Not packed in the scratch, or not reserved: a driver bug (see
+       * g4vk_cmd_buffer_state_alloc).
+       */
+      g4vk_cmd_invalid(cmd);
+      return false;
+   }
+
+   memcpy((char *)s->bo->map + start, scratch, size);
+   s->used = start + size;
+   *offset = start;
+   g4vk_stat_cmd(cmd, state_bytes, size);
+
+   for (uint32_t i = 0; i < reloc_count; i++) {
+      struct g4vk_reloc reloc = cmd->pack.relocs[i];
+      if (reloc.offset < from || reloc.offset + 4 > from + size) {
+         /* Packed outside what is committed: the address would be lost. */
+         g4vk_cmd_invalid(cmd);
+         return false;
+      }
+      reloc.offset = start + (reloc.offset - from);
+      if (!g4vk_dynarray_push(&s->relocs, struct g4vk_reloc, reloc)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return false;
+      }
+      g4vk_stat_cmd(cmd, relocs, 1);
+   }
+   return true;
+}
+
 /* ------------------------------------------------------------------------
  * Segments and host operations
  * ------------------------------------------------------------------------ */
@@ -328,7 +397,7 @@ g4vk_cmd_buffer_split(struct g4vk_cmd_buffer *cmd)
    const uint32_t op_count =
       util_dynarray_num_elements(&cmd->host_ops, struct g4vk_host_op);
    if (util_dynarray_num_elements(&cmd->segments, struct g4vk_segment) == 0) {
-      const struct g4vk_segment first = { 0, 0 };
+      const struct g4vk_segment first = { 0, 0, 0 };
       if (!g4vk_dynarray_push(&cmd->segments, struct g4vk_segment, first)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return false;
@@ -349,10 +418,14 @@ g4vk_cmd_buffer_split(struct g4vk_cmd_buffer *cmd)
       vk_command_buffer_set_error(&cmd->vk, result);
       return false;
    }
+   const uint32_t state_count =
+      util_dynarray_num_elements(&cmd->state_bos, struct g4vk_batch_bo *);
    const struct g4vk_segment seg = {
       .first_batch =
          util_dynarray_num_elements(&cmd->batch_bos, struct g4vk_batch_bo *) - 1,
       .first_op = op_count,
+      /* cmd->state_bo, the last of state_bos, continues in this segment. */
+      .first_state = state_count > 0 ? state_count - 1 : 0,
    };
    if (!g4vk_dynarray_push(&cmd->segments, struct g4vk_segment, seg)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -363,6 +436,7 @@ g4vk_cmd_buffer_split(struct g4vk_cmd_buffer *cmd)
    cmd->state.render_ready = false;
    cmd->state.sba_valid = false;
    cmd->state.fb_emitted = false;
+   g4vk_cmd_buffer_invalidate_gfx(cmd);
    gfx45_cmd_buffer_begin_batch(cmd);
    return true;
 }

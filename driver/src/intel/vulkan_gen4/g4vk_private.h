@@ -831,12 +831,83 @@ struct g4vk_host_op {
 
 /* One execbuf of a split command buffer: batch_bos[first_batch] onwards up
  * to the next segment, preceded by host_ops[first_op] up to the next
- * segment's first_op.
+ * segment's first_op.  first_state: the index in state_bos of the state BO
+ * that was current when the segment began (0 if there was none yet); the
+ * segment's indirect state lies in state_bos[first_state] up to and
+ * including the next segment's first_state (a state BO continues across a
+ * split).  Recorded, not used by the submission yet.
  */
 struct g4vk_segment {
    uint32_t first_batch;
    uint32_t first_op;
+   uint32_t first_state;
 };
+
+/* The 3D state the last draw left in the batch, for the draw state cache
+ * (not used yet): the offsets in the current state BO of the last emitted
+ * copy of each group and, for the compare, the packed bytes and relocation
+ * targets.  A group is known only while its G4VK_EMIT_* bit is set in
+ * @valid; g4vk_cmd_buffer_invalidate_gfx() clears them all.
+ */
+#define G4VK_EMIT_PSP         (1u << 0)   /* pointers, URB_FENCE, CS_URB,
+                                           * CONSTANT_BUFFER */
+#define G4VK_EMIT_BTP         (1u << 1)
+#define G4VK_EMIT_VP          (1u << 2)
+#define G4VK_EMIT_UNITS       (1u << 3)
+#define G4VK_EMIT_CURBE       (1u << 4)
+#define G4VK_EMIT_CC_COLOR    (1u << 5)
+#define G4VK_EMIT_BIAS_CLAMP  (1u << 6)
+#define G4VK_EMIT_VE          (1u << 7)
+#define G4VK_EMIT_VB          (1u << 8)
+#define G4VK_EMIT_IB          (1u << 9)
+
+/* One packed state structure: its dwords and the relocations in it. */
+struct g4vk_packed {
+   uint32_t dw[12];
+   struct g4vk_bo *target[2];
+   uint32_t delta[2];
+   uint8_t nreloc, ndw;
+};
+
+struct g4vk_urb_key {
+   uint32_t nr[5], vsize, sfsize, csize;
+};
+
+struct g4vk_gfx_emitted {
+   uint32_t valid;                  /* G4VK_EMIT_* */
+   /* Offsets in cmd->state_bo of the last emitted copy. */
+   uint32_t sf_vp, clip_vp, cc_vp, vs, gs, clip, sf, wm, cc, curbe;
+   uint32_t vs_bt, fs_bt;           /* last BINDING_TABLE_POINTERS */
+   /* Last packed bytes and relocation targets, for the compare: the six
+    * units (VS, GS, CLIP, SF, WM, CC) and the three viewports (SF, CLIP,
+    * CC).
+    */
+   struct g4vk_packed unit[6], vp[3];
+   uint32_t curbe_len;
+   uint32_t curbe_data[32 * 16];
+   struct g4vk_urb_key urb;
+   float blend_constants[4];
+   float bias_clamp;
+   bool bias_clamp_valid;
+   uint32_t ve_dw[1 + 2 * 18], ve_len;      /* packed VERTEX_ELEMENTS */
+   struct {
+      struct g4vk_bo *bo;
+      uint64_t offset, size;
+      uint32_t stride;
+      bool inst;
+   } vb[17];
+   uint32_t vb_mask;
+   struct g4vk_ib_binding ib;
+   bool ib_restart;
+};
+
+/* Pack scratch (g4vk_cmd_buffer_state_commit): state is packed here first,
+ * with the relocations of its address dwords pending in cmd->pack.relocs
+ * (offsets from the start of the scratch), then committed to the state BO
+ * in one copy.
+ */
+#define G4VK_PACK_SCRATCH_DWORDS 256
+#define G4VK_PACK_MAX_RELOCS     16
 
 struct g4vk_cmd_buffer {
    struct vk_command_buffer vk;
@@ -895,7 +966,20 @@ struct g4vk_cmd_buffer {
 
       struct vk_vertex_input_state _dynamic_vi;
       struct vk_sample_locations_state _dynamic_sl;
+
+      /* What the last draw left in the batch (draw state cache). */
+      struct g4vk_gfx_emitted emitted;
+      /* Bumped at every descriptor-set bind (either bind point); never
+       * reset, so a value is not reused within the command buffer's life.
+       */
+      uint64_t desc_serial;
    } state;
+
+   struct {
+      uint32_t scratch[G4VK_PACK_SCRATCH_DWORDS];
+      struct g4vk_reloc relocs[G4VK_PACK_MAX_RELOCS];
+      uint32_t reloc_count;
+   } pack;
 
    /* G4VK_PERF counters of this recording (g4vk_stats.h). */
    struct g4vk_cmd_stats stats;
@@ -924,8 +1008,10 @@ uint32_t *g4vk_cmd_buffer_emit_dwords(struct g4vk_cmd_buffer *cmd,
 bool g4vk_cmd_buffer_reserve(struct g4vk_cmd_buffer *cmd, uint32_t dwords);
 
 /* Records a relocation for the address dword at @location, which must be
- * inside the current batch BO or the current state BO, and returns the
- * value to write there now: the target's presumed address plus @delta.
+ * inside the current batch BO, the current state BO or the pack scratch
+ * (cmd->pack.scratch, where it stays pending until
+ * g4vk_cmd_buffer_state_commit()), and returns the value to write there
+ * now: the target's presumed address plus @delta.
  */
 uint32_t g4vk_cmd_buffer_reloc(struct g4vk_cmd_buffer *cmd, void *location,
                                struct g4vk_bo *target, uint32_t delta,
@@ -943,6 +1029,36 @@ bool g4vk_cmd_buffer_state_reserve(struct g4vk_cmd_buffer *cmd,
                                    uint32_t size);
 void *g4vk_cmd_buffer_state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size,
                                   uint32_t align, uint32_t *offset);
+
+/* Copies @size bytes packed at @scratch (inside cmd->pack.scratch) into
+ * the current state BO at @align, which the caller has reserved space in,
+ * and records the pending relocations of those bytes at their place there;
+ * *offset receives the offset.  The pending list is empty afterwards,
+ * also on failure (false, the error recorded on @cmd).  One write into the
+ * write-combined map, no memset.
+ */
+bool g4vk_cmd_buffer_state_commit(struct g4vk_cmd_buffer *cmd,
+                                  const void *scratch, uint32_t size,
+                                  uint32_t align, uint32_t *offset);
+
+/* Drops the pending relocations of the pack scratch (packed state that
+ * is not committed, because an equal copy is already in the state BO).
+ */
+static inline void
+g4vk_cmd_buffer_pack_reset(struct g4vk_cmd_buffer *cmd)
+{
+   cmd->pack.reloc_count = 0;
+}
+
+/* Forgets the 3D state the batch holds (struct g4vk_gfx_emitted): the
+ * next draw emits every group.  Called at reset, at a split (a new
+ * execbuf), at a state BO switch and from emit_render_context.
+ */
+static inline void
+g4vk_cmd_buffer_invalidate_gfx(struct g4vk_cmd_buffer *cmd)
+{
+   cmd->state.emitted.valid = 0;
+}
 
 /* Invalid usage (or a driver bug) detected while recording: logged with
  * its location, and the command buffer is never submittable.
