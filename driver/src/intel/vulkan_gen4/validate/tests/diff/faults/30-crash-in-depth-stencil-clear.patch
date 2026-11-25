@@ -1,0 +1,13 @@
+Fault 30 (g4val P7, a crash fault): vkCmdClearDepthStencilImage aborts,
+so the dEQP cases that clear a depth/stencil image crash.
+
+--- a/src/intel/vulkan_gen4/g4vk_cmd_draw.c
++++ b/src/intel/vulkan_gen4/g4vk_cmd_draw.c
+@@ -753,6 +753,7 @@
+ {
+    VK_FROM_HANDLE(g4vk_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(g4vk_image, image, _image);
++   abort(); /* FAULT 30 (g4val P7) */
+
+    for (uint32_t i = 0; i < rangeCount; i++) {
+       const struct g4vk_clear_params clear = {

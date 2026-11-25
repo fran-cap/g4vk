@@ -140,6 +140,23 @@ reset, segment split, render context, state-BO switch and
 STATE_BASE_ADDRESS all run together at the points where any one of them
 runs.
 
+## Faults for the status of `toolchain/validate.sh` (29, 30)
+
+`validate.sh` distinguishes findings, differential DIFFs and crashes in its
+exit status. Two patches here have no cache bug; they exist so that every
+status can be produced on purpose:
+
+| Patch | Fault | Status it must give |
+|---|---|---|
+| `29-null-rt-wider-than-depth.patch` | the null render target of a depth-only draw is one pixel wider than the depth buffer | findings (exit 1): S-11 |
+| `30-crash-in-depth-stencil-clear.patch` | `vkCmdClearDepthStencilImage` calls `abort()` | crash (exit 4) |
+
+They are applied like the others, to a copy of `driver/`, and built with
+`validate.sh --driver <copy> --build /work/build/mesa-core2-g4val-p5fault`;
+the next normal `validate.sh` (without `--no-build`) restores the stage.
+The acceptance results of P7 are in `docs/toolchain.md` (section 9,
+`validate`).
+
 ## What this mode cannot see
 
 The differential mode compares the state each draw resolves to: the bytes

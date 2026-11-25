@@ -666,10 +666,10 @@ Timing (2026-11-25, 4 GiB cap, 2 jobs): a calibration sample of 1162 cases
 from nine areas ran in 11 s for all three modes (about 100 cases/s per job
 and mode; most cases of a sampled group are NotSupported on the GM45 and
 cost a few milliseconds, compile-heavy `glsl` about 35 cases/s). The quick
-tier was sized from that: 33154 dEQP-VK cases from 26 areas (each line of
+tier was sized from that: 32254 dEQP-VK cases from 26 areas (each line of
 `quick.txt` names its area and sampling) plus 47 g4bench runs (every
-`draws` variant, every toggle class), 279 workloads, about 35600 execbufs
-and 117000 draws per mode, in 489 s for the workloads plus the build
+`draws` variant, every toggle class), 279 workloads, 33452 execbufs
+and 100704 draws per mode, in 485 s for the workloads plus the build
 (incremental: 24 s). `full.txt` samples the same areas 2 to 10 times
 more densely and adds `spirv_assembly` graphics, all of `synchronization`,
 `binding_model`, `image`, `memory`, `query_pool` and `graphicsfuzz`.

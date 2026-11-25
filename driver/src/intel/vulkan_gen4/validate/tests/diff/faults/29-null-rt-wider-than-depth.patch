@@ -1,0 +1,14 @@
+Fault 29 (g4val P7, a rule fault): the null render target of a depth-only
+draw is one pixel wider than the depth buffer, which S-11 reports.
+
+--- a/src/intel/vulkan_gen4/genX_draw_bindings.c
++++ b/src/intel/vulkan_gen4/genX_draw_bindings.c
+@@ -572,7 +572,7 @@
+             isl_null_fill_state(isl_dev, ss,
+                                 .size = dsi ?
+                                    isl_extent3d(
+-                                      dsi->surf.logical_level0_px.width,
++                                      dsi->surf.logical_level0_px.width + 1,
+                                       dsi->surf.logical_level0_px.height, 1) :
+                                    isl_extent3d(MAX2(r->width, 1) *
+                                                 g4vk_rendering_scale(r),
