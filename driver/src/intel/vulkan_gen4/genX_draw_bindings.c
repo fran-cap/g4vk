@@ -6,6 +6,12 @@
  * binding tables with the SURFACE_STATEs of their descriptors (sampled
  * images, texel buffers, UBOs and storage buffers read as UBOs) and the
  * SAMPLER_STATE arrays with their border colours.
+ *
+ * SURFACE_STATEs of image and buffer views are copied from the templates
+ * packed at view creation (struct g4vk_surface_template) where the view
+ * has one; everything else is packed here.  Surfaces and binding tables
+ * are packed in the pack scratch and committed in one write to the
+ * write-combined state BO.
  */
 
 #include "genX_draw.h"
@@ -42,210 +48,168 @@ translate_wrap(VkSamplerAddressMode mode)
    }
 }
 
-/* SURFACE_STATE for a sampled image view.  NULL view: a null surface.
- * @input_attachment: only the view's first level and its base layer plus
- * the multiview view being drawn.
+/* The pack scratch for one SURFACE_STATE or binding table: nothing may be
+ * pending there (viewports and units are committed or dropped before the
+ * bindings, genX_draw.c pack_commit).
+ */
+static uint32_t *
+bind_scratch(struct g4vk_cmd_buffer *cmd)
+{
+   if (cmd->pack.reloc_count != 0) {
+      /* A driver bug: relocations of something never committed. */
+      g4vk_cmd_invalid(cmd);
+      g4vk_cmd_buffer_pack_reset(cmd);
+   }
+   return cmd->pack.scratch;
+}
+
+/* The SURFACE_STATE in @ss (the pack scratch), whose address dword holds
+ * @delta as for a target at presumed offset 0 (g4vk_image_view_fill_surface,
+ * the templates): relocated to @bo + @delta and committed at *@off, one
+ * write into the write-combined map.
  */
 static bool
-fill_texture_surface(struct g4vk_cmd_buffer *cmd, void *ss,
+commit_surface(struct g4vk_cmd_buffer *cmd, uint32_t *ss, struct g4vk_bo *bo,
+               uint32_t delta, uint32_t *off)
+{
+   const struct isl_device *isl_dev =
+      &g4vk_cmd_buffer_device(cmd)->physical->isl_dev;
+   /* Gen4 Surface Base Address is the whole address dword. */
+   uint32_t *addr = ss + isl_dev->ss.addr_offset / 4;
+   *addr = g4vk_cmd_buffer_reloc(cmd, addr, bo, delta, false);
+   return g4vk_cmd_buffer_state_commit(cmd, ss, isl_dev->ss.size,
+                                       isl_dev->ss.align, off);
+}
+
+/* A null SURFACE_STATE (a NULL descriptor) at *@off. */
+static bool
+commit_null_surface(struct g4vk_cmd_buffer *cmd, uint32_t *ss, uint32_t *off)
+{
+   const struct isl_device *isl_dev =
+      &g4vk_cmd_buffer_device(cmd)->physical->isl_dev;
+   isl_null_fill_state(isl_dev, ss, .size = isl_extent3d(1, 1, 1));
+   g4vk_stat_cmd(cmd, ss_packed, 1);
+   return g4vk_cmd_buffer_state_commit(cmd, ss, isl_dev->ss.size,
+                                       isl_dev->ss.align, off);
+}
+
+/* SURFACE_STATE at *@off for a sampled image view, or an input attachment
+ * (@input_attachment: only the view's first level and its base layer plus
+ * the multiview view being drawn).  NULL view: a null surface.  The view's
+ * template (struct g4vk_surface_template) when it has one, else packed
+ * now; both through g4vk_image_view_fill_surface, so the bytes are the
+ * same.
+ */
+static bool
+emit_texture_surface(struct g4vk_cmd_buffer *cmd,
                      const struct g4vk_image_view *view,
-                     bool input_attachment)
+                     bool input_attachment, uint32_t *off)
 {
-   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   const struct isl_device *isl_dev = &device->physical->isl_dev;
+   const struct isl_device *isl_dev =
+      &g4vk_cmd_buffer_device(cmd)->physical->isl_dev;
+   const struct g4vk_rendering *r = &cmd->state.rendering;
 
-   if (view == NULL) {
-      isl_null_fill_state(isl_dev, ss, .size = isl_extent3d(1, 1, 1));
-      return true;
-   }
+   g4vk_stat_cmd(cmd, surface_states, 1);
+   uint32_t *ss = bind_scratch(cmd);
+   if (view == NULL)
+      return commit_null_surface(cmd, ss, off);
 
-   struct g4vk_image *image = container_of(view->vk.image, struct g4vk_image, vk);
-   const enum isl_format format =
-      g4vk_get_aspect_format(view->vk.view_format, view->vk.aspects);
-   if (format == ISL_FORMAT_UNSUPPORTED || image->bo == NULL) {
-      refuse(cmd, "sampling this image view");
-      return false;
-   }
-
-   /* An uncompressed (block-texel) view of a block-compressed image: one
-    * texel per block of the stored blocks (the block store of BC6H/BC7),
-    * as a single-image surface in the view format at the level's tile and
-    * X/Y Offset (isl_surf_get_uncompressed_surf; dEQP-VK.api.
-    * copy_and_blit.reinterpret.2d.copy_bc*_sample_*).  One level and layer
-    * per view; SURFACE_STATE X/Y offsets need a tiled surface and 4/2-texel
-    * alignment.
+   /* Under multiview an input attachment's layer is that of the view
+    * being drawn: packed per draw.
     */
-   if (vk_format_is_block_compressed(image->vk.format) &&
-       !vk_format_is_block_compressed(view->vk.view_format)) {
-      struct g4vk_image phys;
-      g4vk_image_physical_alias(image, &phys);
-      const bool is_3d_view = image->vk.image_type == VK_IMAGE_TYPE_3D;
-      struct isl_view bview = {
-         .format = format,
-         .base_level = view->vk.base_mip_level,
-         .levels = 1,
-         .base_array_layer = is_3d_view ? 0 : view->vk.base_array_layer,
-         .array_len = 1,
-         .swizzle = ISL_SWIZZLE_IDENTITY,
-         .usage = ISL_SURF_USAGE_TEXTURE_BIT,
-      };
-      struct isl_surf usurf;
-      struct isl_view uview;
-      uint64_t uoff = 0;
-      uint32_t ux = 0, uy = 0;
-      if (view->vk.level_count != 1 || view->vk.layer_count != 1 ||
-          is_3d_view || input_attachment ||
-          isl_format_get_layout(format)->bpb !=
-             isl_format_get_layout(phys.surf.format)->bpb ||
-          !isl_surf_get_uncompressed_surf(isl_dev, &phys.surf, &bview, &usurf,
-                                          &uview, &uoff, &ux, &uy) ||
-          ((ux != 0 || uy != 0) &&
-           (usurf.tiling == ISL_TILING_LINEAR || ux % 4 != 0 || uy % 2 != 0))) {
-         refuse(cmd, "this uncompressed view of a block-compressed image in "
-                     "a vertex or fragment shader");
+   const bool per_view = input_attachment && r->view_mask != 0;
+   const struct g4vk_surface_template *t =
+      input_attachment ? &view->ia_ss : &view->tex_ss;
+   struct g4vk_bo *bo = NULL;
+   uint32_t delta = 0;
+   if (likely(!(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)) && !per_view &&
+       t->state != G4VK_TEMPLATE_NONE) {
+      if (t->state == G4VK_TEMPLATE_REFUSED) {
+         refuse(cmd, t->refusal);
          return false;
       }
-      const uint64_t address =
-         g4vk_cmd_buffer_reloc(cmd, (char *)ss + isl_dev->ss.addr_offset,
-                               phys.bo, phys.offset + uoff, false);
-      isl_surf_fill_state(isl_dev, ss, .surf = &usurf, .view = &uview,
-                          .address = address, .x_offset_sa = ux,
-                          .y_offset_sa = uy, .mocs = 0);
-      return true;
-   }
-
-   isl_surf_usage_flags_t usage = ISL_SURF_USAGE_TEXTURE_BIT;
-   if (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
-       view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
-      /* docs/research/07 D8: Gen4 cube maps are a 6-deep 3D-like layout
-       * and MinimumArrayElement does not work for them.  Surface Min LOD
-       * (a base mip level) selects the right level, but linear filtering
-       * across the cube edges then uses a much smaller level's texel grid
-       * (dEQP-VK.texture.mipmap.cubemap.base_level.linear_*).  Moving the
-       * base level to SAMPLER_STATE (Base Mip Level, Min/Max LOD + base,
-       * surface from level 0) is no substitute: measured, magnified pixels
-       * then sample level 0.
-       */
-      if (cube_view_as_array(view)) {
-         /* A 2D array: see cube_view_as_array. */
-      } else if (view->vk.base_array_layer != 0 || view->vk.layer_count != 6) {
-         refuse(cmd, "a cube view of part of a 6-layer cube-compatible image");
-         return false;
-      } else {
-         usage |= ISL_SURF_USAGE_CUBE_BIT;
-      }
-   }
-
-   const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
-   struct isl_view iview = {
-      .format = format,
-      .base_level = view->vk.base_mip_level,
-      .levels = view->vk.level_count,
-      .base_array_layer = is_3d ? 0 : view->vk.base_array_layer,
-      .array_len = is_3d ? image->vk.extent.depth : view->vk.layer_count,
-      .swizzle = ISL_SWIZZLE_IDENTITY,
-      .usage = usage,
-   };
-   if (input_attachment) {
-      const struct g4vk_rendering *r = &cmd->state.rendering;
-      iview.levels = 1;
-      iview.base_array_layer += r->view_mask ? r->layer_offset : 0;
-      iview.array_len = 1;
-   }
-   /* A non-cube view of a cube-layout image (face_image_surf): one face at
-    * one level is a single-image surface with X/Y Offset ([DevCTG+], tiled
-    * surfaces only).
-    */
-   struct isl_surf face;
-   uint64_t offset_B = 0;
-   uint32_t x_sa = 0, y_sa = 0;
-   bool is_face = false;
-   if (!(usage & ISL_SURF_USAGE_CUBE_BIT)) {
-      is_face = face_image_surf(isl_dev, image, iview.base_level,
-                                iview.base_array_layer, &face, &offset_B,
-                                &x_sa, &y_sa);
-      if (is_face && (iview.levels != 1 || iview.array_len != 1 ||
-                      ((x_sa != 0 || y_sa != 0) &&
-                       face.tiling == ISL_TILING_LINEAR))) {
-         refuse(cmd, "this non-cube view of a cube-compatible image");
+      memcpy(ss, t->dw, isl_dev->ss.size);
+      bo = t->bo;
+      delta = t->delta;
+      g4vk_stat_cmd(cmd, ss_copied, 1);
+   } else {
+      const char *refusal =
+         g4vk_image_view_fill_surface(isl_dev, ss, view, input_attachment,
+                                      per_view ? r->layer_offset : 0,
+                                      &bo, &delta);
+      if (refusal != NULL) {
+         refuse(cmd, refusal);
          return false;
       }
-      if (is_face) {
-         iview.base_level = 0;
-         iview.base_array_layer = 0;
-      }
+      g4vk_stat_cmd(cmd, ss_packed, 1);
    }
-   const uint64_t address =
-      g4vk_cmd_buffer_reloc(cmd, (char *)ss + isl_dev->ss.addr_offset,
-                            image->bo, image->offset + offset_B, false);
-   isl_surf_fill_state(isl_dev, ss,
-                       .surf = is_face ? &face : &image->surf,
-                       .view = &iview,
-                       .address = address,
-                       .x_offset_sa = x_sa,
-                       .y_offset_sa = y_sa,
-                       .mocs = 0);
-   return true;
+   return commit_surface(cmd, ss, bo, delta, off);
 }
 
-/* SURFACE_STATE for a uniform texel buffer view (NULL: a null surface,
- * whose ld returns zero).
+/* SURFACE_STATE at *@off for a uniform texel buffer view (NULL: a null
+ * surface, whose ld returns zero); the view's template if it has one.
  */
 static bool
-fill_texel_buffer_surface(struct g4vk_cmd_buffer *cmd, void *ss,
-                          const struct g4vk_buffer_view *view)
+emit_texel_buffer_surface(struct g4vk_cmd_buffer *cmd,
+                          const struct g4vk_buffer_view *view, uint32_t *off)
 {
-   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   const struct isl_device *isl_dev = &device->physical->isl_dev;
+   const struct isl_device *isl_dev =
+      &g4vk_cmd_buffer_device(cmd)->physical->isl_dev;
 
-   if (view == NULL) {
-      isl_null_fill_state(isl_dev, ss, .size = isl_extent3d(1, 1, 1));
-      return true;
+   g4vk_stat_cmd(cmd, surface_states, 1);
+   uint32_t *ss = bind_scratch(cmd);
+   if (view == NULL)
+      return commit_null_surface(cmd, ss, off);
+
+   const struct g4vk_surface_template *t = &view->ss;
+   struct g4vk_bo *bo = NULL;
+   uint32_t delta = 0;
+   if (likely(!(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)) &&
+       t->state != G4VK_TEMPLATE_NONE) {
+      if (t->state == G4VK_TEMPLATE_REFUSED) {
+         refuse(cmd, t->refusal);
+         return false;
+      }
+      memcpy(ss, t->dw, isl_dev->ss.size);
+      bo = t->bo;
+      delta = t->delta;
+      g4vk_stat_cmd(cmd, ss_copied, 1);
+   } else {
+      const char *refusal =
+         g4vk_buffer_view_fill_surface(isl_dev, ss, view, &bo, &delta);
+      if (refusal != NULL) {
+         refuse(cmd, refusal);
+         return false;
+      }
+      g4vk_stat_cmd(cmd, ss_packed, 1);
    }
-   const struct g4vk_buffer *buffer =
-      container_of(view->vk.buffer, struct g4vk_buffer, vk);
-   const enum isl_format format = g4vk_get_surface_format(view->vk.format);
-   if (buffer->bo == NULL || format == ISL_FORMAT_UNSUPPORTED) {
-      refuse(cmd, "this texel buffer view");
-      return false;
-   }
-   const uint32_t stride = isl_format_get_layout(format)->bpb / 8;
-   const uint64_t address =
-      g4vk_cmd_buffer_reloc(cmd, (char *)ss + isl_dev->ss.addr_offset,
-                            buffer->bo, buffer->offset + view->vk.offset,
-                            false);
-   isl_buffer_fill_state(isl_dev, ss,
-                         .address = address,
-                         .size_B = (uint64_t)view->vk.elements * stride,
-                         .format = format,
-                         .swizzle = ISL_SWIZZLE_IDENTITY,
-                         .stride_B = stride,
-                         .mocs = 0);
-   return true;
+   return commit_surface(cmd, ss, bo, delta, off);
 }
 
-/* SURFACE_STATE for a UBO, or a storage buffer read as one: an
+/* SURFACE_STATE at *@off for a UBO, or a storage buffer read as one: an
  * R32G32B32A32_FLOAT buffer with stride 1, as crocus emit_ubo_buffer() (elk
  * pull-constant loads address it in bytes; the sampler ld of the FS and the
  * data-port read of the VS return the bits unchanged, see g4vk_nir_lower.c).
- * *size: the bytes the shader may read (OpArrayLength).
+ * *size: the bytes the shader may read (OpArrayLength).  Packed per draw:
+ * range and dynamic offset are not properties of one object.
  */
 static bool
-fill_ubo_surface(struct g4vk_cmd_buffer *cmd, void *ss,
+emit_ubo_surface(struct g4vk_cmd_buffer *cmd,
                  const struct g4vk_descriptor *d,
                  const struct g4vk_descriptor_set_binding_layout *bl,
                  const struct g4vk_bind_entry *e,
-                 const struct g4vk_descriptor_state *desc, uint32_t *size)
+                 const struct g4vk_descriptor_state *desc, uint32_t *size,
+                 uint32_t *off)
 {
    struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
    const struct isl_device *isl_dev = &device->physical->isl_dev;
    const struct g4vk_buffer *buffer = d->buffer.buffer;
 
+   g4vk_stat_cmd(cmd, surface_states, 1);
+   uint32_t *ss = bind_scratch(cmd);
    *size = 0;
-   if (buffer == NULL || buffer->bo == NULL) {
-      isl_null_fill_state(isl_dev, ss, .size = isl_extent3d(1, 1, 1));
-      return true;
-   }
+   if (buffer == NULL || buffer->bo == NULL)
+      return commit_null_surface(cmd, ss, off);
 
    uint64_t offset = d->buffer.offset;
    if (bl->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
@@ -260,14 +224,12 @@ fill_ubo_surface(struct g4vk_cmd_buffer *cmd, void *ss,
    uint64_t range = vk_buffer_range(&buffer->vk, d->buffer.offset,
                                     d->buffer.range);
    range = MIN2(range, buffer->vk.size > offset ? buffer->vk.size - offset : 0);
-   if (range == 0) {
-      isl_null_fill_state(isl_dev, ss, .size = isl_extent3d(1, 1, 1));
-      return true;
-   }
+   if (range == 0)
+      return commit_null_surface(cmd, ss, off);
    *size = (uint32_t)MIN2(range, UINT32_MAX);
 
    const uint64_t address =
-      g4vk_cmd_buffer_reloc(cmd, (char *)ss + isl_dev->ss.addr_offset,
+      g4vk_cmd_buffer_reloc(cmd, ss + isl_dev->ss.addr_offset / 4,
                             buffer->bo, buffer->offset + offset, false);
    isl_buffer_fill_state(isl_dev, ss,
                          .address = address,
@@ -276,40 +238,27 @@ fill_ubo_surface(struct g4vk_cmd_buffer *cmd, void *ss,
                          .swizzle = ISL_SWIZZLE_IDENTITY,
                          .stride_B = 1,
                          .mocs = 0);
-   return true;
+   g4vk_stat_cmd(cmd, ss_packed, 1);
+   return g4vk_cmd_buffer_state_commit(cmd, ss, isl_dev->ss.size,
+                                       isl_dev->ss.align, off);
 }
 
-/* Builds the binding table of one stage: [RT 0 (FS only)] + the shader's
- * surfaces.  @rt_ss is the render-target surface state offset (FS).
+/* The SURFACE_STATEs of @shader's surfaces (binding-table entries
+ * surface_start onwards), by offset in @ss, with the buffer sizes by
+ * surface slot in @sizes (zeroed by the caller).
  */
 static bool
-emit_binding_table(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-                   const struct g4vk_shader *shader, const uint32_t *rt_ss,
-                   uint32_t *bt_off, uint32_t *entries, uint32_t *sizes)
+emit_stage_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                    const struct g4vk_shader *shader, uint32_t *ss,
+                    uint32_t *sizes)
 {
-   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   const struct isl_device *isl_dev = &device->physical->isl_dev;
    const struct g4vk_bind_map *map = &shader->bind;
-   const uint32_t count = map->surface_start + map->surface_count;
-
-   *entries = count;
-   *bt_off = 0;
-   if (count == 0)
-      return true;
-
-   uint32_t *bt = g4vk_cmd_buffer_state_alloc(cmd, count * 4, 32, bt_off);
-   if (bt == NULL)
-      return false;
-   /* FS: the render-target slots (surface_start of them). */
-   for (uint32_t i = 0; rt_ss != NULL && i < map->surface_start; i++)
-      bt[i] = rt_ss[i];
 
    for (uint32_t i = 0; i < map->surface_count; i++) {
       const struct g4vk_bind_entry *e = &map->surfaces[i];
       if (ds->internal_tex_ss != 0) {
-         bt[map->surface_start + i] = i == 1 && ds->internal_tex_ss2 ?
-                                      ds->internal_tex_ss2 :
-                                      ds->internal_tex_ss;
+         ss[i] = i == 1 && ds->internal_tex_ss2 ? ds->internal_tex_ss2 :
+                                                  ds->internal_tex_ss;
          continue;
       }
       const struct g4vk_descriptor_set_binding_layout *bl;
@@ -318,29 +267,51 @@ emit_binding_table(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       if (d == NULL)
          return false;
 
-      uint32_t ss_off;
-      void *ss = g4vk_cmd_buffer_state_alloc(cmd, isl_dev->ss.size,
-                                             isl_dev->ss.align, &ss_off);
-      if (ss == NULL)
-         return false;
-      g4vk_stat_cmd(cmd, surface_states, 1);
-
       bool ok;
       if (e->kind == G4VK_BIND_TEXTURE ||
-          e->kind == G4VK_BIND_INPUT_ATTACHMENT)
-         ok = fill_texture_surface(cmd, ss, d->image.image_view,
-                                   e->kind == G4VK_BIND_INPUT_ATTACHMENT);
-      else if (e->kind == G4VK_BIND_TEXEL_BUFFER) {
-         ok = fill_texel_buffer_surface(cmd, ss, d->buffer_view);
+          e->kind == G4VK_BIND_INPUT_ATTACHMENT) {
+         ok = emit_texture_surface(cmd, d->image.image_view,
+                                   e->kind == G4VK_BIND_INPUT_ATTACHMENT,
+                                   &ss[i]);
+      } else if (e->kind == G4VK_BIND_TEXEL_BUFFER) {
+         ok = emit_texel_buffer_surface(cmd, d->buffer_view, &ss[i]);
          sizes[i] = d->buffer_view != NULL ? d->buffer_view->vk.elements : 0;
+      } else {
+         ok = emit_ubo_surface(cmd, d, bl, e, ds->desc, &sizes[i], &ss[i]);
       }
-      else
-         ok = fill_ubo_surface(cmd, ss, d, bl, e, ds->desc, &sizes[i]);
       if (!ok)
          return false;
-      bt[map->surface_start + i] = ss_off;
    }
    return true;
+}
+
+/* Writes the binding table of one stage: [RT 0 .. surface_start - 1 (FS,
+ * from @rt_ss)] + the shader's surfaces (@ss).  The VS passes @rt_ss NULL
+ * and has no render-target slots.
+ */
+static bool
+write_binding_table(struct g4vk_cmd_buffer *cmd,
+                    const struct g4vk_shader *shader, const uint32_t *rt_ss,
+                    const uint32_t *ss, uint32_t *bt_off, uint32_t *entries)
+{
+   const struct g4vk_bind_map *map = &shader->bind;
+   const uint32_t count = map->surface_start + map->surface_count;
+
+   *entries = count;
+   *bt_off = 0;
+   if (count == 0)
+      return true;
+
+   /* surface_start + surface_count <= G4VK_MAX_STAGE_SURFACES (checked at
+    * shader creation): within the scratch.
+    */
+   STATIC_ASSERT(G4VK_MAX_STAGE_SURFACES <= G4VK_PACK_SCRATCH_DWORDS);
+   uint32_t *bt = bind_scratch(cmd);
+   for (uint32_t i = 0; i < map->surface_start; i++)
+      bt[i] = rt_ss != NULL ? rt_ss[i] : 0;
+   memcpy(bt + map->surface_start, ss, map->surface_count * 4);
+   g4vk_stat_cmd(cmd, bt_emitted, 1);
+   return g4vk_cmd_buffer_state_commit(cmd, bt, count * 4, 32, bt_off);
 }
 
 /* SAMPLER_STATE array of one stage, each with its border colour
@@ -444,6 +415,7 @@ emit_samplers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    if (dw == NULL)
       return false;
    g4vk_stat_cmd(cmd, sampler_states, map->sampler_count);
+   g4vk_stat_cmd(cmd, samp_emitted, 1);
 
    for (uint32_t i = 0; i < map->sampler_count; i++) {
       const struct g4vk_sampler *s = samplers[i].s;
@@ -570,6 +542,7 @@ emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       if (ss == NULL)
          return false;
       g4vk_stat_cmd(cmd, surface_states, 1);
+      g4vk_stat_cmd(cmd, ss_packed, 1);
 
       if (rt == NULL) {
          /* With a depth buffer: its level-0 size, LOD and Minimum Array
@@ -677,16 +650,19 @@ genX(draw_emit_bindings)(struct g4vk_cmd_buffer *cmd,
                          struct draw_bindings *out)
 {
    uint32_t rt_ss[G4VK_MAX_RTS];
+   uint32_t ss[G4VK_MAX_STAGE_SURFACES];
    assert(ds->fs->bind.surface_start <= G4VK_MAX_RTS);
    if (!emit_rt_surfaces(cmd, ds, ds->fs->bind.surface_start,
                          p->fs_pd->dual_src_blend, rt_ss))
       return false;
    memset(out->vs_sizes, 0, sizeof(out->vs_sizes));
    memset(out->fs_sizes, 0, sizeof(out->fs_sizes));
-   return emit_binding_table(cmd, ds, ds->vs, NULL, &out->vs_bt,
-                             &out->vs_bt_count, out->vs_sizes) &&
-          emit_binding_table(cmd, ds, ds->fs, rt_ss, &out->fs_bt,
-                             &out->fs_bt_count, out->fs_sizes) &&
+   return emit_stage_surfaces(cmd, ds, ds->vs, ss, out->vs_sizes) &&
+          write_binding_table(cmd, ds->vs, NULL, ss, &out->vs_bt,
+                              &out->vs_bt_count) &&
+          emit_stage_surfaces(cmd, ds, ds->fs, ss, out->fs_sizes) &&
+          write_binding_table(cmd, ds->fs, rt_ss, ss, &out->fs_bt,
+                              &out->fs_bt_count) &&
           emit_samplers(cmd, ds, ds->vs, &out->vs_samp) &&
           emit_samplers(cmd, ds, ds->fs, &out->fs_samp);
 }

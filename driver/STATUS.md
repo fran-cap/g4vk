@@ -85,6 +85,7 @@ reports success for work that was not done.
 | `INTEL_DEBUG=vs,fs` | implemented | elk dumps the NIR and the generated kernels per application-shader variant (the internal shaders are not dumped) |
 | `G4VK_PERF=1` / `=2` | implemented | performance counters (`g4vk_stats.h`): recording counters per command buffer (draws, state and batch bytes, relocations, BOs, segments, host operations, flushes, barriers, emit groups, surface and sampler states, program lookups), folded into the device totals at every submission; device counters for variant lookups and compiles, GEM creates and mmaps, execbufs (objects, relocation entries, presumed-offset mismatches, ioctl time), GEM waits and host-operation time. Non-zero deltas go to stderr about once per second (`g4vk perf: +1.000s name=value ...`), totals at device destroy (`g4vk perf total:`). `=2` adds the time inside each draw's emission (`draw_ns`). Counters of features that do not exist yet (`skip_bindings`, NO_RELOC) stay zero; `bo_cache_hits`/`misses` count BO cache lookups and `bo_cached_bytes` the bytes handed out from the cache. Off: one branch on a global per hook. The hand benchmark that reports against them is `driver/tools/g4bench` |
 | `G4VK_DEBUG=nostatecache` | implemented | the draw state cache forgets the emitted state before every draw and re-emits everything, in the order and with the bytes of the build before the cache, for A/B runs (`driver/tools/g4bench/run-toggle.sh`) |
+| `G4VK_DEBUG=nobindcache` | implemented | the bindings as before performance package D: SURFACE_STATEs packed per draw through isl instead of copied from view templates, and the variant key bits of views and samplers computed per draw (see Descriptors and binding tables), for A/B runs |
 | Program signature cache | implemented | `genX(draw_get_programs)` compares a signature of every input of the variant keys and the CLIP/SF kernel keys (shaders, internal texture swizzle, primitive class, polygon and cull mode, front face, viewport flip, depth bias enable, depth/stencil test and write enables, depth/stencil aspects, the render targets the FS can write, samples, sample mask, alpha-to-coverage, statistics; bias values, viewport size, depth range and depth format only for unfilled triangles with depth bias) with the previous draw's, one entry for application and one for internal draws, and reuses its programs when equal. Descriptor contents are identified by `desc_serial` (bumped at every bind) when the keys read descriptors; internal draws whose keys would read descriptors are not cached. Reset at command-buffer reset and begin. `G4VK_DEBUG=noprogcache` disables it; `G4VK_PERF` counts `signature_hits` |
 | Every other device entrypoint | fails | generated stub (`g4vk_stubs_gen.py`): logs "vkX is not implemented yet" once; VkResult commands return `VK_ERROR_FEATURE_NOT_PRESENT`, `vkCmd*` commands put the command buffer into that error state, others return 0 or do nothing |
 
@@ -308,6 +309,24 @@ the sampler index is 4 bits, and a stage with more (sampler, class) pairs
 is refused at pipeline creation). Push constants are not in the binding table (CURBE). The VS gets a
 SAMPLER_STATE pointer but `SamplerCount` 0 (crocus leaves it 0 on Gen4);
 the WM gets `SamplerCount` = ceil(n/4).
+
+Pre-packed state (performance package D): `vkCreateImageView` packs the
+SURFACE_STATE of the view as a sampled image (views with `SAMPLED` usage)
+and as an input attachment without multiview (`INPUT_ATTACHMENT` usage),
+and `vkCreateBufferView` that of a uniform texel buffer, with the address
+left for the draw to relocate (`struct g4vk_surface_template`, packed by
+the same code that packs per draw, so the bytes are the same); a draw then
+copies 24 bytes and adds one relocation. A view whose surface would be
+refused stores the refusal, and every draw that reads it is refused as
+before. Still packed per draw: input attachments under multiview (the layer
+is the view being drawn), views whose memory was not bound or whose format
+the 3D sampler cannot read (compute-only uses), UBOs and storage buffers
+(range and dynamic offset), render targets (blend enable and write mask
+are SURFACE_STATE fields on Gen4) and null surfaces. The variant key bits
+of views (key swizzle, integer, channel, depth and cube-as-array bits) and
+of samplers (filter, compare, address-mode, LOD and integer-border bits)
+are computed at creation as well. `G4VK_DEBUG=nobindcache` packs and
+computes everything per draw again.
 
 ## Features
 

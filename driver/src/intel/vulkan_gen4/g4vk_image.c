@@ -350,9 +350,277 @@ g4vk_GetImageSubresourceLayout2KHR(VkDevice _device, VkImage _image,
 }
 
 /* ------------------------------------------------------------------------
- * Image views: the common object only.  The Gen4 surface state is built
- * when the view is first used by the GPU (M3+).
+ * Image views: the common object plus what draws read from a view,
+ * prepared once: the sampled and input-attachment SURFACE_STATEs
+ * (struct g4vk_surface_template) and the variant key bits (struct
+ * g4vk_view_key).  Everything here depends on the view and its image only,
+ * and both are immutable once the view exists (the image's memory binding
+ * included: vkBindImageMemory* binds once, before the view is created).
  * ------------------------------------------------------------------------ */
+
+static uint16_t
+swizzle_channel(VkComponentSwizzle s, uint32_t identity)
+{
+   switch (s) {
+   case VK_COMPONENT_SWIZZLE_R:    return 0;
+   case VK_COMPONENT_SWIZZLE_G:    return 1;
+   case VK_COMPONENT_SWIZZLE_B:    return 2;
+   case VK_COMPONENT_SWIZZLE_A:    return 3;
+   case VK_COMPONENT_SWIZZLE_ZERO: return 4;
+   case VK_COMPONENT_SWIZZLE_ONE:  return 5;
+   default:                        return identity;
+   }
+}
+
+/* Key swizzle of a sampled view (encoding: g4vk_shader.c
+ * apply_view_swizzles).  Gen4 SURFACE_STATE has no channel select, so the
+ * view's component mapping is applied in the shader.  docs/research/07
+ * D3(c): `ld` returns alpha 0 for 8-bit formats without alpha, so alpha
+ * reads of formats without an alpha channel are forced to one.
+ */
+static uint16_t
+view_key_swizzle(const struct g4vk_image_view *view, enum isl_format format)
+{
+   uint16_t ch[4] = {
+      swizzle_channel(view->vk.swizzle.r, 0),
+      swizzle_channel(view->vk.swizzle.g, 1),
+      swizzle_channel(view->vk.swizzle.b, 2),
+      swizzle_channel(view->vk.swizzle.a, 3),
+   };
+   if (format == ISL_FORMAT_X24_TYPELESS_G8_UINT) {
+      /* The stencil byte is the G channel of this format; Vulkan returns
+       * it in R (with G = B = 0, A = 1).
+       */
+      static const uint16_t stencil[6] = { 1, 4, 4, 5, 4, 5 };
+      for (uint32_t c = 0; c < 4; c++)
+         ch[c] = stencil[ch[c]];
+      return 0x8000 | ch[0] | ch[1] << 3 | ch[2] << 6 | ch[3] << 9;
+   }
+   const uint8_t *fswz = g4vk_format_swizzle(view->vk.view_format);
+   if (fswz != NULL) {
+      for (uint32_t c = 0; c < 4; c++) {
+         if (ch[c] < 4)
+            ch[c] = fswz[ch[c]];
+      }
+   }
+   const struct isl_format_layout *fmtl = isl_format_get_layout(format);
+   if (fmtl->channels.a.bits == 0 && !vk_format_is_depth_or_stencil(view->vk.view_format)) {
+      for (uint32_t c = 0; c < 4; c++) {
+         if (ch[c] == 3)
+            ch[c] = 5;
+      }
+   }
+   if (ch[0] == 0 && ch[1] == 1 && ch[2] == 2 && ch[3] == 3)
+      return 0;
+   return 0x8000 | ch[0] | ch[1] << 3 | ch[2] << 6 | ch[3] << 9;
+}
+
+/* The bits genX_draw_programs.c texture_key() sets for a texture slot
+ * reading @view: the key swizzle, and in the driver texture key the
+ * integer and channel bits (always for integer formats) plus, for shaders
+ * with emulated texture operations, the cube-as-array, channel and depth
+ * bits.
+ */
+void
+g4vk_image_view_compute_key(const struct g4vk_image_view *view,
+                            struct g4vk_view_key *key)
+{
+   memset(key, 0, sizeof(*key));
+   const enum isl_format format =
+      g4vk_get_aspect_format(view->vk.view_format, view->vk.aspects);
+   /* (An unsupported format is refused by the surface packing.) */
+   if (format == ISL_FORMAT_UNSUPPORTED)
+      return;
+
+   key->valid = true;
+   key->swizzle = view_key_swizzle(view, format);
+   const uint32_t channels =
+      isl_format_get_num_channels(format) << G4VK_IB_TEX_CHANNELS_SHIFT;
+   if (isl_format_has_int_channel(format)) {
+      key->tex = G4VK_IB_TEX_INT | channels;
+      key->tex_emu = G4VK_IB_TEX_INT | channels;
+   } else {
+      key->tex = 0;
+      key->tex_emu = channels;
+      if (vk_format_is_depth_or_stencil(view->vk.view_format))
+         key->tex_emu |= G4VK_TX_DEPTH;
+      if (vk_format_is_depth_or_stencil(view->vk.view_format) &&
+          view->vk.view_format != VK_FORMAT_D32_SFLOAT &&
+          view->vk.view_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
+         key->tex_emu |= G4VK_TX_DEPTH_UNORM;
+   }
+   if (cube_view_as_array(view))
+      key->tex_emu |= G4VK_TX_CUBE_ARRAY;
+}
+
+const char *
+g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
+                             const struct g4vk_image_view *view,
+                             bool input_attachment, uint32_t layer,
+                             struct g4vk_bo **bo, uint32_t *delta)
+{
+   const struct g4vk_image *image =
+      container_of(view->vk.image, struct g4vk_image, vk);
+   const enum isl_format format =
+      g4vk_get_aspect_format(view->vk.view_format, view->vk.aspects);
+   if (format == ISL_FORMAT_UNSUPPORTED || image->bo == NULL)
+      return "sampling this image view";
+
+   /* An uncompressed (block-texel) view of a block-compressed image: one
+    * texel per block of the stored blocks (the block store of BC6H/BC7),
+    * as a single-image surface in the view format at the level's tile and
+    * X/Y Offset (isl_surf_get_uncompressed_surf; dEQP-VK.api.
+    * copy_and_blit.reinterpret.2d.copy_bc*_sample_*).  One level and layer
+    * per view; SURFACE_STATE X/Y offsets need a tiled surface and 4/2-texel
+    * alignment.
+    */
+   if (vk_format_is_block_compressed(image->vk.format) &&
+       !vk_format_is_block_compressed(view->vk.view_format)) {
+      struct g4vk_image phys;
+      g4vk_image_physical_alias(image, &phys);
+      const bool is_3d_view = image->vk.image_type == VK_IMAGE_TYPE_3D;
+      struct isl_view bview = {
+         .format = format,
+         .base_level = view->vk.base_mip_level,
+         .levels = 1,
+         .base_array_layer = is_3d_view ? 0 : view->vk.base_array_layer,
+         .array_len = 1,
+         .swizzle = ISL_SWIZZLE_IDENTITY,
+         .usage = ISL_SURF_USAGE_TEXTURE_BIT,
+      };
+      struct isl_surf usurf;
+      struct isl_view uview;
+      uint64_t uoff = 0;
+      uint32_t ux = 0, uy = 0;
+      if (view->vk.level_count != 1 || view->vk.layer_count != 1 ||
+          is_3d_view || input_attachment ||
+          isl_format_get_layout(format)->bpb !=
+             isl_format_get_layout(phys.surf.format)->bpb ||
+          !isl_surf_get_uncompressed_surf(isl_dev, &phys.surf, &bview, &usurf,
+                                          &uview, &uoff, &ux, &uy) ||
+          ((ux != 0 || uy != 0) &&
+           (usurf.tiling == ISL_TILING_LINEAR || ux % 4 != 0 || uy % 2 != 0)))
+         return "this uncompressed view of a block-compressed image in a "
+                "vertex or fragment shader";
+      /* The address dword: what g4vk_cmd_buffer_reloc() returns for a
+       * target at presumed offset 0 (the caller writes the real value).
+       */
+      *bo = phys.bo;
+      *delta = phys.offset + uoff;
+      isl_surf_fill_state(isl_dev, ss, .surf = &usurf, .view = &uview,
+                          .address = *delta, .x_offset_sa = ux,
+                          .y_offset_sa = uy, .mocs = 0);
+      return NULL;
+   }
+
+   isl_surf_usage_flags_t usage = ISL_SURF_USAGE_TEXTURE_BIT;
+   if (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+       view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+      /* docs/research/07 D8: Gen4 cube maps are a 6-deep 3D-like layout
+       * and MinimumArrayElement does not work for them.  Surface Min LOD
+       * (a base mip level) selects the right level, but linear filtering
+       * across the cube edges then uses a much smaller level's texel grid
+       * (dEQP-VK.texture.mipmap.cubemap.base_level.linear_*).  Moving the
+       * base level to SAMPLER_STATE (Base Mip Level, Min/Max LOD + base,
+       * surface from level 0) is no substitute: measured, magnified pixels
+       * then sample level 0.
+       */
+      if (cube_view_as_array(view)) {
+         /* A 2D array: see cube_view_as_array. */
+      } else if (view->vk.base_array_layer != 0 || view->vk.layer_count != 6) {
+         return "a cube view of part of a 6-layer cube-compatible image";
+      } else {
+         usage |= ISL_SURF_USAGE_CUBE_BIT;
+      }
+   }
+
+   const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
+   struct isl_view iview = {
+      .format = format,
+      .base_level = view->vk.base_mip_level,
+      .levels = view->vk.level_count,
+      .base_array_layer = is_3d ? 0 : view->vk.base_array_layer,
+      .array_len = is_3d ? image->vk.extent.depth : view->vk.layer_count,
+      .swizzle = ISL_SWIZZLE_IDENTITY,
+      .usage = usage,
+   };
+   if (input_attachment) {
+      iview.levels = 1;
+      iview.base_array_layer += layer;
+      iview.array_len = 1;
+   }
+   /* A non-cube view of a cube-layout image (face_image_surf): one face at
+    * one level is a single-image surface with X/Y Offset ([DevCTG+], tiled
+    * surfaces only).
+    */
+   struct isl_surf face;
+   uint64_t offset_B = 0;
+   uint32_t x_sa = 0, y_sa = 0;
+   bool is_face = false;
+   if (!(usage & ISL_SURF_USAGE_CUBE_BIT)) {
+      is_face = face_image_surf(isl_dev, image, iview.base_level,
+                                iview.base_array_layer, &face, &offset_B,
+                                &x_sa, &y_sa);
+      if (is_face && (iview.levels != 1 || iview.array_len != 1 ||
+                      ((x_sa != 0 || y_sa != 0) &&
+                       face.tiling == ISL_TILING_LINEAR)))
+         return "this non-cube view of a cube-compatible image";
+      if (is_face) {
+         iview.base_level = 0;
+         iview.base_array_layer = 0;
+      }
+   }
+   *bo = image->bo;
+   *delta = image->offset + offset_B;
+   isl_surf_fill_state(isl_dev, ss,
+                       .surf = is_face ? &face : &image->surf,
+                       .view = &iview,
+                       .address = *delta,
+                       .x_offset_sa = x_sa,
+                       .y_offset_sa = y_sa,
+                       .mocs = 0);
+   return NULL;
+}
+
+/* @t for @view (sampled, or as an input attachment without multiview) if
+ * @usage allows that use; else left NONE, packed at draw time as before.
+ */
+static void
+init_view_template(const struct isl_device *isl_dev,
+                   const struct g4vk_image_view *view, bool input_attachment,
+                   struct g4vk_surface_template *t)
+{
+   memset(t, 0, sizeof(*t));
+   const struct g4vk_image *image =
+      container_of(view->vk.image, struct g4vk_image, vk);
+   const VkImageUsageFlags2KHR need = input_attachment ?
+      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
+   if (!(view->vk.usage & need) || image->bo == NULL ||
+       isl_dev->ss.size > sizeof(t->dw))
+      return;
+   /* isl asserts that a texture format can be sampled.  A view whose
+    * format the 3D sampler cannot read (a compute-only use, for one) is
+    * left to the draw that samples it, as before.
+    */
+   const enum isl_format format =
+      g4vk_get_aspect_format(view->vk.view_format, view->vk.aspects);
+   if (format != ISL_FORMAT_UNSUPPORTED &&
+       !isl_format_supports_sampling(isl_dev->info, format))
+      return;
+
+   const char *refusal =
+      g4vk_image_view_fill_surface(isl_dev, t->dw, view, input_attachment, 0,
+                                   &t->bo, &t->delta);
+   if (refusal != NULL) {
+      memset(t->dw, 0, sizeof(t->dw));
+      t->bo = NULL;
+      t->delta = 0;
+      t->refusal = refusal;
+      t->state = G4VK_TEMPLATE_REFUSED;
+   } else {
+      t->state = G4VK_TEMPLATE_PACKED;
+   }
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL
 g4vk_CreateImageView(VkDevice _device,
@@ -361,12 +629,17 @@ g4vk_CreateImageView(VkDevice _device,
                      VkImageView *pView)
 {
    VK_FROM_HANDLE(g4vk_device, device, _device);
+   const struct isl_device *isl_dev = &device->physical->isl_dev;
 
    struct g4vk_image_view *view =
       vk_image_view_create(&device->vk, pCreateInfo, pAllocator,
                            sizeof(*view));
    if (view == NULL)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   init_view_template(isl_dev, view, false, &view->tex_ss);
+   init_view_template(isl_dev, view, true, &view->ia_ss);
+   g4vk_image_view_compute_key(view, &view->key);
 
    *pView = g4vk_image_view_to_handle(view);
    return VK_SUCCESS;

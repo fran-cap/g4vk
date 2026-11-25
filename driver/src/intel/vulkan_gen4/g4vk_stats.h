@@ -25,6 +25,12 @@
  *                 state cache then re-emits everything).
  *   noprogcache   no program signature cache: every draw builds its variant
  *                 keys and looks the variants up (signature_hits stays 0).
+ *   nobindcache   the bindings as before package D: every draw packs its
+ *                 binding tables, SURFACE_STATEs (through isl, no view
+ *                 templates) and sampler arrays, computes the variant key
+ *                 bits of its views and samplers, and the program signature
+ *                 cache keeps one application entry valid for one descriptor
+ *                 bind (desc_serial).
  */
 
 #ifndef G4VK_STATS_H
@@ -60,7 +66,14 @@
  *                       bias_clamp = GLOBAL_DEPTH_OFFSET_CLAMP; fb = depth
  *                       buffer + drawing rectangle; sba = STATE_BASE_ADDRESS;
  *                       bindings = binding tables and samplers
- *   surface_states, sampler_states   packed by draws
+ *   surface_states, sampler_states   written by draws
+ *   bt_emitted, bt_reused   binding tables (one per stage and draw) written,
+ *                       and taken from an earlier draw (genX_draw_bindings.c)
+ *   ss_packed, ss_copied, ss_reused   SURFACE_STATEs packed through isl,
+ *                       copied from a view's template, and not written
+ *                       because an earlier draw's copy is used again
+ *   samp_emitted, samp_reused   sampler arrays (one per stage with
+ *                       samplers) written, and taken from an earlier draw
  *   get_programs, signature_hits     program lookups per draw, and those
  *                       answered by the signature cache
  *   draw_ns             inside emit_draw (G4VK_PERF=2 only)
@@ -78,6 +91,8 @@
    X(skip_wm) X(skip_cc) X(skip_psp) X(skip_btp) X(skip_curbe)              \
    X(skip_cc_color) X(skip_bias_clamp) X(skip_ve) X(skip_vb) X(skip_ib)     \
    X(skip_bindings)                                                         \
+   X(bt_emitted) X(bt_reused) X(ss_packed) X(ss_copied) X(ss_reused)        \
+   X(samp_emitted) X(samp_reused)                                           \
    X(get_programs) X(signature_hits)                                        \
    X(draw_ns)
 
@@ -138,6 +153,8 @@ extern uint32_t g4vk_debug;
 
 #define G4VK_DEBUG_NOSTATECACHE (1u << 0)
 #define G4VK_DEBUG_NOPROGCACHE  (1u << 1)
+/* Bits 2 and 8: package B. */
+#define G4VK_DEBUG_NOBINDCACHE  (1u << 3)
 
 struct g4vk_cmd_stats {
    uint64_t v[G4VK_STAT_CMD_COUNT];

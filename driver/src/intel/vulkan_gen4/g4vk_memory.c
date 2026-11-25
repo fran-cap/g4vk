@@ -10,6 +10,7 @@
 #include "g4vk_private.h"
 
 #include <fcntl.h>
+#include <string.h>
 #include <xf86drm.h>
 
 #include "util/u_atomic.h"
@@ -280,6 +281,32 @@ g4vk_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
  * Buffer views
  * ------------------------------------------------------------------------ */
 
+const char *
+g4vk_buffer_view_fill_surface(const struct isl_device *isl_dev, void *ss,
+                              const struct g4vk_buffer_view *view,
+                              struct g4vk_bo **bo, uint32_t *delta)
+{
+   const struct g4vk_buffer *buffer =
+      container_of(view->vk.buffer, struct g4vk_buffer, vk);
+   const enum isl_format format = g4vk_get_surface_format(view->vk.format);
+   if (buffer->bo == NULL || format == ISL_FORMAT_UNSUPPORTED)
+      return "this texel buffer view";
+   const uint32_t stride = isl_format_get_layout(format)->bpb / 8;
+   /* The address dword as for a target at presumed offset 0; the caller
+    * writes the relocated value.
+    */
+   *bo = buffer->bo;
+   *delta = buffer->offset + view->vk.offset;
+   isl_buffer_fill_state(isl_dev, ss,
+                         .address = *delta,
+                         .size_B = (uint64_t)view->vk.elements * stride,
+                         .format = format,
+                         .swizzle = ISL_SWIZZLE_IDENTITY,
+                         .stride_B = stride,
+                         .mocs = 0);
+   return NULL;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 g4vk_CreateBufferView(VkDevice _device,
                       const VkBufferViewCreateInfo *pCreateInfo,
@@ -287,16 +314,41 @@ g4vk_CreateBufferView(VkDevice _device,
                       VkBufferView *pView)
 {
    VK_FROM_HANDLE(g4vk_device, device, _device);
+   const struct isl_device *isl_dev = &device->physical->isl_dev;
 
-   /* Surface state for the view is built when descriptors reach the GPU
-    * (M3+).  The format is valid by the API's rules (texel-buffer feature
-    * from the format queries).
+   /* The format is valid by the API's rules (texel-buffer feature from the
+    * format queries).
     */
    struct g4vk_buffer_view *view =
       vk_buffer_view_create(&device->vk, pCreateInfo, pAllocator,
                             sizeof(*view));
    if (view == NULL)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   /* The SURFACE_STATE of a uniform texel buffer, packed now (struct
+    * g4vk_surface_template): the buffer is bound (valid usage of
+    * vkCreateBufferView for a non-sparse buffer) and the view immutable.
+    * Other uses are packed by the draws that read them.
+    */
+   struct g4vk_surface_template *t = &view->ss;
+   memset(t, 0, sizeof(*t));
+   const struct g4vk_buffer *buffer =
+      container_of(view->vk.buffer, struct g4vk_buffer, vk);
+   if ((buffer->vk.usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) &&
+       buffer->bo != NULL && isl_dev->ss.size <= sizeof(t->dw)) {
+      const char *refusal =
+         g4vk_buffer_view_fill_surface(isl_dev, t->dw, view, &t->bo,
+                                       &t->delta);
+      if (refusal != NULL) {
+         memset(t->dw, 0, sizeof(t->dw));
+         t->bo = NULL;
+         t->delta = 0;
+         t->refusal = refusal;
+         t->state = G4VK_TEMPLATE_REFUSED;
+      } else {
+         t->state = G4VK_TEMPLATE_PACKED;
+      }
+   }
 
    *pView = g4vk_buffer_view_to_handle(view);
    return VK_SUCCESS;

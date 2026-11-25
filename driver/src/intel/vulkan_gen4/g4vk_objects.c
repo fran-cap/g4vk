@@ -8,12 +8,71 @@
 
 #include "g4vk_private.h"
 
+#include <string.h>
+
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
 
 /* ------------------------------------------------------------------------
  * Samplers
  * ------------------------------------------------------------------------ */
+
+/* The bits genX_draw_programs.c texture_key() sets for a sampler slot
+ * using @s (struct g4vk_sampler_key): unnormalized coordinates; for
+ * shaders with emulated texture operations the filter, compare and
+ * address-mode bits and the LOD parameters; and the integer border colour
+ * substitution of CLAMP_TO_BORDER axes.
+ */
+void
+g4vk_sampler_compute_key(const struct g4vk_sampler *s,
+                         struct g4vk_sampler_key *key)
+{
+   memset(key, 0, sizeof(*key));
+   key->unnormalized = s->unnormalized_coordinates;
+   key->ts = G4VK_TS_VALID |
+      (s->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR ?
+       G4VK_TS_MIP_LINEAR : 0) |
+      (s->mag_filter == VK_FILTER_LINEAR ? G4VK_TS_MAG_LINEAR : 0) |
+      (s->compare_enable ? (uint32_t)s->compare_op :
+                           VK_COMPARE_OP_ALWAYS) << G4VK_TS_CMP_OP_SHIFT |
+      (uint32_t)s->vk.address_mode_u << G4VK_TS_WRAP_SHIFT |
+      (uint32_t)s->vk.address_mode_v << (G4VK_TS_WRAP_SHIFT + 3) |
+      (uint32_t)s->vk.address_mode_w << (G4VK_TS_WRAP_SHIFT + 6);
+   key->lod[0] = s->mip_lod_bias;
+   /* Finite (measured: a min() with an infinite maxLod returned the
+    * infinity in the Gen4 shader).
+    */
+   key->lod[1] = CLAMP(s->min_lod, -1000.0f, 1000.0f);
+   key->lod[2] = CLAMP(s->max_lod, -1000.0f, 1000.0f);
+
+   /* Border colours of integer textures are substituted in the shader: the
+    * sampler's border path is undefined for UINT/SINT surfaces (the G45
+    * PRM allows only ld on them; measured, 8/16-bit and one- or two-channel
+    * 32-bit integer formats return zero or other dwords of the border
+    * state).
+    */
+   const uint32_t axes =
+      (s->vk.address_mode_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) |
+      (s->vk.address_mode_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) << 1 |
+      (s->vk.address_mode_w == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) << 2;
+   if (axes != 0) {
+      uint32_t kind;
+      switch (s->vk.border_color) {
+      case VK_BORDER_COLOR_INT_OPAQUE_BLACK:
+      case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK:
+         kind = 1;
+         break;
+      case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
+      case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE:
+         kind = 2;
+         break;
+      default:   /* transparent black (custom colours are not exposed) */
+         kind = 0;
+         break;
+      }
+      key->ib = G4VK_IB_SAMPLER_VALID | axes | kind << G4VK_IB_SAMPLER_KIND_SHIFT;
+   }
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL
 g4vk_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo,
@@ -22,7 +81,9 @@ g4vk_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo,
 {
    VK_FROM_HANDLE(g4vk_device, device, _device);
 
-   /* SAMPLER_STATE is packed per draw (genX_draw.c emit_samplers()). */
+   /* SAMPLER_STATE is packed per draw (genX_draw_bindings.c
+    * emit_samplers()); the variant key bits are computed once here.
+    */
    struct g4vk_sampler *sampler =
       vk_sampler_create(&device->vk, pCreateInfo, pAllocator, sizeof(*sampler));
    if (sampler == NULL)
@@ -39,6 +100,7 @@ g4vk_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo,
    sampler->compare_enable = pCreateInfo->compareEnable;
    sampler->compare_op = pCreateInfo->compareOp;
    sampler->unnormalized_coordinates = pCreateInfo->unnormalizedCoordinates;
+   g4vk_sampler_compute_key(sampler, &sampler->key);
 
    *pSampler = g4vk_sampler_to_handle(sampler);
    return VK_SUCCESS;

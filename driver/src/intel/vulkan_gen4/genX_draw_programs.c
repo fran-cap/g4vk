@@ -11,64 +11,32 @@
 
 #include "genX_draw.h"
 
-static uint16_t
-swizzle_channel(VkComponentSwizzle s, uint32_t identity)
-{
-   switch (s) {
-   case VK_COMPONENT_SWIZZLE_R:    return 0;
-   case VK_COMPONENT_SWIZZLE_G:    return 1;
-   case VK_COMPONENT_SWIZZLE_B:    return 2;
-   case VK_COMPONENT_SWIZZLE_A:    return 3;
-   case VK_COMPONENT_SWIZZLE_ZERO: return 4;
-   case VK_COMPONENT_SWIZZLE_ONE:  return 5;
-   default:                        return identity;
-   }
-}
-
-/* Key swizzle of a sampled view (encoding: g4vk_shader.c
- * apply_view_swizzles).  Gen4 SURFACE_STATE has no channel select, so the
- * view's component mapping is applied in the shader.  docs/research/07
- * D3(c): `ld` returns alpha 0 for 8-bit formats without alpha, so alpha
- * reads of formats without an alpha channel are forced to one.
+/* The key bits of a view and a sampler: computed when the object was
+ * created, or here again with G4VK_DEBUG=nobindcache (the same functions,
+ * so the switch compares the stored bits with fresh ones).
  */
-static uint16_t
-view_key_swizzle(const struct g4vk_image_view *view, enum isl_format format)
+static inline const struct g4vk_view_key *
+view_key(const struct g4vk_image_view *view, struct g4vk_view_key *tmp)
 {
-   uint16_t ch[4] = {
-      swizzle_channel(view->vk.swizzle.r, 0),
-      swizzle_channel(view->vk.swizzle.g, 1),
-      swizzle_channel(view->vk.swizzle.b, 2),
-      swizzle_channel(view->vk.swizzle.a, 3),
-   };
-   if (format == ISL_FORMAT_X24_TYPELESS_G8_UINT) {
-      /* The stencil byte is the G channel of this format; Vulkan returns
-       * it in R (with G = B = 0, A = 1).
-       */
-      static const uint16_t stencil[6] = { 1, 4, 4, 5, 4, 5 };
-      for (uint32_t c = 0; c < 4; c++)
-         ch[c] = stencil[ch[c]];
-      return 0x8000 | ch[0] | ch[1] << 3 | ch[2] << 6 | ch[3] << 9;
-   }
-   const uint8_t *fswz = g4vk_format_swizzle(view->vk.view_format);
-   if (fswz != NULL) {
-      for (uint32_t c = 0; c < 4; c++) {
-         if (ch[c] < 4)
-            ch[c] = fswz[ch[c]];
-      }
-   }
-   const struct isl_format_layout *fmtl = isl_format_get_layout(format);
-   if (fmtl->channels.a.bits == 0 && !vk_format_is_depth_or_stencil(view->vk.view_format)) {
-      for (uint32_t c = 0; c < 4; c++) {
-         if (ch[c] == 3)
-            ch[c] = 5;
-      }
-   }
-   if (ch[0] == 0 && ch[1] == 1 && ch[2] == 2 && ch[3] == 3)
-      return 0;
-   return 0x8000 | ch[0] | ch[1] << 3 | ch[2] << 6 | ch[3] << 9;
+   if (likely(!(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)))
+      return &view->key;
+   g4vk_image_view_compute_key(view, tmp);
+   return tmp;
 }
 
-/* Fills the swizzles of @key_tex for the textures @shader samples. */
+static inline const struct g4vk_sampler_key *
+sampler_key(const struct g4vk_sampler *s, struct g4vk_sampler_key *tmp)
+{
+   if (likely(!(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)))
+      return &s->key;
+   g4vk_sampler_compute_key(s, tmp);
+   return tmp;
+}
+
+/* Fills the swizzles of @key_tex and the driver texture key @gk for the
+ * textures and samplers @shader uses (the bits: g4vk_image_view_compute_key,
+ * g4vk_sampler_compute_key).
+ */
 static bool
 texture_key(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
             const struct g4vk_shader *shader,
@@ -96,28 +64,15 @@ texture_key(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          return false;
       const struct g4vk_image_view *view = d->image.image_view;
       const uint32_t index = map->surface_start + i;
-      const enum isl_format format = view == NULL ? ISL_FORMAT_UNSUPPORTED :
-         g4vk_get_aspect_format(view->vk.view_format, view->vk.aspects);
-      /* (An unsupported format is refused by fill_texture_surface.) */
-      if (format != ISL_FORMAT_UNSUPPORTED && index < ELK_MAX_SAMPLERS) {
-         key_tex->swizzles[index] = view_key_swizzle(view, format);
-         if (emu && cube_view_as_array(view))
-            gk->tex[index] |= G4VK_TX_CUBE_ARRAY;
-         if (isl_format_has_int_channel(format)) {
-            gk->tex[index] |=
-               G4VK_IB_TEX_INT | isl_format_get_num_channels(format)
-                                    << G4VK_IB_TEX_CHANNELS_SHIFT;
-         } else if (emu) {
-            gk->tex[index] |=
-               isl_format_get_num_channels(format) << G4VK_IB_TEX_CHANNELS_SHIFT;
-            if (vk_format_is_depth_or_stencil(view->vk.view_format))
-               gk->tex[index] |= G4VK_TX_DEPTH;
-            if (vk_format_is_depth_or_stencil(view->vk.view_format) &&
-                view->vk.view_format != VK_FORMAT_D32_SFLOAT &&
-                view->vk.view_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
-               gk->tex[index] |= G4VK_TX_DEPTH_UNORM;
-         }
-      }
+      if (view == NULL || index >= ELK_MAX_SAMPLERS)
+         continue;
+      struct g4vk_view_key tmp;
+      const struct g4vk_view_key *vkey = view_key(view, &tmp);
+      /* (An unsupported format is refused by the surface packing.) */
+      if (!vkey->valid)
+         continue;
+      key_tex->swizzles[index] = vkey->swizzle;
+      gk->tex[index] |= emu ? vkey->tex_emu : vkey->tex;
    }
    /* Samplers with unnormalized coordinates (see g4vk_shader.c). */
    for (uint32_t i = 0; i < map->sampler_count && i < 32; i++) {
@@ -128,58 +83,20 @@ texture_key(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       if (d == NULL)
          return false;
       const struct g4vk_sampler *s = d->image.sampler;
-      if (s != NULL && s->unnormalized_coordinates)
+      if (s == NULL)
+         continue;
+      struct g4vk_sampler_key tmp;
+      const struct g4vk_sampler_key *sk = sampler_key(s, &tmp);
+      if (sk->unnormalized)
          key_tex->gather_channel_quirk_mask |= 1u << i;
-      if (emu && s != NULL && i < ELK_MAX_SAMPLERS) {
-         uint32_t ts = G4VK_TS_VALID |
-            (s->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR ?
-             G4VK_TS_MIP_LINEAR : 0) |
-            (s->mag_filter == VK_FILTER_LINEAR ? G4VK_TS_MAG_LINEAR : 0) |
-            (s->compare_enable ? (uint32_t)s->compare_op :
-                                 VK_COMPARE_OP_ALWAYS) << G4VK_TS_CMP_OP_SHIFT |
-            (uint32_t)s->vk.address_mode_u << G4VK_TS_WRAP_SHIFT |
-            (uint32_t)s->vk.address_mode_v << (G4VK_TS_WRAP_SHIFT + 3) |
-            (uint32_t)s->vk.address_mode_w << (G4VK_TS_WRAP_SHIFT + 6);
-         gk->samp[i] |= ts;
-         if (i < G4VK_MAX_STAGE_SAMPLERS) {
-            gk->lod[i][0] = s->mip_lod_bias;
-            /* Finite (measured: a min() with an infinite maxLod returned
-             * the infinity in the Gen4 shader).
-             */
-            gk->lod[i][1] = CLAMP(s->min_lod, -1000.0f, 1000.0f);
-            gk->lod[i][2] = CLAMP(s->max_lod, -1000.0f, 1000.0f);
-         }
+      if (emu && i < ELK_MAX_SAMPLERS) {
+         gk->samp[i] |= sk->ts;
+         if (i < G4VK_MAX_STAGE_SAMPLERS)
+            memcpy(gk->lod[i], sk->lod, sizeof(gk->lod[i]));
       }
-      /* Border colours of integer textures are substituted in the shader:
-       * the sampler's border path is undefined for UINT/SINT surfaces (the
-       * G45 PRM allows only ld on them; measured, 8/16-bit and one- or
-       * two-channel 32-bit integer formats return zero or other dwords of
-       * the border state).
-       */
-      uint32_t axes = 0;
-      if (s != NULL) {
-         axes = (s->vk.address_mode_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) |
-                (s->vk.address_mode_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) << 1 |
-                (s->vk.address_mode_w == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) << 2;
-      }
-      if (axes != 0 && i < ELK_MAX_SAMPLERS) {
-         uint32_t kind;
-         switch (s->vk.border_color) {
-         case VK_BORDER_COLOR_INT_OPAQUE_BLACK:
-         case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK:
-            kind = 1;
-            break;
-         case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
-         case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE:
-            kind = 2;
-            break;
-         default:   /* transparent black (custom colours are not exposed) */
-            kind = 0;
-            break;
-         }
-         gk->samp[i] |=
-            G4VK_IB_SAMPLER_VALID | axes | kind << G4VK_IB_SAMPLER_KIND_SHIFT;
-      }
+      /* Integer border colours, substituted in the shader. */
+      if (sk->ib != 0 && i < ELK_MAX_SAMPLERS)
+         gk->samp[i] |= sk->ib;
    }
    return true;
 }
