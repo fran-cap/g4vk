@@ -61,7 +61,7 @@ reports success for work that was not done.
 | Queue family properties | implemented | 1 family, 1 queue, GRAPHICS, COMPUTE and TRANSFER, timestampValidBits 0 |
 | WSI surface queries | implemented | common WSI, syncobj-based |
 | vkCreateDevice / DestroyDevice / GetDeviceQueue(2) | implemented | own render-node fd, one GEM context per device |
-| vkCreateImage / DestroyImage / GetImageMemoryRequirements(2) | implemented | ISL layout; 1 or 4 samples (a 4-sample image is a single-sample surface of 2W x 2H, see "Multisampling"); colour linear or X-tiled, depth Y-tiled; 24-bit depth always laid out as D24_UNORM_S8_UINT (docs/research/07 D5); WSI scanout images (`wsi_legacy_scanout`) X-tiled when the physical-device probe finds `I915_GEM_SET_TILING(X)` honoured (returned mode and stride checked, then `GET_TILING`), linear otherwise or with `G4VK_DEBUG=linearscanout`, and they report `requiresDedicatedAllocation` (not yet run on hardware, see Swapchains); images bound to swapchain memory through `wsi_common_create_swapchain_image`. A cube-compatible image gets the Gen4 cube layout (isl `GFX4_3D`: faces are not reduced per mip, G45 PRM Vol 1a 6.17.4.1) only with exactly 6 layers (ISL asserts it); with more layers it is a 2D array. Since M7a an image larger than one allocation (1 GiB, `maxMemoryAllocationSize`; for emulated BC6H/BC7 including the decoded shadow) fails with `VK_ERROR_OUT_OF_DEVICE_MEMORY` (`maxResourceSize` stays 2^31, the spec minimum), and sparse and protected create flags are refused with `VK_ERROR_FEATURE_NOT_PRESENT` |
+| vkCreateImage / DestroyImage / GetImageMemoryRequirements(2) | implemented | ISL layout; 1 or 4 samples (a 4-sample image is a single-sample surface of 2W x 2H, see "Multisampling"); colour linear or X-tiled, depth Y-tiled; 24-bit depth always laid out as D24_UNORM_S8_UINT (docs/research/07 D5); WSI scanout images (`wsi_legacy_scanout`) X-tiled when the physical-device probe finds `I915_GEM_SET_TILING(X)` honoured (returned mode and stride checked, then `GET_TILING`), linear otherwise or with `G4VK_DEBUG=linearscanout`, and they report `requiresDedicatedAllocation` (run on the X200s, see Swapchains); images bound to swapchain memory through `wsi_common_create_swapchain_image`. A cube-compatible image gets the Gen4 cube layout (isl `GFX4_3D`: faces are not reduced per mip, G45 PRM Vol 1a 6.17.4.1) only with exactly 6 layers (ISL asserts it); with more layers it is a 2D array. Since M7a an image larger than one allocation (1 GiB, `maxMemoryAllocationSize`; for emulated BC6H/BC7 including the decoded shadow) fails with `VK_ERROR_OUT_OF_DEVICE_MEMORY` (`maxResourceSize` stays 2^31, the spec minimum), and sparse and protected create flags are refused with `VK_ERROR_FEATURE_NOT_PRESENT` |
 | Image binding, views, `vkGetImageSubresourceLayout` | implemented | ISL offsets/pitches; `VkBindImageMemorySwapchainInfoKHR`. A WSI scanout image is refused (`VK_ERROR_OUT_OF_DEVICE_MEMORY`) on memory whose kernel tiling or stride does not match its layout, i.e. on anything but its own dedicated allocation or the memory of a swapchain image (common WSI only ever does those). Views with level/layer subsets and component swizzles (see Textures) |
 | Memory allocation, map/unmap, flush/invalidate, commitment | implemented | one GEM object per allocation, WC mmap through `MMAP_OFFSET` (see Memory); a dedicated allocation for an X-tiled WSI scanout image gets `I915_GEM_SET_TILING(X, ISL row pitch)` before export or binding, and fails with `VK_ERROR_OUT_OF_DEVICE_MEMORY` unless the kernel returns X with that stride; imports refused; 1 GiB per allocation; allocations are counted against the heap size (since M7a: GEM_CREATE is lazy and never fails for lack of memory, so past the heap `vkAllocateMemory` returns `VK_ERROR_OUT_OF_DEVICE_MEMORY` instead of a later SIGBUS, OOM kill or failed execbuf; internal BOs are not counted); the first map of a BO is published with a compare-and-swap; dma-buf export for WSI |
 | `vkGetMemoryFdKHR` | implemented (WSI only) | `DRM_IOCTL_PRIME_HANDLE_TO_FD`; reached by the common WSI code through the unchecked dispatch, `VK_KHR_external_memory_fd` is not advertised |
@@ -80,7 +80,7 @@ reports success for work that was not done.
 | Fences, binary semaphores | implemented | common runtime on DRM syncobj, signalled by the kernel when the batch completes |
 | Timeline semaphores | not claimed | (1.2) the syncobj type has the timeline feature masked, so the common runtime submits immediately |
 | vkQueueWaitIdle / vkDeviceWaitIdle | implemented | common runtime (submits the trivial batch and waits on it) |
-| Swapchains (`vkCreateSwapchainKHR`, acquire, present) | implemented | common WSI, X11 DRI3/Present (xcb and xlib): native images exported as dma-bufs without modifiers (legacy scanout, one dedicated allocation each), implicit fencing through the render-target relocations. Images linear until the performance work; since package S X-tiled with the kernel tiling set on the BO, which the X server's crocus reads back with `GET_TILING` on import (rendering to a linear target measured 3x slower). **Not yet run on hardware**: until the checks listed with the change pass, `G4VK_DEBUG=linearscanout` restores the linear images. Images of the buffer-blit paths (`MESA_VK_WSI_DEBUG=buffer`, X server on another GPU) are ordinary optimal images and were X-tiled before |
+| Swapchains (`vkCreateSwapchainKHR`, acquire, present) | implemented | common WSI, X11 DRI3/Present (xcb and xlib): native images exported as dma-bufs without modifiers (legacy scanout, one dedicated allocation each), implicit fencing through the render-target relocations. Images linear until the performance work; since package S X-tiled with the kernel tiling set on the BO, which the X server's crocus reads back with `GET_TILING` on import (rendering to a linear target measured 3x slower). Run on the X200s (kernel 6.8, modesetting, openbox): `driver/tools/tiling_probe` passes (X with the requested stride for 128 to 1440 pixels wide, `GET_TILING` X after a PRIME import on a second fd, a stride that is not a multiple of 512 refused); screenshots of vkcube at 500x500, 1001x701 and 1280x800 and during moves, resizes (down to 1x1), partial occlusion, full screen on and off and minimise show no garbage or skew, and the 1001x701 window is pixel-identical to the linear layout; vkcube 1280x800 IMMEDIATE 101 to 139 fps, vkmark 800x600 IMMEDIATE score 197 to 261. Full-screen windows are flipped with MAILBOX and FIFO (the primary plane alternates between the swapchain images) and copied with IMMEDIATE, linear or tiled alike: i915 leaves G4X out of async flips (`artifacts/perf/kernel-asyncflip.md`), and the copy costs about 3.7 ms per frame at 1440x900, before and after package S. `G4VK_DEBUG=linearscanout` restores the linear images for A/B runs. Images of the buffer-blit paths (`MESA_VK_WSI_DEBUG=buffer`, X server on another GPU) are ordinary optimal images and were X-tiled before |
 | `INTEL_DEBUG=bat` | implemented | prints every submitted batch BO with the Gen4.5 decoder, including the unit states, kernels, viewports, binding tables and surface states it points at. Under the shim every BO has address 0, so pointed-at state is decoded from the wrong BO; only hardware decodes are meaningful |
 | `INTEL_DEBUG=vs,fs` | implemented | elk dumps the NIR and the generated kernels per application-shader variant (the internal shaders are not dumped) |
 | `G4VK_PERF=1` / `=2` | implemented | performance counters (`g4vk_stats.h`): recording counters per command buffer (draws, state and batch bytes, relocations, BOs, segments, host operations, flushes, barriers, emit groups, surface and sampler states, program lookups), folded into the device totals at every submission; device counters for variant lookups and compiles, GEM creates and mmaps, execbufs (objects, relocation entries, presumed-offset mismatches, ioctl time), GEM waits and host-operation time. Non-zero deltas go to stderr about once per second (`g4vk perf: +1.000s name=value ...`), totals at device destroy (`g4vk perf total:`). `=2` adds the time inside each draw's emission (`draw_ns`). `bt_emitted`/`bt_reused`, `ss_packed`/`ss_copied`/`ss_reused`, `samp_emitted`/`samp_reused` and `skip_bindings` count the binding cache (package D); `exec_no_reloc`/`exec_no_reloc_refused` count the NO_RELOC decision; `bo_cache_hits`/`misses` count BO cache lookups and `bo_cached_bytes` the bytes handed out from the cache. Off: one branch on a global per hook. The hand benchmark that reports against them is `driver/tools/g4bench` |
@@ -353,7 +353,13 @@ state base address, framebuffer emission); internal draws neither look up
 nor store entries. `G4VK_DEBUG=nobindcache` disables it; `G4VK_PERF`
 counts `bt_emitted`/`bt_reused`, `ss_packed`/`ss_copied`/`ss_reused`,
 `samp_emitted`/`samp_reused` and `skip_bindings` (draws that wrote no
-binding state).
+binding state). Every STATE_BASE_ADDRESS is followed by a texture cache
+invalidate (PIPE_CONTROL): the sampler keeps binding-table entries and
+SURFACE_STATEs cached by offset across a new Surface State Base Address,
+and after a state BO switch inside a segment the new BO reuses the low
+offsets the cached surfaces sat at in the old one (measured on the X200s
+with the binding cache: draws sampled the texture of the old BO's surface
+at the same offset).
 
 ## Features
 
@@ -1560,7 +1566,7 @@ kill toggling at 00:27, journal) interrupted nothing.
   triangles and `wsi.xcb.swapchain.render.basic` pass, vkcube 300 frames,
   error state clear.
 
-## Performance milestone (packages R0, A, E1, C, B)
+## Performance milestone (packages R0, A, E1, C, B, S, D)
 
 The CPU cost per draw and per submission was the bottleneck (baseline
 report and design in `artifacts/perf/`, git-ignored). The work landed as
@@ -1573,6 +1579,14 @@ object lists, `I915_EXEC_NO_RELOC`). No package needed a revert or a
 build fix. A/B switches: `G4VK_DEBUG=nostatecache`, `noprogcache`,
 `forcereloc`; with each, every g4bench image is identical to the run
 without it and to R0 (`run-perf.sh`, `run-toggle.sh` 14 classes).
+Two more packages followed, merged and run in the same way: S (X-tiled
+swapchain images, `Merge perf package S`) and D (binding reuse:
+pre-packed SURFACE_STATE per view, binding cache, program signature cache
+with 8 entries, `Merge perf package D`). Neither needed a build fix; D
+needed one correctness fix on hardware (texture cache invalidate after
+STATE_BASE_ADDRESS, see Descriptors). Their switches,
+`G4VK_DEBUG=linearscanout` and `nobindcache`, give the same images as
+the builds before them.
 
 g4bench, counters off, 100 frames, median of three runs, ms per frame
 (record / submit / wait); vkmark 800x600 and vkcube IMMEDIATE:
@@ -1584,7 +1598,12 @@ g4bench, counters off, 100 frames, median of three runs, ms per frame
 | + A | 21f6dd8083c5 | 11.19 (5.99 / 1.13 / 4.07) | 0.305 | 15.24 | 0 (setup only) | 196 | 336 / 101 |
 | + E1 | 396d33e43eb4 | 9.22 (4.02 / 1.16 / 4.07) | 0.286 | 15.48 | 0 | 196 | 335 / 101 |
 | + C | 9567c31250aa | 3.65 (2.92 / 0.12 / 0.61) | 0.246 | 14.54 (10.87 / 1.02 / 2.64) | 0 | 196 | 336 / 101 |
-| + B, final | a729f43b76da | 3.85 (3.17 / 0.07 / 0.61) | 0.241 | 13.33 (10.37 / 0.31 / 2.65) | 0 | 197 | 335 / 101 |
+| + B | a729f43b76da | 3.85 (3.17 / 0.07 / 0.61) | 0.241 | 13.33 (10.37 / 0.31 / 2.65) | 0 | 197 | 335 / 101 |
+| + S | 77671316af99 | 3.76 (3.08 / 0.07 / 0.61) | - | 13.49 (10.51 / 0.33 / 2.65) | 0 | 261 | 430 / 138 |
+| + D, final | 10953065dd2c | 2.47 (2.18 / 0.03 / 0.26) | 0.231 | 9.70 (7.05 / 0.25 / 2.40) | 0 | 260 | 429 / 137 |
+
+vkcube from S on: wall fps of 2300 frames (3000 before). The S row is
+the before-D run of the D session, on the S build.
 
 * 1000 identical draws: 14.4 to 3.85 ms per frame (3.7x). The GPU time
   falls with the CPU time (wait 4.07 to 0.61 ms) because the GPU no longer
@@ -1593,9 +1612,33 @@ g4bench, counters off, 100 frames, median of three runs, ms per frame
   gains less (19.3 to 13.3 ms): binding tables and samplers are still
   written per draw, and the program signature never hits there (E1 costs
   about 1.5 % on this case).
-* vkmark and vkcube do not move: vkcube is GPU-bound on its linear
-  swapchain images (design2, package S, still open) and draws once per
-  render pass, after which the draw state cache re-emits everything.
+* vkmark and vkcube do not move up to B: vkcube is GPU-bound on its
+  linear swapchain images and draws once per render pass, after which
+  the draw state cache re-emits everything.
+* S (X-tiled swapchain images): vkcube IMMEDIATE 640x480 308 to 406 fps,
+  1280x800 101 to 139, 1440x900 window 90 to 127 (start-up removed, same
+  session); vkmark IMMEDIATE score 197 to 261 (clear 299 to 470 fps),
+  MAILBOX 272 to 508 (clear 503 to 1554). Sascha Willems triangle 183
+  (baseline report) to 426, texture 123 to 188 fps. `linearscanout` on the S build gives the
+  numbers before S. Common WSI's blit path (`MESA_VK_WSI_DEBUG=buffer`,
+  render to a tiled image and copy) measured on the build before S gains
+  far less (1280x800 109 fps, vkmark 206). Full screen at 1440x900:
+  MAILBOX and FIFO flip, IMMEDIATE copies, before and after S; IMMEDIATE
+  costs 3.7 to 3.8 ms more per frame than MAILBOX in both (vkcube 9.43
+  against 5.70 ms after S).
+* D (binding reuse), ms per frame against the S build in the same session
+  (median of three, G4B_SETS 2), with crocus (baseline report) where it
+  has the case: `same` 3.76 to 2.47 (crocus 0.45 to 0.50); `pc` 4.24 to
+  3.90 (uniform per draw 1.7 to 1.9); `ubo` 3.92 to 3.34; `vb` 4.11 to
+  3.18; `pipe` 11.28 to 7.92; `tex` 10.93 to 6.40 (texture per draw 2.3
+  to 2.8); `texsame` 7.93 to 2.58; `all` 13.49 to 9.70; `rebind` 10.99 to
+  2.80. With 4 sets `tex` 6.41 and `all` 9.78; with 16 sets, more than the
+  cache holds, `ubo` 4.21 (0.26 slower than before D), `tex` 8.56, `all`
+  11.90. The textured cases keep a GPU wait of 2.3 to 2.4 ms against
+  0.26 for `same`. Counters as designed: two binding tables reused per
+  draw in `same`, `texsame` and `rebind`; misses only in the first draws
+  of a state BO with 2 or 4 sets and on every draw with 16;
+  `signature_hits` = draws - 2 per frame in `pipe` and `all`.
 * B makes `draws 1000 same` 0.2 ms slower in record time although it does
   not touch recording: perf stat shows the same instruction count with
   8 % more cycles and 37 % more L1 instruction-cache misses, a code layout
@@ -1629,8 +1672,28 @@ g4bench, counters off, 100 frames, median of three runs, ms per frame
   identical results). Error state clear after every group and run; no GPU
   hang or segfault logged (dmesg counts 10 and 26 unchanged, all older).
   Baseline unchanged.
+* CTS for S on its build, no unexpected result: `api.smoke` 8;
+  `wsi.xcb.*` 49 Pass, 3980 Skip; `wsi.xlib.swapchain.*` 26;
+  `api.image_clearing.*` (1/4) 3303; `api.copy_and_blit.*` (1/8) 4207.
+  For D on the final build: `api.smoke` 8; `wsi.xcb.swapchain.render.*`
+  7; `binding_model.*` (1/2) 6951, 61 expected;
+  `binding_model.descriptor_{update,copy}.*` 189; `api.descriptor*` 11;
+  `texture.*` 4769, 260 expected; `pipeline.monolithic.sampler.*` (1/2)
+  8552; `pipeline.monolithic.multisample.*` 73, 4 expected;
+  `glsl.texture_functions.*` 2335, 4 expected; `renderpasses.*` (1/4)
+  5775, 1 expected; `image.*` (1/3) 4499, 63 expected;
+  `api.copy_and_blit.*` (1/4) 8499; `dynamic_state.*` 64; `draw.*` 948;
+  `graphicsfuzz.*` (1/5) 152, 2 expected; `multiview.*` (1/3) 79, 53
+  expected. Error state clear after every group; dmesg GPU HANG count 10
+  throughout (all older). g4bench: `run-bindcache.sh` all 16 cases same,
+  `run-toggle.sh` 16 classes same (also on llvmpipe), `run-perf.sh`
+  images identical to the S build and to `nobindcache`.
+* S on screen: screenshots of vkcube at odd sizes and during moves,
+  resizes, occlusion and full-screen changes show no tiling or pitch
+  error; `tiling_probe` passes.
 * Not run: a full sweep; the two-thread record-and-free and the
   heap-near-full hand tests of the BO cache; `INTEL_DEBUG=bat` on a split
-  command buffer.
-* Deployed as current: g4vk-a729f43b76da (main at `g4vk: k1test, the
-  kernel check behind NO_RELOC`), vkcube 300 frames, error state clear.
+  command buffer; a VT switch with a tiled swapchain.
+* Deployed as current: g4vk-10953065dd2c (main at `g4vk: invalidate the
+  texture cache after STATE_BASE_ADDRESS`), vkcube 300 frames, error
+  state clear.
