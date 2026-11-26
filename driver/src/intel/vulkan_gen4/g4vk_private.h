@@ -1246,6 +1246,33 @@ struct g4vk_bind_cache {
 
 /* ---- End of the binding cache ------------------------------------------- */
 
+/* ---- Dirty tracking of the draw path (genX_draw.c "Dirty tracking") ------
+ *
+ * Inputs of an application draw that changed since the last one, set by
+ * the recording entry points that change them (compare-and-set: setting the
+ * value already in force sets nothing).  The dynamic graphics state has its
+ * own dirty bits (vk_dynamic_graphics_state::dirty, compare-and-set in the
+ * runtime); a rendering change shows as state.fb_emitted false.  The draw
+ * path clears both after reading them.  G4VK_DIRTY_BATCH: the emitted 3D
+ * state was forgotten (g4vk_cmd_buffer_invalidate_gfx) or overwritten by an
+ * internal draw; G4VK_DIRTY_ALL: nothing derived yet (recording start).
+ */
+#define G4VK_DIRTY_SHADERS   (1u << 0)   /* state.vs, state.fs */
+#define G4VK_DIRTY_DESC      (1u << 1)   /* state.desc: sets, serials, offsets */
+#define G4VK_DIRTY_PUSH      (1u << 2)   /* state.push */
+#define G4VK_DIRTY_VB        (1u << 3)   /* state.vb */
+#define G4VK_DIRTY_IB        (1u << 4)   /* state.ib */
+#define G4VK_DIRTY_STATS     (1u << 5)   /* state.occlusion_active != 0 */
+#define G4VK_DIRTY_BATCH     (1u << 6)
+#define G4VK_DIRTY_ALL       (1u << 7)
+
+/* Storage of the application draw context (genX_draw.c struct app_draw;
+ * the size is checked there).
+ */
+#define G4VK_DRAW_CTX_QWORDS 512
+
+/* ---- End of the dirty tracking ------------------------------------------ */
+
 /* Pack scratch (g4vk_cmd_buffer_state_commit): state is packed here first,
  * with the relocations of its address dwords pending in cmd->pack.relocs
  * (offsets from the start of the scratch), then committed to the state BO
@@ -1328,6 +1355,19 @@ struct g4vk_cmd_buffer {
        * (genX_draw_bindings.c); valid within one epoch.
        */
       struct g4vk_bind_cache bind_cache;
+
+      /* G4VK_DIRTY_* since the last application draw. */
+      uint32_t dirty;
+      /* G4VK_DEBUG=checkdirty: the draw-state groups compare against what
+       * is in force instead of emitting (genX_draw.c check_draw).
+       */
+      bool dirty_check;
+      /* Serials of the sets in desc.sets when they were bound (a bound
+       * set rewritten and bound again is a change).
+       */
+      uint64_t desc_set_serial[G4VK_MAX_SETS];
+      /* What the last application draw derived (genX_draw.c). */
+      uint64_t draw_ctx[G4VK_DRAW_CTX_QWORDS];
    } state;
 
    struct {
@@ -1417,6 +1457,8 @@ g4vk_cmd_buffer_invalidate_gfx(struct g4vk_cmd_buffer *cmd)
     * (struct g4vk_bind_cache).
     */
    cmd->state.bind_cache.epoch++;
+   /* The next draw re-derives every emitted group. */
+   cmd->state.dirty |= G4VK_DIRTY_BATCH;
 }
 
 /* Forgets the programs of earlier draws (struct g4vk_prog_cache).  Called

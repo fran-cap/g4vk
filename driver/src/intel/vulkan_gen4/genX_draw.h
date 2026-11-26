@@ -192,6 +192,12 @@ bool genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
                              const struct draw_state *ds,
                              struct draw_programs *p);
 
+/* Whether the programs genX(draw_get_programs) picks for @ds depend on
+ * the bound descriptors (the texture and sampler key bits): the dirty
+ * tracking re-derives the programs at a descriptor bind only then.
+ */
+bool genX(draw_programs_read_descriptors)(const struct draw_state *ds);
+
 /* The binding tables and sampler arrays of a draw, by offset in the state
  * BO, with each stage's buffer sizes by surface slot (CURBE parameters
  * G4VK_PARAM_BUFFER_SIZE).

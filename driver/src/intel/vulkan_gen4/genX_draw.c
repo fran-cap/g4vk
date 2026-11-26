@@ -784,6 +784,35 @@ packed_equal(const struct g4vk_packed *a, const struct g4vk_packed *b)
    return true;
 }
 
+/* G4VK_DEBUG=checkdirty (check_draw, "Dirty tracking" below): a group of
+ * the draw just recorded is not what the inputs in force give.
+ */
+static void ATTRIBUTE_NOINLINE
+dirty_check_failed(const char *group)
+{
+   mesa_loge("g4vk: checkdirty: %s differs from what the state in force "
+             "gives: a missing dirty bit (genX_draw.c \"Dirty tracking\")",
+             group);
+   abort();
+}
+
+/* The name of the emitted copy @last (checkdirty's message). */
+static const char *
+packed_name(const struct g4vk_cmd_buffer *cmd, const struct g4vk_packed *last)
+{
+   static const char *const vp[] = { "SF_VIEWPORT", "CLIP_VIEWPORT",
+                                     "CC_VIEWPORT" };
+   static const char *const unit[] = { "VS_STATE", "GS_STATE", "CLIP_STATE",
+                                       "SF_STATE", "WM_STATE",
+                                       "COLOR_CALC_STATE" };
+   const struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   if (last >= e->vp && last < e->vp + ARRAY_SIZE(e->vp))
+      return vp[last - e->vp];
+   if (last >= e->unit && last < e->unit + ARRAY_SIZE(e->unit))
+      return unit[last - e->unit];
+   return "packed state";
+}
+
 /* Before packing into cmd->pack.scratch: nothing may be pending there. */
 static void *
 pack_scratch(struct g4vk_cmd_buffer *cmd)
@@ -823,7 +852,17 @@ pack_commit(struct g4vk_cmd_buffer *cmd, bool valid, uint32_t ndw,
          cur.delta[i] = r->delta;
       }
    }
-   if (valid && cacheable && last->ndw != 0 && packed_equal(&cur, last)) {
+   const bool equal =
+      valid && cacheable && last->ndw != 0 && packed_equal(&cur, last);
+   if (unlikely(cmd->state.dirty_check)) {
+      /* checkdirty: compare only (check_draw). */
+      if (!equal)
+         dirty_check_failed(packed_name(cmd, last));
+      g4vk_cmd_buffer_pack_reset(cmd);
+      *offset = *last_off;
+      return false;
+   }
+   if (equal) {
       g4vk_cmd_buffer_pack_reset(cmd);
       *offset = *last_off;
       return false;
@@ -1355,6 +1394,8 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       g4vk_stat_cmd(cmd, skip_curbe, 1);
       return true;
    }
+   if (unlikely(cmd->state.dirty_check))
+      dirty_check_failed("CURBE");
 
    uint32_t *dst = g4vk_cmd_buffer_state_alloc(cmd, ndw * 4, 64, &u->curbe);
    if (dst == NULL)
@@ -1441,6 +1482,12 @@ emit_pointers(struct g4vk_cmd_buffer *cmd, const struct urb_layout *urb,
                     memcmp(&key, &e->urb, sizeof(key)) != 0;
    const bool need_btp = !(e->valid & G4VK_EMIT_BTP) ||
                     b->vs_bt != e->vs_bt || b->fs_bt != e->fs_bt;
+   if (unlikely(cmd->state.dirty_check)) {
+      if (need_psp || need_btp || u->curbe_changed)
+         dirty_check_failed(need_btp ? "BINDING_TABLE_POINTERS" :
+                            "PIPELINED_POINTERS, URB_FENCE, CONSTANT_BUFFER");
+      return;
+   }
 
    if (need_psp) {
       g4vk_emit(cmd, GENX(3DSTATE_PIPELINED_POINTERS), pp) {
@@ -1498,6 +1545,8 @@ emit_constant_color(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds)
       g4vk_stat_cmd(cmd, skip_cc_color, 1);
       return;
    }
+   if (unlikely(cmd->state.dirty_check))
+      dirty_check_failed("3DSTATE_CONSTANT_COLOR");
    g4vk_emit(cmd, GENX(3DSTATE_CONSTANT_COLOR), cc) {
       cc.BlendConstantColorRed = ds->blend_constants[0];
       cc.BlendConstantColorGreen = ds->blend_constants[1];
@@ -1526,6 +1575,8 @@ emit_depth_offset_clamp(struct g4vk_cmd_buffer *cmd,
       g4vk_stat_cmd(cmd, skip_bias_clamp, 1);
       return;
    }
+   if (unlikely(cmd->state.dirty_check))
+      dirty_check_failed("3DSTATE_GLOBAL_DEPTH_OFFSET_CLAMP");
    g4vk_emit(cmd, GENX(3DSTATE_GLOBAL_DEPTH_OFFSET_CLAMP), clamp) {
       clamp.GlobalDepthOffsetClamp = ds->bias_clamp;
    }
@@ -1674,6 +1725,8 @@ emit_vertex_elements(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       g4vk_stat_cmd(cmd, skip_ve, 1);
       return true;
    }
+   if (unlikely(cmd->state.dirty_check))
+      dirty_check_failed("3DSTATE_VERTEX_ELEMENTS");
    uint32_t *dw = g4vk_cmd_buffer_emit_dwords(cmd, len);
    if (dw == NULL)
       return false;
@@ -1777,6 +1830,11 @@ emit_vertex_buffers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       known &= vb_key_equal(&keys[b], &em->vb[b]);
    }
 
+   if (unlikely(cmd->state.dirty_check)) {
+      if (used_bindings != 0 && !known)
+         dirty_check_failed("3DSTATE_VERTEX_BUFFERS");
+      return true;
+   }
    const bool params = u->params_vb != UINT32_MAX;
    if (used_bindings != 0 && known) {
       g4vk_stat_cmd(cmd, skip_vb, 1);
@@ -1853,6 +1911,8 @@ emit_index_buffer(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       g4vk_stat_cmd(cmd, skip_ib, 1);
       return true;
    }
+   if (unlikely(cmd->state.dirty_check))
+      dirty_check_failed("3DSTATE_INDEX_BUFFER");
    g4vk_emit(cmd, GENX(3DSTATE_INDEX_BUFFER), ibs) {
       ibs.CutIndexEnable = ds->primitive_restart;
       ibs.IndexFormat = ib->type == VK_INDEX_TYPE_UINT8_KHR ? INDEX_BYTE :
@@ -1972,12 +2032,68 @@ capture_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    genX(capture_draw)(cmd, &dc);
 }
 
-/* One draw: programs, layouts, indirect state, then the commands.  Every
- * stage that fails has recorded the error on @cmd.
+/* The groups of a draw that the dirty tracking can skip ("Dirty tracking"
+ * below).  The pointer group (PIPELINED_POINTERS, URB_FENCE, CS_URB_STATE,
+ * CONSTANT_BUFFER, BINDING_TABLE_POINTERS) runs whenever G_PROG, G_BIND,
+ * G_UNITS or G_CURBE does; the draw parameters, their vertex buffer and
+ * 3DPRIMITIVE are emitted by every draw.
+ */
+#define G_PROG    (1u << 0)   /* programs, URB and CURBE layouts */
+#define G_VP      (1u << 1)   /* SF/CLIP/CC viewports */
+#define G_BIND    (1u << 2)   /* binding tables, surfaces, samplers */
+#define G_UNITS   (1u << 3)   /* VS/GS/CLIP/SF/WM/CC unit states */
+#define G_CURBE   (1u << 4)   /* CURBE contents */
+#define G_CCOLOR  (1u << 5)   /* 3DSTATE_CONSTANT_COLOR */
+#define G_CLAMP   (1u << 6)   /* 3DSTATE_GLOBAL_DEPTH_OFFSET_CLAMP */
+#define G_VE      (1u << 7)   /* 3DSTATE_VERTEX_ELEMENTS */
+#define G_VB      (1u << 8)   /* 3DSTATE_VERTEX_BUFFERS of the application */
+#define G_IB      (1u << 9)   /* 3DSTATE_INDEX_BUFFER */
+#define G_EMITTED (G_VP | G_BIND | G_UNITS | G_CURBE | G_CCOLOR | G_CLAMP |  \
+                   G_VE | G_VB | G_IB)
+#define G_ALL     (G_PROG | G_EMITTED)
+/* What reads the programs (or the layouts) when they change. */
+#define G_PROG_READERS (G_BIND | G_UNITS | G_CURBE | G_CLAMP | G_VE | G_VB)
+
+/* What the groups of the last draw derived, for the groups a draw skips.
+ * Application draws keep one in struct app_draw; internal draws use one
+ * of their own and run every group.
+ */
+struct draw_ctx {
+   struct draw_programs p;
+   struct urb_layout urb;
+   struct curbe_layout curbe;
+   struct draw_bindings b;
+   struct draw_derived d;
+   struct draw_units u;
+   uint32_t used_bindings;   /* emit_vertex_elements */
+   /* The index buffer in the batch is the bound one with this draw's
+    * primitive restart (G_IB ran for an indexed draw since it last
+    * changed).
+    */
+   bool ib_ok;
+   /* The groups the last draw ran (checkdirty). */
+   uint32_t ran;
+};
+
+static bool
+programs_equal(const struct draw_programs *a, const struct draw_programs *b)
+{
+   return a->vs == b->vs && a->fs == b->fs && a->clip == b->clip &&
+          a->sf == b->sf && a->color_outputs == b->color_outputs &&
+          a->depth_test == b->depth_test && a->depth_write == b->depth_write &&
+          a->stencil_test == b->stencil_test &&
+          a->stencil_write == b->stencil_write;
+}
+
+/* One draw: the groups in @g (G_*), re-derived into @c, then the commands.
+ * A group not in @g is in force as @c holds it (the dirty tracking's
+ * guarantee); a group that comes out different adds the groups that read
+ * it.  Every stage that fails has recorded the error on @cmd.
  */
 static void
 emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-               const struct g4vk_draw *draw, const struct draw_indirect *ind)
+               struct draw_ctx *c, uint32_t g, const struct g4vk_draw *draw,
+               const struct draw_indirect *ind)
 {
    /* G4VK_DEBUG=nostatecache: nothing is reused from earlier draws. */
    if (unlikely(g4vk_debug & G4VK_DEBUG_NOSTATECACHE))
@@ -1986,65 +2102,149 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    struct draw_state scaled;
    ds = scale_draw_state(&cmd->state.rendering, ds, &scaled);
 
-   struct draw_programs p;
-   g4vk_stat_cmd(cmd, get_programs, 1);
-   if (!genX(draw_get_programs)(cmd, ds, &p))
-      return;
-
-   struct urb_layout urb;
-   struct curbe_layout curbe;
-   if (!compute_layouts(cmd, &p, &urb, &curbe) ||
-       !reserve_draw_state(cmd, ds, &p, &curbe, ind))
+   if (g & G_PROG) {
+      struct draw_programs p;
+      g4vk_stat_cmd(cmd, get_programs, 1);
+      if (!genX(draw_get_programs)(cmd, ds, &p))
+         return;
+      if (!programs_equal(&p, &c->p)) {
+         g |= G_PROG_READERS;
+         c->p = p;
+      }
+      if (!compute_layouts(cmd, &c->p, &c->urb, &c->curbe))
+         return;
+   }
+   if (!reserve_draw_state(cmd, ds, &c->p, &c->curbe, ind))
       return;
    emit_draw_prologue(cmd);
+   /* Forgotten state (here, or since the last draw): every emitted group
+    * again, by compare.
+    */
+   if (cmd->state.dirty & G4VK_DIRTY_BATCH) {
+      g |= G_EMITTED;
+      cmd->state.dirty &= ~G4VK_DIRTY_BATCH;
+   }
 
-   struct draw_units u = { 0 };
-   emit_viewports(cmd, ds, &u);
+   struct draw_units *u = &c->u;
+   u->units_changed = false;
+   u->curbe_changed = false;
+   if (g & G_VP) {
+      const uint32_t sf_vp = u->sf_vp, clip_vp = u->clip_vp, cc_vp = u->cc_vp;
+      emit_viewports(cmd, ds, u);
+      /* The unit states point at them. */
+      if (u->sf_vp != sf_vp || u->clip_vp != clip_vp || u->cc_vp != cc_vp)
+         g |= G_UNITS;
+   }
 
-   struct draw_bindings b;
-   if (!genX(draw_emit_bindings)(cmd, ds, &p, &b))
-      return;
+   if (g & G_BIND) {
+      /* Table and sampler offsets and entry counts are unit-state fields;
+       * the buffer sizes are CURBE parameters (not compared when G_CURBE
+       * runs anyway).
+       */
+      const uint32_t vs_n = ds->vs->bind.surface_count;
+      const uint32_t fs_n = ds->fs->bind.surface_count;
+      const bool sizes = !(g & G_CURBE);
+      uint32_t vs_sizes[G4VK_MAX_STAGE_SURFACES];
+      uint32_t fs_sizes[G4VK_MAX_STAGE_SURFACES];
+      const uint32_t old[6] = { c->b.vs_bt, c->b.fs_bt, c->b.vs_bt_count,
+                                c->b.fs_bt_count, c->b.vs_samp, c->b.fs_samp };
+      if (sizes) {
+         memcpy(vs_sizes, c->b.vs_sizes, vs_n * 4);
+         memcpy(fs_sizes, c->b.fs_sizes, fs_n * 4);
+      }
+      if (!genX(draw_emit_bindings)(cmd, ds, &c->p, &c->b))
+         return;
+      if (c->b.vs_bt != old[0] || c->b.fs_bt != old[1] ||
+          c->b.vs_bt_count != old[2] || c->b.fs_bt_count != old[3] ||
+          c->b.vs_samp != old[4] || c->b.fs_samp != old[5])
+         g |= G_UNITS;
+      if (sizes && (memcmp(c->b.vs_sizes, vs_sizes, vs_n * 4) != 0 ||
+                    memcmp(c->b.fs_sizes, fs_sizes, fs_n * 4) != 0))
+         g |= G_CURBE;
+   }
 
-   struct draw_derived d;
-   compute_derived(ds, &p, &d);
-   if (!emit_units(cmd, ds, &p, &urb, &curbe, &b, &d, &u) ||
-       !emit_curbe(cmd, ds, &p, &curbe, &b, &u) ||
-       !alloc_draw_params(cmd, draw, &p, &u))
+   if (g & (G_UNITS | G_CLAMP))
+      compute_derived(ds, &c->p, &c->d);
+   if (((g & G_UNITS) &&
+        !emit_units(cmd, ds, &c->p, &c->urb, &c->curbe, &c->b, &c->d, u)) ||
+       ((g & G_CURBE) && !emit_curbe(cmd, ds, &c->p, &c->curbe, &c->b, u)) ||
+       !alloc_draw_params(cmd, draw, &c->p, u))
       return;
 
    /* ---- Commands ---- */
 
-   emit_pointers(cmd, &urb, &curbe, &b, &u);
-   emit_constant_color(cmd, ds);
-   emit_depth_offset_clamp(cmd, ds, &d);
+   if (g & (G_PROG | G_BIND | G_UNITS | G_CURBE))
+      emit_pointers(cmd, &c->urb, &c->curbe, &c->b, u);
+   if (g & G_CCOLOR)
+      emit_constant_color(cmd, ds);
+   if (g & G_CLAMP)
+      emit_depth_offset_clamp(cmd, ds, &c->d);
 
-   uint32_t used_bindings;
-   if (!emit_vertex_elements(cmd, ds, &p, &u, &used_bindings) ||
-       !emit_vertex_buffers(cmd, ds, used_bindings, &u) ||
-       !emit_index_buffer(cmd, ds, draw))
+   if (g & G_VE) {
+      uint32_t used_bindings;
+      if (!emit_vertex_elements(cmd, ds, &c->p, u, &used_bindings))
+         return;
+      if (used_bindings != c->used_bindings) {
+         c->used_bindings = used_bindings;
+         g |= G_VB;
+      }
+   }
+   if (g & G_VB) {
+      if (!emit_vertex_buffers(cmd, ds, c->used_bindings, u))
+         return;
+   } else if (u->params_vb != UINT32_MAX &&
+              !emit_params_vb(cmd, u->params_vb, u->params)) {
       return;
+   }
+   if (draw->indexed) {
+      if ((g & G_IB) || !c->ib_ok) {
+         if (!emit_index_buffer(cmd, ds, draw))
+            return;
+         c->ib_ok = true;
+      }
+   } else if (g & G_IB) {
+      c->ib_ok = false;
+   }
+   c->ran = g;
 
    if (ind == NULL)
       emit_primitive(cmd, ds, draw);
    else
-      emit_indirect_primitives(cmd, ds, draw, ind, &u);
+      emit_indirect_primitives(cmd, ds, draw, ind, u);
 
    if (unlikely(g4vk_debug & G4VK_DEBUG_CAPTURE))
-      capture_draw(cmd, ds, draw, ind, &p, &urb, &curbe, &b, &d, &u);
+      capture_draw(cmd, ds, draw, ind, &c->p, &c->urb, &c->curbe, &c->b,
+                   &c->d, u);
 }
 
 static void
 emit_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-          const struct g4vk_draw *draw, const struct draw_indirect *ind)
+          struct draw_ctx *c, uint32_t g, const struct g4vk_draw *draw,
+          const struct draw_indirect *ind)
 {
    /* G4VK_PERF=2: the time spent emitting each draw. */
    if (likely(g4vk_perf < 2)) {
-      emit_draw_body(cmd, ds, draw, ind);
+      emit_draw_body(cmd, ds, c, g, draw, ind);
       return;
    }
    const int64_t start = os_time_get_nano();
-   emit_draw_body(cmd, ds, draw, ind);
+   emit_draw_body(cmd, ds, c, g, draw, ind);
    cmd->stats.v[G4VK_STAT_draw_ns] += os_time_get_nano() - start;
+}
+
+/* Clears, resolves, blits, depth/stencil copies: every group, with a
+ * context of their own.  They leave other contents in the emitted copies
+ * of the draw state cache, so the next application draw compares every
+ * emitted group again.
+ */
+static void
+emit_internal_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                   const struct g4vk_draw *draw)
+{
+   struct draw_ctx c;
+   memset(&c, 0, sizeof(c));
+   emit_draw(cmd, ds, &c, G_ALL, draw, NULL);
+   cmd->state.dirty |= G4VK_DIRTY_BATCH;
 }
 
 void
@@ -2104,8 +2304,142 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
 }
 
 /* ------------------------------------------------------------------------
- * Application draws
+ * Dirty tracking (the early-out of application draws)
+ *
+ * An application draw re-derives only the groups (G_*) whose inputs changed
+ * since the last application draw; with nothing changed it emits the draw
+ * parameters, their vertex buffer and 3DPRIMITIVE only.  Underneath, every
+ * group that runs is still the compare-based draw state cache, so a dirty
+ * bit set too often costs time, never correctness; a dirty bit missing is
+ * the one error this adds.  G4VK_DEBUG=nodirty runs every group for every
+ * draw (as before); G4VK_DEBUG=checkdirty (always in buildtype=debug)
+ * rebuilds the whole state after every draw that skipped a group and aborts
+ * with the name of the first group that differs from what is in force
+ * (check_draw).
+ *
+ * Correctness argument: every input of every group, the entry points that
+ * change it, and how the change reaches the draw.  "fill" names the part of
+ * struct draw_state filled from it (fill_app_state, F_*); groups in
+ * brackets are added only when the group before them comes out different
+ * (emit_draw_body).
+ *
+ *  input                     changed by                  reaches the draw as
+ *  ------------------------  --------------------------  -------------------------
+ *  state.vs / state.fs       vkCmdBindPipeline,          G4VK_DIRTY_SHADERS
+ *                            vkCmdBindShadersEXT          (compare-and-set,
+ *                            (g4vk_cmd_bind_shaders)      g4vk_shader.c):
+ *                                                         F_SHADERS; G_PROG,
+ *                                                         G_BIND, G_UNITS,
+ *                                                         G_CURBE, G_CLAMP,
+ *                                                         G_VE, G_VB
+ *  dynamic state, by         vkCmdSet*, vkCmdBindPipeline dyn->dirty (the
+ *  MESA_VK_DYNAMIC_* (the    (vk_cmd_set_dynamic_         runtime compares
+ *  switch in dirty_groups)   graphics_state copies only   before it sets a
+ *                            what differs)                bit), dirty_groups:
+ *    VI, VI_BINDINGS_VALID,                               F_VI | F_VB; G_VE, G_VB
+ *    VI_BINDING_STRIDES
+ *    IA_*                                                 F_IA; G_PROG, G_UNITS,
+ *                                                         G_CLAMP, G_IB
+ *    VP_VIEWPORT(S|_COUNT),                               F_VP; G_VP, G_PROG
+ *    VP_SCISSOR(S|_COUNT)                                 (flip_y, unfilled bias)
+ *    RS_* read by fill                                    F_RS; G_PROG, G_UNITS,
+ *                                                         G_CLAMP
+ *    MS_RASTERIZATION_SAMPLES,                            F_MS; G_PROG (a sample
+ *    MS_SAMPLE_MASK, MS_ALPHA_*                           count change of a pass
+ *                                                         without attachments
+ *                                                         also clears fb_emitted)
+ *    DS_*                                                 F_DS; G_PROG, G_UNITS
+ *    CB_* but BLEND_CONSTANTS                             F_CB; G_BIND (RT
+ *                                                         surfaces), G_UNITS
+ *    CB_BLEND_CONSTANTS                                   F_CC; G_CCOLOR
+ *    state not read by g4vk                               nothing (listed)
+ *    anything else                                        fill all; all groups
+ *  rendering (attachments,   vkCmdBeginRendering, End-   G4VK_DIRTY_ALL from
+ *  size, samples, layer      Rendering (render passes    rendering_begin/_end
+ *  offset, origin)           and subpasses through the   (clears at the start
+ *                            runtime)                    emit the framebuffer
+ *                                                         before the first
+ *                                                         draw); fill all
+ *                            internal draws,             state.fb_emitted false
+ *                            set_layer_offset (multiview (every other writer of
+ *                            and layered clears), the    state.rendering clears
+ *                            F_MS sample count of a      it; prepare_app_draw):
+ *                            pass without attachments    fill all; all groups
+ *  descriptor sets, their    vkCmdBindDescriptorSets     G4VK_DIRTY_DESC (sets,
+ *  serials (contents) and    (bind_descriptor_sets)      serials and offsets
+ *  dynamic offsets                                       compared): G_BIND,
+ *                                                         G_PROG if the shaders'
+ *                                                         variant keys read
+ *                                                         descriptors
+ *  push constants            vkCmdPushConstants          G4VK_DIRTY_PUSH
+ *                                                         (memcmp): G_CURBE
+ *  vertex buffers            vkCmdBindVertexBuffers      G4VK_DIRTY_VB: F_VB;
+ *                                                         G_VB
+ *  index buffer              vkCmdBindIndexBuffer        G4VK_DIRTY_IB: G_IB
+ *  occlusion statistics      vkCmdBegin/EndQuery         G4VK_DIRTY_STATS (on
+ *                            (g4vk_query.c)              0 <-> 1): F_STATS;
+ *                                                         G_PROG, G_UNITS
+ *  emitted copies, state BO  reset, segment split (indi- G4VK_DIRTY_BATCH from
+ *  offsets, binding-cache    rect draws, CPU jobs: events, g4vk_cmd_buffer_
+ *  epoch                     compute), state BO switch,  invalidate_gfx, and
+ *                            render context, STATE_BASE_ from every internal
+ *                            ADDRESS, framebuffer        draw (emit_internal_
+ *                            emission; internal draws    draw): every emitted
+ *                            (clears, resolves, blits,   group (G_EMITTED), by
+ *                            lowered copies)             compare
+ *  recording start           vkBeginCommandBuffer, reset G4VK_DIRTY_ALL
+ *
+ * Derived inputs (emit_draw_body): G_PROG coming out different adds
+ * G_BIND, G_UNITS, G_CURBE, G_CLAMP, G_VE, G_VB; viewport offsets that
+ * moved add G_UNITS; binding-table or sampler offsets or counts that moved
+ * add G_UNITS, buffer sizes that changed add G_CURBE; vertex elements that
+ * read other bindings add G_VB.  The pointer group runs with any of G_PROG,
+ * G_BIND, G_UNITS, G_CURBE.
+ *
+ * Not inputs: pipeline barriers and MI_FLUSH (no group reads them, and
+ * the cache keeps its state across them as before), BLT commands, queries'
+ * PIPE_CONTROLs (a render context they emit invalidates), descriptor
+ * contents of a bound set changed without a new bind (invalid usage; the
+ * serial is compared at the next bind), compute dispatches (CPU jobs:
+ * a segment split).  Secondary command buffers record into the runtime's
+ * command queue and are replayed through the same entry points.  Multiview
+ * draws re-emit the framebuffer per view, so every view runs every
+ * emitted group.
  * ------------------------------------------------------------------------ */
+
+/* The parts of struct draw_state fill_app_state() fills. */
+#define F_SHADERS (1u << 0)   /* vs, fs, push, desc */
+#define F_STATS   (1u << 1)
+#define F_MS      (1u << 2)
+#define F_IA      (1u << 3)
+#define F_VP      (1u << 4)
+#define F_RS      (1u << 5)
+#define F_DS      (1u << 6)
+#define F_CB      (1u << 7)   /* render targets, write masks, blending */
+#define F_CC      (1u << 8)   /* blend constants */
+#define F_VI      (1u << 9)   /* vertex attributes, binding strides, rates */
+#define F_VB      (1u << 10)  /* vertex buffer objects, offsets, sizes */
+#define F_ALL     ((1u << 11) - 1)
+
+/* The application draw context (in cmd->state.draw_ctx). */
+struct app_draw {
+   struct draw_state ds;      /* unscaled, from the dynamic state */
+   struct draw_ctx c;
+   /* The shaders' variant keys read descriptors (texture_key). */
+   bool prog_reads_desc;
+   /* checkdirty: the inputs of the bindings when G_BIND last ran. */
+   struct g4vk_descriptor_state desc;
+   uint64_t desc_set_serial[G4VK_MAX_SETS];
+   struct g4vk_rendering rendering;
+};
+static_assert(sizeof(struct app_draw) <= G4VK_DRAW_CTX_QWORDS * sizeof(uint64_t),
+              "G4VK_DRAW_CTX_QWORDS too small");
+
+static inline struct app_draw *
+app_draw(struct g4vk_cmd_buffer *cmd)
+{
+   return (struct app_draw *)cmd->state.draw_ctx;
+}
 
 static void
 fill_stencil(struct draw_stencil *out, const struct vk_stencil_test_face_state *f)
@@ -2121,152 +2455,475 @@ fill_stencil(struct draw_stencil *out, const struct vk_stencil_test_face_state *
    };
 }
 
+static void
+fill_vertex_buffers(struct g4vk_cmd_buffer *cmd, struct draw_state *ds)
+{
+   u_foreach_bit(b, cmd->vk.dynamic_graphics_state.vi->bindings_valid) {
+      const struct g4vk_vb_binding *vb = &cmd->state.vb[b];
+      ds->vb[b].bo = vb->bo;
+      ds->vb[b].offset = vb->offset;
+      ds->vb[b].size = vb->size;
+   }
+}
+
+/* The parts @f (F_*) of @ds, from the bound state and the dynamic state.
+ * Every part writes all of its fields, so that a part filled again equals
+ * the part of a fresh fill (F_ALL, from zero: what check_draw compares).
+ */
 static bool
-fill_app_state(struct g4vk_cmd_buffer *cmd, struct draw_state *ds)
+fill_app_state(struct g4vk_cmd_buffer *cmd, struct draw_state *ds, uint32_t f)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
-   memset(ds, 0, sizeof(*ds));
-   ds->vs = cmd->state.vs;
-   ds->fs = cmd->state.fs;
-   ds->statistics = cmd->state.occlusion_active > 0;
-   /* Without attachments the pipeline's rasterizationSamples is the
-    * sample count (framebufferNoAttachmentsSampleCounts).
-    */
-   struct g4vk_rendering *rend = &cmd->state.rendering;
-   if (rend->no_attachments) {
-      const uint32_t s = dyn->ms.rasterization_samples == 4 ? 4 : 1;
-      if (rend->samples != s) {
-         rend->samples = s;
-         cmd->state.fb_emitted = false;
-      }
-   }
-   ds->samples = g4vk_rendering_scale(rend) == 2 ? 4 : 1;
-   ds->sample_mask = dyn->ms.sample_mask;
-   ds->alpha_to_coverage = dyn->ms.alpha_to_coverage_enable;
-   if (dyn->ms.alpha_to_one_enable) {
-      refuse(cmd, "alphaToOne");
-      return false;
-   }
-   if (ds->vs == NULL) {
-      refuse(cmd, "no vertex shader bound");
-      return false;
-   }
-   /* No fragment shader (depth-only pipelines): an empty one, so the WM
-    * still does the depth/stencil work and writes no colour.
-    */
-   if (ds->fs == NULL)
-      ds->fs = g4vk_cmd_buffer_device(cmd)->empty_fs;
-   ds->push = cmd->state.push;
-   ds->desc = &cmd->state.desc;
+   if (f == F_ALL)
+      memset(ds, 0, sizeof(*ds));
 
-   if (!translate_topology(dyn->ia.primitive_topology, &ds->topology,
-                           &ds->reduced)) {
-      refuse(cmd, "adjacency or patch topologies");
-      return false;
-   }
-   ds->primitive_restart = dyn->ia.primitive_restart_enable;
-
-   if (dyn->vp.viewport_count < 1 || dyn->vp.scissor_count < 1) {
-      refuse(cmd, "a draw without a viewport or scissor");
-      return false;
-   }
-   ds->viewport = dyn->vp.viewports[0];
-   ds->scissor = dyn->vp.scissors[0];
-
-   if (dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL &&
-       dyn->rs.polygon_mode != VK_POLYGON_MODE_LINE &&
-       dyn->rs.polygon_mode != VK_POLYGON_MODE_POINT) {
-      refuse(cmd, "polygon modes other than FILL, LINE and POINT");
-      return false;
-   }
-   ds->polygon_mode = dyn->rs.polygon_mode;
-   ds->cull_mode = dyn->rs.cull_mode;
-   ds->front_ccw = dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
-   ds->depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
-   ds->line_width = dyn->rs.line.width;
-   ds->depth_bias = dyn->rs.depth_bias.enable;
-   ds->bias_constant = dyn->rs.depth_bias.constant_factor;
-   ds->bias_slope = dyn->rs.depth_bias.slope_factor;
-   ds->bias_clamp = dyn->rs.depth_bias.clamp;
-
-   ds->depth_test = dyn->ds.depth.test_enable;
-   ds->depth_write = dyn->ds.depth.write_enable;
-   ds->depth_compare = dyn->ds.depth.compare_op;
-   if (dyn->ds.depth.bounds_test.enable) {
-      refuse(cmd, "depth bounds tests");
-      return false;
-   }
-   ds->stencil_test = dyn->ds.stencil.test_enable;
-   fill_stencil(&ds->front, &dyn->ds.stencil.front);
-   fill_stencil(&ds->back, &dyn->ds.stencil.back);
-
-   /* Colour attachment i is written by FS output location i (no
-    * dynamic rendering local read remapping).
-    */
-   ds->rt_count = MIN2(cmd->state.rendering.color_count, G4VK_MAX_RTS);
-   const struct vk_color_blend_attachment_state *att = NULL;
-   for (uint32_t i = 0; i < ds->rt_count; i++) {
-      ds->rt_src[i] = i;
-      if (i >= dyn->cb.attachment_count)
-         continue;
-      const struct vk_color_blend_attachment_state *a =
-         &dyn->cb.attachments[i];
-      if (dyn->cb.color_write_enables & BITFIELD_BIT(i))
-         ds->write_mask[i] = a->write_mask;
-      ds->blend_enable[i] = a->blend_enable;
-      /* Global factors: those of the first blended attachment (they are
-       * all the same without independentBlend).
+   if (f & F_STATS)
+      ds->statistics = cmd->state.occlusion_active > 0;
+   if (f & F_MS) {
+      /* Without attachments the pipeline's rasterizationSamples is the
+       * sample count (framebufferNoAttachmentsSampleCounts).
        */
-      if (att == NULL && a->blend_enable)
-         att = a;
+      struct g4vk_rendering *rend = &cmd->state.rendering;
+      if (rend->no_attachments) {
+         const uint32_t s = dyn->ms.rasterization_samples == 4 ? 4 : 1;
+         if (rend->samples != s) {
+            rend->samples = s;
+            cmd->state.fb_emitted = false;
+         }
+      }
+      ds->samples = g4vk_rendering_scale(rend) == 2 ? 4 : 1;
+      ds->sample_mask = dyn->ms.sample_mask;
+      ds->alpha_to_coverage = dyn->ms.alpha_to_coverage_enable;
+      if (dyn->ms.alpha_to_one_enable) {
+         refuse(cmd, "alphaToOne");
+         return false;
+      }
    }
-   if (att == NULL)
-      att = &dyn->cb.attachments[0];
-   ds->logic_op_enable = dyn->cb.logic_op_enable;
-   ds->logic_op = dyn->cb.logic_op;
-   ds->src_rgb = att->src_color_blend_factor;
-   ds->dst_rgb = att->dst_color_blend_factor;
-   ds->src_a = att->src_alpha_blend_factor;
-   ds->dst_a = att->dst_alpha_blend_factor;
-   ds->op_rgb = att->color_blend_op;
-   ds->op_a = att->alpha_blend_op;
-   memcpy(ds->blend_constants, dyn->cb.blend_constants,
-          sizeof(ds->blend_constants));
+   if (f & F_SHADERS) {
+      ds->vs = cmd->state.vs;
+      ds->fs = cmd->state.fs;
+      if (ds->vs == NULL) {
+         refuse(cmd, "no vertex shader bound");
+         return false;
+      }
+      /* No fragment shader (depth-only pipelines): an empty one, so the WM
+       * still does the depth/stencil work and writes no colour.
+       */
+      if (ds->fs == NULL)
+         ds->fs = g4vk_cmd_buffer_device(cmd)->empty_fs;
+      ds->push = cmd->state.push;
+      ds->desc = &cmd->state.desc;
+   }
 
-   const struct vk_vertex_input_state *vi = dyn->vi;
-   ds->attribs_valid = vi->attributes_valid;
-   u_foreach_bit(loc, vi->attributes_valid) {
-      const struct vk_vertex_attribute_state *a = &vi->attributes[loc];
-      const enum isl_format format = g4vk_get_surface_format(a->format);
-      if (format == ISL_FORMAT_UNSUPPORTED) {
-         refuse(cmd, "a vertex attribute format without an ISL format");
+   if (f & F_IA) {
+      if (!translate_topology(dyn->ia.primitive_topology, &ds->topology,
+                              &ds->reduced)) {
+         refuse(cmd, "adjacency or patch topologies");
          return false;
       }
-      ds->ve[loc] = (struct draw_ve) {
-         .binding = a->binding,
-         .format = format,
-         .offset = a->offset,
-      };
-      ds->bindings_used |= BITFIELD_BIT(a->binding);
+      ds->primitive_restart = dyn->ia.primitive_restart_enable;
    }
-   u_foreach_bit(b, vi->bindings_valid) {
-      const struct g4vk_vb_binding *vb = &cmd->state.vb[b];
-      if (vi->bindings[b].divisor != 1) {
-         refuse(cmd, "vertex attribute divisors");
+
+   if (f & F_VP) {
+      if (dyn->vp.viewport_count < 1 || dyn->vp.scissor_count < 1) {
+         refuse(cmd, "a draw without a viewport or scissor");
          return false;
       }
-      ds->vb[b] = (struct draw_vb) {
-         .bo = vb->bo,
-         .offset = vb->offset,
-         .size = vb->size,
-         .stride = dyn->vi_binding_strides[b],
-         .per_instance =
-            vi->bindings[b].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE,
-      };
+      ds->viewport = dyn->vp.viewports[0];
+      ds->scissor = dyn->vp.scissors[0];
+   }
+
+   if (f & F_RS) {
+      if (dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL &&
+          dyn->rs.polygon_mode != VK_POLYGON_MODE_LINE &&
+          dyn->rs.polygon_mode != VK_POLYGON_MODE_POINT) {
+         refuse(cmd, "polygon modes other than FILL, LINE and POINT");
+         return false;
+      }
+      ds->polygon_mode = dyn->rs.polygon_mode;
+      ds->cull_mode = dyn->rs.cull_mode;
+      ds->front_ccw = dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+      ds->depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+      ds->line_width = dyn->rs.line.width;
+      ds->depth_bias = dyn->rs.depth_bias.enable;
+      ds->bias_constant = dyn->rs.depth_bias.constant_factor;
+      ds->bias_slope = dyn->rs.depth_bias.slope_factor;
+      ds->bias_clamp = dyn->rs.depth_bias.clamp;
+   }
+
+   if (f & F_DS) {
+      ds->depth_test = dyn->ds.depth.test_enable;
+      ds->depth_write = dyn->ds.depth.write_enable;
+      ds->depth_compare = dyn->ds.depth.compare_op;
+      if (dyn->ds.depth.bounds_test.enable) {
+         refuse(cmd, "depth bounds tests");
+         return false;
+      }
+      ds->stencil_test = dyn->ds.stencil.test_enable;
+      fill_stencil(&ds->front, &dyn->ds.stencil.front);
+      fill_stencil(&ds->back, &dyn->ds.stencil.back);
+   }
+
+   if (f & F_CB) {
+      /* Colour attachment i is written by FS output location i (no
+       * dynamic rendering local read remapping).
+       */
+      memset(ds->rt_src, 0, sizeof(ds->rt_src));
+      memset(ds->write_mask, 0, sizeof(ds->write_mask));
+      memset(ds->blend_enable, 0, sizeof(ds->blend_enable));
+      ds->rt_count = MIN2(cmd->state.rendering.color_count, G4VK_MAX_RTS);
+      const struct vk_color_blend_attachment_state *att = NULL;
+      for (uint32_t i = 0; i < ds->rt_count; i++) {
+         ds->rt_src[i] = i;
+         if (i >= dyn->cb.attachment_count)
+            continue;
+         const struct vk_color_blend_attachment_state *a =
+            &dyn->cb.attachments[i];
+         if (dyn->cb.color_write_enables & BITFIELD_BIT(i))
+            ds->write_mask[i] = a->write_mask;
+         ds->blend_enable[i] = a->blend_enable;
+         /* Global factors: those of the first blended attachment (they
+          * are all the same without independentBlend).
+          */
+         if (att == NULL && a->blend_enable)
+            att = a;
+      }
+      if (att == NULL)
+         att = &dyn->cb.attachments[0];
+      ds->logic_op_enable = dyn->cb.logic_op_enable;
+      ds->logic_op = dyn->cb.logic_op;
+      ds->src_rgb = att->src_color_blend_factor;
+      ds->dst_rgb = att->dst_color_blend_factor;
+      ds->src_a = att->src_alpha_blend_factor;
+      ds->dst_a = att->dst_alpha_blend_factor;
+      ds->op_rgb = att->color_blend_op;
+      ds->op_a = att->alpha_blend_op;
+   }
+   if (f & F_CC) {
+      memcpy(ds->blend_constants, dyn->cb.blend_constants,
+             sizeof(ds->blend_constants));
+   }
+
+   if (f & F_VI) {
+      const struct vk_vertex_input_state *vi = dyn->vi;
+      ds->attribs_valid = vi->attributes_valid;
+      ds->bindings_used = 0;
+      if (f != F_ALL) {
+         memset(ds->ve, 0, sizeof(ds->ve));
+         memset(ds->vb, 0, sizeof(ds->vb));
+      }
+      u_foreach_bit(loc, vi->attributes_valid) {
+         const struct vk_vertex_attribute_state *a = &vi->attributes[loc];
+         const enum isl_format format = g4vk_get_surface_format(a->format);
+         if (format == ISL_FORMAT_UNSUPPORTED) {
+            refuse(cmd, "a vertex attribute format without an ISL format");
+            return false;
+         }
+         ds->ve[loc].binding = a->binding;
+         ds->ve[loc].format = format;
+         ds->ve[loc].offset = a->offset;
+         ds->bindings_used |= BITFIELD_BIT(a->binding);
+      }
+      u_foreach_bit(b, vi->bindings_valid) {
+         if (vi->bindings[b].divisor != 1) {
+            refuse(cmd, "vertex attribute divisors");
+            return false;
+         }
+         ds->vb[b].stride = dyn->vi_binding_strides[b];
+         ds->vb[b].per_instance =
+            vi->bindings[b].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
+      }
+      fill_vertex_buffers(cmd, ds);
+   } else if (f & F_VB) {
+      fill_vertex_buffers(cmd, ds);
    }
    return true;
+}
+
+/* The debug bits under which every application draw runs every group. */
+#define DIRTY_OFF_BITS (G4VK_DEBUG_NODIRTY | G4VK_DEBUG_NOSTATECACHE |        \
+                        G4VK_DEBUG_CAPTURE)
+
+static inline bool
+checkdirty(void)
+{
+   return MESA_DEBUG || unlikely(g4vk_debug & G4VK_DEBUG_CHECKDIRTY);
+}
+
+/* The groups (G_*) and the parts of the draw state (F_* in *@fills) the
+ * changes since the last application draw reach (the table above); clears
+ * the dirty bits it consumed.  Out of line: only draws after a change get
+ * here.
+ */
+static uint32_t ATTRIBUTE_NOINLINE
+dirty_groups(struct g4vk_cmd_buffer *cmd, uint32_t *fills)
+{
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const uint32_t d = cmd->state.dirty;
+   uint32_t f = 0, g = 0;
+
+   /* The batch bit stays for emit_draw_body, which also sees the ones its
+    * own state reservation and prologue set.
+    */
+   cmd->state.dirty &= G4VK_DIRTY_BATCH;
+   if ((d & G4VK_DIRTY_ALL) || !cmd->state.fb_emitted ||
+       (g4vk_debug & DIRTY_OFF_BITS)) {
+      BITSET_ZERO(dyn->dirty);
+      *fills = F_ALL;
+      return G_ALL;
+   }
+
+   /* New shaders: everything that reads them (the viewports, the blend
+    * constants and the index buffer do not).
+    */
+   if (d & G4VK_DIRTY_SHADERS) {
+      f |= F_SHADERS;
+      g |= G_PROG | G_PROG_READERS;
+   }
+
+   if (d & G4VK_DIRTY_DESC)
+      g |= G_BIND | (app_draw(cmd)->prog_reads_desc ? G_PROG : 0);
+   if (d & G4VK_DIRTY_PUSH)
+      g |= G_CURBE;
+   if (d & G4VK_DIRTY_VB) {
+      f |= F_VB;
+      g |= G_VB;
+   }
+   if (d & G4VK_DIRTY_IB)
+      g |= G_IB;
+   if (d & G4VK_DIRTY_STATS) {
+      f |= F_STATS;
+      g |= G_PROG | G_UNITS;
+   }
+
+   unsigned i;
+   BITSET_FOREACH_SET(i, dyn->dirty, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX) {
+      switch (i) {
+      case MESA_VK_DYNAMIC_VI:
+      case MESA_VK_DYNAMIC_VI_BINDINGS_VALID:
+      case MESA_VK_DYNAMIC_VI_BINDING_STRIDES:
+         f |= F_VI | F_VB;
+         g |= G_VE | G_VB;
+         break;
+      case MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY:
+      case MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE:
+         f |= F_IA;
+         g |= G_PROG | G_UNITS | G_CLAMP | G_IB;
+         break;
+      case MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT:
+      case MESA_VK_DYNAMIC_VP_VIEWPORTS:
+      case MESA_VK_DYNAMIC_VP_SCISSOR_COUNT:
+      case MESA_VK_DYNAMIC_VP_SCISSORS:
+         f |= F_VP;
+         g |= G_VP | G_PROG;
+         break;
+      case MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE:
+      case MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE:
+      case MESA_VK_DYNAMIC_RS_POLYGON_MODE:
+      case MESA_VK_DYNAMIC_RS_CULL_MODE:
+      case MESA_VK_DYNAMIC_RS_FRONT_FACE:
+      case MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE:
+      case MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS:
+      case MESA_VK_DYNAMIC_RS_LINE_WIDTH:
+         f |= F_RS;
+         g |= G_PROG | G_UNITS | G_CLAMP;
+         break;
+      case MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES:
+      case MESA_VK_DYNAMIC_MS_SAMPLE_MASK:
+      case MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE:
+      case MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE:
+         f |= F_MS;
+         g |= G_PROG;
+         break;
+      case MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE:
+      case MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE:
+      case MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP:
+      case MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE:
+      case MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE:
+      case MESA_VK_DYNAMIC_DS_STENCIL_OP:
+      case MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK:
+      case MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK:
+      case MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE:
+         f |= F_DS;
+         g |= G_PROG | G_UNITS;
+         break;
+      case MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE:
+      case MESA_VK_DYNAMIC_CB_LOGIC_OP:
+      case MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT:
+      case MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES:
+      case MESA_VK_DYNAMIC_CB_BLEND_ENABLES:
+      case MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS:
+      case MESA_VK_DYNAMIC_CB_WRITE_MASKS:
+         f |= F_CB;
+         g |= G_BIND | G_UNITS;
+         break;
+      case MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS:
+         f |= F_CC;
+         g |= G_CCOLOR;
+         break;
+      /* Not read by the draw path (rasterizer discard: at the start of the
+       * draw entry points, before any of this).
+       */
+      case MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX:
+      case MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS:
+      case MESA_VK_DYNAMIC_TS_DOMAIN_ORIGIN:
+      case MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE:
+      case MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE:
+      case MESA_VK_DYNAMIC_DR_RECTANGLES:
+      case MESA_VK_DYNAMIC_DR_MODE:
+      case MESA_VK_DYNAMIC_DR_ENABLE:
+      case MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE:
+      case MESA_VK_DYNAMIC_RS_CONSERVATIVE_MODE:
+      case MESA_VK_DYNAMIC_RS_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE:
+      case MESA_VK_DYNAMIC_RS_RASTERIZATION_ORDER_AMD:
+      case MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX:
+      case MESA_VK_DYNAMIC_RS_RASTERIZATION_STREAM:
+      case MESA_VK_DYNAMIC_RS_LINE_MODE:
+      case MESA_VK_DYNAMIC_RS_LINE_STIPPLE_ENABLE:
+      case MESA_VK_DYNAMIC_RS_LINE_STIPPLE:
+      case MESA_VK_DYNAMIC_FSR:
+      case MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE:
+      case MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS:
+      case MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_BOUNDS:
+      case MESA_VK_DYNAMIC_RP_MULTIVIEW_MASK:
+      case MESA_VK_DYNAMIC_RP_ATTACHMENTS:
+      case MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE:
+      case MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP:
+      case MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP:
+      case MESA_VK_DYNAMIC_CB_BLEND_ADVANCED:
+         break;
+      default:
+         /* A state this table does not know: everything. */
+         f = F_ALL;
+         g = G_ALL;
+         break;
+      }
+   }
+   BITSET_ZERO(dyn->dirty);
+   *fills = f;
+   return g;
+}
+
+
+/* The parts of struct draw_state, for check_draw's message. */
+static const struct {
+   const char *name;
+   size_t start, end;
+} ds_parts[] = {
+#define DS_PART(name, first, next) \
+   { name, offsetof(struct draw_state, first), offsetof(struct draw_state, next) }
+   DS_PART("draw state: shaders", vs, topology),
+   DS_PART("draw state: input assembly", topology, viewport),
+   DS_PART("draw state: viewport and scissor", viewport, cull_mode),
+   DS_PART("draw state: rasterization", cull_mode, depth_test),
+   DS_PART("draw state: depth and stencil", depth_test, rt_count),
+   DS_PART("draw state: colour blending", rt_count, push),
+   DS_PART("draw state: push constant and descriptor pointers", push,
+           internal_tex_ss),
+   DS_PART("draw state: internal texture", internal_tex_ss, statistics),
+   DS_PART("draw state: statistics", statistics, samples),
+   DS_PART("draw state: multisampling", samples, attribs_valid),
+   { "draw state: vertex input", offsetof(struct draw_state, attribs_valid),
+     sizeof(struct draw_state) },
+#undef DS_PART
+};
+
+/* checkdirty: the inputs of the bindings as the last G_BIND saw them. */
+static void
+save_binding_inputs(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
+{
+   a->desc = cmd->state.desc;
+   memcpy(a->desc_set_serial, cmd->state.desc_set_serial,
+          sizeof(a->desc_set_serial));
+   a->rendering = cmd->state.rendering;
+}
+
+/* checkdirty, after an application draw that skipped a group: every group
+ * rebuilt from the inputs in force and compared with what the batch holds
+ * (the draw state cache's compares, cmd->state.dirty_check making them
+ * compare-only), the bindings by their inputs.  Aborts on a difference.
+ */
+static void ATTRIBUTE_NOINLINE
+check_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a,
+           const struct g4vk_draw *draw)
+{
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+   /* Bindings that ran are compared with themselves. */
+   if (a->c.ran & G_BIND)
+      save_binding_inputs(cmd, a);
+
+   struct draw_state fresh;
+   if (!fill_app_state(cmd, &fresh, F_ALL))
+      dirty_check_failed("draw state (now refused)");
+   for (uint32_t i = 0; i < ARRAY_SIZE(ds_parts); i++) {
+      if (memcmp((const char *)&fresh + ds_parts[i].start,
+                 (const char *)&a->ds + ds_parts[i].start,
+                 ds_parts[i].end - ds_parts[i].start) != 0)
+         dirty_check_failed(ds_parts[i].name);
+   }
+
+   struct draw_state scaled;
+   const struct draw_state *ds =
+      scale_draw_state(&cmd->state.rendering, &fresh, &scaled);
+   struct draw_programs p;
+   if (!genX(draw_get_programs)(cmd, ds, &p))
+      dirty_check_failed("programs (now refused)");
+   if (!programs_equal(&p, &a->c.p)) {
+      mesa_loge("g4vk: checkdirty: programs in force vs %p %p clip %p sf %p "
+                "rt %x z %d%d s %d%d; now %p %p %p %p rt %x z %d%d s %d%d "
+                "(groups of the draw %#x)",
+                (void *)a->c.p.vs, (void *)a->c.p.fs, (void *)a->c.p.clip,
+                (void *)a->c.p.sf, a->c.p.color_outputs, a->c.p.depth_test,
+                a->c.p.depth_write, a->c.p.stencil_test, a->c.p.stencil_write,
+                (void *)p.vs, (void *)p.fs, (void *)p.clip, (void *)p.sf,
+                p.color_outputs, p.depth_test, p.depth_write, p.stencil_test,
+                p.stencil_write, a->c.ran);
+      dirty_check_failed("programs");
+   }
+   struct urb_layout urb;
+   struct curbe_layout curbe;
+   if (!compute_layouts(cmd, &p, &urb, &curbe) ||
+       memcmp(&urb, &a->c.urb, sizeof(urb)) != 0 ||
+       memcmp(&curbe, &a->c.curbe, sizeof(curbe)) != 0)
+      dirty_check_failed("URB or CURBE layout");
+
+   if (memcmp(&a->desc, &cmd->state.desc, sizeof(a->desc)) != 0 ||
+       memcmp(a->desc_set_serial, cmd->state.desc_set_serial,
+              sizeof(a->desc_set_serial)) != 0)
+      dirty_check_failed("bindings: descriptor sets or dynamic offsets");
+   if (memcmp(&a->rendering, &cmd->state.rendering,
+              sizeof(a->rendering)) != 0)
+      dirty_check_failed("bindings: rendering");
+
+   struct draw_derived d;
+   compute_derived(ds, &p, &d);
+   if (memcmp(&d, &a->c.d, sizeof(d)) != 0)
+      dirty_check_failed("derived unit state (blend, depth writes)");
+
+   struct draw_units u = a->c.u;
+   u.units_changed = false;
+   u.curbe_changed = false;
+   cmd->state.dirty_check = true;
+   emit_viewports(cmd, ds, &u);
+   if (u.sf_vp != a->c.u.sf_vp || u.clip_vp != a->c.u.clip_vp ||
+       u.cc_vp != a->c.u.cc_vp)
+      dirty_check_failed("viewport offsets");
+   emit_units(cmd, ds, &p, &urb, &curbe, &a->c.b, &d, &u);
+   emit_curbe(cmd, ds, &p, &curbe, &a->c.b, &u);
+   emit_pointers(cmd, &urb, &curbe, &a->c.b, &u);
+   emit_constant_color(cmd, ds);
+   emit_depth_offset_clamp(cmd, ds, &d);
+   uint32_t used_bindings;
+   emit_vertex_elements(cmd, ds, &p, &u, &used_bindings);
+   if (used_bindings != a->c.used_bindings)
+      dirty_check_failed("vertex elements: bindings read");
+   emit_vertex_buffers(cmd, ds, used_bindings, &u);
+   if (draw->indexed)
+      emit_index_buffer(cmd, ds, draw);
+   cmd->state.dirty_check = false;
 }
 
 /* Selects the layer offset of the attachments for the next draws. */
@@ -2284,6 +2941,64 @@ static uint32_t
 draw_views(const struct g4vk_cmd_buffer *cmd)
 {
    return cmd->state.rendering.view_mask ? cmd->state.rendering.view_mask : 1;
+}
+
+/* The groups an application draw runs, its draw state up to date; ~0u if
+ * the draw is refused.
+ */
+static inline uint32_t
+prepare_app_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   BITSET_WORD dyn_dirty = 0;
+   for (uint32_t w = 0; w < ARRAY_SIZE(dyn->dirty); w++)
+      dyn_dirty |= dyn->dirty[w];
+   if (likely((cmd->state.dirty & ~G4VK_DIRTY_BATCH) == 0 && dyn_dirty == 0 &&
+              cmd->state.fb_emitted && !(g4vk_debug & DIRTY_OFF_BITS)))
+      return 0;
+
+   uint32_t fills;
+   uint32_t g = dirty_groups(cmd, &fills);
+   if (fills != 0 && !fill_app_state(cmd, &a->ds, fills)) {
+      cmd->state.dirty |= G4VK_DIRTY_ALL;
+      return ~0u;
+   }
+   /* The sample count of a rendering without attachments followed the
+    * pipeline (F_MS): a new framebuffer, every group.
+    */
+   if (unlikely(!cmd->state.fb_emitted) && g != G_ALL) {
+      if (!fill_app_state(cmd, &a->ds, F_ALL)) {
+         cmd->state.dirty |= G4VK_DIRTY_ALL;
+         return ~0u;
+      }
+      g = G_ALL;
+   }
+   if (fills & F_SHADERS)
+      a->prog_reads_desc = genX(draw_programs_read_descriptors)(&a->ds);
+   return g;
+}
+
+/* After an application draw that ran @g. */
+static inline void
+finish_app_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a, uint32_t g,
+                const struct g4vk_draw *draw)
+{
+   /* By what ran: the batch bit adds groups to a clean draw. */
+   if ((a->c.ran & G_ALL) == 0)
+      g4vk_stat_cmd(cmd, dirty_fast, 1);
+   else if ((a->c.ran & G_ALL) != G_ALL)
+      g4vk_stat_cmd(cmd, dirty_partial, 1);
+   if (vk_command_buffer_has_error(&cmd->vk)) {
+      cmd->state.dirty |= G4VK_DIRTY_ALL;
+      return;
+   }
+   if (unlikely(checkdirty()) && cmd->state.rendering.view_mask == 0) {
+      if ((a->c.ran & G_ALL) != G_ALL)
+         check_draw(cmd, a, draw);
+      else
+         save_binding_inputs(cmd, a);
+   }
 }
 
 void
@@ -2306,20 +3021,27 @@ genX(cmd_buffer_draw)(struct g4vk_cmd_buffer *cmd,
    if (cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable)
       return;
 
-   struct draw_state ds;
-   if (!fill_app_state(cmd, &ds))
+   struct app_draw *a = app_draw(cmd);
+   const uint32_t g = prepare_app_draw(cmd, a);
+   if (g == ~0u)
       return;
 
    /* Multiview: one draw per view, gl_ViewIndex in CURBE, the
     * attachments at layer + view.  (A CPU pre/post step for a draw would
     * go around this loop, through a host operation.)
     */
-   u_foreach_bit(view, draw_views(cmd)) {
-      set_layer_offset(cmd, cmd->state.rendering.view_mask ? view : 0);
-      emit_draw(cmd, &ds, draw, NULL);
+   if (likely(cmd->state.rendering.view_mask == 0)) {
+      emit_draw(cmd, &a->ds, &a->c, g, draw, NULL);
       g4vk_stat_cmd(cmd, draws, 1);
+   } else {
+      u_foreach_bit(view, draw_views(cmd)) {
+         set_layer_offset(cmd, view);
+         emit_draw(cmd, &a->ds, &a->c, g, draw, NULL);
+         g4vk_stat_cmd(cmd, draws, 1);
+      }
+      set_layer_offset(cmd, 0);
    }
-   set_layer_offset(cmd, 0);
+   finish_app_draw(cmd, a, g, draw);
 }
 
 void
@@ -2349,10 +3071,12 @@ genX(cmd_buffer_draw_indirect)(struct g4vk_cmd_buffer *cmd,
       return;
    }
 
-   struct draw_state ds;
-   if (!fill_app_state(cmd, &ds))
+   struct app_draw *a = app_draw(cmd);
+   const uint32_t g = prepare_app_draw(cmd, a);
+   if (g == ~0u)
       return;
 
+   /* A new segment: G4VK_DIRTY_BATCH, every emitted group again. */
    if (!g4vk_cmd_buffer_split(cmd))
       return;
 
@@ -2372,11 +3096,12 @@ genX(cmd_buffer_draw_indirect)(struct g4vk_cmd_buffer *cmd,
    };
    u_foreach_bit(view, draw_views(cmd)) {
       set_layer_offset(cmd, cmd->state.rendering.view_mask ? view : 0);
-      emit_draw(cmd, &ds, &draw, &ind);
+      emit_draw(cmd, &a->ds, &a->c, g, &draw, &ind);
       g4vk_stat_cmd(cmd, draws, count);
    }
    set_layer_offset(cmd, 0);
    g4vk_cmd_buffer_end_host_op(cmd);
+   finish_app_draw(cmd, a, g, &draw);
 }
 
 /* ------------------------------------------------------------------------
@@ -2455,7 +3180,7 @@ emit_rect_draw(struct g4vk_cmd_buffer *cmd, struct draw_state *ds,
       .vertex_count = rect_count * 6,
       .instance_count = 1,
    };
-   emit_draw(cmd, ds, &draw, NULL);
+   emit_internal_draw(cmd, ds, &draw);
    g4vk_stat_cmd(cmd, internal_draws, 1);
 }
 

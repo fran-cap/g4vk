@@ -141,7 +141,9 @@ g4vk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
    /* PS_DEPTH_COUNT counts exactly: PRECISE needs nothing more. */
    gfx45_cmd_buffer_query_write(cmd, pool->bo, query * QUERY_SLOT_SIZE,
                                 true, 0);
-   cmd->state.occlusion_active++;
+   /* Statistics on: the draws' WM/CC state and FS key (genX_draw.c). */
+   if (cmd->state.occlusion_active++ == 0)
+      cmd->state.dirty |= G4VK_DIRTY_STATS;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -154,7 +156,8 @@ g4vk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
    if (!cmd_check_pool(cmd, pool))
       return;
    assert(cmd->state.occlusion_active > 0);
-   cmd->state.occlusion_active--;
+   if (--cmd->state.occlusion_active == 0)
+      cmd->state.dirty |= G4VK_DIRTY_STATS;
    gfx45_cmd_buffer_query_write(cmd, pool->bo, query * QUERY_SLOT_SIZE + 8,
                                 true, 0);
    gfx45_cmd_buffer_query_write(cmd, pool->bo, query * QUERY_SLOT_SIZE + 16,

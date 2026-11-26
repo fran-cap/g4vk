@@ -46,6 +46,15 @@
  *   nofpowlower   experiment switch: leave the compiler option lower_fpow
  *                 false, so pow reaches elk's Gen4 POW message (same defect).
  *                 Not for real use.
+ *   nodirty       no draw dirty tracking (genX_draw.c "Dirty tracking"):
+ *                 every application draw fills its state from the dynamic
+ *                 state and runs every group of the draw state cache, as
+ *                 before the early-out.
+ *   checkdirty    the self-check of the dirty tracking: every application
+ *                 draw that skipped a group also rebuilds its whole state
+ *                 and compares it with what is in force, and aborts with
+ *                 the name of the first group that differs (a missing
+ *                 dirty bit).  Always on in buildtype=debug (MESA_DEBUG).
  *
  * noidivlower and nofpowlower change the compiled code, so they are taken
  * from the first parse in the process (the first physical device, before
@@ -100,9 +109,14 @@
  *   get_programs, signature_hits     program lookups per draw, and those
  *                       answered by the signature cache
  *   draw_ns             inside emit_draw (G4VK_PERF=2 only)
+ *   dirty_fast, dirty_partial   application draws that took the all-clean
+ *                       early-out, and those that re-derived only some
+ *                       groups (genX_draw.c "Dirty tracking"); the others
+ *                       ran every group
  */
 #define G4VK_CMD_STATS(X)                                                   \
    X(draws) X(internal_draws) X(state_bytes) X(batch_bytes) X(relocs)       \
+   X(dirty_fast) X(dirty_partial)                                           \
    X(state_bos) X(batch_bos) X(segments) X(host_ops) X(mi_flushes)          \
    X(barriers)                                                              \
    X(emit_viewports) X(emit_vs) X(emit_gs) X(emit_clip) X(emit_sf)          \
@@ -188,6 +202,9 @@ extern uint32_t g4vk_debug;
 #define G4VK_DEBUG_CAPTURE      (1u << 9)
 #define G4VK_DEBUG_NOIDIVLOWER  (1u << 10)
 #define G4VK_DEBUG_NOFPOWLOWER  (1u << 11)
+/* (12 to 18 are reserved.) */
+#define G4VK_DEBUG_NODIRTY      (1u << 19)
+#define G4VK_DEBUG_CHECKDIRTY   (1u << 20)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 

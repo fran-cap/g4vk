@@ -164,6 +164,10 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    cmd->state.occlusion_active = 0;
    memset(cmd->state.push, 0, sizeof(cmd->state.push));
    memset(&cmd->stats, 0, sizeof(cmd->stats));
+   memset(cmd->state.desc_set_serial, 0, sizeof(cmd->state.desc_set_serial));
+   /* Nothing derived: the first draw runs every group (genX_draw.c). */
+   cmd->state.dirty = G4VK_DIRTY_ALL;
+   cmd->state.dirty_check = false;
    g4vk_cmd_buffer_invalidate_gfx(cmd);
    g4vk_cmd_buffer_invalidate_programs(cmd);
    g4vk_cmd_buffer_pack_reset(cmd);

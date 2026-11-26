@@ -48,16 +48,18 @@ g4vk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(g4vk_buffer, buffer, pBuffers[i]);
       struct g4vk_vb_binding *vb = &cmd->state.vb[firstBinding + i];
 
-      if (buffer == NULL || buffer->bo == NULL) {
-         *vb = (struct g4vk_vb_binding) { 0 };
-         continue;
+      struct g4vk_vb_binding nb = { 0 };
+      if (buffer != NULL && buffer->bo != NULL) {
+         nb.bo = buffer->bo;
+         nb.offset = buffer->offset + pOffsets[i];
+         nb.size = vk_buffer_range(&buffer->vk, pOffsets[i],
+                                   pSizes ? pSizes[i] : VK_WHOLE_SIZE);
       }
-      *vb = (struct g4vk_vb_binding) {
-         .bo = buffer->bo,
-         .offset = buffer->offset + pOffsets[i],
-         .size = vk_buffer_range(&buffer->vk, pOffsets[i],
-                                 pSizes ? pSizes[i] : VK_WHOLE_SIZE),
-      };
+      /* Compare-and-set (genX_draw.c "Dirty tracking"). */
+      if (vb->bo != nb.bo || vb->offset != nb.offset || vb->size != nb.size) {
+         *vb = nb;
+         cmd->state.dirty |= G4VK_DIRTY_VB;
+      }
    }
 
    if (pStrides != NULL)
@@ -73,16 +75,19 @@ g4vk_CmdBindIndexBuffer2(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(g4vk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(g4vk_buffer, buffer, _buffer);
 
-   if (buffer == NULL || buffer->bo == NULL) {
-      cmd->state.ib = (struct g4vk_ib_binding) { .type = indexType };
-      return;
+   struct g4vk_ib_binding nb = { .type = indexType };
+   if (buffer != NULL && buffer->bo != NULL) {
+      nb.bo = buffer->bo;
+      nb.offset = buffer->offset + offset;
+      nb.size = vk_buffer_range(&buffer->vk, offset, size);
    }
-   cmd->state.ib = (struct g4vk_ib_binding) {
-      .bo = buffer->bo,
-      .offset = buffer->offset + offset,
-      .size = vk_buffer_range(&buffer->vk, offset, size),
-      .type = indexType,
-   };
+   /* Compare-and-set (genX_draw.c "Dirty tracking"). */
+   struct g4vk_ib_binding *ib = &cmd->state.ib;
+   if (ib->bo != nb.bo || ib->offset != nb.offset || ib->size != nb.size ||
+       ib->type != nb.type) {
+      *ib = nb;
+      cmd->state.dirty |= G4VK_DIRTY_IB;
+   }
 }
 
 /* ------------------------------------------------------------------------
@@ -229,6 +234,12 @@ bind_descriptor_sets(struct g4vk_cmd_buffer *cmd,
     */
    cmd->state.desc_serial++;
 
+   /* Dirty tracking (genX_draw.c) of the graphics bind point only: a set,
+    * its serial (contents, g4vk_descriptor_set::serial) or a dynamic
+    * offset that differs from what is bound.
+    */
+   const bool gfx = desc == &cmd->state.desc;
+   bool changed = false;
    uint32_t dyn = 0;
    for (uint32_t i = 0; i < pInfo->descriptorSetCount; i++) {
       const uint32_t s = pInfo->firstSet + i;
@@ -236,6 +247,12 @@ bind_descriptor_sets(struct g4vk_cmd_buffer *cmd,
       if (s >= G4VK_MAX_SETS) {
          g4vk_cmd_invalid(cmd);
          return;
+      }
+      if (gfx) {
+         const uint64_t serial = set != NULL ? set->serial : 0;
+         changed |= desc->sets[s] != set ||
+                    cmd->state.desc_set_serial[s] != serial;
+         cmd->state.desc_set_serial[s] = serial;
       }
       desc->sets[s] = set;
       if (set == NULL)
@@ -246,10 +263,14 @@ bind_descriptor_sets(struct g4vk_cmd_buffer *cmd,
          g4vk_cmd_invalid(cmd);
          return;
       }
-      for (uint32_t d = 0; d < n; d++)
+      for (uint32_t d = 0; d < n; d++) {
+         changed |= desc->dynamic_offsets[s][d] != pInfo->pDynamicOffsets[dyn + d];
          desc->dynamic_offsets[s][d] = pInfo->pDynamicOffsets[dyn + d];
+      }
       dyn += n;
    }
+   if (gfx && changed)
+      cmd->state.dirty |= G4VK_DIRTY_DESC;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -262,7 +283,14 @@ g4vk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
       g4vk_cmd_invalid(cmd);
       return;
    }
-   memcpy(cmd->state.push + pInfo->offset, pInfo->pValues, pInfo->size);
+   /* Compare-and-set (genX_draw.c "Dirty tracking"); one array for both
+    * bind points, so a compute push marks the draws too.
+    */
+   if (memcmp(cmd->state.push + pInfo->offset, pInfo->pValues,
+              pInfo->size) != 0) {
+      memcpy(cmd->state.push + pInfo->offset, pInfo->pValues, pInfo->size);
+      cmd->state.dirty |= G4VK_DIRTY_PUSH;
+   }
 }
 
 /* ------------------------------------------------------------------------
@@ -283,6 +311,10 @@ rendering_begin(struct g4vk_cmd_buffer *cmd)
 {
    cmd->state.rendering.active = true;
    cmd->state.fb_emitted = false;
+   /* Every group of the next draw (genX_draw.c "Dirty tracking"): clears
+    * at the start may emit the framebuffer first.
+    */
+   cmd->state.dirty |= G4VK_DIRTY_ALL;
 }
 
 static void
@@ -290,6 +322,7 @@ rendering_end(struct g4vk_cmd_buffer *cmd)
 {
    cmd->state.rendering = (struct g4vk_rendering) { 0 };
    cmd->state.fb_emitted = false;
+   cmd->state.dirty |= G4VK_DIRTY_ALL;
 }
 
 /* Checks of an attachment view; false (and the command buffer in the error

@@ -415,6 +415,13 @@ shader_reads_descriptors(const struct g4vk_shader *shader)
    return false;
 }
 
+bool
+genX(draw_programs_read_descriptors)(const struct draw_state *ds)
+{
+   return ds->internal_tex_ss == 0 &&
+          (shader_reads_descriptors(ds->vs) || shader_reads_descriptors(ds->fs));
+}
+
 /* The descriptor a bind-map entry refers to, or NULL, without refusing
  * (lookup_descriptor() refuses; get_programs() then does).
  */

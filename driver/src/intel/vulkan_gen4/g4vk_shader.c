@@ -1298,12 +1298,21 @@ g4vk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
       struct g4vk_shader *shader = shaders[i] == NULL ? NULL :
          container_of(shaders[i], struct g4vk_shader, vk);
 
+      /* Binding the shaders in force again (the same pipeline, or one with
+       * the same shader objects) changes nothing for the draws.
+       */
       switch (stages[i]) {
       case MESA_SHADER_VERTEX:
-         cmd->state.vs = shader;
+         if (cmd->state.vs != shader) {
+            cmd->state.vs = shader;
+            cmd->state.dirty |= G4VK_DIRTY_SHADERS;
+         }
          break;
       case MESA_SHADER_FRAGMENT:
-         cmd->state.fs = shader;
+         if (cmd->state.fs != shader) {
+            cmd->state.fs = shader;
+            cmd->state.dirty |= G4VK_DIRTY_SHADERS;
+         }
          break;
       case MESA_SHADER_COMPUTE:
          cmd->state.cs = shaders[i] == NULL ? NULL :
