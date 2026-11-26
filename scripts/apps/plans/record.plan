@@ -1,0 +1,31 @@
+sleep 12
+devmap oa_dm1
+waitlog CL_InitCGame: 120
+sleep 10
+addbot sarge 1
+addbot grism 1
+addbot major 1
+sleep 8
+cg_drawFPS 1
+shot spawn
+screenshot
+sleep 2
+team spectator
+sleep 3
+follow 1
+sleep 2
+g_synchronousClients 1
+record bench1
+sleep 10
+shot f10
+screenshot
+sleep 15
+shot f25
+screenshot
+sleep 15
+shot f40
+screenshot
+sleep 10
+stoprecord
+g_synchronousClients 0
+sleep 2

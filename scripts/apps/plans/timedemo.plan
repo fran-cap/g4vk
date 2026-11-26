@@ -1,0 +1,5 @@
+sleep 12
+timedemo 1
+demo bench1
+waitlog frames 240
+sleep 1

@@ -1,0 +1,7 @@
+sleep 12
+cg_drawFPS 1
+demo bench1
+sleep 30
+shot d20
+screenshot
+sleep 1
