@@ -539,7 +539,16 @@ requirements), with the planned route. Closed items keep their number.
    linear_mipmap_linear.*` cases with LESS/GREATER compares on 24- and
    32-bit depth still fail. Route: per-texel compares (four point samples
    per level) with the cube LOD taken from the hardware (`textureQueryLod`
-   path).
+   path). The emulated lookup samples the depth as R32_FLOAT or
+   R24_UNORM_X8_TYPELESS with the application's LINEAR min/mag/mip filters,
+   which the G45 surface format table does not list under "Sampling Engine
+   Filtering" (PRM Vol. 4: only NEAREST "unless using the sample_c message
+   type"; ISL: filtering from Ironlake on). The compare result stays 0 or 1
+   (or a blend of two such), which Vulkan allows for formats without
+   `SAMPLED_IMAGE_FILTER_LINEAR`, and the cases pass without a hang, but
+   what the sampler returns for such a filter has not been measured (the
+   validator reports it as M-06, waived in `driver/ci/g4val-waivers.txt`).
+   The per-texel route above removes the dependency.
 10. `textureGather` on cube maps (emulated for every other type since M5b
     part 2): a gather on a cube needs the four texels across face edges,
     which the face-coordinate emulation does not fetch. Refused at
@@ -595,6 +604,23 @@ requirements), with the planned route. Closed items keep their number.
     hung the GPU (see "Shader stages" under Graphics). Route: a system
     routine at STATE_SIP that spills the stacks to scratch, or flattening
     the innermost control flow in NIR.
+18. UBO and storage-buffer reads of the FS at a dynamic offset fetch 16
+    bytes from any 4-byte aligned offset below the bound range (a sampler
+    `ld` on an R32G32B32A32_FLOAT buffer surface of pitch 1, whose entry
+    count is the range in bytes; elk selects the components afterwards).
+    The fetch therefore reaches up to 12 bytes past the range, and past the
+    end of the BO when the range ends there. With the block layouts Vulkan
+    requires (a vector aligned to its size, no `scalarBlockLayout`, no
+    64-bit types) the bytes past the range never reach a result: an access
+    that starts inside the range ends inside it, and one that starts
+    outside returns zero (the hardware bounds check). A shader with other
+    `Offset` decorations (invalid SPIR-V) can read those 12 bytes, which
+    behind the BO belong to whatever follows it in the global GTT. Reads
+    only (VS/FS do not store), not seen in a test, not measured on the
+    hardware. The VS path and constant offsets read 16-byte aligned vec4s
+    and stay inside the page-sized BO. Routes: the VS lowering (aligned
+    vec4s, components selected in the shader) for the FS too, or 16 bytes
+    of slack behind every memory BO.
 
 ## Verification at M1
 

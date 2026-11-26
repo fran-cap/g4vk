@@ -27,3 +27,15 @@ U-16 case:dEQP-VK.api.image_clearing.*clear_depth_stencil_image* internal ds_wri
 U-16 case:dEQP-VK.texture.shadow.* internal ds_write upload of depth mip levels 1-6; M7 sweep: 372 mipmap cases pass, no GPU hang (STATUS open item 16)
 U-16 case:dEQP-VK.glsl.texture_gather.*depth* internal ds_write upload of depth mip levels 1+; M6/M7 sweeps: 269 texture_gather depth cases ran (238 Pass, 31 expected failures), no GPU hang (STATUS open item 16)
 U-16 case:dEQP-VK.glsl.texture_functions.*shadow* internal ds_write upload of depth mip levels 1+; M6/M7 sweeps: 280 Pass results of texture_functions shadow cases, no GPU hang (STATUS open item 16)
+
+# M-06 (LINEAR filters on a format outside "Sampling Engine Filtering"): the
+# emulated depth compare of cube and array textures (g4vk_nir_tex.c
+# lower_shadow) samples the depth as R32_FLOAT / R24_UNORM_X8_TYPELESS with
+# the application's filters and compares in the shader.  The result is 0 or
+# 1 whatever the filter returns, and Vulkan leaves the filtering of a
+# compare to the implementation for formats without
+# SAMPLED_IMAGE_FILTER_LINEAR (not claimed for 24/32-bit depth).  What the
+# G45 sampler returns for such a filter is not measured: STATUS missing
+# item 9.  Removed when the compare is done per texel.
+M-06 case:dEQP-VK.texture.shadow.2d_array.* emulated array depth compare filters R32_FLOAT/R24_UNORM_X8 in the sampler; M7 and perf sweeps: 128 linear 2d_array cases Pass, no GPU hang; sampler output unmeasured (STATUS missing item 9)
+M-06 case:dEQP-VK.texture.shadow.cube.* emulated cube depth compare filters R32_FLOAT/R24_UNORM_X8 in the sampler; M7 and perf sweeps: 180 Pass and the 12 linear_mipmap_linear baseline failures, no GPU hang; sampler output unmeasured (STATUS missing item 9)
