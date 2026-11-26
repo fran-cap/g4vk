@@ -28,10 +28,10 @@
  *    the VS's data-port reads return every 32-bit pattern unchanged,
  *    NaN payloads, signed zeros and denormals included (measured:
  *    scratchpad hand test m5bhand, all 64 patterns on both paths).
- *  - VS: a load_ubo at a dynamic offset is made 16-byte aligned (elk's vec4
- *    pull load reads the aligned vec4 and only selects components for
- *    constant offsets; measured, every element of u.v[i >> 2][i & 3] read
- *    component 0 of its vec4).
+ *  - VS and FS: a load_ubo at a dynamic offset reads 16-byte aligned vec4s
+ *    and selects the components in the shader (align_ubo_load: the VS pull
+ *    load ignores the low offset bits, the FS one would fetch past the
+ *    bound range).
  *
  * Everything the shader refers to is recorded in struct g4vk_bind_map;
  * genX_draw.c builds the binding table and samplers from it per draw.
@@ -796,44 +796,88 @@ lower_ssbo(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 }
 
-/* VS: elk's vec4 load_ubo at a dynamic offset reads the 16-byte aligned
- * vec4 and only selects components for a constant offset.  Load the two
- * aligned vec4s around the data and select the components.
+/* load_ubo at a dynamic offset, VS and FS: read only 16-byte aligned vec4s
+ * and select the components in the shader.
+ *
+ * VS: elk's vec4 pull load (OWord dual block read) reads the 16-byte
+ * aligned vec4 and only selects components for a constant offset
+ * (measured, every element of u.v[i >> 2][i & 3] read component 0 of its
+ * vec4).
+ * FS: elk's varying pull load is a sampler ld of one 16-byte entry at the
+ * byte offset on the pitch-1 buffer surface (emit_ubo_surface).  The
+ * sampler's bounds check is per entry (PRM G45 V4 4.8.1.5: an ld outside
+ * [0, n-1] returns zero), so a fetch that starts within the last 12 bytes
+ * of the range read up to 12 bytes past it, and past the BO when the range
+ * ends there (the global GTT holds other objects behind it).  With
+ * 16-byte aligned fetches every entry the hardware accepts ends inside the
+ * range rounded up to 16 bytes, which the 64-byte aligned surface base and
+ * the page-sized BO keep inside the BO and the memory bound to the buffer
+ * (buffer sizes are rounded up to 16, g4vk_memory.c).
+ *
+ * The blocks loaded are the ones the alignment of the access can reach:
+ * the start lies at one of the dword positions @first of the aligned block
+ * that align_mul / align_offset allow, and the second block is loaded only
+ * when one of those positions plus the vector reaches past it.  A start
+ * that is not 4-byte aligned (invalid SPIR-V) reads the dword it falls in.
  */
 static bool
-align_vs_ubo_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+align_ubo_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   struct lower_state *st = data;
    if (intr->intrinsic != nir_intrinsic_load_ubo ||
-       nir_src_is_const(intr->src[1]) || intr->def.bit_size != 32 ||
-       (nir_intrinsic_align_mul(intr) >= 16 &&
-        nir_intrinsic_align_offset(intr) == 0))
+       nir_src_is_const(intr->src[1]))
       return false;
+   const bool vs = b->shader->info.stage == MESA_SHADER_VERTEX;
+   if (intr->def.bit_size != 32) {
+      /* 8/16/64-bit storage and shaderInt64/Float64 are not claimed. */
+      if (!vs)
+         st->error = "uniform or storage buffer reads of other than 32-bit "
+                     "values at a dynamic offset";
+      return false;
+   }
+   const unsigned n = intr->def.num_components;
+   const uint32_t mul = nir_intrinsic_align_mul(intr);
+   const uint32_t aoff = nir_intrinsic_align_offset(intr);
+   if (mul >= 16 && aoff % 16 == 0 && n <= 4)
+      return false;   /* already an aligned vec4 (or part of one) */
+   if (n > 4) {
+      st->error = "uniform or storage buffer reads of more than four "
+                  "components at a dynamic offset";
+      return false;
+   }
+
+   /* Possible dword positions of the start inside its 16-byte block. */
+   const uint32_t step = MAX2(MIN2(mul, 16), 4);
+   unsigned pos[4], npos = 0, last = 0;
+   for (uint32_t p = (aoff % step) & ~3u; p < 16; p += step) {
+      pos[npos++] = p / 4;
+      last = MAX2(last, p / 4 + n - 1);
+   }
+   const unsigned blocks = last / 4 + 1;
 
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *off = intr->src[1].ssa;
    nir_def *base = nir_iand_imm(b, off, ~15u);
-   nir_def *lo = nir_load_ubo(b, 4, 32, intr->src[0].ssa, base,
-                              .align_mul = 16, .align_offset = 0,
-                              .range_base = 0, .range = ~0);
-   nir_def *hi = nir_load_ubo(b, 4, 32, intr->src[0].ssa,
-                              nir_iadd_imm(b, base, 16),
-                              .align_mul = 16, .align_offset = 0,
-                              .range_base = 0, .range = ~0);
    nir_def *all[8];
-   for (unsigned i = 0; i < 4; i++) {
-      all[i] = nir_channel(b, lo, i);
-      all[i + 4] = nir_channel(b, hi, i);
+   for (unsigned k = 0; k < blocks; k++) {
+      nir_def *v = nir_load_ubo(b, 4, 32, intr->src[0].ssa,
+                                k ? nir_iadd_imm(b, base, 16 * k) : base,
+                                .access = nir_intrinsic_access(intr),
+                                .align_mul = 16, .align_offset = 0,
+                                .range_base = 0, .range = ~0);
+      for (unsigned i = 0; i < 4; i++)
+         all[4 * k + i] = nir_channel(b, v, i);
    }
-   nir_def *first = nir_ushr_imm(b, nir_iand_imm(b, off, 15), 2);
+   nir_def *first = npos > 1 ?
+      nir_ushr_imm(b, nir_iand_imm(b, off, 15), 2) : NULL;
    nir_def *c[NIR_MAX_VEC_COMPONENTS];
-   for (unsigned i = 0; i < intr->def.num_components; i++) {
-      nir_def *idx = nir_iadd_imm(b, first, i);
-      nir_def *v = all[7];
-      for (int k = 6; k >= 0; k--)
-         v = nir_bcsel(b, nir_ieq_imm(b, idx, k), all[k], v);
+   for (unsigned i = 0; i < n; i++) {
+      nir_def *v = all[pos[npos - 1] + i];
+      for (int k = (int)npos - 2; k >= 0; k--)
+         v = nir_bcsel(b, nir_ieq_imm(b, first, pos[k]), all[pos[k] + i], v);
       c[i] = v;
    }
-   nir_def_replace(&intr->def, nir_vec(b, c, intr->def.num_components));
+   nir_def_replace(&intr->def, nir_vec(b, c, n));
    return true;
 }
 
@@ -983,10 +1027,10 @@ g4vk_nir_lower_descriptors(nir_shader *nir,
             nir_metadata_control_flow, &st);
    if (st.error != NULL)
       return st.error;
-   if (nir->info.stage == MESA_SHADER_VERTEX) {
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass, align_vs_ubo_load,
-               nir_metadata_control_flow, NULL);
-   }
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, align_ubo_load,
+            nir_metadata_control_flow, &st);
+   if (st.error != NULL)
+      return st.error;
 
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_constant_folding);

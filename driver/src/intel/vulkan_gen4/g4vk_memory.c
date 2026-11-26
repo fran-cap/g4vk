@@ -263,8 +263,15 @@ g4vk_GetBufferMemoryRequirements2(VkDevice _device,
     */
    const uint64_t alignment = 64;
 
+   /* Whole 16-byte blocks: the VS and FS read buffers in aligned 16-byte
+    * entries (g4vk_nir_lower.c align_ubo_load, genX_draw_bindings.c
+    * emit_ubo_surface), and the bytes of the last partial block are then
+    * memory bound to this buffer (robustBufferAccess: an out-of-bounds read
+    * may return values from the memory bound to the buffer).  With the
+    * 64-byte alignment no other resource starts in that block.
+    */
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
-      .size = align64(buffer->vk.size, 4),
+      .size = align64(buffer->vk.size, 16),
       .alignment = alignment,
       .memoryTypeBits = BITFIELD_MASK(device->physical->memory.type_count),
    };

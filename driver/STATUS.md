@@ -210,7 +210,7 @@ Advertised: the extension, and the features `vulkanMemoryModel`,
 | Shader built-ins | implemented | `gl_FragCoord` (pixel centre: elk's Gen4 payload is the pixel corner, so `nir_lower_wpos_center` runs after `elk_preprocess_nir`, which creates the `load_frag_coord` it rewrites; before M5a's fix it ran earlier, found nothing, and `gl_FragCoord.xy` read x.0, measured), `gl_FrontFacing`, `gl_PointCoord` (computed by the SF kernel: points are sprites with an upper-left origin and no texture-coordinate replacement; before M6 the SF key had no point sprite, the FS read an URB slot nobody set up, and `glsl.builtin_var.simple.pointcoord` failed), `gl_PointSize` (size 1 only: `largePoints` is not claimed), discard, derivatives, `gl_FragDepth`, flat/noperspective interpolation, `VertexIndex`/`InstanceIndex`/`BaseVertex`/`BaseInstance`/`DrawIndex`, `ViewIndex` (CURBE parameter `G4VK_PARAM_VIEW_INDEX`); `gl_SampleID`, `gl_SamplePosition`, `gl_SampleMaskIn`, `gl_SampleMask` and the interpolation functions (see "Multisampling") |
 | Clip distances | implemented | `gl_ClipDistance[8]` from the VS (`shaderClipDistance`, `maxClipDistances` 8): the CLIP kernel gets one user plane per element (`nr_userclip`), reads the distances from the VUE (`elk_clip_tri.c` load_clip_distance) and `UserClipDistanceClipTestEnableBitmask` selects them. elk's pre-Gen6 VS takes the outcodes from the register of the component-0 store only, so the compact array is rewritten as two whole vec4 outputs (`lower_clip_distance_vec4`). FS reads of `gl_ClipDistance` work. Cull distances: not claimed |
 | Push constants | implemented | 128 bytes; every uniform dword of a variant is a CURBE parameter `G4VK_PARAM_PUSH(offset)`. Dynamically indexed push constants in the VS are selected per component from all dword offsets (elk's vec4 `MOV_INDIRECT` is Gen6+) |
-| Uniform buffers | implemented | pulled, not pushed: `load_ubo` through an `R32G32B32A32_FLOAT` buffer SURFACE_STATE sized to the descriptor range (crocus `emit_ubo_buffer`), so reads past the range return zero (robustBufferAccess). Dynamic offsets applied when the surface is built. 12 per stage. In the VS, elk's vec4 `load_ubo` at a non-constant offset reads the aligned vec4 and ignores the component within it (measured: a dword at offset 4k+1 read dword 4k); the driver loads the two aligned vec4s covering the value and selects the components (`align_vs_ubo_load`) |
+| Uniform buffers | implemented | pulled, not pushed: `load_ubo` through an `R32G32B32A32_FLOAT` buffer SURFACE_STATE sized to the descriptor range (crocus `emit_ubo_buffer`), so reads past the range return zero (robustBufferAccess). Dynamic offsets applied when the surface is built. 12 per stage. In the VS, elk's vec4 `load_ubo` at a non-constant offset reads the aligned vec4 and ignores the component within it (measured: a dword at offset 4k+1 read dword 4k); in the FS, elk's would fetch 16 bytes from the unaligned offset, past the range at its end (open item 18). In both stages the driver loads the aligned vec4s the access can reach and selects the components (`align_ubo_load`) |
 | Storage buffers and storage images in VS/FS | implemented (read-only) | lowered in NIR before elk, which has no SSBO or image messages below Gen7: `load_ssbo` becomes `load_ubo` on an `R32G32B32A32_FLOAT` buffer surface of the descriptor range (`G4VK_BIND_SSBO`, bounds-checked like UBOs); `imageLoad` becomes `txf` and `imageSize` `txs` on a sampled-view surface with an internal sampler; storage texel buffers are `txf` on a buffer surface. `OpArrayLength` and texel-buffer sizes are CURBE parameters (`G4VK_PARAM_BUFFER_SIZE`): resinfo on a Gen4 `SURFTYPE_BUFFER` returns 1 in the VS (measured, 64 elements). Memory barriers are removed (nothing in VS/FS writes). Hand test: every 32-bit pattern (NaNs, denormals, infinities, sign bits) reads back bit-exact through the FLOAT surfaces, in the FS sampler path and the VS data-port path, so no UINT surface is needed. At most 4 per stage of each; with them a stage has up to 64 surfaces (`G4VK_MAX_STAGE_SURFACES`, was 31) |
 | Occlusion queries | implemented | as crocus on Gen4/5 (`crocus_query.c`): `PIPE_CONTROL` with the PS_DEPTH_COUNT post-sync write and a depth stall at begin and at end, the result the difference; a `PIPE_CONTROL` immediate write marks availability. GGTT destinations (Gen4 PIPE_CONTROL). While a query is active the application's draws (not the driver's clear and copy draws) set `WM_STATE` and `CC_STATE` Statistics Enable and the FS key's `stats_wm` (docs/research/07 B3). Precise (`occlusionQueryPrecise`: the count is exact). Multiview: the views after the first are written as available with 0. `vkGetQueryPoolResults` reads the mapped pool on the CPU (WAIT: GEM_WAIT on the pool BO, then a poll; a query still unavailable 10 s after the GPU stopped using the pool returns `VK_ERROR_DEVICE_LOST`, which the spec allows for a wait that cannot end); `vkCmdCopyQueryPoolResults` is a CPU job |
 | Input attachments | implemented | `nir_lower_input_attachments` (txf at the fragment coordinate) on a one-layer sampled view of the attachment (`G4VK_BIND_INPUT_ATTACHMENT`); `subpassInputMS` as a 2D fetch on the 2W x 2H surface |
@@ -604,23 +604,21 @@ requirements), with the planned route. Closed items keep their number.
     hung the GPU (see "Shader stages" under Graphics). Route: a system
     routine at STATE_SIP that spills the stacks to scratch, or flattening
     the innermost control flow in NIR.
-18. UBO and storage-buffer reads of the FS at a dynamic offset fetch 16
-    bytes from any 4-byte aligned offset below the bound range (a sampler
-    `ld` on an R32G32B32A32_FLOAT buffer surface of pitch 1, whose entry
-    count is the range in bytes; elk selects the components afterwards).
-    The fetch therefore reaches up to 12 bytes past the range, and past the
-    end of the BO when the range ends there. With the block layouts Vulkan
-    requires (a vector aligned to its size, no `scalarBlockLayout`, no
-    64-bit types) the bytes past the range never reach a result: an access
-    that starts inside the range ends inside it, and one that starts
-    outside returns zero (the hardware bounds check). A shader with other
-    `Offset` decorations (invalid SPIR-V) can read those 12 bytes, which
-    behind the BO belong to whatever follows it in the global GTT. Reads
-    only (VS/FS do not store), not seen in a test, not measured on the
-    hardware. The VS path and constant offsets read 16-byte aligned vec4s
-    and stay inside the page-sized BO. Routes: the VS lowering (aligned
-    vec4s, components selected in the shader) for the FS too, or 16 bytes
-    of slack behind every memory BO.
+18. (Fixed in the driver, hardware verification pending.) UBO and
+    storage-buffer reads of the FS at a dynamic offset fetched 16 bytes
+    from any 4-byte aligned offset below the bound range (a sampler `ld` on
+    an R32G32B32A32_FLOAT buffer surface of pitch 1, whose entry count is
+    the range in bytes; elk selected the components afterwards), so a fetch
+    starting in the last 12 bytes of the range read up to 12 bytes past it,
+    and past the BO when the range ended there (an std430 `float` array
+    read at its last element did; the extra bytes reached a result only
+    with `Offset` decorations Vulkan does not allow). Now `align_ubo_load`
+    (`g4vk_nir_lower.c`) turns every such load in the VS and FS into
+    16-byte aligned vec4 loads of the blocks the access can reach (one, or
+    two when the alignment lets the vector straddle a block) and selects
+    the components in the shader; buffer memory requirements are whole
+    16-byte blocks, so the last partial block of a range is memory bound to
+    the buffer.
 
 ## Verification at M1
 
@@ -1094,7 +1092,8 @@ touch only the compute path and query waits.
     the cases are Not supported.
   * Texel-buffer `txs` in the VS returns 1 (measured); sizes are CURBE
     parameters. elk's VS `load_ubo` ignores the component of a
-    non-constant offset (measured); fixed by `align_vs_ubo_load`.
+    non-constant offset (measured); fixed by `align_vs_ubo_load` (now
+    `align_ubo_load`, VS and FS).
 * Not run on hardware: `api.*` apart from smoke, copy_and_blit (1/2) and
   image_clearing; `synchronization.*`; `memory.*`; `renderpasses.*` apart
   from renderpass1.suballocation; the unselected fractions of
