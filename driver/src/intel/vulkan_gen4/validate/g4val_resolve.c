@@ -29,7 +29,8 @@
  *    scratch: (1 KiB << Per-Thread Scratch Space) x (Maximum Threads + 1).
  *    surface / depth memory: LOD 0 rows from the base (tiled: whole tile
  *       rows; linear: pitch x (rows - 1) + min(width, pitch); BUFFER:
- *       entries x pitch), EXTENT_UNKNOWN: a lower bound.  A row of a
+ *       entries x pitch, entries - 1 = Width[6:0] | Height << 7 |
+ *       Depth[6:0] << 20), EXTENT_UNKNOWN: a lower bound.  A row of a
  *       block-compressed format (DXT1-5, FXT1) is a row of blocks:
  *       rows = height / block height, rounded up.
  *    vertex buffer: Max Index x pitch + the largest Source Element Offset
@@ -224,10 +225,15 @@ surface_extent(const struct g4val_ctx *ctx, const uint32_t *ss)
    const uint64_t w = g4val_get(ss, F(RENDER_SURFACE_STATE, WIDTH));
    const uint64_t h = g4val_get(ss, F(RENDER_SURFACE_STATE, HEIGHT));
    if (type == SURFTYPE_BUFFER) {
+      /* The number of entries minus one: bits [6:0] in Width, [19:7] in
+       * Height and [26:20] in Depth, whatever the widths of those fields
+       * (PRM-G45 V4 SURFACE_STATE, L6246-6257, L6294, L6398; isl
+       * isl_buffer_fill_state, GFX_VER < 7).  Width is a 13-bit field, so
+       * shifting Height by the field width counted 64 times too many
+       * entries per unit of Height.
+       */
       const uint64_t d = g4val_get(ss, F(RENDER_SURFACE_STATE, DEPTH));
-      const uint32_t wb = field_width(F(RENDER_SURFACE_STATE, WIDTH));
-      const uint32_t hb = field_width(F(RENDER_SURFACE_STATE, HEIGHT));
-      return ((w | h << wb | d << (wb + hb)) + 1) * pitch;
+      return (((w & 0x7f) | (h & 0x1fff) << 7 | (d & 0x7f) << 20) + 1) * pitch;
    }
    /* Rows of blocks: a 4x4 block of a compressed format is one row of the
     * pitch (an unknown format counts as one pixel high).

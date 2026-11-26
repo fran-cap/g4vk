@@ -13,6 +13,9 @@
  *    moved              the state object moved by the kernel model, every
  *                       relocation applied (K-01, K-02, K-04)
  *    repeat             the golden execbuf twice in one session (O-12)
+ *    buffer             the sampled texture as a SURFTYPE_BUFFER of 1024
+ *                       four-byte entries, the whole 4 KiB object (K-05:
+ *                       Height holds bits [19:7] of the entry count)
  */
 
 #include <string.h>
@@ -101,6 +104,17 @@ main(void)
    g4t_p3_hash_allocs(&m);
    struct g4val_capture *again = g4val_capture_clone(ctx, m.cap);
    failed += check("repeat", (const struct g4val_capture *const[]) { m.cap, again }, 2);
+
+   init(&m, ctx, spec, true);
+   g4t_set(m.cap, &m.info, -1, G4T_ST_SS_TEX,
+           G4VAL_F(spec, RENDER_SURFACE_STATE, SURFACE_TYPE), 4);
+   g4t_set(m.cap, &m.info, -1, G4T_ST_SS_TEX,
+           G4VAL_F(spec, RENDER_SURFACE_STATE, PITCH), 4 - 1);
+   g4t_set(m.cap, &m.info, -1, G4T_ST_SS_TEX,
+           G4VAL_F(spec, RENDER_SURFACE_STATE, WIDTH), 0x7f);
+   g4t_set(m.cap, &m.info, -1, G4T_ST_SS_TEX,
+           G4VAL_F(spec, RENDER_SURFACE_STATE, HEIGHT), 7);
+   failed += check("buffer", (const struct g4val_capture *const[]) { m.cap }, 1);
 
    ralloc_free(ctx);
    g4val_spec_destroy(spec);

@@ -38,6 +38,7 @@ G4T_RULE_TEST(k03_border_outside_objects, "K-03")
 G4T_RULE_TEST(k05_curbe_past_used, "K-05")
 G4T_RULE_TEST(k05_viewport_inside_allocation, "K-05")
 G4T_RULE_TEST(k05_surface_past_object, "K-05")
+G4T_RULE_TEST(k05_buffer_past_object, "K-05")
 G4T_RULE_TEST(k06_unit_in_second_state_bo, "K-06")
 
 /* --- P3: rules O, C, K ------------------------------------------------- */

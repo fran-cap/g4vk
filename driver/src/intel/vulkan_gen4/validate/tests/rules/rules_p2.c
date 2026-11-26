@@ -72,6 +72,23 @@ g4t_mutate_k05_surface_past_object(struct g4t_mutation *m)
            F(RENDER_SURFACE_STATE, HEIGHT), 128 - 1);
 }
 
+/* K-05: the sampled texture's SURFACE_STATE becomes a buffer of 1025
+ * four-byte entries (entries - 1 = Width[6:0] | Height << 7) in a 4 KiB
+ * object.
+ */
+void
+g4t_mutate_k05_buffer_past_object(struct g4t_mutation *m)
+{
+   g4t_set(m->cap, &m->info, -1, G4T_ST_SS_TEX,
+           F(RENDER_SURFACE_STATE, SURFACE_TYPE), 4);   /* SURFTYPE_BUFFER */
+   g4t_set(m->cap, &m->info, -1, G4T_ST_SS_TEX,
+           F(RENDER_SURFACE_STATE, PITCH), 4 - 1);
+   g4t_set(m->cap, &m->info, -1, G4T_ST_SS_TEX,
+           F(RENDER_SURFACE_STATE, WIDTH), 0);
+   g4t_set(m->cap, &m->info, -1, G4T_ST_SS_TEX,
+           F(RENDER_SURFACE_STATE, HEIGHT), 8);
+}
+
 /* K-06: a second state object (a copy of the first) is in the execbuf, and
  * the SF unit-state pointer names the SF_STATE in the copy while Surface
  * State Base still names the first: a stale pointer after a state-object
