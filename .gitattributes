@@ -8,6 +8,7 @@ Dockerfile.*    text eol=lf
 *.dockerfile    text eol=lf
 .dockerignore   text eol=lf
 *.py            text eol=lf
+*.plan          text eol=lf
 *.patch         text eol=lf -whitespace
 *.diff          text eol=lf -whitespace
 # The Mesa driver overlay is compiled on Linux (build-mesa.sh refuses CRLF).
