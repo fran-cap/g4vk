@@ -368,7 +368,7 @@ at the same offset).
 
 | Feature | Status | Hardware path |
 |---|---|---|
-| robustBufferAccess | implemented (for the descriptor types implemented) | vertex fetch bounded by `MaxIndex` per binding (last fully in-range element), UBO, storage-buffer and texel-buffer reads in VS/FS by the buffer surface size; out-of-range reads return zero (hand test below; for UBO/SSBO reads through the data port only since open item 19, hardware verification pending). Compute: UBO and SSBO accesses are bounds-checked global accesses (`nir_address_format_64bit_bounded_global`) against the descriptor range; loads outside return zero, stores and atomics outside are dropped |
+| robustBufferAccess | implemented (for the descriptor types implemented) | vertex fetch bounded by `MaxIndex` per binding (last fully in-range element), UBO, storage-buffer and texel-buffer reads in VS/FS by the buffer surface size; out-of-range reads return zero (hand test below; for UBO/SSBO reads through the data port only since open item 19, `g4bench uboedge` on the X200s). Compute: UBO and SSBO accesses are bounds-checked global accesses (`nir_address_format_64bit_bounded_global`) against the descriptor range; loads outside return zero, stores and atomics outside are dropped |
 | fullDrawIndexUint32 | implemented | INDEX_DWORD |
 | samplerAnisotropy (16x) | implemented | SAMPLER_STATE |
 | textureCompressionBC | implemented | BC1-BC5 native; BC6H/BC7 emulated: the image holds a decoded linear RGBA16F (BC6H) or RGBA8 / RGBA8 sRGB (BC7) surface that is sampled, plus the original blocks; every write of the blocks (buffer-to-image and image-to-image copies, compute-shader stores through block-texel views) is followed by a CPU job that decodes the written layers with `util_format_translate` (Mesa's BPTC decoder). Copies out of the image read the blocks (see Formats) |
@@ -612,7 +612,8 @@ requirements), with the planned route. Closed items keep their number.
     hung the GPU (see "Shader stages" under Graphics). Route: a system
     routine at STATE_SIP that spills the stacks to scratch, or flattening
     the innermost control flow in NIR.
-18. (Fixed in the driver, hardware verification pending.) UBO and
+18. (closed after the performance milestone, verified on the X200s; see
+    "Verification after the performance milestone".) UBO and
     storage-buffer reads of the FS at a dynamic offset fetched 16 bytes
     from any 4-byte aligned offset below the bound range (a sampler `ld` on
     an R32G32B32A32_FLOAT buffer surface of pitch 1, whose entry count is
@@ -628,8 +629,8 @@ requirements), with the planned route. Closed items keep their number.
     16-byte blocks, so the last partial block of a range is memory bound to
     the buffer. Host evidence and hardware list: "Buffer reads at the end
     of a range" below.
-19. (Fixed in the driver, hardware verification pending.)
-    robustBufferAccess did not hold for UBO and storage-buffer reads
+19. (closed after the performance milestone, verified on the X200s; see
+    "Verification after the performance milestone".) robustBufferAccess did not hold for UBO and storage-buffer reads
     through the data port: the VS pull load (OWord dual block read) and
     the FS constant-offset pull load (OWord block read) ignore the surface
     pitch and check bounds with 16-byte elements (PRM G45 Vol. 4, 5.10.2
@@ -1809,8 +1810,16 @@ changes no driver behaviour. Run by `toolchain\run.ps1 -Action simtest`.
   4. Corpus (825 generated cases plus `tests/bugs` and `tests/shaders`):
      846 results in 26 s with 12 jobs, all Pass; `driver/ci/g4sim-fails.txt`
      is empty (build g4vk-7e92c4b4182f, after the four checker fixes below).
-  5. Not done yet: one corpus shader on the X200 compared with the
-     simulator's image.
+  5. Hardware check (after the performance milestone, build
+     g4vk-95c4d504bcd4): `varying-interp` and `math-scalar-{pow,idiv,imod}`
+     run on the X200s by `g4sim_vkrun` with `G4VK_DEBUG=capture`, the
+     captures replayed on the host: in all seven (the four with the
+     lowerings, three with `nofpowlower` / `noidivlower`) the replay is
+     bit-identical to the hardware image. With the lowerings the hardware
+     matches lavapipe; without them it is wrong on 512 (pow), 597 (idiv)
+     and 768 (imod) of 1024 pixels at the subspan positions of item 1, and
+     the replay predicts every one of them and reports
+     `MATH_SCALAR_NONUNIFORM`.
 * The first corpus run (build g4vk-380af3dd7d79) had 122 Check results,
   all checker reports of the interpreter and checker packages, none an
   image mismatch. Fixed, each with a `tests/eu` case that fails before:
@@ -1879,7 +1888,8 @@ Host evidence (2026-11-26):
   estimate +1.1%, 11 programs changed (+1 to +12: one SHR per varying
   pull, which compute-to-MRF no longer folds); VS unchanged.
 
-To be run on the X200 (none of this has run on the hardware yet):
+Hardware tests (run on the X200s; results under "Verification after the
+performance milestone"):
 
 * `G4B_CHECK=1 ./g4bench uboedge 8` (driver/tools/g4bench): eight
   page-sized buffers whose ranges end at their BO, each created next to
@@ -1899,3 +1909,77 @@ To be run on the X200 (none of this has run on the hardware yet):
   selection wrong), a non-zero out-of-range value in `robustness.*`, or a
   refusal ("uniform or storage buffer reads of other than 32-bit values at
   a dynamic offset").
+
+## Verification after the performance milestone
+
+Hardware round for the changes made after the performance milestone:
+ca9cb9c (input-attachment template of cube views, the regression found by
+the independent verification), the clamp of the 3D view `array_len`,
+d4cf69c (null render target of a cube-face depth buffer), 07e5fd6
+(MI_FLUSH with ISC invalidate before a mid-segment STATE_BASE_ADDRESS),
+0c4dfa1, 1c3898d and patch 0003 (open items 18 and 19), the capture hook
+and the `noidivlower` / `nofpowlower` switches, and the new g4bench toggle
+classes. Run on build g4vk-95c4d504bcd4; deployed as current:
+g4vk-158a1d148871 (main with this round's commits), whose
+`libvulkan_intel_gen4.so` has the code and data of 95c4d504bcd4's
+(identical once the debug information and the build-id note are
+removed; the tree hashes differ only in `driver/tools/perfvfy` and the
+waiver text). Reference: build
+g4vk-10953065dd2c and its full sweep of the independent verification.
+
+* CTS against `driver/ci/g4vk-gm45-fails.txt` (fraction 1 unless given),
+  no unexpected result, and every case with the outcome of the reference
+  sweep except `image.sample_cubemap.write_face_0` (Crash to Pass):
+  `image.*` 13175 Pass, 194 expected; `renderpasses.*input_attachment*`
+  (1/2) 2, 2 expected; `renderpasses.*suballocation.attachment*` (1/2)
+  803, 2 expected; `binding_model.*input_attachment*` (1/2) 3;
+  `texture.*cube*` (1/2) 222, 118 expected;
+  `glsl.texture_gather.*cube*depth*` 31 expected;
+  `pipeline.monolithic.render_to_image.*` 524 (`*cube*` 99);
+  `api.image_clearing.*cube*` 284; `texture.shadow.*` 565, 12 expected;
+  `ubo.*` 2141; `ssbo.*` 3242; `binding_model.*uniform_buffer_dynamic*`
+  1094; `*storage_buffer_dynamic*` 370; `glsl.indexing.uniform_array.*`
+  32; `glsl.struct.uniform.*` 28; `robustness.*` 169; `memory_model.*`
+  711; `glsl.*` (1/4) 3950, 44 expected; `spirv_assembly.*` (1/8) 216;
+  `pipeline.*` (1/8) 7223, 7 expected; `draw.*` (1/4) 239; `api.smoke` 8
+  (on 158a1d148871). Error state clear after every group; dmesg GPU HANG
+  count 10 throughout (all older). Baseline unchanged.
+* Open items 18 and 19: `G4B_CHECK=1 g4bench uboedge 8` exits 0 (8 edge
+  buffers, no value read past the BO, no other wrong value). The build
+  before the fixes (10953065dd2c) exits 3 with 1378 wrong values: the FS
+  constant-offset read `u.v[300]` of a 4096-byte range returns non-zero
+  data of other objects (the 16-times bound of item 19) and the FS
+  unaligned dynamic read at offset 4096 returns 0x00600140 (item 18).
+* perfvfy (`driver/tools/perfvfy`): ksweep 400, threads 4 x 150, multidev,
+  heapfull, pingpong 22 x 20, wsi 512 frames with X GetImage, views
+  (including the cube view of an image with INPUT_ATTACHMENT usage and 3D
+  images 1024 and 2048 deep): 0 failed. `views` aborts on 10953065dd2c.
+  `depthfilter`: see missing item 9.
+* 07e5fd6: g4bench `draws 4096 all` and `pc` with `G4B_SETS=4` and 16:
+  images identical to `nostatecache,noprogcache,nobindcache`. Whether the
+  MI_FLUSH alone would have cured the bug that 427acdc fixed (texture
+  cache invalidate after STATE_BASE_ADDRESS): an experiment build with
+  427acdc's invalidate removed and 07e5fd6's MI_FLUSH kept passed perfvfy
+  ksweep 400 (seed 1201) and 800 (seed 4242) with 0 failures and gave the
+  `nobindcache` image for `draws 1000 all` with 4 and 6 sets; the build
+  with neither (7147723d6c4d) failed 30 and 71 configurations of the same
+  seeds and both images differ. So the MI_FLUSH with ISC invalidate alone
+  also removes the symptom in these tests; both flushes are kept.
+* Capture hook: with the variable unset, g4bench `draws 64 all` and every
+  `run-perf.sh` image identical to 10953065dd2c and the counters equal
+  except the timings; `G4VK_DEBUG=capture` on hardware writes the
+  captures (8 draws). Simulator hardware check: see g4sim item 5.
+* g4bench `run-toggle.sh` 34 classes and `run-bindcache.sh` 16 cases:
+  same images; `run-perf.sh` exit 0. vkcube 640x480 and vkmark (cube,
+  texture, phong) screenshots correct.
+* Performance against 10953065dd2c in the same session, counters off,
+  median of three, ms per frame: `draws 1000` same 2.54 / 2.52, pc 3.69 /
+  3.88, ubo 3.37 / 3.34, vb 3.03 / 3.16, pipe 8.05 / 7.99, tex 6.24 /
+  6.45, texsame 2.60 / 2.56, all 9.72 / 9.73, rebind 2.84 / 2.85;
+  `draws 10 same` 0.232 / 0.234. `draws 4096`, five runs interleaved:
+  all with 4 sets 38.91 / 38.87, with 16 sets 46.46 / 46.27; pc with 4
+  sets 13.89 / 14.56, with 16 sets 13.87 / 14.53. vkcube IMMEDIATE
+  1280x800 138.8 / 138.5 fps; vkmark IMMEDIATE 261 / 260, MAILBOX 507 /
+  506. No slowdown above noise. 07e5fd6 adds one MI_FLUSH per state-BO
+  switch (all with 16 sets: 453 against 318 per run of 10 frames at 150
+  switches) with an unchanged GPU wait (10.88 ms).
