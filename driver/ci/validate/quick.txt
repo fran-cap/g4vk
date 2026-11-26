@@ -71,6 +71,7 @@ g4bench toggle-descupd      toggle descupd 1
 g4bench toggle-redund       toggle redund 1
 g4bench toggle-stencilmask  toggle stencilmask 1
 g4bench toggle-pcpart       toggle pcpart 1
+g4bench toggle-placed       toggle placed 1
 g4bench toggle-stenciltest  toggle stenciltest 1
 g4bench toggle-depthtest    toggle depthtest 1
 g4bench toggle-biasline     toggle biasline 1

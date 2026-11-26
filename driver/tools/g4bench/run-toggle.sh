@@ -25,7 +25,7 @@ mkdir -p "$OUT/cache" "$OUT/nodirty" "$OUT/nocache"
 [ -x "$HERE/g4bench" ] || "$HERE/build.sh"
 rc=0
 for c in viewport scissor blendconst bias pc vb ib desc pipe stencil cull \
-         clear indirect descalt descupd redund stencilmask pcpart all \
+         clear indirect descalt descupd redund stencilmask pcpart placed all \
          stenciltest depthtest biasline polymode cullfb cullline flipline \
          samplemask stats prim fsswap vsswap subpass blitswz \
          statskill rtunused msmask progs; do

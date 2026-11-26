@@ -37,14 +37,19 @@
  *        each class one row (each row starts from the same base state).
  *        Classes: viewport scissor blendconst bias pc vb ib desc pipe
  *        stencil cull clear indirect descalt descupd redund stencilmask
- *        pcpart.  Run with G4B_DUMP, again with G4VK_DEBUG=nodirty and
+ *        pcpart placed.  Run with G4B_DUMP, again with G4VK_DEBUG=nodirty and
  *        nostatecache (run-toggle.sh) or nobindcache (run-bindcache.sh),
  *        and compare the images: any difference is a missed invalidation,
  *        a missed dirty bit (or a stale compare) in the driver.  redund
  *        sets the whole base state again before every draw (nothing
  *        changes) plus one change in turn; stencilmask cycles a dynamic
  *        stencil compare mask; pcpart updates parts of the push constants,
- *        one of them with the bytes in force.  descalt cycles a
+ *        one of them with the bytes in force; placed submits (and waits
+ *        for) a separate command buffer with the base pipeline and state
+ *        before the second draw of every row, so that the kernel objects
+ *        the recording already refers to get their first placement (a new
+ *        presumed offset) between two draws that change nothing, as another
+ *        thread's submission would.  descalt cycles a
  *        textured pipeline through four sets, the
  *        last with the same contents as the first; descupd rewrites the
  *        texture of one set with vkUpdateDescriptorSets every other draw
@@ -866,10 +871,11 @@ checksum(struct gfx *g)
 /* ------------------------------------------------------------------ */
 /* Toggle: one state class changed between draws                       */
 
-/* T_VIEWPORT .. T_PCPART: the draw state classes ("all"; rows from TG_GRID
- * on draw over row 0 again).  T_REDUND .. T_PCPART test the dirty tracking
+/* T_VIEWPORT .. T_PLACED: the draw state classes ("all"; rows from TG_GRID
+ * on draw over row 0 again).  T_REDUND .. T_PLACED test the dirty tracking
  * of g4vk (genX_draw.c "Dirty tracking"): state set again to the value in
- * force, and inputs no other class changes between draws.  T_STENCILTEST
+ * force, inputs no other class changes between draws, and objects the
+ * recording refers to placed by another submission.  T_STENCILTEST
  * .. T_BLITSWZ: the program classes ("progs"), one per input of the
  * program signature (genX_draw_programs.c program_signature): between two
  * consecutive draws exactly one input changes, so that a signature that
@@ -878,7 +884,7 @@ checksum(struct gfx *g)
 enum {
    T_VIEWPORT, T_SCISSOR, T_BLENDCONST, T_BIAS, T_PC, T_VB, T_IB, T_DESC,
    T_PIPE, T_STENCIL, T_CULL, T_CLEAR, T_INDIRECT, T_DESCALT, T_DESCUPD,
-   T_REDUND, T_STENCILMASK, T_PCPART,
+   T_REDUND, T_STENCILMASK, T_PCPART, T_PLACED,
    T_STENCILTEST, T_DEPTHTEST, T_BIASLINE, T_POLYMODE, T_CULLFB, T_CULLLINE,
    T_FLIPLINE, T_SAMPLEMASK, T_STATS, T_PRIM, T_FSSWAP, T_VSSWAP,
    T_SUBPASS, T_BLITSWZ, T_STATSKILL, T_RTUNUSED, T_MSMASK,
@@ -888,7 +894,7 @@ enum {
 static const char *const toggle_names[T_COUNT] = {
    "viewport", "scissor", "blendconst", "bias", "pc", "vb", "ib", "desc",
    "pipe", "stencil", "cull", "clear", "indirect", "descalt", "descupd",
-   "redund", "stencilmask", "pcpart",
+   "redund", "stencilmask", "pcpart", "placed",
    "stenciltest", "depthtest", "biasline", "polymode", "cullfb", "cullline",
    "flipline", "samplemask", "stats", "prim", "fsswap", "vsswap",
    "subpass", "blitswz", "statskill", "rtunused", "msmask" };
@@ -1582,6 +1588,7 @@ toggle_init_alt(struct toggle *t, VkShaderModule vsm, VkShaderModule flat,
 }
 
 static void toggle_base_state(struct toggle *t, VkCommandBuffer cmd);
+static void toggle_begin_pass(struct toggle *t, VkCommandBuffer cmd, int load);
 
 /* rtunused, msmask: one draw per subpass of @a (outside the toggle pass). */
 static void
@@ -2132,6 +2139,24 @@ toggle_draw(struct toggle *t, VkCommandBuffer cmd, int cls, uint32_t k,
       }
       break;
    }
+   case T_PLACED:
+      /* Before the second draw of the row: the row's first draw (base
+       * state) is recorded with its program and kernel objects at their
+       * presumed offsets; a separate command buffer with the same pipeline
+       * and state, executed now, places them, so this draw (nothing
+       * changed) follows state packed with addresses that are no longer
+       * the objects' latest.  That command buffer clears the target and
+       * draws cell 0; this one clears it again when it executes.
+       */
+      if (k == 1) {
+         VkCommandBuffer side = cmd_begin();
+         toggle_begin_pass(t, side, 0);
+         toggle_base_state(t, side);
+         vkCmdDraw(side, 6, 1, 0, 0);
+         vkCmdEndRenderPass(side);
+         cmd_run(side);
+      }
+      break;
 
    /* Program classes. */
    case T_STENCILTEST: {
