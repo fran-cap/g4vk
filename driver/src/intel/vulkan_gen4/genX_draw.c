@@ -245,21 +245,12 @@ urb_layout_fits(struct urb_layout *l)
    return l->cs_start + l->nr[URB_CS] * l->csize <= l->size;
 }
 
+/* G4VK_DEBUG=nourbopt: crocus_calculate_urb_fence's table for every draw,
+ * the layout before the geometry round.
+ */
 static bool
-compute_urb_layout(const struct intel_device_info *devinfo, uint32_t vsize,
-                   uint32_t sfsize, uint32_t csize, struct urb_layout *l)
+compute_urb_layout_crocus(struct urb_layout *l)
 {
-   *l = (struct urb_layout) {
-      .vsize = MAX2(vsize, urb_limits[URB_VS].min_entry_size),
-      .sfsize = MAX2(sfsize, urb_limits[URB_SF].min_entry_size),
-      .csize = MAX2(csize, urb_limits[URB_CS].min_entry_size),
-      .size = devinfo->urb.size,
-   };
-   if (l->vsize > urb_limits[URB_VS].max_entry_size ||
-       l->sfsize > urb_limits[URB_SF].max_entry_size ||
-       l->csize > urb_limits[URB_CS].max_entry_size)
-      return false;
-
    for (int i = 0; i <= URB_CS; i++)
       l->nr[i] = urb_limits[i].preferred_nr_entries;
 
@@ -273,7 +264,101 @@ compute_urb_layout(const struct intel_device_info *devinfo, uint32_t vsize,
 
    for (int i = 0; i <= URB_CS; i++)
       l->nr[i] = urb_limits[i].min_nr_entries;
+   l->constrained = true;
    return urb_layout_fits(l);
+}
+
+/* The partition (PRM G45 Vol 2 s.2.7.6-2.7.7 "URB Entry Management" and
+ * "Thread Initiation Management", PDF pp.52-57; field ranges in VS_STATE
+ * p.120, GS_STATE p.132, CLIP_STATE p.168, SF_STATE p.228):
+ * - GS: 0 entries.  The GS unit is disabled (PIPELINED_POINTERS GS Enable
+ *   0), its entries are "Only required if GS stage is ENABLED" and
+ *   "ignored" otherwise, and "if a stage does not require any URB
+ *   allocation, its fence value should be set equal to the fence value of
+ *   the preceding stage".  crocus reserves 8 whenever it could run its
+ *   fixed-function GS (quads, line loops), which no Vulkan topology needs.
+ *   SNA's Gen4 render path runs with GS 0 (research-techniques.md s.4.7).
+ * - VS: 64 entries when they fit (the maximum of [8, 12, 16, 32, 64] on
+ *   CTG-B+), else 32, as crocus; 2 vertices per thread, so 32 threads.
+ * - CLIP: 10 entries, 2 threads, as crocus (two threads need an even count;
+ *   each holds the 3-5 handles of a strip or fan object, s.2.7.7.2).
+ * - CS: 4 entries, as crocus.
+ * - SF: every row left, up to 64 entries ("Range [1,64]").  crocus keeps 8,
+ *   which caps the SF unit at 8 setup threads of the 24 the field allows
+ *   ("a larger number of possibly-concurrent threads will better ensure the
+ *   GENX cores are fully utilized", s.2.7.7.2); one entry holds the result
+ *   of one setup thread until the WM has rasterised the object.  At least 8
+ *   (crocus) with 64 VS entries, else the VS gets 32.
+ * - Last, the minimum crocus falls back to (GS 0 instead of 4).
+ * Constrained: fewer than 64 VS or 24 SF entries.
+ *
+ * Hysteresis (crocus_calculate_urb_fence; PRM s.2.7.6: "One possible reason
+ * for allocating more space than required in a fenced URB region is to
+ * allow for some expansion/contraction of URB entries within that region
+ * without requiring reprogramming of adjacent regions"): a layout @prev
+ * that is not constrained is kept while every entry size fits in it, so
+ * pipelines with smaller VUEs, setup entries or CURBEs than the last one
+ * do not re-fence.  Threads read and write less than the allocation size
+ * (s.2.7.6), and CONSTANT_BUFFER's length is the CURBE's, not the entry's.
+ * The result for an equal @prev is @prev itself, so checkdirty's rebuild
+ * with the layout in force as @prev reproduces it.  @prev is the last
+ * layout of the command buffer's application draws (G_PROG, "Dirty
+ * tracking"); it survives a reset, which changes only which of the layouts
+ * that fit is used.
+ */
+static bool
+compute_urb_layout(const struct intel_device_info *devinfo, uint32_t vsize,
+                   uint32_t sfsize, uint32_t csize,
+                   const struct urb_layout *prev, struct urb_layout *l)
+{
+   const struct urb_layout want = {
+      .vsize = MAX2(vsize, urb_limits[URB_VS].min_entry_size),
+      .sfsize = MAX2(sfsize, urb_limits[URB_SF].min_entry_size),
+      .csize = MAX2(csize, urb_limits[URB_CS].min_entry_size),
+      .size = devinfo->urb.size,
+   };
+   if (want.vsize > urb_limits[URB_VS].max_entry_size ||
+       want.sfsize > urb_limits[URB_SF].max_entry_size ||
+       want.csize > urb_limits[URB_CS].max_entry_size)
+      return false;
+
+   *l = want;
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NOURBOPT))
+      return compute_urb_layout_crocus(l);
+
+   if (prev != NULL && prev->size == want.size &&
+       (prev->constrained ?
+        prev->vsize == want.vsize && prev->sfsize == want.sfsize &&
+        prev->csize == want.csize :
+        prev->vsize >= want.vsize && prev->sfsize >= want.sfsize &&
+        prev->csize >= want.csize)) {
+      *l = *prev;
+      return true;
+   }
+
+   static const struct {
+      uint32_t vs, clip, cs, min_sf;
+   } tries[] = {
+      { 64, 10, 4, 8 },
+      { 32, 10, 4, 8 },
+      { 16,  5, 1, 1 },
+   };
+   for (uint32_t i = 0; i < ARRAY_SIZE(tries); i++) {
+      const uint32_t fixed = (tries[i].vs + tries[i].clip) * l->vsize +
+                             tries[i].cs * l->csize;
+      if (fixed + tries[i].min_sf * l->sfsize > l->size)
+         continue;
+      l->nr[URB_VS] = tries[i].vs;
+      l->nr[URB_GS] = 0;
+      l->nr[URB_CLP] = tries[i].clip;
+      l->nr[URB_CS] = tries[i].cs;
+      l->nr[URB_SF] = MIN2((l->size - fixed) / l->sfsize, 64);
+      l->constrained = l->nr[URB_VS] < 64 || l->nr[URB_SF] < 24;
+      const bool fits = urb_layout_fits(l);
+      assert(fits);
+      return fits;
+   }
+   return false;
 }
 
 /* CURBE in 512-bit units (16 dwords): FS parameters, the CLIP kernel's
@@ -692,9 +777,13 @@ scale_draw_state(const struct g4vk_rendering *r, const struct draw_state *ds,
    return scaled;
 }
 
+/* @prev: the URB layout in force for the hysteresis (compute_urb_layout),
+ * or NULL.
+ */
 static bool
 compute_layouts(struct g4vk_cmd_buffer *cmd, const struct draw_programs *p,
-                struct urb_layout *urb, struct curbe_layout *curbe)
+                const struct urb_layout *prev, struct urb_layout *urb,
+                struct curbe_layout *curbe)
 {
    const struct intel_device_info *devinfo =
       &g4vk_cmd_buffer_device(cmd)->physical->info;
@@ -702,7 +791,8 @@ compute_layouts(struct g4vk_cmd_buffer *cmd, const struct draw_programs *p,
    compute_curbe_layout(p->vs_pd, p->fs_pd, p->clip_pd, curbe);
    if (curbe->total > 32 ||
        !compute_urb_layout(devinfo, p->vs_pd->base.urb_entry_size,
-                           p->sf_pd->urb_entry_size, curbe->total, urb)) {
+                           p->sf_pd->urb_entry_size, curbe->total, prev,
+                           urb)) {
       mesa_loge("g4vk: URB: VS entry %u, SF entry %u, CURBE %u units",
                 p->vs_pd->base.urb_entry_size, p->sf_pd->urb_entry_size,
                 curbe->total);
@@ -2150,7 +2240,11 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          g |= G_PROG_READERS;
          c->p = p;
       }
-      if (!compute_layouts(cmd, &c->p, &c->urb, &c->curbe))
+      /* The layout of the last draw of this context is the hysteresis's
+       * @prev (an internal draw's context starts zeroed: none).
+       */
+      const struct urb_layout prev = c->urb;
+      if (!compute_layouts(cmd, &c->p, &prev, &c->urb, &c->curbe))
          return;
    }
    if (!reserve_draw_state(cmd, ds, &c->p, &c->curbe, ind))
@@ -2437,6 +2531,10 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
  * sizes that changed add G_CURBE; vertex elements that
  * read other bindings add G_VB.  The pointer group runs with any of G_PROG,
  * G_BIND, G_UNITS, G_CURBE.
+ *
+ * Inputs of G_PROG without an entry of their own: the URB layout's
+ * hysteresis reads the layout of the previous application draw, which only
+ * G_PROG writes (compute_urb_layout; check_draw passes the layout in force).
  *
  * Not inputs: pipeline barriers and MI_FLUSH (no group reads them, and
  * the cache keeps its state across them as before), BLT commands, queries'
@@ -2927,7 +3025,7 @@ check_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a,
    }
    struct urb_layout urb;
    struct curbe_layout curbe;
-   if (!compute_layouts(cmd, &p, &urb, &curbe) ||
+   if (!compute_layouts(cmd, &p, &a->c.urb, &urb, &curbe) ||
        memcmp(&urb, &a->c.urb, sizeof(urb)) != 0 ||
        memcmp(&curbe, &a->c.curbe, sizeof(curbe)) != 0)
       dirty_check_failed("URB or CURBE layout");

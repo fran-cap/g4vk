@@ -138,6 +138,10 @@ struct urb_layout {
    uint32_t nr[URB_CS + 1];
    uint32_t vsize, sfsize, csize;
    uint32_t vs_start, gs_start, clip_start, sf_start, cs_start, size;
+   /* Fewer than the preferred entries (compute_urb_layout): the next draw
+    * with other entry sizes lays the URB out again.
+    */
+   uint32_t constrained;
 };
 
 struct curbe_layout {

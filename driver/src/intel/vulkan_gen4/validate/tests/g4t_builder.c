@@ -465,8 +465,10 @@ g4t_golden_opts_default(struct g4t_golden_opts *opts)
    };
 }
 
-/* URB layout as compute_urb_layout() picks it on G4X for VUEs and setup
- * entries of 2 rows and CURBE entries of 2 units (genX_draw.c).
+/* URB layout as compute_urb_layout() picks it on G4X with
+ * G4VK_DEBUG=nourbopt (crocus's table) for VUEs and setup entries of 2
+ * rows and CURBE entries of 2 units (genX_draw.c).  The default layout
+ * (GS 0, SF up to 64) is exercised by the driver workloads.
  */
 #define URB_SIZE   384
 #define URB_VSIZE  2
