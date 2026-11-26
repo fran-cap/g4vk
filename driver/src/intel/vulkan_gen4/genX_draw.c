@@ -399,9 +399,20 @@ genX(cmd_buffer_ensure_render_context)(struct g4vk_cmd_buffer *cmd)
       emit_render_context(cmd);
 }
 
+/* @flush: draws may have run since the last MI_FLUSH with State/Instruction
+ * Cache Invalidate (a state BO switch inside a segment).
+ */
 static void
-emit_state_base_address(struct g4vk_cmd_buffer *cmd)
+emit_state_base_address(struct g4vk_cmd_buffer *cmd, bool flush)
 {
+   /* G45 PRM Vol. 1a STATE_BASE_ADDRESS: "MI_FLUSH command with ISC
+    * invalidate bit set should always be programmed prior to
+    * STATE_BASE_ADDRESS command".  The units read indirect state through
+    * the instruction/state cache; the new state BO puts other state at the
+    * offsets the old one used.
+    */
+   if (flush)
+      g4vk_emit_mi_flush(cmd, true);
    /* General State Base Address 0: unit states, kernels, viewports,
     * samplers, scratch and CURBE are addressed by relocated absolute
     * addresses.  Surface State Base Address is the current state BO.
@@ -729,10 +740,12 @@ reserve_draw_state(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
 static void
 emit_draw_prologue(struct g4vk_cmd_buffer *cmd)
 {
+   /* emit_render_context ends with nothing drawn since its MI_FLUSH. */
+   const bool flushed = !cmd->state.render_ready;
    if (!cmd->state.render_ready)
       emit_render_context(cmd);
    if (!cmd->state.sba_valid)
-      emit_state_base_address(cmd);
+      emit_state_base_address(cmd, !flushed);
    if (!cmd->state.fb_emitted)
       emit_framebuffer(cmd);
 }

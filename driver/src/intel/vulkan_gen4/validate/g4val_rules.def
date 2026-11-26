@@ -61,7 +61,7 @@ G4VAL_RULE(O_10, "O-10", "", HANG, G4VAL_ON_PACKET, "P3", ACTIVE,
    "PRM-G45 V1a s.3.4.1 note 5 L1733-1736; research/07 A1")
 G4VAL_RULE(O_11, "O-11", "", WARN, G4VAL_ON_PACKET, "P3", ACTIVE,
    "MI_FLUSH with State/Instruction Cache Invalidate precedes each STATE_BASE_ADDRESS (no draw and no other SBA between)",
-   "PRM-G45 V1a L2373-2374 (should); fires on a mid-segment state-BO switch (g4vk_cmd_buffer.c state_reserve): needs a ruling")
+   "PRM-G45 V1a L2373-2374 (should); ruling: g4vk emits the flush at a state-BO switch inside a segment too (genX_draw.c emit_state_base_address)")
 G4VAL_RULE(O_12, "O-12", "", RENDER, G4VAL_ON_EXEC_BEGIN | G4VAL_ON_DEREF | G4VAL_ON_EXEC_END, "P3", ACTIVE,
    "a draw that reads state or kernels from a GTT range seen in an earlier execbuf with other contents has a State/Instruction Cache Invalidate earlier in its execbuf",
    "PRM-G45 V1b s.5.3.10.2 L5940; artifacts/perf/design.md s.1.1 hazard 2")
