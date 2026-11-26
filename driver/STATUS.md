@@ -2035,6 +2035,96 @@ after the dirty tracking (hw-int5: `ubo`, `tex`).
   with `nodirty`; from an `x*` switch as stale render-cache or texture
   data at a frame or segment boundary, or a GPU hang.
 
+### Geometry round: URB partition and varying linking (host-verified only)
+
+Not run on the X200s yet. Aimed at the per-triangle gap to crocus on the
+hardware (`draws 10000 one` 1.338 against 1.02-1.13 ms, `draws 100000
+one` 10.74 against 8.22-9.11 ms). Same simple draw on the no-op shim
+(g4vk `draws one`, crocus `gldraws draws one`, INTEL_DEBUG dumps):
+
+| setting | g4vk before | crocus | g4vk now | source |
+|---|---|---|---|---|
+| URB VS/GS/CLIP/SF/CS entries | 64/8/10/8/4 | 64/8/10/8/4 | 64/0/10/64/4 | PRM G45 Vol 2 s.2.7.6-2.7.7, GS_STATE p.132, SF_STATE p.228 |
+| SF threads | 8 | 8 | 24 | SF_STATE p.228, MIN2(24, entries) as crocus |
+| URB re-layout | every draw | grows or constrained | as crocus | crocus_calculate_urb_fence; PRM s.2.7.6 |
+| VUE slots | 5 (unread `vuv`) | 4 | 4 | GL linker; varying linking |
+| vertex fetch | pos + uv | pos | pos | follows the VS inputs left |
+| SF setup | 2 pairs, 1/w | 1 pair, flat | 1 pair, flat | elk_compile_sf.c flat path |
+| FS | 18 instr, smooth + POS.w | 6 instr, flat | 6 instr, flat | elk_nir_lower_fs_inputs |
+| VS | 16 instr, 2 UBO pulls | 16 instr, CURBE | 15 instr, 2 UBO pulls | left: UBO push (below) |
+| VS/CLIP/WM threads, clip mode, guardband, vertex cache | as crocus | | unchanged | genX_draw.c unit states |
+
+* URB (`compute_urb_layout`): GS 0 entries (the GS unit is always
+  disabled; the PRM sets the fence of a stage without allocation to the
+  preceding one and ignores GS entries when it is off), VS 64 (else 32),
+  CLIP 10, CS 4, and the SF gets every row left up to 64 entries, at least
+  8, else VS 32, else the minimum layout (VS 16, CLIP 5, SF 1, CS 1). A
+  layout with fewer than 64 VS or 24 SF entries is constrained. A layout
+  that is not constrained is kept while the next draw's entry sizes fit
+  (crocus's hysteresis); the previous layout is the application draw
+  context's and checkdirty passes the one in force. Partitions for a CURBE
+  of 2 rows (generic varyings: VUE rows, SF rows; crocus / now):
+  1: 1, 2; 64/8/10/8/4 / 64/0/10/64/4. 2-3: 2, 4; 64/8/10/8/4 /
+  64/0/10/57/4. 4-5: 2, 6; same / 64/0/10/38/4. 6: 3, 8; same /
+  64/0/10/19/4 (constrained). 8: 3, 10; same / 64/0/10/15/4
+  (constrained). 10: 4, 12; 32/8/10/8/4 / 32/0/10/17/4. 12: 4, 14;
+  32/8/10/8/4 / 32/0/10/14/4. 14: 5, 16; 16/4/5/1/1 / 32/0/10/10/4.
+  `G4VK_DEBUG=nourbopt` gives the previous table. The validator's U-04
+  and C-02/C-03 accept the new partitions unchanged.
+* Varying linking (`g4vk_nir_lower.c` "Varying linking"): the VS variant
+  of a draw leaves out generic outputs the draw's FS does not read (key
+  `drop_outputs`; built-ins never), and the FS reads flat the inputs
+  whose VS output is uniform across the draw (key `flat_inputs`; NIR
+  divergence analysis per VS, none if the VS returns early or reads
+  writable memory). A pipeline with both stages compiles the linked VS
+  variant at creation. Both keys follow from `state.vs` and `state.fs`
+  (G4VK_DIRTY_SHADERS, in the program signature). `G4VK_DEBUG=novarylink`
+  turns both off, `novaryflat` the flat reads only.
+* Shim results (VUE slots, VS / FS instructions; default against
+  novarylink): `geom ubo` 4, 15 / 6 against 5, 16 / 18; `geom pc` 4,
+  10 / 6 against 4, 10 / 18; `geom var8x1` 4, 12 / 17 against 11, 20 /
+  17; `geom var8x8` 11, 20 / 60 both. GPU time is not measurable on the
+  host.
+* g4bench: `geom N ubo|pc|var8x1|var8x8|list|indexed|offscreen` and the
+  toggle program class `fslink` (one VS, FSs reading different
+  varyings), in `run-toggle.sh`. simtest corpus case
+  `shaders/varying-link`.
+* Host checks (g4vk-787930ac7efb, g4vk-11773c8aa68b with a comment
+  change only): zero warnings in vulkan_gen4; simtest PASS (910 results,
+  the two new ones of `varying-link` included); g4val quick tier CLEAN in
+  modes A/B/E/N (A/B EQUAL 280 DATA 6, A/N EQUAL 281 DATA 5, the same
+  workloads and counts as before the round: object contents only); the
+  quick tier with checkdirty in mode A CLEAN (no abort: the hysteresis is
+  reproduced by the rebuild); the quick tier in mode A with
+  `nourbopt,novarylink,checkdirty` CLEAN; every `geom` case under
+  default, `nourbopt`, `novarylink` and `novaryflat` and toggle `fslink`
+  and `progs` (with checkdirty) on the no-op shim without a refusal or
+  abort.
+* Left: the UBO push. g4vk's `draws one` VS still reads its UBO with two
+  OWord block reads per vertex pair (about 1590 estimated cycles against
+  152 for crocus's CURBE uniforms; `geom pc` without the UBO: 92), the
+  largest remaining difference in that VS. Pushing small UBO ranges into
+  CURBE (crocus's ubo_ranges) is the next item.
+* Hardware to run (integrator): g4bench `geom 10000` and `geom 100000`
+  every case, default against `nourbopt`, `novarylink`, `novaryflat` and
+  `nourbopt,novarylink`, and `draws 10000 one` / `draws 100000 one`
+  against crocus; `run-toggle.sh` with image compare (fslink, progs) and
+  each image again with `novarylink`; perfvfy all modes; dEQP `draw.*`, a
+  `glsl.*` fraction including all of `glsl.linkage*`, a `pipeline.*`
+  fraction, `clipping.*`, `rasterization.*`, a `texture.*` fraction, a
+  `renderpass.*` fraction, `multiview.*`, also with checkdirty; vkcube
+  and vkmark; `/sys/class/drm/card0/error` and dmesg after each.
+  Regression signatures: a varying that reads 0 or another varying's
+  value (dropped or misplaced slot) that passes with `novarylink`; a
+  per-vertex value read as one colour per triangle (wrong flat) that
+  passes with `novaryflat`; a hang or stall in geometry-heavy draws that
+  passes with `nourbopt`. Within PRM limits: GS 0 with the GS disabled,
+  SF entries 1..64 and threads 1..24, VS entries in {16, 32, 64}, CLIP
+  10 with 2 threads, fence order. Resting only on crocus precedent: the
+  hysteresis (keeping a larger layout), SF threads = MIN2(24, SF entries)
+  (the PRM does not tie threads to entries explicitly; 24 threads with
+  64 entries were never run), and a CS fence at the end of the URB.
+
 ## g4sim (host EU simulator), tier 1
 
 `g4sim` (`src/intel/vulkan_gen4/sim/`, design `docs/design/eu-simulator.md`)
