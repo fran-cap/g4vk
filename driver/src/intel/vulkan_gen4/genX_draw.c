@@ -2985,22 +2985,12 @@ draw_views(const struct g4vk_cmd_buffer *cmd)
    return cmd->state.rendering.view_mask ? cmd->state.rendering.view_mask : 1;
 }
 
-/* The groups an application draw runs, its draw state up to date; ~0u if
- * the draw is refused.
+/* prepare_app_draw for a draw with something dirty (not inlined: the
+ * draws that change nothing stay a short path in the draw entry points).
  */
-static inline uint32_t
-prepare_app_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
+static ATTRIBUTE_NOINLINE uint32_t
+prepare_app_draw_groups(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
 {
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
-   g4vk_cmd_dyn_fold(cmd);
-   BITSET_WORD dyn_dirty = 0;
-   for (uint32_t w = 0; w < ARRAY_SIZE(dyn->dirty); w++)
-      dyn_dirty |= dyn->dirty[w];
-   if (likely((cmd->state.dirty & ~G4VK_DIRTY_BATCH) == 0 && dyn_dirty == 0 &&
-              cmd->state.fb_emitted && !(g4vk_debug & DIRTY_OFF_BITS)))
-      return 0;
-
    uint32_t fills;
    uint32_t g = dirty_groups(cmd, &fills);
    if (fills != 0 && !fill_app_state(cmd, &a->ds, fills)) {
@@ -3020,6 +3010,19 @@ prepare_app_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
    if (fills & F_SHADERS)
       a->prog_reads_desc = genX(draw_programs_read_descriptors)(&a->ds);
    return g;
+}
+
+/* The groups an application draw runs, its draw state up to date; ~0u if
+ * the draw is refused.
+ */
+static ALWAYS_INLINE uint32_t
+prepare_app_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
+{
+   const BITSET_WORD dyn_dirty = g4vk_cmd_dyn_fold(cmd);
+   if (likely((cmd->state.dirty & ~G4VK_DIRTY_BATCH) == 0 && dyn_dirty == 0 &&
+              cmd->state.fb_emitted && !(g4vk_debug & DIRTY_OFF_BITS)))
+      return 0;
+   return prepare_app_draw_groups(cmd, a);
 }
 
 /* After an application draw that ran @g. */

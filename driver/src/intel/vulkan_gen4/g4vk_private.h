@@ -1542,12 +1542,20 @@ g4vk_cmd_buffer_invalidate_gfx(struct g4vk_cmd_buffer *cmd)
 /* Before the draw path reads the runtime's dynamic dirty bits: the changes
  * since the last pipeline bind or draw touch the pipelines in force, and
  * the bits moved aside at pipeline binds come back (struct g4vk_dyn_track).
+ * Returns the union of the dirty words after the merge (0: nothing dirty).
+ * A draw with no dirty and no pending bit has nothing to merge and writes
+ * nothing (the draw path of unchanged draws).
  */
-static inline void
+static inline BITSET_WORD
 g4vk_cmd_dyn_fold(struct g4vk_cmd_buffer *cmd)
 {
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    struct g4vk_dyn_track *t = &cmd->state.dyn;
+   BITSET_WORD any = 0;
+   for (uint32_t w = 0; w < ARRAY_SIZE(dyn->dirty); w++)
+      any |= dyn->dirty[w] | t->pending[w];
+   if (likely(any == 0))
+      return 0;
    for (uint32_t w = 0; w < ARRAY_SIZE(dyn->dirty); w++) {
       const BITSET_WORD d = dyn->dirty[w];
       for (uint32_t a = 0; a < G4VK_DYN_APPLIED; a++)
@@ -1555,6 +1563,7 @@ g4vk_cmd_dyn_fold(struct g4vk_cmd_buffer *cmd)
       dyn->dirty[w] = d | t->pending[w];
       t->pending[w] = 0;
    }
+   return any;
 }
 
 /* Forgets the programs of earlier draws (struct g4vk_prog_cache).  Called
