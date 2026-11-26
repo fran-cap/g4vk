@@ -621,6 +621,35 @@ No patch; data for whoever looks at these upstream.
 
 ---
 
+## 12. elk on Gen4: `isinf()` false and `isnan()` true for an infinity
+
+**Status: measured on the X200s (g4sim hardware probe `hw-alu-minmax`, build
+g4vk-158a1d148871); no patch; affects crocus too (same compiler).**
+
+Measured: `cmp.z` of two infinities of the same sign gives *false* and
+`cmp.nz` *true* on GM45, while `cmp.ge` / `cmp.l` treat them as equal
+(`sim/tests/eu/hw-cmp-inf.g4t` records the flag results lane by lane). elk
+lowers GLSL `isinf(x)` to `cmp.z (abs)x, inf` and `isnan(x)` to
+`cmp.nz x, x`, and `a == b` to `cmp.z`, so for x = +-inf:
+`isinf(x) == false`, `isnan(x) == true`, `x == x` false. Finite values and
+NaN behave as IEEE (NaN unequal to everything, `cmpn` aside).
+
+Relevance: Vulkan 1.1 without `shaderSignedZeroInfNanPreserve` and GLSL ES
+do not require infinities to be preserved, so this is arguably allowed, but
+`isnan(inf) == true` is surprising and dEQP builtin-precision style tests
+that feed infinities could see it.
+
+Fix sketch (elk, Gen4/G45 only): emit `isinf` as `cmp.ge (abs)x, inf` and
+`isnan` as `!(x >= x)` (`cmp.ge` is NaN-false and treats
+inf = inf); generic `feq` on operands that may both be infinite would need
+two compares. Whether Gen5 (Ironlake) behaves the same is UNVERIFIED.
+
+What a human has to do: rerun the probe on another Gen4 part if available,
+decide whether it is worth an upstream report (crocus `isinf`/`isnan`
+behaviour on G4x), and write it with the tool-assistance disclosure.
+
+---
+
 ## Not a bug / ours
 
 | Lead | Verdict | Why |

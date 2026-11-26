@@ -419,10 +419,29 @@ class TestJob:
             allow += ["--allow", v]
         code, out = self.timed("lint", self.ctx.runner.run, [a.g4sim, "lint"] + allow + [lint_target], self.log)
         raw = g4sim_outcome(self.name, "lint", code, out) or Result(self.name, "Pass")
-        if raw.status == "Pass" and cap and t.get("lint-only", "no") != "yes":
-            raw = self.replay_and_compare(self.name, lint_target, None, t.get("quirks"))
+        # expect-image: the image the captured draw produced on the X200s
+        # (tests/hw, the hardware probes): the replay is compared with it.
+        image = t.get("expect-image")
+        if image:
+            image = os.path.join(os.path.dirname(t.path), image)
+        lint_ok = raw.status == "Pass"
+        if lint_ok and cap and t.get("lint-only", "no") != "yes":
+            raw = self.replay_and_compare(self.name, lint_target, image, t.get("quirks"))
         forms = [v for q, v in t.all("expect") if not q]
         self.results.append(self.apply_forms(raw, forms))
+        # expect[<quirk spec>]: one more replay of the capture per qualifier.
+        if not (lint_ok and cap and t.get("lint-only", "no") != "yes"):
+            return
+        quals = []
+        for q, v in t.all("expect"):
+            if q and q not in quals:
+                quals.append(q)
+        quirks = t.get("quirks")
+        for q in quals:
+            name = "%s@%s" % (self.name, q)
+            spec = (quirks + "," + q) if quirks else q
+            raw = self.replay_and_compare(name, lint_target, image, spec)
+            self.results.append(self.apply_forms(raw, [v for qq, v in t.all("expect") if qq == q]))
 
     # -- kind: shader ------------------------------------------------------
     def vkrun(self, icd, extra, env=None):

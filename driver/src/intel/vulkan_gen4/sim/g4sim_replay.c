@@ -848,7 +848,9 @@ fs_payload_layout(struct replay *r)
    return true;
 }
 
-/* One FS thread over subspans ss[0..n) of a triangle. */
+/* One FS thread over subspans ss[0..n) of a triangle; a slot whose
+ * covered mask is 0 is an empty slot (not dispatched, EMask bits clear).
+ */
 static enum g4_status
 run_fs_thread(struct replay *r, unsigned width, const struct g4_setup *su,
               const struct g4_subspan *ss, unsigned n, int index)
@@ -868,7 +870,8 @@ run_fs_thread(struct replay *r, unsigned width, const struct g4_setup *su,
       d.subspan_x[i] = ss[i].x;
       d.subspan_y[i] = ss[i].y;
       pixel_mask |= (uint16_t)(ss[i].covered << (4 * i));
-      dispatch_mask |= (uint16_t)(0xfu << (4 * i));
+      if (ss[i].covered != 0)
+         dispatch_mask |= (uint16_t)(0xfu << (4 * i));
       for (unsigned p = 0; p < 4; p++) {
          const float px = (float)(ss[i].x + (p & 1)), py = (float)(ss[i].y + (p >> 1));
          depth[4 * i + p] = su->z0 + su->dzdx * (px - su->xstart) + su->dzdy * (py - su->ystart);
@@ -998,6 +1001,32 @@ run_fs(struct replay *r, unsigned width, const struct g4_setup_params *sp)
          st = G4_ERR_NOMEM;
          break;
       }
+      if (width == 8) {
+         /* SIMD8: the subspans of one aligned 4x2 block share a thread,
+          * the left one in channels 0-3 and the right one in 4-7; a
+          * block with one lit subspan leaves the other slot empty
+          * (measured: hand kernels hw-k-loop7/8 and hw-k-iff12..16 on
+          * the X200s write the channel index; driver/STATUS.md "g4sim").
+          */
+         for (unsigned i = 0; i < count && st == G4_OK;) {
+            struct g4_subspan pair[2];
+            const unsigned slot = (unsigned)(ss[i].x >> 1) & 1;
+            pair[slot] = ss[i];
+            pair[slot ^ 1] = ss[i];
+            pair[slot ^ 1].x = slot ? ss[i].x - 2 : ss[i].x + 2;
+            pair[slot ^ 1].covered = 0;
+            unsigned used = 1;
+            if (slot == 0 && i + 1 < count && ss[i + 1].y == ss[i].y &&
+                ss[i + 1].x == ss[i].x + 2) {
+               pair[1] = ss[i + 1];
+               used = 2;
+            }
+            st = run_fs_thread(r, width, su, pair, 2, index++);
+            i += used;
+         }
+         continue;
+      }
+      /* SIMD16: four subspans in scan order (not measured). */
       for (unsigned i = 0; i < count && st == G4_OK; i += per_thread) {
          const unsigned n = MIN2(per_thread, count - i);
          st = run_fs_thread(r, width, su, ss + i, n, index++);
@@ -1664,6 +1693,15 @@ g4sim_cmd_cmp(int argc, char **argv)
    }
    enum tol_kind tk;
    double tx;
+   /* "fbits <tol>": the components of an integer image hold float bit
+    * patterns (the hardware probes of tests/hw write floatBitsToUint());
+    * compared as floats with <tol>, NaN bit-exact.
+    */
+   bool fbits = false;
+   if (tol != NULL && strncmp(tol, "fbits ", 6) == 0) {
+      fbits = true;
+      tol += 6;
+   }
    {
       const bool is_int = a.f->kind == K_U32 || a.f->kind == K_S32 ||
                           a.f->kind == K_UINT || a.f->kind == K_SINT;
@@ -1700,7 +1738,17 @@ g4sim_cmd_cmp(int argc, char **argv)
                bool ia, ib;
                decode_component(a.f, ta, c, &fva, &iva, &ia);
                decode_component(b.f, tb, c, &fvb, &ivb, &ib);
-               const bool ok = ia ? iva == ivb : value_ok(a.f, fvb, fva, tk, tx);
+               bool ok;
+            if (ia && fbits) {
+               const uint32_t ba = (uint32_t)iva, bb = (uint32_t)ivb;
+               float xa, xb;
+               memcpy(&xa, &ba, 4);
+               memcpy(&xb, &bb, 4);
+               ok = (isnan(xa) || isnan(xb)) ? ba == bb
+                                             : value_ok(a.f, xb, xa, tk, tx);
+            } else {
+               ok = ia ? iva == ivb : value_ok(a.f, fvb, fva, tk, tx);
+            }
                if (!ok) {
                   if (!pix_bad && bad == 0) {
                      fx = (int)x;
@@ -1741,6 +1789,6 @@ done:
    return rc;
 
 usage:
-   fprintf(stderr, "usage: g4sim cmp a.g4i b.g4i [--tol exact|unorm N|abs X|rel X|ulp N]\n");
+   fprintf(stderr, "usage: g4sim cmp a.g4i b.g4i [--tol [fbits ]exact|unorm N|abs X|rel X|ulp N]\n");
    return 2;
 }

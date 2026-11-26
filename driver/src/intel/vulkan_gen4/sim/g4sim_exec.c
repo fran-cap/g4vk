@@ -267,7 +267,7 @@ exec_alu_insn(struct g4_thread *t, const struct g4_insn *in)
       if (st != G4_OK)
          return st;
       if (in->cmod != ELK_CONDITIONAL_NONE) {
-         const uint16_t cond = g4_compute_cond(in, &a, &b, &r);
+         const uint16_t cond = g4_compute_cond(&t->env->quirks, in, &a, &b, &r);
          g4_write_flag(t, in, h, cond, emask);
       }
    }
@@ -386,6 +386,22 @@ implied_move(struct g4_thread *t, const struct g4_insn *in, unsigned half,
     * the destination).
     */
    mv.src[0].type = in->dst.type;
+   /* Measured (quirk implied_move_convert, hand kernel hw-k-imov): with
+    * src0 and post_dest of different types the move converts, as a mov
+    * would: `send(8) g23<1>F g22<8,8,1>UW` (math INV) received the eight
+    * words of g22 converted to float in m(n).  So src0 keeps its own type
+    * and the move is a copy only for equal types.  Only the measured
+    * direction, an integer src0 into a float post_dest, is modelled so;
+    * elk's SIMD16 sampler sends (`g8<1>UW g0<8,8,1>F`) keep the reading
+    * above.
+    */
+   const bool convert = t->env->quirks.implied_move_convert && s->type != in->dst.type &&
+                        (in->dst.type == ELK_REGISTER_TYPE_F) &&
+                        (s->type == ELK_REGISTER_TYPE_UW || s->type == ELK_REGISTER_TYPE_W ||
+                         s->type == ELK_REGISTER_TYPE_UD || s->type == ELK_REGISTER_TYPE_D ||
+                         s->type == ELK_REGISTER_TYPE_UB || s->type == ELK_REGISTER_TYPE_B);
+   if (convert)
+      mv.src[0].type = s->type;
 
    const unsigned n = in->compression == ELK_COMPRESSION_COMPRESSED
                          ? in->exec_size / 2 : in->exec_size;
@@ -393,7 +409,7 @@ implied_move(struct g4_thread *t, const struct g4_insn *in, unsigned half,
    struct g4_vals a, b, r;
    memset(&b, 0, sizeof(b));
    enum g4_status st = g4_fetch_src(t, &mv, 0, half, check_mask & all, &a);
-   if (st == G4_OK && in->compression != ELK_COMPRESSION_COMPRESSED &&
+   if (st == G4_OK && in->compression != ELK_COMPRESSION_COMPRESSED && !convert &&
        !t->env->quirks.implied_move_region && implied_move_is_copy(in))
       return implied_move_whole(t, in);
    if (st == G4_OK)

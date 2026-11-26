@@ -1,0 +1,50 @@
+# MUL to acc0 then MAC, and ADD to acc0 then MAC, as measured on the
+# X200s (hand kernel hw-k-mac): a float product in the accumulator keeps
+# its full precision and range ((1 + 2^-12)^2 - 1 = 2^-11 + 2^-24;
+# FLT_MAX * 2 - FLT_MAX = FLT_MAX; FLT_MIN * 0.5 + FLT_MIN = 1.5 FLT_MIN);
+# the MAC result is truncated to float.  g27 is the plain MUL.
+name: eu-hw-k-mac
+kind: eu
+origin: driver/STATUS.md "g4sim" (hand kernels, tests/hw/kernels.py)
+asm: |
+  mov(1)          g22.0<1>F        0x3f800800F                    { align1 nomask };
+  mov(1)          g22.1<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g22.2<1>F        0x40400000F                    { align1 nomask };
+  mov(1)          g22.3<1>F        0x7f7fffffF                    { align1 nomask };
+  mov(1)          g22.4<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g22.5<1>F        0x00800000F                    { align1 nomask };
+  mov(1)          g22.6<1>F        0xbf800000F                    { align1 nomask };
+  mov(1)          g22.7<1>F        0x30800000F                    { align1 nomask };
+  mov(1)          g23.0<1>F        0x3f800800F                    { align1 nomask };
+  mov(1)          g23.1<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g23.2<1>F        0x3eaaaaabF                    { align1 nomask };
+  mov(1)          g23.3<1>F        0x40000000F                    { align1 nomask };
+  mov(1)          g23.4<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g23.5<1>F        0x3f000000F                    { align1 nomask };
+  mov(1)          g23.6<1>F        0x3f800001F                    { align1 nomask };
+  mov(1)          g23.7<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g24.0<1>F        0xbf800000F                    { align1 nomask };
+  mov(1)          g24.1<1>F        0x33c00000F                    { align1 nomask };
+  mov(1)          g24.2<1>F        0xbf800000F                    { align1 nomask };
+  mov(1)          g24.3<1>F        0xff7fffffF                    { align1 nomask };
+  mov(1)          g24.4<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g24.5<1>F        0x00800000F                    { align1 nomask };
+  mov(1)          g24.6<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g24.7<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g25.0<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g25.1<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g25.2<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g25.3<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g25.4<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g25.5<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g25.6<1>F        0x3f800000F                    { align1 nomask };
+  mov(1)          g25.7<1>F        0x3f800000F                    { align1 nomask };
+  mul(8)          acc0<1>F        g22<8,8,1>F     g23<8,8,1>F     { align1 };
+  mac(8)          g26<1>F         g24<8,8,1>F     g25<8,8,1>F     { align1 };
+  mul(8)          g27<1>F         g22<8,8,1>F     g23<8,8,1>F     { align1 };
+  add(8)          acc0<1>F        g22<8,8,1>F     g23<8,8,1>F     { align1 };
+  mac(8)          g28<1>F         g24<8,8,1>F     g25<8,8,1>F     { align1 };
+expect: g26:ud = 0x3a000400, 0x3f800000, 0x33000000, 0x7f7fffff, 0x40000000, 0x00c00000, 0xb4000000, 0x3f800000
+expect: g27:ud = 0x3f801000, 0x3f800000, 0x3f800000, 0x7f7fffff, 0x3f800000, 0x00000000, 0xbf800001, 0x30800000
+expect: g28:ud = 0x3f801000, 0x40000000, 0x40155555, 0x00000000, 0x40400000, 0x3f000000, 0x3f800001, 0x40000000
+expect: no-check

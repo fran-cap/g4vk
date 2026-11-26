@@ -53,6 +53,11 @@ struct g4_vals {
 };
 
 /* Evaluate() flags (PRM V4 14.1.3). */
+/* The NaN float arithmetic and the math function produce on the X200s
+ * (quirk nan_canonical, driver/STATUS.md "g4sim").
+ */
+#define G4_NAN_CANONICAL 0xffc00000u
+
 #define G4_EVAL_NO_PMASK (1u << 0)   /* sel: predicate is a source select */
 #define G4_EVAL_NO_CMASK (1u << 1)   /* while */
 #define G4_EVAL_NO_CHECK (1u << 2)   /* recompute only: no flag-read check, no report */
@@ -157,8 +162,9 @@ enum g4_status g4_exec_alu(struct g4_thread *t, const struct g4_insn *in,
  * cmp/cmpn from a - b before conversion, else from the result after
  * saturation/conversion; NaN rules; rnd* increment for .r.
  */
-uint16_t g4_compute_cond(const struct g4_insn *in, const struct g4_vals *a,
-                         const struct g4_vals *b, const struct g4_vals *r);
+uint16_t g4_compute_cond(const struct g4_quirks *q, const struct g4_insn *in,
+                         const struct g4_vals *a, const struct g4_vals *b,
+                         const struct g4_vals *r);
 
 /* ========================================================================
  * 2. Checker hooks (P2: g4sim_check.c).  P1 calls these at the points

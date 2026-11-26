@@ -7,7 +7,7 @@
 #   1. meson test --suite g4sim (if the build has tests configured), else
 #      "g4sim selftest" over the example tests
 #   2. sim/gen-corpus.py -> generated corpus (tests/gen of the design)
-#   3. sim/run-corpus.py over sim/tests/{bugs,shaders} and the generated
+#   3. sim/run-corpus.py over sim/tests/{bugs,shaders,hw} and the generated
 #      corpus, against driver/ci/g4sim-fails.txt
 #   4. with --deqp GROUPS: deqp-vk under the shim with G4VK_DEBUG=capture for
 #      the named groups, then "g4sim lint" over the captures
@@ -132,7 +132,7 @@ fi
 
 # --- 2. generated corpus -------------------------------------------------------
 PATHS=()
-for d in bugs shaders; do
+for d in bugs shaders hw; do
   if [ -d "$SIM_SRC/tests/$d" ]; then PATHS+=("$SIM_SRC/tests/$d"); fi
 done
 if [ "$NOGEN" = "0" ]; then

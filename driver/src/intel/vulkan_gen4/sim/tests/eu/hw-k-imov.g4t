@@ -1,0 +1,19 @@
+# The implied move of a math SEND with a UW source and an F destination,
+# as measured on the X200s (hand kernel hw-k-imov; quirk
+# implied_move_convert): the move converts, so m4 receives the eight
+# words of g22 (the low and high halves of 1.0 .. 8.0) as floats
+# (0, 16256, 0, 16384, ...), and INV returns inf and 1/16256, ...
+name: eu-hw-k-imov
+kind: eu
+origin: driver/STATUS.md "g4sim" (hand kernels, tests/hw/kernels.py)
+asm: |
+  mov(8)          g20<1>UW        0x76543210V                     { align1 };
+  mov(8)          g21<1>UD        g20<8,8,1>UW                    { align1 };
+  mov(8)          g22<1>F         g20<8,8,1>UW                    { align1 };
+  add(8)          g22<1>F         g22<8,8,1>F     0x3f800000F     { align1 };
+  mov(8)          m4<1>F          0x42c80000F                     { align1 };
+  send(8) 4       g23<1>F         g22<8,8,1>UW    0x01110001
+                  math MsgDesc: inv mlen 1 rlen 1                 { align1 };
+expect: g23:ud = 0x7f800000, 0x38810204, 0x7f800000, 0x38800000, 0x7f800000, 0x387f00ff, 0x7f800000, 0x387e03f8
+expect[-implied_move_convert]: g23:f = 1.0, 0.5, 0x3eaaaaab, 0.25, 0x3e4ccccd, 0x3e2aaaab, 0x3e124925, 0.125
+expect: no-check

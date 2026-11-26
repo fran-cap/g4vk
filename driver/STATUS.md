@@ -1626,6 +1626,9 @@ kill toggling at 00:27, journal) interrupted nothing.
     `max(lambda, minLod)` clamp then returns the non-NaN operand, so the
     blend factor is 0 and the result is the level-0 compare (measured:
     0.25 blended to 64 of 255 as expected, with lambda NaN). No fix needed.
+    Correction (g4sim hardware probe hw-math-a): log2(+-0) is -inf, as the
+    PRM says; the NaN was an inference that -inf explains equally
+    (`max(-inf, minLod)` is minLod too). The conclusion stands.
 * Not exercised on hardware: the failure paths of the core fixes
   (device lost after a partial submission, presumed-offset invalidation
   after a failed execbuf, the compare-and-swap race of the first map,
@@ -1898,6 +1901,8 @@ changes no driver behaviour. Run by `toolchain\run.ps1 -Action simtest`.
   `mov(4) m1.4<1>UD` before an EOT render-target write with the implied
   move; whole register: the draw completes; region only: the thread
   frees a wrong FFTID (run under the `hw-group.sh` hang watchdog).
+  Run since (hand kernel `hw-k-rtw-imov`, table below): the draw
+  completes, so the whole-register model stands.
 * Model choices of the replay that the PRM does not settle (no hardware
   measurement yet): pixel (x, y) is sampled at the integer point after
   the destination origin bias of 0.5; 8 subpixel bits, round to nearest;
@@ -1907,6 +1912,61 @@ changes no driver behaviour. Run by `toolchain\run.ps1 -Action simtest`.
   back undefined; the r1.6 depth/stencil/AA presence bits are 0;
   back-facing follows the pipeline's front face; integer targets clamp
   and UNORM rounds to nearest even on conversion.
+* Hardware probes (sim-probe session, build g4vk-158a1d148871, X200s):
+  fragment-shader probes from `sim/tests/hw/probes.py` (32x32
+  `r32g32b32a32_uint`, inputs from tables or a hash of the pixel position,
+  results as bit patterns), each run with `G4VK_DEBUG=capture` in the
+  default SIMD16 dispatch and SIMD8 only (`INTEL_SIMD_DEBUG=fs8`); the
+  captures replayed on the host and compared pixel by pixel. SIMD16 and
+  SIMD8 gave the same image in every probe. GPU HANG count 10 before and
+  after, no error state. The captures and hardware images are the
+  `tests/hw` fixtures that `simtest` replays. Results:
+
+  | Behaviour | Assumed | Measured | Probe | Consequence |
+  |---|---|---|---|---|
+  | float ADD/MUL rounding | round to nearest even (quirk `fp_round_toward_zero` off) | round toward zero; ADD aligns the smaller operand with a two's-complement floor shift keeping 23 guard bits, then truncates; overflow gives +-FLT_MAX, x + (-x) = +0 | hw-alu-round, hw-add-guard | quirk on, MEASURED; `hw_fadd()` |
+  | int/uint to float | round to nearest even | truncation | hw-conv | modelled under the same quirk |
+  | float to int/uint | toward zero, saturating, NaN to 0 | same | hw-conv | measured |
+  | NaN results | operand payload kept | every arithmetic and math NaN result is 0xffc00000; mov with neg/abs flips only the sign bit; raw mov and sel keep the bits | hw-alu-round, hw-math-a | new quirk `nan_canonical` |
+  | `cmp.z`/`.nz` on equal infinities | IEEE equal | not equal (`.ge`/`.l` treat them as equal) | hw-alu-minmax | new quirk `cmp_inf_eq`; GLSL `isinf(inf)` false, `isnan(inf)` true (open item below) |
+  | `cmpn` with NaN in src0 | true when src1 is NaN | false whenever src0 is NaN, so min/max of two NaNs returns src1 | hw-alu-minmax | new quirk `cmpn_src0_nan` |
+  | `mov.sat`, `add.sat`, `mul.sat` | denormals flushed | positive denormals kept; -0 and negative denormals to +0; NaN to 0 | hw-alu-rnd2, hw-sat | new quirk `sat_keeps_denorm` |
+  | rndd/rndz/rnde/frc | as modelled | same once ADD truncates | hw-alu-rnd | measured |
+  | LOG of +-0 and denormals | NaN (`math_log2_zero_nan`, from item 11 of the shader review) | -inf, as the PRM says | hw-math-a, hw-pow-lowered | quirk refuted, off; item 11 corrected |
+  | EXP/LOG/SQRT/RSQ/INV accuracy | PRM bounds | within 1 ulp of the correctly rounded result | hw-math-a, hw-math-b | `fbits ulp 1` tolerance |
+  | SIN/COS | range poison | cos(+-0) = 1, sin(+-0) = +-0; absolute error <= 3.1e-4 for abs(x) < 2^20, 8e-4 at 2^24, 0.11 at 2^31, garbage from 2^33 | hw-math-trig, hw-math-trig-range | `math_cos_zero_is_zero` refuted; `fbits abs 4e-4` tolerance below 2^20 |
+  | POW specials | poisoned | exp2(b * log2 abs(a)) with 0 * inf = NaN, except base +-1 gives 1 for any non-NaN exponent; the vector form uses per-channel exponents | hw-math-pow, hw-pow-lowered | `math_pow_special_poison`, `math_pow_src1_scalar` off |
+  | INT DIV/MOD by zero, INT_MIN / -1 | poisoned | quotient 0x7fffffff / 0x80000000 by numerator sign (unsigned 0xffffffff); INT_MIN / -1 = 0x7fffffff, remainder 0 | hw-math-idiv | idiv poison quirks off; the driver's idiv lowering is exact (hw-idiv-lowered) |
+  | shifts by >= 32, lzd, findMSB/LSB, bitCount | count masked to 5 bits | same | hw-int-bits | measured |
+  | mul/mach high word, umul/imulExtended | as modelled | same | hw-int-mul | measured |
+  | float MUL/ADD into acc0, then MAC | product rounded to float in acc0 | acc0 keeps the full product and an extended range ((1 + 2^-12)^2 - 1 = 2^-11 + 2^-24, FLT_MAX * 2 - FLT_MAX = FLT_MAX, FLT_MIN / 2 kept); MAC truncates the sum | hw-k-mac | modelled (exact double in acc0) |
+  | AVG on D/UD | (a + b + 1) >> 1, 33-bit | same | hw-k-avg | measured |
+  | implied move, integer src0 into a float post_dest | src0 read as post_dest-typed elements | converted like a typed mov | hw-k-imov | new quirk `implied_move_convert` |
+  | implied move size (RT-write header) | whole register (`implied_move_region` off) | an EOT write after m1 was cleared completes on every thread | hw-k-rtw-imov | refutation of the region-only reading; MEASURED |
+  | flag bits of disabled channels on cmp (IFF mask, predication) | not written (`flag_write_all` off) | not written | hw-k-flag | MEASURED |
+  | SIMD8 subspan pairing | consecutive lit subspans of a row | the two subspans of an aligned 4x2 block, left one in channels 0-3, the other slot empty if unlit | hw-k-loop7/8, hw-k-iff12..16 | modelled; edge subspans of a triangle still placed differently (64 of 1024 pixels in channel-dependent kernels) |
+  | IFF depth 12..16, DO/WHILE depth 7..8 | correct | correct | hw-k-iff12..16, hw-k-loop7/8 | measured |
+  | IFF depth 17 (refusal bypassed, experiment build) | MASKSTACK_WRAP | wrong result exactly as the replay predicts (disabled channels run the outer levels), no hang | hw-k-iff17 | the driver's refusal above 16 stays; with it on the kernel is refused |
+  | DO/WHILE depth 9 (refusal bypassed), all channels enabled | correct registers, MASKSTACK_WRAP | correct, no hang | hw-k-loop9 | refusal above 8 stays (divergent depth-9 loops not probed) |
+
+  The hand kernels (`sim/tests/hw/kernels.py`) replaced the SIMD8 program
+  of the template probe `hw-kern-template` through an experiment build
+  (`G4VK_EXP_FS8`, ICD passed by path; `current` stayed
+  g4vk-158a1d148871), one kernel per process under the watchdog
+  sysctls. GPU HANG count 10 before and after, no error state, vkcube
+  renders afterwards. Their measured register values are the eu tests
+  `hw-k-{flag,avg,mac,imov}`.
+* Not probed: SIMD16 subspan grouping (the hand kernels are SIMD8 only),
+  the implied move for other type pairs (float into integer, the SIMD16
+  sampler header form), MAC after an implicit accumulator update,
+  divergent loops at depth 9, and the sin/cos argument reduction above
+  2^20 (no model fits; replays below 2^20 only).
+
+* Open item (from the probes): elk's `isinf`/`isnan`/`==` lowering gives
+  `isinf(+-inf) == false`, `isnan(+-inf) == true` and `inf == inf` false on
+  hardware. Vulkan 1.1 without `shaderSignedZeroInfNanPreserve` does not
+  require infinities to be preserved, so no driver change was made; listed
+  as upstream candidate 12 in `docs/research/08-upstream-bug-candidates.md`.
 ## Buffer reads at the end of a range (open items 18 and 19)
 
 What each path of a UBO or storage-buffer read in the VS and FS can reach,

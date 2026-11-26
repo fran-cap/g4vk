@@ -1,4 +1,5 @@
-# mov between types: int -> float (round to nearest even on the host),
+# mov between types: int -> float (truncated toward zero, measured on the
+# X200s, probe hw-conv; round to nearest even without fp_round_toward_zero),
 # float -> int (toward zero, NaN -> 0, clamped), int -> narrower int
 # (truncated, or clamped with saturation).  The byte destination uses
 # stride 2, the packed-byte destination region being restricted.
@@ -15,7 +16,8 @@ asm: |
   mov.sat(8)      g7<2>UB         g2<8,8,1>D                      { align1 };
   mov(8)          g8<1>W          g9<8,8,1>D                      { align1 };
   mov.sat(8)      g10<1>W         g9<8,8,1>D                      { align1 };
-expect: g4:f = 1.0, -2.0, 3.0, -4.0, 2147483648.0, -2147483648.0, 100.0, 16777216.0
+expect: g4:f = 1.0, -2.0, 3.0, -4.0, 2147483520.0, -2147483648.0, 100.0, 16777216.0
+expect[-fp_round_toward_zero]: g4:f = 1.0, -2.0, 3.0, -4.0, 2147483648.0, -2147483648.0, 100.0, 16777216.0
 expect: g5:d = 1, -1, 2, -2, 2147483647, -2147483648, 0, 0
 expect: g7:uw = 1, 0, 3, 0, 255, 0, 100, 255
 expect: g8:w = 4464, -4464, 32767, 32767, 0, 1, -1, -1

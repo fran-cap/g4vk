@@ -40,16 +40,35 @@ G4SIM_QUIRK(maskstack_persist, false, MEASURED, MODEL,
             "driver/STATUS.md M6 (glsl.discard.dynamic_loop_*, demote in a loop); PRM V4 L16182-16187 states it for DevBW/DevCL only",
             "mask stack counters and depths are not reset at thread dispatch: a thread starts with the previous thread's stacks")
             /* P5: the replay copies istack/lstack/imsd/lmsd from the previous thread of the stage after g4_thread_init() */
-G4SIM_QUIRK(flag_write_all, false, PRM_CONFLICT, MODEL, "PRM V4 11.3.4.6 L15896-15899 against 14.2.6 L22868-22941",
+G4SIM_QUIRK(flag_write_all, false, MEASURED, MODEL, "driver/STATUS.md \"g4sim\", hand kernel hw-k-flag (refuted); PRM V4 11.3.4.6 L15896-15899 against 14.2.6 L22868-22941",
             "a conditional modifier writes the flag bits of disabled channels too (cmp pseudocode) instead of the enabled channels only")
             /* P1, g4sim_mask.c */
-G4SIM_QUIRK(implied_move_region, false, PRM_CONFLICT, MODEL, "PRM V4 14.2.44 L25830-25836 against 2.6.7 L1976-1978",
+G4SIM_QUIRK(implied_move_region, false, MEASURED, MODEL, "driver/STATUS.md \"g4sim\", hand kernel hw-k-rtw-imov (refuted); PRM V4 14.2.44 L25830-25836 against 2.6.7 L1976-1978",
             "the implied move of a SEND writes only the region of move_dest (8 words for send(8) with a UW post_dest), the rest of m(n) undefined, instead of one whole register")
-            /* P1, g4sim_exec.c implied_move(); off: whole register, what elk's SIMD8 render-target header (FFTID in g0) relies on; hardware probe in driver/STATUS.md "g4sim" */
-G4SIM_QUIRK(fp_round_toward_zero, false, PRM, MODEL, "PRM V4 10.3.1 L14337-14751",
-            "float arithmetic rounds toward zero (fesetround(FE_TOWARDZERO)) as the IEEE-mode text says, instead of the host's round to nearest")
-            /* P1, g4sim_alu.c */
-G4SIM_QUIRK(math_fuzz, false, PRM, MODEL, "PRM V4 6.3 L12366-12595",
+            /* P1, g4sim_exec.c implied_move(); off: whole register, what elk's SIMD8 render-target header (FFTID in g0) relies on; measured: an EOT write after m1 was cleared completes on every thread */
+G4SIM_QUIRK(implied_move_convert, true, MEASURED, MODEL, "driver/STATUS.md \"g4sim\", hand kernel hw-k-imov; PRM V4 14.2.44 L25828-25835",
+            "the implied move of a SEND with an integer src0 and a float post_dest converts (a typed mov), instead of reading src0 as post_dest-typed elements (other type pairs: not measured, read as before)")
+            /* P1, g4sim_exec.c implied_move() */
+G4SIM_QUIRK(fp_round_toward_zero, true, MEASURED, MODEL,
+            "driver/STATUS.md \"g4sim\", hardware probes hw-alu-round, hw-conv, hw-alu-rnd; PRM V4 10.3.1 L14337-14751",
+            "float arithmetic rounds toward zero (ADD: smaller operand aligned with a floor shift, G4_ADD_GUARD guard bits, then the sum truncated; MUL and the others: FE_TOWARDZERO) and int/uint to float conversion truncates, instead of the host's round to nearest even")
+            /* P1, g4sim_alu.c (hw_fadd), g4sim_region.c (convert) */
+G4SIM_QUIRK(nan_canonical, true, MEASURED, MODEL,
+            "driver/STATUS.md \"g4sim\", probes hw-alu-round, hw-alu-rnd, hw-math-a, hw-math-b, hw-math-pow",
+            "a NaN produced by float ALU arithmetic (add, mul, rnd*, frc, ...) or by the math function is 0xffc00000 whatever the input NaNs; abs/negate source modifiers change only the sign bit (an sNaN stays signalling); raw mov and sel keep the bits")
+            /* P1 g4sim_alu.c, g4sim_region.c; P2 g4sim_sf_math.c */
+G4SIM_QUIRK(cmp_inf_eq, true, MEASURED, MODEL,
+            "driver/STATUS.md \"g4sim\", probe hw-alu-minmax (GLSL isinf(), ==, != on infinities)",
+            "cmp/cmpn .z and .nz on two infinities of the same sign: not equal (z false, nz true); .l/.ge treat them as equal")
+            /* P1, g4sim_alu.c cond_compare */
+G4SIM_QUIRK(cmpn_src0_nan, true, MEASURED, MODEL,
+            "driver/STATUS.md \"g4sim\", probe hw-alu-minmax (min/max of two NaNs)",
+            "cmpn with a NaN in src0 is false (nz true) even when src1 is NaN too; the src1-NaN rule of PRM V4 10.3.1.1 applies only to a non-NaN src0")
+            /* P1, g4sim_alu.c cond_compare */
+G4SIM_QUIRK(sat_keeps_denorm, true, MEASURED, MODEL,
+            "driver/STATUS.md \"g4sim\", probe hw-alu-rnd2 (clamp(x, 0, 1) = mov.sat)",
+            "a saturating float mov without abs/negate keeps a positive denormal, and every float saturate turns -0 and negative denormals into +0")
+            /* P1, g4sim_alu.c MOV, g4sim_region.c convert */G4SIM_QUIRK(math_fuzz, false, PRM, MODEL, "PRM V4 6.3 L12366-12595",
             "math function results are perturbed inside the documented precision (inv/sqrt/rsq 1 ULP, log/exp 2^-21 rel, pow 2^-15 rel, sin/cos 0.0008 abs)")
             /* P2, g4sim_sf_math.c; deterministic: seeded from env->seed, ip and channel */
 G4SIM_QUIRK(resinfo_1d_array_zero, true, MEASURED, MODEL, "driver/STATUS.md, Texture functions",
@@ -71,31 +90,31 @@ G4SIM_QUIRK(int_border_garbage, true, MEASURED, POISON, "driver/STATUS.md, Sampl
  * then poisoned, so a shader whose output depends on it is reported
  * (POISON_USED) until a hardware probe settles the value.
  */
-G4SIM_QUIRK(math_log2_zero_nan, true, MEASURED, MODEL,
-            "driver/STATUS.md, After M6 acceptance, item 11 (shadow lambda: log2(0) returned NaN); PRM V4 6.3.2 states log(+-0) = -inf",
-            "LOG of +-0 or of a denormal returns NaN instead of -inf in IEEE mode (also the LOG step of POW)")
+G4SIM_QUIRK(math_log2_zero_nan, false, MEASURED, MODEL,
+            "driver/STATUS.md \"g4sim\", probe hw-math-a: LOG of +0, -0 and denormals is -inf in IEEE mode, as PRM V4 6.3.2 states; the NaN reading of STATUS After M6 item 11 was an inference from a clamp that -inf satisfies too",
+            "LOG of +-0 or of a denormal returns NaN instead of -inf in IEEE mode (also the LOG step of POW); refuted by measurement")
             /* P2 */
-G4SIM_QUIRK(math_cos_zero_is_zero, false, PRM_CONFLICT, MODEL,
-            "PRM V4 6.3.8 table: the IEEE row gives cos(+-0) = +-0 (as for SIN), the ALT row +1",
+G4SIM_QUIRK(math_cos_zero_is_zero, false, MEASURED, MODEL,
+            "driver/STATUS.md \"g4sim\", probe hw-math-trig: cos(+-0) = +1 in IEEE mode (the IEEE row of the PRM V4 6.3.8 table, which gives +-0, is wrong)",
             "COS of +-0 returns +-0 in IEEE mode, as the IEEE row of the PRM table says, instead of +1")
             /* P2 */
-G4SIM_QUIRK(math_pow_src1_scalar, false, PRM_CONFLICT, MODEL,
-            "PRM V4 6.3.6 ('Src1 is always scalar value', pseudocode without a channel index on src1) against the payload table 6.1.1.3 (Operand1[0..7])",
+G4SIM_QUIRK(math_pow_src1_scalar, false, MEASURED, MODEL,
+            "driver/STATUS.md \"g4sim\", probe hw-math-pow: with the vector source structure every channel uses its own exponent (payload table 6.1.1.3; the 6.3.6 text 'Src1 is always scalar value' does not hold)",
             "POW uses the exponent of channel 0 (of each group of 4 in scalar mode) for every channel")
             /* P2 */
-G4SIM_QUIRK(math_pow_special_poison, true, PRM, POISON,
-            "PRM V4 6.3.6: the IEEE and ALT special-value tables are illegible in the local copy (text extraction column-scrambled)",
-            "POW with a special operand (base +-0, denormal, +-inf or NaN; exponent +-0, denormal, +-inf or NaN) is poisoned")
+G4SIM_QUIRK(math_pow_special_poison, false, MEASURED, POISON,
+            "driver/STATUS.md \"g4sim\", probe hw-math-pow: IEEE-mode special values measured for 32 bases x 32 exponents and modelled (exp2(b * log2|a|), base +-1 gives 1); the PRM V4 6.3.6 tables are illegible in the local copy",
+            "POW with a special operand (base +-0, denormal, +-inf or NaN; exponent +-0, denormal, +-inf or NaN) is poisoned instead of modelled")
             /* P2 */
-G4SIM_QUIRK(math_idiv_zero_poison, true, PRM, POISON,
-            "PRM V4 6.3.10 division-by-zero table, reconstructed from column-scrambled text (design 3.8); not measured",
-            "INT DIV by zero (modelled: Q = R = 0xffffffff unsigned; Q = R = 0x7fffffff or 0x80000000 by numerator sign, signed) is poisoned")
+G4SIM_QUIRK(math_idiv_zero_poison, false, MEASURED, POISON,
+            "driver/STATUS.md \"g4sim\", probe hw-math-idiv: the reconstructed PRM V4 6.3.10 table holds for all 32 numerators (signed Q = R = 0x7fffffff for n >= 0, 0x80000000 for n < 0; unsigned Q = R = 0xffffffff)",
+            "INT DIV by zero (modelled: Q = R = 0xffffffff unsigned; Q = R = 0x7fffffff or 0x80000000 by numerator sign, signed) is poisoned instead of modelled")
             /* P2 */
-G4SIM_QUIRK(math_idiv_overflow_poison, true, PRM, POISON,
-            "PRM V4 6.3.10 does not cover signed 0x80000000 / -1",
-            "signed INT DIV of 0x80000000 by -1 (modelled: Q = 0x80000000, R = 0) is poisoned")
+G4SIM_QUIRK(math_idiv_overflow_poison, false, MEASURED, POISON,
+            "driver/STATUS.md \"g4sim\", probe hw-math-idiv: 0x80000000 / -1 gives Q = 0x7fffffff (saturated), R = 0; PRM V4 6.3.10 does not cover it",
+            "signed INT DIV of 0x80000000 by -1 (modelled: Q = 0x7fffffff, R = 0) is poisoned instead of modelled")
             /* P2 */
 G4SIM_QUIRK(math_trig_range_poison, false, PRM, POISON,
-            "PRM V4 6.3.7-6.3.9: precision stated for +-100*pi only; outside 'the absolute error will, in general, also increase'",
+            "PRM V4 6.3.7-6.3.9: precision stated for +-100*pi only; measured (probe hw-math-trig, driver/STATUS.md \"g4sim\"): absolute error at most 3e-4 for |x| < 2^23, 8e-4 at 2^24, 0.11 at 2^31, unrelated to sin/cos from 2^33",
             "SIN, COS, SINCOS of an input outside +-100*pi are poisoned")
             /* P2 */

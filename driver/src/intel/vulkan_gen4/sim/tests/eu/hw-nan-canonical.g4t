@@ -1,0 +1,24 @@
+# NaN bits as measured on the X200s (probes hw-alu-round, hw-alu-rnd,
+# hw-math-b; quirk nan_canonical): float arithmetic returns 0xffc00000 for
+# any NaN result, whatever the input NaN; a negate or abs source modifier
+# on a mov changes only the sign bit, so an sNaN stays signalling; a raw
+# mov keeps the bits.  inf * 0 and inf - inf are NaN too.
+# g2: qNaN, sNaN, NaN with all payload bits, -qNaN, inf, inf, 1.0, 2.0
+name: eu-hw-nan-canonical
+kind: eu
+origin: driver/STATUS.md "g4sim" (hardware probes hw-alu-round, hw-alu-rnd, hw-math-b)
+set: g2:f = 0x7fc00000, 0x7f800001, 0x7fffffff, 0xffc00000, inf, inf, 1.0, 2.0
+set: g3:f = 1.0, 1.0, 1.0, 1.0, 0.0, -inf, 1.0, 1.0
+asm: |
+  add(8)          g4<1>F          g2<8,8,1>F      g3<8,8,1>F      { align1 };
+  mul(8)          g5<1>F          g2<8,8,1>F      g3<8,8,1>F      { align1 };
+  mov(8)          g6<1>F          -g2<8,8,1>F                     { align1 };
+  mov(8)          g7<1>F          (abs)g2<8,8,1>F                 { align1 };
+  rndd(8)         g8<1>F          g2<8,8,1>F                      { align1 };
+expect: g4:f = 0xffc00000, 0xffc00000, 0xffc00000, 0xffc00000, inf, 0xffc00000, 2.0, 3.0
+expect: g5:f = 0xffc00000, 0xffc00000, 0xffc00000, 0xffc00000, 0xffc00000, -inf, 1.0, 2.0
+expect: g6:f = 0xffc00000, 0xff800001, 0xffffffff, 0x7fc00000, -inf, -inf, -1.0, -2.0
+expect: g7:f = 0x7fc00000, 0x7f800001, 0x7fffffff, 0x7fc00000, inf, inf, 1.0, 2.0
+expect: g8:f = 0xffc00000, 0xffc00000, 0xffc00000, 0xffc00000, inf, inf, 1.0, 2.0
+expect: no-check
+expect[-nan_canonical]: g4:f = undef*4, inf, undef, 2.0, 3.0

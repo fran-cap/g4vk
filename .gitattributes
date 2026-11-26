@@ -31,3 +31,6 @@ driver/*.patch  text eol=lf -whitespace
 *.gz            binary
 *.spv           binary
 *.aub           binary
+# g4sim captures and images (driver/** above would normalise their bytes)
+*.g4c           binary
+*.g4i           binary
