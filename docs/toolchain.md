@@ -154,6 +154,8 @@ instead of `auto`, and a reboot.
 .\toolchain\run.ps1 -Action vulkan-tools   # -> artifacts\x200-vktools-1.4.363.0-core2.tar.zst
 .\toolchain\run.ps1 -Action cts            # -> artifacts\x200-deqp-vk-1.4.7.1-core2.tar.zst
 .\toolchain\run.ps1 -Action all
+.\toolchain\run.ps1 -Action apps           # release applications -> artifacts\x200-apps-<date>-core2.tar.zst
+.\toolchain\run.ps1 -Action apps-shim      # their first run on g4vk under a shim (docs\release-apps.md)
 .\toolchain\run.ps1 -Action shell          # interactive shell in the container
 .\toolchain\run.ps1 -Action mesa -March penryn -ScriptArgs '--tests','--clean'
 ```
