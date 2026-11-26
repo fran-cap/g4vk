@@ -1028,6 +1028,8 @@ struct g4vk_segment {
  * index with bit 7 the write flag, target, delta), in the order they were
  * recorded.  ndw 0: no copy to compare with.  Bytes alone are not enough:
  * two kernel BOs that were never submitted both have presumed offset 0.
+ * presumed: the address each relocation's dword was packed with (low 32
+ * bits; read by checkdirty only, which compares the dwords without it).
  */
 #define G4VK_PACKED_MAX_DWORDS 12
 #define G4VK_PACKED_MAX_RELOCS 4
@@ -1035,6 +1037,7 @@ struct g4vk_packed {
    uint32_t dw[G4VK_PACKED_MAX_DWORDS];
    struct g4vk_bo *target[G4VK_PACKED_MAX_RELOCS];
    uint32_t delta[G4VK_PACKED_MAX_RELOCS];
+   uint32_t presumed[G4VK_PACKED_MAX_RELOCS];
    uint8_t reloc_dw[G4VK_PACKED_MAX_RELOCS];
    uint8_t nreloc, ndw;
 };

@@ -784,6 +784,36 @@ packed_equal(const struct g4vk_packed *a, const struct g4vk_packed *b)
    return true;
 }
 
+/* checkdirty's compare: as packed_equal, but each address dword relative
+ * to the presumed offset it was packed with.  A target can get a new
+ * presumed offset between the draw that packed a copy and a later draw
+ * that keeps it (another submission placed or moved the object while this
+ * command buffer was being recorded, e.g. a pipeline's kernel used by
+ * another thread).  The copy kept is still right: its relocation records
+ * the address its dword holds, so the submission relocates it
+ * (g4vk_queue.c, NO_RELOC only when every presumed value is current).
+ */
+static bool
+packed_equal_placed(const struct g4vk_packed *a, const struct g4vk_packed *b)
+{
+   if (a->ndw != b->ndw || a->nreloc != b->nreloc)
+      return false;
+   uint32_t da[G4VK_PACKED_MAX_DWORDS], db[G4VK_PACKED_MAX_DWORDS];
+   memcpy(da, a->dw, a->ndw * 4);
+   memcpy(db, b->dw, b->ndw * 4);
+   for (uint32_t i = 0; i < a->nreloc; i++) {
+      if (a->target[i] != b->target[i] || a->delta[i] != b->delta[i] ||
+          a->reloc_dw[i] != b->reloc_dw[i])
+         return false;
+      const uint32_t k = a->reloc_dw[i] & 0x7f;
+      if (k >= a->ndw)
+         return false;
+      da[k] -= a->presumed[i];
+      db[k] -= b->presumed[i];
+   }
+   return memcmp(da, db, a->ndw * 4) == 0;
+}
+
 /* G4VK_DEBUG=checkdirty (check_draw, "Dirty tracking" below): a group of
  * the draw just recorded is not what the inputs in force give.
  */
@@ -850,19 +880,19 @@ pack_commit(struct g4vk_cmd_buffer *cmd, bool valid, uint32_t ndw,
          cur.reloc_dw[i] = (r->offset / 4) | (r->write ? 0x80 : 0);
          cur.target[i] = r->target;
          cur.delta[i] = r->delta;
+         cur.presumed[i] = (uint32_t)r->presumed;
       }
    }
-   const bool equal =
-      valid && cacheable && last->ndw != 0 && packed_equal(&cur, last);
    if (unlikely(cmd->state.dirty_check)) {
-      /* checkdirty: compare only (check_draw). */
-      if (!equal)
+      /* checkdirty: compare only (check_draw), addresses by target. */
+      if (!(valid && cacheable && last->ndw != 0 &&
+            packed_equal_placed(&cur, last)))
          dirty_check_failed(packed_name(cmd, last));
       g4vk_cmd_buffer_pack_reset(cmd);
       *offset = *last_off;
       return false;
    }
-   if (equal) {
+   if (valid && cacheable && last->ndw != 0 && packed_equal(&cur, last)) {
       g4vk_cmd_buffer_pack_reset(cmd);
       *offset = *last_off;
       return false;
