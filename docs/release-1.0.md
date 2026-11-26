@@ -1,0 +1,199 @@
+# Release 1.0.0 checklist
+
+State on 2026-11-26 (app-audit; host work only, nothing here ran on the
+X200s). Sources: `driver/STATUS.md`, `driver/ci/g4vk-gm45-fails.txt` (925
+entries), the M6 sweep results (`artifacts/m6/sweep/`, git-ignored), the
+CTS 1.4.7.1 sources, and two host runs described below. Application choice
+and recipe: `docs/release-apps.md`.
+
+Criteria: (1) every gap closed, (2) a real application runs on the driver.
+
+## 1. Baseline audit: what the 925 expected failures are
+
+Every entry was matched by name to one cause (`classified 925 of 925`);
+the cause was then checked against the CTS source of the test, not only
+against the classification recorded at M6.
+
+| # | Cause | Entries | STATUS item | Checked how | What closes it |
+|---|---|---|---|---|---|
+| A | Linear filtering on cube maps with non-power-of-two faces, at face edges: `texture.filtering.cube.combinations.*` (225, all on 63x63) and `.sizes.{7x7,63x63}.*` (10) | 235 | 13 (worded wider than the evidence, see 1.1) | CTS source: `combinations` uses size 63, `formats` size 64; sweep results | driver work W1 |
+| B | `textureGather` on cube maps, refused | 98 | 10 | STATUS, result text `VK_ERROR_FEATURE_NOT_PRESENT` | W1 |
+| C | Integer `textureLod`/`textureGrad` of a cube in the VS, refused | 4 | 11 | same | W1 |
+| D | Cube shadow compare, linear mipmap linear, no per-texel compare | 12 | 9 | STATUS | W1 |
+| E | Cube view with base level > 0, linear filter | 2 | 3 | STATUS | W1 (probably), else hardware limitation; PRM G45 Vol. 4 4.2.4.6 only allows for corner artefacts |
+| F | `texture.mipmap.cubemap.max_level.linear_nearest` | 1 | 13 (recorded as "a cube seam") | not checked: one case of 91 on a power-of-two cube, while every other power-of-two edge case passes | needs investigation |
+| G | NPOT 2D texture, REPEAT, linear minification with mipmaps: `texture.explicit_lod.2d.sizes.{3x7,31x55,57x35}.*_repeat` | 10 | none (Textures table "hardware quirk", no PRM reference) | names only | needs investigation (1.1) |
+| H | FS or VS writes to storage buffers/images in tests that do not require `fragmentStoresAndAtomics` / `vertexPipelineStoresAndAtomics`; refused at pipeline creation | 350 | none (item 14 says the features are optional) | CTS source of all eight test families (1.2) | test-suite issue: waiver plus a CTS report by the owner. A driver route exists only for buffers (OWord block writes), not for images |
+| I | `vkCmdWriteTimestamp` in the multiview occlusion-query tests that are not the timestamp variants | 96 | none (item 4: timestamps optional) | CTS source `vktMultiViewRenderTests.cpp:3217-3317` against `:4711-4715` | driver work W2 (timestamps), or test-suite issue |
+| J | Multiview 4x multisample tests expect half coverage on a pixel diagonal | 32 | none | CTS source `vktMultiViewRenderTests.cpp:1461-1477` | test-suite issue (1.3); not closable with a 2x2 ordered grid |
+| K | `glsl.derivate.*.texture.msaa4.*`: derivatives of a NEAREST texture lookup under the 4x emulation are 0 | 66 | none | CTS source `vktShaderRenderDerivateTests.cpp:1340-1486`; the 6 passing cases of the group are the ones whose reference is 0 | driver work W3, or a ruling that the result is within the spec's latitude |
+| L | FS computing depth into depth layer or level > 0, refused (hangs the GPU) | 1 | 16 | STATUS | driver work (isolate, else temporary single-layer depth surface) |
+| M | IF/loop nesting deeper than the EU mask stacks, refused | 7 | 17 | STATUS | driver work (system routine or NIR flattening) |
+| N | Shader compile time over the 120 s limit (6 `graphicsfuzz.spv-*`, 1 `cov-global-loop-counter-...-large-array-elements`) | 7 Timeout | none | STATUS only; a host profile was not obtained | driver work W4 |
+| O | Per-face uncompressed views of a block-compressed cube sampled in the FS, refused (`image.sample_texture.*two_samplers_cubemap`) | 2 | none (nearest: 7) | CTS source `vktImageSampleCompressedTextureTests.cpp:313-398` | driver work: `KHR_maintenance2` is core in 1.1 |
+| P | `api.driver_properties.conformance_version` | 1 | none | | permanent until a conformance submission; waiver |
+| Q | `api.get_device_proc_addr.non_enabled` | 1 | none | host run: Pass on g4vk (shim) and on lavapipe with the 1.4.363 loader built by `-Action vulkan-tools` | environment: run the CTS with `X200_BUNDLED_LOADER=1` (hardware check), then drop the entry |
+
+Totals: closed by one driver work item W1: 351 (A-E); test-suite issues
+with source evidence: 382 (H, J); either: 96 (I); other driver work: 83
+(K, L, M, N, O); needs investigation: 11 (F, G); environment or permanent:
+2.
+
+Items 7 and 12 of the STATUS list have no baseline entry at all: see
+section 2.
+
+### 1.1 Groups the listed gaps do not explain
+
+**A: the "cube seam" failures are a non-power-of-two failure.** Every
+failing `texture.filtering.cube` case uses 63x63 or 7x7 faces with a LINEAR
+min or mag filter; the same filters on 8, 64 and 128 texel faces pass
+(`sizes.{8x8,64x64,128x128}.*`; the group has 146 passing cases), `formats.*`
+(64x64, linear across edges) passes for every format, and
+`no_edges_visible.linear` (63x63, interior only) passes. So inter-face
+filtering with `TEXCOORDMODE_CUBE` works on power-of-two faces and fails on
+others; it is not a general seam artefact. The PRM (G45 Vol. 4, 4.2.4.6
+and the SURFACE_STATE notes) states no power-of-two rule for cubes.
+Probably the sampler derives the adjoining face's texel address with a
+power-of-two assumption. Route (W1): sample cubes whose faces are not a
+power of two through the existing cube-as-2D-array path with the texels at
+face edges fetched in the shader. A probe on hardware (one face pattern, 63
+against 64) confirms it in minutes.
+
+**G: NPOT + REPEAT + linear mipmapped minification (2D).** Same flavour
+(non-power-of-two sizes, wrap at the texture edge, about 0.8 % of the
+pixels), no PRM reference. Not reproducible on the host (the simulator
+does not model the sampler). To investigate with the same probe; a shader
+`fract()` on the coordinate for such textures is the candidate lowering.
+
+**K: derivatives under the 4x emulation.** The test draws a full-screen
+quad with a NEAREST texture of the framebuffer's size and checks
+`dFdx(texture(...))` against the texel gradient. In the emulation the two
+physical pixels the EU differences are samples of one logical pixel, read
+the same texel, and give 0; doubling does not help. Smooth functions are
+right, pixel-constant ones are not. Route (W3): for a multisampled FS that
+does not run under sample shading, evaluate derivative operands at the
+logical pixel and its neighbour (re-evaluation with shifted inputs), or
+rule that it stays.
+
+**N: compile time.** STATUS records elk register allocation on fully
+unrolled fragment shaders (about 21k instructions). No STATUS item, no
+owner. Route (W4): bound loop unrolling for these shaders in the driver's
+NIR options. The host profile (gdb stack samples of
+`spv-stable-maze-O-dead-code`) failed on a mistake in the run script and
+was not repeated.
+
+**I, J, H** are explained by the CTS sources (1.2, 1.3) but had no STATUS
+item number.
+
+### 1.2 H: the store tests, by source
+
+| Family | Entries | Store without a feature check |
+|---|---|---|
+| `image.texel_view_compatible.graphic.*.texture_read` (integer views; other formats skip on "Storage view format not supported") | 176 | FS `imageStore`, `vktImageCompressionTranscodingSupport.cpp:3427-3436`; `checkSupport` `:3523` |
+| `binding_model.descriptorset_random.*frag*` | 124 | checks `vertexPipelineStoresAndAtomics` only, `vktBindingDescriptorSetRandomTests.cpp:373` |
+| `pipeline.monolithic.bind_point.*write_write` | 18 | FS SSBO store, `vktPipelineBindPointTests.cpp:189-240` |
+| `image.depth_stencil_descriptor.*` | 16 | FS `imageStore`, `vktImageDepthStencilDescriptorTests.cpp:457,575` |
+| `renderpasses.*.suballocation.{attachment_sparse_filling.input_attachment_1, low_resolution_z.fragment_shader.{atomics,image_store}, low_resolution_z.fuzz.15}` | 7 | `vktRenderPassUnusedAttachmentSparseFillingTests.cpp:340,351`; `vktRenderPassLowResolutionZTests.cpp:1615,1785-1805` |
+| `pipeline.monolithic.multisample.mixed_count.*` (4), `multisample_shader_builtin.write_sample_mask.*` (2), `push_constant.graphics_pipeline.overwrite` (1) | 7 | `vktPipelineMultisampleTests.cpp:5688`; `vktPipelineMultisampleShaderBuiltInTests.cpp:1687,1762`; `vktPipelinePushConstantTests.cpp:3007,3030` |
+| `glsl.crash_test.divbyzero_vert`, `glsl.logical_copy.initialized_struct` (amber) | 2 | SSBO written and checked with `EXPECT`, no `DEVICE_FEATURE` line |
+
+Without the feature a shader's storage variables must be `NonWritable`, so
+these tests are invalid on a device that reports the feature as false.
+Three `mixed_count` entries and `write_sample_mask.4_samples` are in the
+half of `pipeline.*` that has not run since M5b part 2.
+
+### 1.3 I and J
+
+I: the query tests create two TIMESTAMP pools and call `vkCmdWriteTimestamp`
+around every draw whatever the test type; only the `*_and_timestamps`
+types check `timestampValidBits` (and are skipped here). g4vk refuses the
+command, the command buffer fails. G4X has the PIPE_CONTROL post-sync
+timestamp write and the kernel exposes the render ring's TIMESTAMP register
+from Gen4, so W2 (timestamp queries, `timestampValidBits` non-zero) closes
+all 96 without a waiver and brings the skipped `*_and_timestamps` cases
+into the run.
+
+J: the reference gives the pixels on a triangle's diagonal exactly half of
+the colour (`multisampledColor = color * 0.5`, threshold 0.01). With the
+standard 4x pattern two samples lie on each side of a pixel diagonal. On
+the ordered 2x2 grid two samples lie on the diagonal itself and the fill
+rule puts both on the same side: coverage 1/4 or 3/4. `standardSampleLocations`
+is reported false, which the test does not consult.
+
+## 2. Gaps hidden behind NotSupported or behind missing tests
+
+Method: 517120 of the 3215124 vk-main cases (every eighth case that did
+not execute in the M6 sweep, plus the first case of every group five levels
+deep) ran on g4vk under the no-op shim; 514517 were NotSupported with 660
+distinct reasons (`toolchain/audit/notsupported.py`; results in
+`artifacts/app-audit/ns/`, git-ignored). Each reason was read against the
+Vulkan 1.1 required features, formats and limits. A skip happens before
+anything is drawn, so the shim gives the reasons the GM45 gives.
+
+Result: no skip reason traces back to a feature, format or limit that
+Vulkan 1.1 requires. The reasons are extensions and optional features
+(1.2+ functionality, geometry and tessellation, stores in VS/FS, sparse,
+YCbCr, subgroup operations beyond BASIC, 8/16/64-bit types), optional
+formats, sample counts other than 1 and 4, and limits above the required
+minimum (`maxPerStageResources` 48 is the required
+min(128, sum of the per-stage limits)). `api.info.format_properties.*`
+(225 cases, the CTS's mandatory-format table) passes in the sweep.
+
+What the CTS does not show:
+
+| # | Gap | Why no test reports it |
+|---|---|---|
+| 1 | Vertex binding stride 2048 is claimed and refused at draw time (STATUS item 12) | no vk-main case draws with the maximum stride (`vktPipelineBindVertexBuffers2Tests.cpp:1008` passes it as an ignored value) |
+| 2 | Cube views of part of a cube-layout image, and multi-layer or multi-level non-cube views of one (item 7) | no baseline entry; whether a case in the unexecuted half of `pipeline.*` reaches it is unknown |
+| 3 | Half of `pipeline.*` (about 585000 cases, 1/2 fraction) has never run on the X200s, apart from `pipeline.*.sampler.*` | sweep time; of the 2602 such cases this sample executed, the shim cannot judge the result |
+| 4 | More than 16 (sampler, texture class) pairs in a stage are refused at pipeline creation, while 16 samplers per stage are claimed and each may be used with cube, 1D and other lookups | no CTS case shares a sampler across classes at the limit |
+| 5 | A draw whose VS, FS and clip constants exceed 32 CURBE units, or whose VUE does not fit the URB, is refused (`genX_draw.c` `compute_layouts`) | never reached by the CTS; the bound against the claimed limits (128 bytes of push constants per stage, 64 output components, 8 clip distances) is not written down |
+| 6 | Uncompressed views of block-compressed images with several levels or layers, of 3D images, or as input attachments are refused in VS/FS (`KHR_maintenance2`, core in 1.1) | only the two cases of row O reach it; the multi-layer cases skip on `blockTexelViewCompatibleMultipleLayers` |
+| 7 | `dualSrcBlend` with several attachments is claimed and untested: `pipeline.*.blend.dual_source.multi_attachments.*` skips because it asks for HOST_CACHED memory | CTS assumption; not a requirement |
+| 8 | 4x multisampling is claimed with `standardSampleLocations` false; the cases that would measure coverage and positions skip on that property | emulation property; row J is the visible part |
+
+Not audited: the refusals for linear-tiling cube and 3D images against what
+the format queries report for linear tiling, and "too many dynamic buffers
+in one set" against the claimed dynamic-descriptor limits.
+
+## 3. Gaps and owners
+
+| Item | Closes | Kind | Owner |
+|---|---|---|---|
+| W1: cube lookups with texel fetches across face edges in the shader (NPOT faces, gather, integer LOD in the VS, per-texel shadow compare; then base level) | rows A-E, 351 entries; STATUS 3, 9, 10, 11, 13 | driver | texture work (gap-tex) |
+| W2: timestamp queries | row I, 96 entries | driver (optional feature) | to assign |
+| W3: derivatives under the 4x emulation, or a ruling | row K, 66 | driver / ruling | to assign |
+| W4: compile-time bound | row N, 7 | driver | to assign |
+| STATUS 16 (computed depth into layer/level > 0) | row L | driver | open |
+| STATUS 17 (mask-stack depth) | row M, 7 | driver | open |
+| STATUS 7 and row O (cube-layout views, block-texel cube faces) | 2 entries plus hidden gap 2, 6 | driver | texture work |
+| STATUS 12 (stride 2048) | hidden gap 1 | driver, or a ruling | open |
+| Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | to assign |
+| Rows H, J | 382 | waiver with the source evidence above; CTS reports are the owner's to file | owner |
+| Row Q | 1 | CTS run with the bundled loader | hardware session |
+| Rows F, G | 11 | probe on hardware | hardware session |
+| `VK_KHR_timeline_semaphore` | mpv (secondary application) | driver: emulated timeline over the binary syncobj type | to assign |
+
+## 4. Application plan
+
+Primary Quake3e with OpenArena 0.8.8; secondary mpv (jammy packages) once
+timeline semaphores exist; fallback vkQuake 1.13.1 with LibreQuake;
+emulator option PPSSPP. On the host Quake3e loads a map, runs the game
+code, renders 600 frames in the default and in the offscreen 4x/bloom/HDR
+configuration and exits cleanly, with no driver message and no validator
+finding over 3668 execbufs. Details and the candidate table:
+`docs/release-apps.md`.
+
+## 5. Remaining hardware sessions
+
+1. Applications: Quake3e/OpenArena on `:0` (picture, error state, `dmesg`,
+   frame rate at 1280x800 and lower; then `r_fbo 1` with 4x, bloom);
+   record a demo for the timedemo; the same demo on ioquake3 with crocus.
+   mpv after the timeline-semaphore change.
+2. NPOT probe for rows A and G (cube 63 against 64, 2D 31x55 REPEAT), and
+   `texture.mipmap.cubemap.max_level.linear_nearest` alone (row F).
+3. `api.get_device_proc_addr.non_enabled` with `X200_BUNDLED_LOADER=1`.
+4. The other half of `pipeline.*` (about 2 h at the measured rate), which
+   also settles the four baseline entries kept from M5b part 2.
+5. After each of W1-W4: the groups it reaches, then the full sweep that
+   regenerates the baseline for the release.
