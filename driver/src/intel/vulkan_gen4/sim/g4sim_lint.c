@@ -251,6 +251,18 @@ send_regs(const struct g4_insn *in)
    return n;
 }
 
+/* MRF registers the implied move of a send writes: m(n) and, for a
+ * compressed send (elk's SIMD16 single-operand math on G45, executed as in
+ * g4sim_exec.c), m(n+1) by the compression rule.  Before this, the lint
+ * reported MRF_UNINIT for m(n+1) of every such math send (hardware probes
+ * hw-idiv-lowered, hw-pow-lowered, SIMD16).
+ */
+static unsigned
+implied_move_regs(const struct g4_insn *in)
+{
+   return in->compression == ELK_COMPRESSION_COMPRESSED ? 2 : 1;
+}
+
 /* ------------------------------------------------------------------------
  * Mask-stack depth scan
  * ------------------------------------------------------------------------ */
@@ -741,9 +753,12 @@ lint_mrf(const struct g4_kernel *k, struct g4_env *env,
          if (nr[j] < G4_NUM_MRF)
             written_anywhere[nr[j]] |= bytes[j];
       }
-      if (is_send(in) && !g4_operand_is_null(&in->src[0]) &&
-          in->send_mrf < G4_NUM_MRF)
-         written_anywhere[in->send_mrf] = 0xffffffffu;
+      if (is_send(in) && !g4_operand_is_null(&in->src[0])) {
+         for (unsigned j = 0; j < implied_move_regs(in); j++) {
+            if (in->send_mrf + j < G4_NUM_MRF)
+               written_anywhere[in->send_mrf + j] = 0xffffffffu;
+         }
+      }
 
       if (is_flow(in) || is_eot_send(in)) {
          if (i + 1 < k->num_insns)
@@ -772,12 +787,17 @@ lint_mrf(const struct g4_kernel *k, struct g4_env *env,
 
       if (is_send(in)) {
          /* The implied move: exempt from MRF_CLOBBER (design 5.2). */
-         if (!g4_operand_is_null(&in->src[0]))
-            mrf_scan_write(k, env, s, in, in->send_mrf, 0xffffffffu,
-                           in->src[0].file == ELK_GENERAL_REGISTER_FILE &&
-                              in->src[0].nr == 0 && in->src[0].subnr == 0 &&
-                              !is_scalar_region(&in->src[0]),
-                           true);
+         if (!g4_operand_is_null(&in->src[0])) {
+            for (unsigned j = 0; j < implied_move_regs(in); j++) {
+               if (in->send_mrf + j < G4_NUM_MRF)
+                  mrf_scan_write(k, env, s, in, in->send_mrf + j, 0xffffffffu,
+                                 j == 0 &&
+                                    in->src[0].file == ELK_GENERAL_REGISTER_FILE &&
+                                    in->src[0].nr == 0 && in->src[0].subnr == 0 &&
+                                    !is_scalar_region(&in->src[0]),
+                                 true);
+            }
+         }
          const unsigned nregs = send_regs(in);
          unsigned bad = 0, first_bad = 0;
          for (unsigned j = 0; j < nregs; j++) {
