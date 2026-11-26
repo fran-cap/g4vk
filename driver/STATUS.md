@@ -1845,6 +1845,25 @@ after the dirty tracking (hw-int5: `ubo`, `tex`).
   3DSTATE_BINDING_TABLE_POINTERS, in the pointer group, which runs with
   every binding change. The command stream is the same as before (those
   unit states were packed equal and not emitted).
+* Sampler arrays are shared by contents: before an application draw
+  writes a SAMPLER_STATE array and its border colours (a binding-cache
+  miss), it looks for an array written earlier in the same binding-cache
+  epoch (ended by a state BO switch, a segment split, the render context,
+  STATE_BASE_ADDRESS and framebuffer emission) whose
+  packed dwords, Border Color Pointer aside, and border colours are equal,
+  and uses its offset instead (4 entries, LRU). Two descriptor sets that
+  differ only in their textures then give WM_STATE and VS_STATE the same
+  Sampler State Pointer, so a texture change no longer reloads the unit
+  states and PIPELINED_POINTERS (hw-int5: `tex` GPU wait 2.34 ms against
+  0.49 for `ubo`). An array is never rewritten at an offset (state BOs only
+  grow), and a new state BO starts a new epoch with its own copies.
+  Internal draws and `G4VK_DEBUG=nobindcache` do not share.
+  `G4VK_DEBUG=nosamplershare` turns it off (counter `samp_shared`); with
+  checkdirty, every shared array is read back from the state BO and
+  compared with the samplers in force (abort on a difference). g4bench
+  toggle classes `sampswap`, `sampborder` (border colour alone differing),
+  `sampcount`, `sampimm`, `sampsep` and the group `samplers`;
+  `run-toggle.sh` also compares with `nosamplershare`.
 
 ## g4sim (host EU simulator), tier 1
 

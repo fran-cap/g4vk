@@ -14,6 +14,9 @@
  * write-combined state BO.  Application draws take what an earlier draw
  * of the same execbuf and state BO wrote from the binding cache (struct
  * g4vk_bind_cache, at the end of this file) when its inputs are equal.
+ * A sampler array they write is shared by contents (emit_samplers): two
+ * entries whose sets hold equal samplers point at one array, so the unit
+ * states that point at it do not change when only the textures do.
  */
 
 #include "genX_draw.h"
@@ -324,12 +327,55 @@ write_binding_table(struct g4vk_cmd_buffer *cmd,
    return g4vk_cmd_buffer_state_commit(cmd, bt, count * 4, 32, bt_off);
 }
 
+static void
+pack_sampler(struct g4vk_cmd_buffer *cmd, uint32_t *dw,
+             const struct g4vk_sampler *s, uint32_t used, bool cube_as_array,
+             struct g4vk_address bc);
+
+static inline bool
+bind_entry_live(const struct g4vk_bind_cache *bc, uint64_t epoch)
+{
+   return epoch != 0 && epoch == bc->epoch;
+}
+
+/* G4VK_DEBUG=checkdirty (always in buildtype=debug), for a sampler array
+ * shared by contents (emit_samplers): the array at e->off is in the current
+ * state BO and holds @key, every dword but the Border Color Pointer bits
+ * (dword 2, 31:5), and each border colour it was written with holds the
+ * colour of @key.  Aborts otherwise.
+ */
+static void ATTRIBUTE_NOINLINE
+check_shared_samplers(const struct g4vk_cmd_buffer *cmd,
+                      const struct g4vk_samp_cache_entry *e,
+                      const struct g4vk_samp_key *key)
+{
+   bool ok = e->state_bo == cmd->state_bo && e->state_bo != NULL;
+   const char *map = ok ? (const char *)cmd->state_bo->bo->map : NULL;
+   for (uint32_t i = 0; ok && i < key->count; i++) {
+      uint32_t dw[G4VK_SAMPLER_STATE_DWORDS], bc[4];
+      memcpy(dw, map + e->off + i * sizeof(dw), sizeof(dw));
+      memcpy(bc, map + e->bc_off[i], sizeof(bc));
+      const uint32_t *k = key->dw + i * G4VK_SAMPLER_STATE_DWORDS;
+      ok = dw[0] == k[0] && dw[1] == k[1] && (dw[2] & 0x1f) == k[2] &&
+           dw[3] == k[3] && memcmp(bc, key->border[i], sizeof(bc)) == 0;
+   }
+   if (!ok) {
+      mesa_loge("g4vk: checkdirty: a shared sampler array (offset %u) does "
+                "not hold the samplers in force (genX_draw_bindings.c "
+                "emit_samplers)", e->off);
+      abort();
+   }
+}
+
 /* SAMPLER_STATE array of one stage, each with its border colour
- * (crocus_upload_sampler_state, GFX_VER < 6 branch).
+ * (crocus_upload_sampler_state, GFX_VER < 6 branch).  @share (application
+ * draws through the binding cache, not G4VK_DEBUG=nosamplershare): an
+ * array with the same contents written earlier in this binding-cache
+ * epoch is used again instead (struct g4vk_samp_cache_entry).
  */
 static bool
 emit_samplers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-              const struct g4vk_shader *shader, uint32_t *off)
+              const struct g4vk_shader *shader, bool share, uint32_t *off)
 {
    const struct g4vk_bind_map *map = &shader->bind;
    *off = 0;
@@ -356,7 +402,9 @@ emit_samplers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    struct {
       uint32_t bc_off;
       const struct g4vk_sampler *s;
+      float border[4];
    } samplers[G4VK_MAX_STAGE_SAMPLERS];
+   STATIC_ASSERT(GENX(SAMPLER_STATE_length) == G4VK_SAMPLER_STATE_DWORDS);
 
    /* Internal copies only fetch texels (txf); any valid sampler does. */
    static const struct g4vk_sampler internal_sampler = {
@@ -400,7 +448,8 @@ emit_samplers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
        * as they are (measured: INT_OPAQUE_WHITE as 1.0f read back
        * 0x3f800000), so integer border colours are stored as raw bits.
        */
-      float border[4] = { 0, 0, 0, 0 };
+      float *border = samplers[i].border;
+      memset(border, 0, sizeof(samplers[i].border));
       if (sampler != NULL) {
          const VkClearColorValue *bc = &sampler->vk.border_color_value;
          const bool is_int =
@@ -411,6 +460,55 @@ emit_samplers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          for (uint32_t c = 0; c < 4; c++)
             border[c] = is_int ? uif(bc->uint32[c]) : bc->float32[c];
       }
+   }
+
+   /* Sharing: the array of an earlier draw of this epoch with the same
+    * contents.  Its offset is reused and nothing is written, so the unit
+    * states that point at it (VS_STATE, WM_STATE) stay the same; an offset
+    * is never given other contents within an epoch (state BOs only grow),
+    * and the epoch ends with the state BO, so a new state BO gets its own
+    * copy.
+    */
+   struct g4vk_samp_key key;
+   key.count = 0;
+   struct g4vk_samp_cache_entry *victim = NULL;
+   if (share) {
+      key.count = map->sampler_count;
+      for (uint32_t i = 0; i < map->sampler_count; i++) {
+         memcpy(key.border[i], samplers[i].border, sizeof(key.border[i]));
+         pack_sampler(cmd, key.dw + i * GENX(SAMPLER_STATE_length),
+                      samplers[i].s, map->samplers[i].flags, cube_as_array,
+                      g4vk_abs(0));
+      }
+      const size_t dw_bytes =
+         map->sampler_count * GENX(SAMPLER_STATE_length) * 4;
+      const size_t bc_bytes = map->sampler_count * sizeof(key.border[0]);
+      struct g4vk_bind_cache *bc = &cmd->state.bind_cache;
+      for (uint32_t i = 0; i < G4VK_SAMP_CACHE_ENTRIES; i++) {
+         struct g4vk_samp_cache_entry *e = &bc->samp[i];
+         if (!bind_entry_live(bc, e->epoch)) {
+            if (victim == NULL || bind_entry_live(bc, victim->epoch))
+               victim = e;
+            continue;
+         }
+         if (e->key.count == key.count &&
+             memcmp(e->key.dw, key.dw, dw_bytes) == 0 &&
+             memcmp(e->key.border, key.border, bc_bytes) == 0) {
+            if (MESA_DEBUG || unlikely(g4vk_debug & G4VK_DEBUG_CHECKDIRTY))
+               check_shared_samplers(cmd, e, &key);
+            e->lru = ++bc->clock;
+            *off = e->off;
+            g4vk_stat_cmd(cmd, samp_shared, 1);
+            return true;
+         }
+         if (victim == NULL ||
+             (bind_entry_live(bc, victim->epoch) && e->lru < victim->lru))
+            victim = e;
+      }
+   }
+
+   for (uint32_t i = 0; i < map->sampler_count; i++) {
+      const float *border = samplers[i].border;
       g4vk_state(cmd, GENX(SAMPLER_BORDER_COLOR_STATE), 32,
                  &samplers[i].bc_off, bcs) {
          bcs.BorderColorRed = border[0];
@@ -428,88 +526,114 @@ emit_samplers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    g4vk_stat_cmd(cmd, samp_emitted, 1);
 
    for (uint32_t i = 0; i < map->sampler_count; i++) {
-      const struct g4vk_sampler *s = samplers[i].s;
-      g4vk_pack(cmd, GENX(SAMPLER_STATE),
-                dw + i * GENX(SAMPLER_STATE_length), samp) {
-         samp.BorderColorPointer = g4vk_state_addr(cmd, samplers[i].bc_off);
-         if (s == NULL) {
-            samp.SamplerDisable = true;
-            continue;
-         }
-         const bool min_linear = s->min_filter == VK_FILTER_LINEAR;
-         const bool mag_linear = s->mag_filter == VK_FILTER_LINEAR;
-         samp.MinModeFilter = min_linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST;
-         samp.MagModeFilter = mag_linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST;
-         samp.MaximumAnisotropy = RATIO21;
-         if (s->anisotropy_enable && s->max_anisotropy >= 2.0f) {
-            /* crocus_upload_sampler_state(). */
-            if (min_linear)
-               samp.MinModeFilter = MAPFILTER_ANISOTROPIC;
-            if (mag_linear)
-               samp.MagModeFilter = MAPFILTER_ANISOTROPIC;
-            samp.MaximumAnisotropy =
-               MIN2(((uint32_t)s->max_anisotropy - 2) / 2, RATIO161);
-         }
-         samp.MipModeFilter =
-            s->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? MIPFILTER_LINEAR
-                                                            : MIPFILTER_NEAREST;
-         samp.TCXAddressControlMode = translate_wrap(s->vk.address_mode_u);
-         samp.TCYAddressControlMode = translate_wrap(s->vk.address_mode_v);
-         samp.TCZAddressControlMode = translate_wrap(s->vk.address_mode_w);
-         const uint32_t used = map->samplers[i].flags;
-         if (used & G4VK_SAMPLER_USED_CUBE) {
-            /* Vulkan cube sampling is seamless and ignores the address
-             * modes; before Haswell only CUBE and CLAMP are valid for cube
-             * maps, the same on all three coordinates (crocus
-             * SAMP_CUBE_CUBE / SAMP_CUBE_CLAMP).  Measured on G45: REPEAT
-             * on a cube hangs, and so does CUBE with a shadow compare
-             * (artifacts/m5a/hangs/shadow-cube-d24s8), so compare samplers
-             * use CLAMP: no filtering across faces for those.
-             */
-            const uint32_t mode = s->compare_enable || cube_as_array ?
-                                  TCM_CLAMP : TCM_CUBE;
-            samp.TCXAddressControlMode = mode;
-            samp.TCYAddressControlMode = mode;
-            samp.TCZAddressControlMode = mode;
-         } else if (s->vk.address_mode_w ==
-                       VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&
-                    s->vk.address_mode_u !=
-                       VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&
-                    s->vk.address_mode_v !=
-                       VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
-            /* Measured on G45: a 3D lookup with only R clamping to the
-             * border returns wrong texels for 14 of 30 formats
-             * (dEQP-VK.pipeline.monolithic.sampler.view_type.3d.*
-             * clamp_to_border with U/V not border).  R clamps to the edge
-             * and the shader blends the border in (g4vk_nir_tex.c); 2D
-             * lookups ignore R.
-             */
-            samp.TCZAddressControlMode = TCM_CLAMP;
-         } else if (used & G4VK_SAMPLER_USED_1D) {
-            /* crocus SAMP_T_WRAP: T of a 1D texture wraps, so that no
-             * border texels float in.
-             */
-            samp.TCYAddressControlMode = TCM_WRAP;
-         }
-         if (min_linear) {
-            samp.UAddressMinFilterRoundingEnable = true;
-            samp.VAddressMinFilterRoundingEnable = true;
-            samp.RAddressMinFilterRoundingEnable = true;
-         }
-         if (mag_linear) {
-            samp.UAddressMagFilterRoundingEnable = true;
-            samp.VAddressMagFilterRoundingEnable = true;
-            samp.RAddressMagFilterRoundingEnable = true;
-         }
-         if (s->compare_enable)
-            samp.ShadowFunction = translate_shadow_func(s->compare_op);
-         samp.LODPreClampEnable = true;
-         samp.MinLOD = CLAMP(s->min_lod, 0.0f, 13.0f);
-         samp.MaxLOD = CLAMP(s->max_lod, 0.0f, 13.0f);
-         samp.TextureLODBias = CLAMP(s->mip_lod_bias, -16.0f, 15.0f);
-      }
+      pack_sampler(cmd, dw + i * GENX(SAMPLER_STATE_length), samplers[i].s,
+                   map->samplers[i].flags, cube_as_array,
+                   g4vk_state_addr(cmd, samplers[i].bc_off));
+   }
+
+   if (victim != NULL) {
+      struct g4vk_bind_cache *bc = &cmd->state.bind_cache;
+      victim->key.count = key.count;
+      memcpy(victim->key.dw, key.dw,
+             map->sampler_count * GENX(SAMPLER_STATE_length) * 4);
+      memcpy(victim->key.border, key.border,
+             map->sampler_count * sizeof(key.border[0]));
+      victim->off = *off;
+      victim->state_bo = cmd->state_bo;
+      for (uint32_t i = 0; i < map->sampler_count; i++)
+         victim->bc_off[i] = samplers[i].bc_off;
+      victim->epoch = bc->epoch;
+      victim->lru = ++bc->clock;
    }
    return true;
+}
+
+/* One SAMPLER_STATE at @dw for @s (NULL: disabled), used as @used
+ * (G4VK_SAMPLER_USED_*), its border colour at @bc (an absolute 0 for the
+ * contents key of sampler sharing: no relocation).
+ */
+static void
+pack_sampler(struct g4vk_cmd_buffer *cmd, uint32_t *dw,
+             const struct g4vk_sampler *s, uint32_t used, bool cube_as_array,
+             struct g4vk_address bc)
+{
+   g4vk_pack(cmd, GENX(SAMPLER_STATE), dw, samp) {
+      samp.BorderColorPointer = bc;
+      if (s == NULL) {
+         samp.SamplerDisable = true;
+         continue;
+      }
+      const bool min_linear = s->min_filter == VK_FILTER_LINEAR;
+      const bool mag_linear = s->mag_filter == VK_FILTER_LINEAR;
+      samp.MinModeFilter = min_linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST;
+      samp.MagModeFilter = mag_linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST;
+      samp.MaximumAnisotropy = RATIO21;
+      if (s->anisotropy_enable && s->max_anisotropy >= 2.0f) {
+         /* crocus_upload_sampler_state(). */
+         if (min_linear)
+            samp.MinModeFilter = MAPFILTER_ANISOTROPIC;
+         if (mag_linear)
+            samp.MagModeFilter = MAPFILTER_ANISOTROPIC;
+         samp.MaximumAnisotropy =
+            MIN2(((uint32_t)s->max_anisotropy - 2) / 2, RATIO161);
+      }
+      samp.MipModeFilter =
+         s->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? MIPFILTER_LINEAR
+                                                         : MIPFILTER_NEAREST;
+      samp.TCXAddressControlMode = translate_wrap(s->vk.address_mode_u);
+      samp.TCYAddressControlMode = translate_wrap(s->vk.address_mode_v);
+      samp.TCZAddressControlMode = translate_wrap(s->vk.address_mode_w);
+      if (used & G4VK_SAMPLER_USED_CUBE) {
+         /* Vulkan cube sampling is seamless and ignores the address
+          * modes; before Haswell only CUBE and CLAMP are valid for cube
+          * maps, the same on all three coordinates (crocus
+          * SAMP_CUBE_CUBE / SAMP_CUBE_CLAMP).  Measured on G45: REPEAT
+          * on a cube hangs, and so does CUBE with a shadow compare
+          * (artifacts/m5a/hangs/shadow-cube-d24s8), so compare samplers
+          * use CLAMP: no filtering across faces for those.
+          */
+         const uint32_t mode = s->compare_enable || cube_as_array ?
+                               TCM_CLAMP : TCM_CUBE;
+         samp.TCXAddressControlMode = mode;
+         samp.TCYAddressControlMode = mode;
+         samp.TCZAddressControlMode = mode;
+      } else if (s->vk.address_mode_w ==
+                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&
+                 s->vk.address_mode_u !=
+                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&
+                 s->vk.address_mode_v !=
+                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
+         /* Measured on G45: a 3D lookup with only R clamping to the
+          * border returns wrong texels for 14 of 30 formats
+          * (dEQP-VK.pipeline.monolithic.sampler.view_type.3d.*
+          * clamp_to_border with U/V not border).  R clamps to the edge
+          * and the shader blends the border in (g4vk_nir_tex.c); 2D
+          * lookups ignore R.
+          */
+         samp.TCZAddressControlMode = TCM_CLAMP;
+      } else if (used & G4VK_SAMPLER_USED_1D) {
+         /* crocus SAMP_T_WRAP: T of a 1D texture wraps, so that no
+          * border texels float in.
+          */
+         samp.TCYAddressControlMode = TCM_WRAP;
+      }
+      if (min_linear) {
+         samp.UAddressMinFilterRoundingEnable = true;
+         samp.VAddressMinFilterRoundingEnable = true;
+         samp.RAddressMinFilterRoundingEnable = true;
+      }
+      if (mag_linear) {
+         samp.UAddressMagFilterRoundingEnable = true;
+         samp.VAddressMagFilterRoundingEnable = true;
+         samp.RAddressMagFilterRoundingEnable = true;
+      }
+      if (s->compare_enable)
+         samp.ShadowFunction = translate_shadow_func(s->compare_op);
+      samp.LODPreClampEnable = true;
+      samp.MinLOD = CLAMP(s->min_lod, 0.0f, 13.0f);
+      samp.MaxLOD = CLAMP(s->max_lod, 0.0f, 13.0f);
+      samp.TextureLODBias = CLAMP(s->mip_lod_bias, -16.0f, 15.0f);
+   }
 }
 
 /* SURFACE_STATE Color Buffer Component Write Disables: A = 8, R = 4,
@@ -695,12 +819,6 @@ emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
  * take the uncached path and leave the entries alone; their state lands
  * at new offsets and does not touch what the entries point at.
  * ------------------------------------------------------------------------ */
-
-static inline bool
-bind_entry_live(const struct g4vk_bind_cache *bc, uint64_t epoch)
-{
-   return epoch != 0 && epoch == bc->epoch;
-}
 
 /* The key of @shader's resources for this draw.  False: not cacheable
  * (a set the bind map refers to is not bound, and the uncached path then
@@ -925,6 +1043,7 @@ emit_bindings_cached(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    uint32_t *bt[2] = { &out->vs_bt, &out->fs_bt };
    uint32_t *bt_count[2] = { &out->vs_bt_count, &out->fs_bt_count };
    uint32_t *samp[2] = { &out->vs_samp, &out->fs_samp };
+   const bool share = !(g4vk_debug & G4VK_DEBUG_NOSAMPLERSHARE);
 
    /* Render targets first, as on the uncached path (the refusals come in
     * the same order).
@@ -959,7 +1078,8 @@ emit_bindings_cached(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          return false;
    }
    for (uint32_t s = 0; s < 2; s++) {
-      if (hit[s] == NULL && !emit_samplers(cmd, ds, shaders[s], samp[s]))
+      if (hit[s] == NULL &&
+          !emit_samplers(cmd, ds, shaders[s], share, samp[s]))
          return false;
    }
 
@@ -1032,8 +1152,8 @@ emit_bindings_uncached(struct g4vk_cmd_buffer *cmd,
           emit_stage_surfaces(cmd, ds, ds->fs, ss, out->fs_sizes) &&
           write_binding_table(cmd, ds->fs, rt_ss, ss, &out->fs_bt,
                               &out->fs_bt_count) &&
-          emit_samplers(cmd, ds, ds->vs, &out->vs_samp) &&
-          emit_samplers(cmd, ds, ds->fs, &out->fs_samp);
+          emit_samplers(cmd, ds, ds->vs, false, &out->vs_samp) &&
+          emit_samplers(cmd, ds, ds->fs, false, &out->fs_samp);
 }
 
 bool

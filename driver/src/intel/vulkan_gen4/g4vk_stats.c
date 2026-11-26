@@ -35,6 +35,7 @@ static const struct debug_control debug_control[] = {
    { "nofpowlower", G4VK_DEBUG_NOFPOWLOWER },
    { "nodirty", G4VK_DEBUG_NODIRTY },
    { "checkdirty", G4VK_DEBUG_CHECKDIRTY },
+   { "nosamplershare", G4VK_DEBUG_NOSAMPLERSHARE },
    { NULL, 0 },
 };
 

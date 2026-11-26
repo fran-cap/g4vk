@@ -1239,12 +1239,35 @@ struct g4vk_rt_cache_entry {
    uint32_t ss[G4VK_MAX_RTS];
 };
 
+/* Sampler sharing (genX_draw_bindings.c emit_samplers): a SAMPLER_STATE
+ * array written in this epoch, by its contents: the packed dwords with
+ * Border Color Pointer 0, and the border colour of each entry.
+ */
+#define G4VK_SAMP_CACHE_ENTRIES 4
+#define G4VK_SAMPLER_STATE_DWORDS 4   /* GENX(SAMPLER_STATE_length) */
+struct g4vk_samp_key {
+   uint32_t count;
+   uint32_t dw[G4VK_MAX_STAGE_SAMPLERS * G4VK_SAMPLER_STATE_DWORDS];
+   uint32_t border[G4VK_MAX_STAGE_SAMPLERS][4];   /* float bits */
+};
+
+struct g4vk_samp_cache_entry {
+   uint64_t epoch;
+   uint32_t lru;
+   uint32_t off;                    /* the array in the state BO */
+   struct g4vk_samp_key key;        /* count entries used */
+   /* checkdirty: where the array and its border colours were written. */
+   const struct g4vk_batch_bo *state_bo;
+   uint32_t bc_off[G4VK_MAX_STAGE_SAMPLERS];
+};
+
 struct g4vk_bind_cache {
    uint64_t epoch;
    uint64_t rt_ids;                 /* the last id handed out */
    uint32_t clock;                  /* LRU stamps */
    struct g4vk_bind_cache_entry stage[2][G4VK_BIND_CACHE_ENTRIES];
    struct g4vk_rt_cache_entry rt[G4VK_RT_CACHE_ENTRIES];
+   struct g4vk_samp_cache_entry samp[G4VK_SAMP_CACHE_ENTRIES];
 };
 
 /* ---- End of the binding cache ------------------------------------------- */

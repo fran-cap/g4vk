@@ -55,6 +55,9 @@
  *                 and compares it with what is in force, and aborts with
  *                 the name of the first group that differs (a missing
  *                 dirty bit).  Always on in buildtype=debug (MESA_DEBUG).
+ *   nosamplershare  no sharing of sampler arrays by contents: every binding
+ *                 cache miss writes its own SAMPLER_STATE array and border
+ *                 colours, as before (genX_draw_bindings.c emit_samplers).
  *
  * noidivlower and nofpowlower change the compiled code, so they are taken
  * from the first parse in the process (the first physical device, before
@@ -106,6 +109,10 @@
  *                       because an earlier draw's copy is used again
  *   samp_emitted, samp_reused   sampler arrays (one per stage with
  *                       samplers) written, and taken from an earlier draw
+ *   samp_shared         sampler arrays not written because an array with the
+ *                       same contents is in the state BO already (sampler
+ *                       sharing, genX_draw_bindings.c; counted in neither
+ *                       of the two above)
  *   get_programs, signature_hits     program lookups per draw, and those
  *                       answered by the signature cache
  *   draw_ns             inside emit_draw (G4VK_PERF=2 only)
@@ -129,7 +136,7 @@
    X(skip_cc_color) X(skip_bias_clamp) X(skip_ve) X(skip_vb) X(skip_ib)     \
    X(skip_bindings)                                                         \
    X(bt_emitted) X(bt_reused) X(ss_packed) X(ss_copied) X(ss_reused)        \
-   X(samp_emitted) X(samp_reused)                                           \
+   X(samp_emitted) X(samp_reused) X(samp_shared)                            \
    X(get_programs) X(signature_hits)                                        \
    X(draw_ns)
 
@@ -205,6 +212,7 @@ extern uint32_t g4vk_debug;
 /* (12 to 18 are reserved.) */
 #define G4VK_DEBUG_NODIRTY      (1u << 19)
 #define G4VK_DEBUG_CHECKDIRTY   (1u << 20)
+#define G4VK_DEBUG_NOSAMPLERSHARE (1u << 21)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 
