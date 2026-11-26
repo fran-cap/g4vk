@@ -3,14 +3,17 @@
 
 Runs workloads (fixed chunks of a dEQP-VK case list, or single commands
 such as g4bench) under the modelling drm-shim libg4vk_val_drm_shim.so in up
-to three modes per workload:
+to four modes per workload:
 
     A  caches on, G4VAL_MOVE=none        rules over every capture, record
     B  G4VK_DEBUG=<uncached>, move none  rules over every capture, record
     E  caches on, G4VAL_MOVE=evict:7     rules over every capture
+    N  G4VK_DEBUG=nodirty, move none     rules over every capture, record
 
-and per workload compares the records of A and B (g4vk-batchcheck diff).
-A workload whose A/B records differ is run in mode A once more (A2): an
+and per workload compares the records of A with B and with N
+(g4vk-batchcheck diff, per draw: N packs every group of every draw, A only
+those the dirty tracking marks).
+A workload whose A/B or A/N records differ is run in mode A once more (A2): an
 A/A2 difference means the workload itself is not deterministic (reported
 as UNSTABLE, not as a cache bug).
 
@@ -390,19 +393,26 @@ class Runner:
             r, rr, _ = self.run_mode(wl, mode)
             res[mode] = r
             recs[mode] = rr
-        verdict = None
-        if "A" in recs and "B" in recs:
-            verdict, note = self.diff(wl, recs["A"], recs["B"], "A-B")
-            entry = {"workload": wl["name"], "verdict": verdict, "note": note}
+        verdicts = []
+        control = None
+        # A-B: the caches off; A-N: the dirty tracking off.
+        for other in ("B", "N"):
+            if "A" not in recs or other not in recs:
+                continue
+            pair = "A-" + other
+            verdict, note = self.diff(wl, recs["A"], recs[other], pair)
+            entry = {"workload": wl["name"], "pair": pair, "verdict": verdict, "note": note}
             if verdict in ("DIFF", "STRUCTURE"):
-                # Nondeterminism control: A once more.
-                _, ra2, _ = self.run_mode(dict(wl, name=wl["name"] + "~A2"), "A")
-                v2, n2 = self.diff(wl, recs["A"], ra2, "A-A2")
-                entry["control"] = v2
-                entry["control_note"] = n2
-                if v2 != "EQUAL":
+                # Nondeterminism control: A once more (once per workload).
+                if control is None:
+                    _, ra2, _ = self.run_mode(dict(wl, name=wl["name"] + "~A2"), "A")
+                    control = self.diff(wl, recs["A"], ra2, "A-A2")
+                entry["control"], entry["control_note"] = control
+                if control[0] != "EQUAL":
                     entry["verdict"] = verdict = "UNSTABLE"
             self.emit("diff", entry)
+            verdicts.append("%s %s" % (pair, verdict))
+        verdict = ", ".join(verdicts) or None
         if not self.cfg.get("keep_work"):
             shutil.rmtree(os.path.join(self.work, wl["name"]), ignore_errors=True)
             shutil.rmtree(os.path.join(self.work, wl["name"] + "~A2"), ignore_errors=True)

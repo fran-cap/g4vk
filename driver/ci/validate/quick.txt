@@ -1,5 +1,5 @@
 # g4val quick tier (toolchain/validate.sh --tier quick): about 10 minutes
-# in the toolchain container with 2 jobs, modes A, B and E.  Format:
+# in the toolchain container with 2 jobs, modes A, B, E and N.  Format:
 # toolchain/validate/make_config.py.  The sampling ("every N") is chosen
 # so that each area of the driver's command stream is reached: blits and
 # copies (BLT engine and the internal draws), clears, render passes and
@@ -36,6 +36,8 @@ deqp query      dEQP-VK\.query_pool\.occlusion_query\..*              4
 deqp sync       dEQP-VK\.synchronization\.op\.single_queue\..*        40
 deqp ubo        dEQP-VK\.ubo\..*                                      40
 deqp binding    dEQP-VK\.binding_model\.shader_access\..*             40
+# Dynamic offsets: an input of the dirty tracking no g4bench class changes.
+deqp dynoff     dEQP-VK\.pipeline\.monolithic\.dynamic_offset\..*     20
 
 # g4bench: every draws variant and every toggle class.
 g4bench draws-64-same       draws 64 same 2
@@ -66,6 +68,9 @@ g4bench toggle-clear        toggle clear 1
 g4bench toggle-indirect     toggle indirect 1
 g4bench toggle-descalt      toggle descalt 1
 g4bench toggle-descupd      toggle descupd 1
+g4bench toggle-redund       toggle redund 1
+g4bench toggle-stencilmask  toggle stencilmask 1
+g4bench toggle-pcpart       toggle pcpart 1
 g4bench toggle-stenciltest  toggle stenciltest 1
 g4bench toggle-depthtest    toggle depthtest 1
 g4bench toggle-biasline     toggle biasline 1

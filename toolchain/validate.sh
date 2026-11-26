@@ -20,7 +20,7 @@
 #
 # Exit status: 0 clean; otherwise a sum of
 #   1  findings above WARN outside the waivers
-#   2  differential DIFF (or STRUCTURE) between modes A and B
+#   2  differential DIFF (or STRUCTURE) between modes A and B, or A and N
 #   4  a crash or timeout outside the crash baseline
 # and 8 alone for a setup error (no build, no deqp-vk, runner failure).
 # Results: $X200_OUT/validate/<build>/<UTC time>/ (artifacts\validate\ on
@@ -40,7 +40,9 @@ usage: validate.sh [options]
   --tier quick|full   case list driver/ci/validate/<tier>.txt (default quick)
   --cases FILE        another case list (same format)
   --only REGEX        only workloads whose name matches
-  --modes LIST        comma-separated subset of A,B,E (default A,B,E)
+  --modes LIST        comma-separated subset of A,B,E,N (default A,B,E,N;
+                      N: G4VK_DEBUG=nodirty, its stream compared with A's)
+  --debug-a FLAGS     G4VK_DEBUG of modes A and E (e.g. checkdirty)
   --chunk N           dEQP cases per process (default 150)
   --jobs N            parallel workloads (default 2)
   --timeout S         seconds without output before a process is killed (120)
@@ -52,7 +54,8 @@ usage: validate.sh [options]
 EOF
 }
 
-MARCH="${X200_MARCH:-core2}" TIER=quick CASES="" ONLY="" MODES="A,B,E" CHUNK=150
+MARCH="${X200_MARCH:-core2}" TIER=quick CASES="" ONLY="" MODES="A,B,E,N" CHUNK=150
+DEBUG_A=""
 JOBS=2 TIMEOUT=120 BUILD="" NOBUILD=0 KEEP=0
 DRIVER="${X200_DRIVER_DIR:-/driver}"
 while [ $# -gt 0 ]; do
@@ -61,6 +64,7 @@ while [ $# -gt 0 ]; do
     --cases) CASES="$2"; shift 2 ;;
     --only) ONLY="$2"; shift 2 ;;
     --modes) MODES="$2"; shift 2 ;;
+    --debug-a) DEBUG_A="$2"; shift 2 ;;
     --chunk) CHUNK="$2"; shift 2 ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --timeout) TIMEOUT="$2"; shift 2 ;;
@@ -141,6 +145,7 @@ python3 "$X200_TOOLCHAIN_DIR/validate/make_config.py" \
   --out "$OUT" --work "$WORK/w" --check "$CHECK" --waivers "$WAIVERS" \
   --crashes "$CRASHES" --shim "$SHIM" --icd "$ICD" --lib "$LIB" \
   --deqp "$DEQP_VK" --deqp-dir "$DEQP_DIR" --g4bench "$G4B/g4bench" \
+  --debug-a "$DEBUG_A" \
   > "$OUT/config.json" || die "case list $CASES: see above"
 
 T_RUN=$SECONDS
@@ -152,7 +157,7 @@ T_RUN=$((SECONDS - T_RUN))
 # --- summary ------------------------------------------------------------------------
 STATUS=0
 python3 "$X200_TOOLCHAIN_DIR/validate/summarize.py" "$OUT" \
-  "build $T_BUILD s, workloads $T_RUN s, case list $CASES, modes $MODES, g4vk-$TREE_SHA" || STATUS=$?
+  "build $T_BUILD s, workloads $T_RUN s, case list $CASES, modes $MODES${DEBUG_A:+ (A: G4VK_DEBUG=$DEBUG_A)}, g4vk-$TREE_SHA" || STATUS=$?
 [ "$KEEP" = "1" ] || rm -rf "$WORK"
 cat "$OUT/summary.txt"
 echo "results: $OUT"

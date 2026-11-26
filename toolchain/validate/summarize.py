@@ -93,24 +93,32 @@ def main():
     for rule, n in sorted(wn.items()):
         lines.append("   WARN %s x%d (informational)" % (rule, n))
 
-    # 2. differential
-    v = collections.Counter(d["verdict"] for d in diffs)
+    # 2. differential: A-B (caches off), A-N (dirty tracking off)
     bad_diff = [d for d in diffs if d["verdict"] in ("DIFF", "STRUCTURE")]
-    unstable = [d for d in diffs if d["verdict"] == "UNSTABLE"]
     for d in diffs:
         if d["verdict"] == "ERROR":
-            setup.append("diff error in %s: %s" % (d["workload"], d.get("note", "")))
-    lines.append("")
-    lines.append("2. differential A/B: " + (", ".join("%s %d" % kv for kv in sorted(v.items())) or "not run"))
-    for d in bad_diff:
-        lines.append("   %s %s: %s (diff/%s-A-B.txt)" % (d["verdict"], d["workload"], d.get("note", ""), d["workload"]))
-    for d in diffs:
-        if d["verdict"] == "DATA":
-            lines.append("   DATA %s: only the contents of objects differ, the command streams agree "
-                         "(not counted; diff/%s-A-B.txt)" % (d["workload"], d["workload"]))
-    for d in unstable:
-        lines.append("   UNSTABLE %s: A/A2 %s (not counted: the workload is not deterministic)" % (
-            d["workload"], d.get("control")))
+            setup.append("diff error in %s %s: %s" % (
+                d["workload"], d.get("pair", "A-B"), d.get("note", "")))
+    pairs = sorted({d.get("pair", "A-B") for d in diffs}) or ["A-B"]
+    for pair in pairs:
+        pd = [d for d in diffs if d.get("pair", "A-B") == pair]
+        v = collections.Counter(d["verdict"] for d in pd)
+        what = {"A-B": "caches off", "A-N": "dirty tracking off"}.get(pair, "")
+        lines.append("")
+        lines.append("2. differential %s (%s): " % (pair.replace("-", "/"), what) +
+                     (", ".join("%s %d" % kv for kv in sorted(v.items())) or "not run"))
+        for d in pd:
+            if d["verdict"] in ("DIFF", "STRUCTURE"):
+                lines.append("   %s %s: %s (diff/%s-%s.txt)" % (
+                    d["verdict"], d["workload"], d.get("note", ""), d["workload"], pair))
+        for d in pd:
+            if d["verdict"] == "DATA":
+                lines.append("   DATA %s: only the contents of objects differ, the command streams "
+                             "agree (not counted; diff/%s-%s.txt)" % (d["workload"], d["workload"], pair))
+        for d in pd:
+            if d["verdict"] == "UNSTABLE":
+                lines.append("   UNSTABLE %s: A/A2 %s (not counted: the workload is not "
+                             "deterministic)" % (d["workload"], d.get("control")))
 
     # 3. movement and crashes
     lines.append("")

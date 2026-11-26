@@ -22,13 +22,16 @@ import re
 import sys
 
 DEBUG_B = "nostatecache,noprogcache,forcereloc,nobindcache"
+# Mode N: the dirty tracking off (every group of every draw packed and
+# compared, as before it); its stream must equal mode A's per draw.
+DEBUG_N = "nodirty"
 
 
 def main():
     ap = argparse.ArgumentParser()
     for a in ("cases", "mustpass", "only", "modes", "out", "work", "check",
               "waivers", "crashes", "shim", "icd", "lib", "deqp", "deqp-dir",
-              "g4bench"):
+              "g4bench", "debug-a"):
         ap.add_argument("--" + a, default="")
     ap.add_argument("--chunk", type=int, default=150)
     ap.add_argument("--jobs", type=int, default=2)
@@ -96,10 +99,14 @@ def main():
                 "LD_LIBRARY_PATH": a.lib, "MESA_DEBUG": "silent",
                 "G4VAL_CAPTURE_MAXBO": "4096"},
         "modes": {
-            "A": {"env": {"G4VAL_MOVE": "none", "G4VK_DEBUG": ""}, "record": True, "debug": ""},
+            # --debug-a: G4VK_DEBUG of mode A (checkdirty runs).
+            "A": {"env": {"G4VAL_MOVE": "none", "G4VK_DEBUG": a.debug_a}, "record": True,
+                  "debug": a.debug_a},
             "B": {"env": {"G4VAL_MOVE": "none", "G4VK_DEBUG": DEBUG_B}, "record": True,
                   "debug": DEBUG_B},
-            "E": {"env": {"G4VAL_MOVE": "evict:7", "G4VK_DEBUG": ""}, "record": False},
+            "E": {"env": {"G4VAL_MOVE": "evict:7", "G4VK_DEBUG": a.debug_a}, "record": False},
+            "N": {"env": {"G4VAL_MOVE": "none", "G4VK_DEBUG": DEBUG_N}, "record": True,
+                  "debug": DEBUG_N},
         },
         "default_modes": [m for m in a.modes.split(",") if m],
         "workloads": workloads,
