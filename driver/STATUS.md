@@ -1899,6 +1899,56 @@ after the dirty tracking (hw-int5: `ubo`, `tex`).
   checked with the groups listed below before any becomes the default;
   the render context and STATE_BASE_ADDRESS stay once per execbuf (no
   hardware contexts on Gen4).
+* Host record time, noop drm-shim, g4bench `draws 1000`, 300 frames,
+  median of five, ns per draw (main da1fcb9 / this round /
+  `nosamplershare,nodynskip`): `same` 20 / 20 / 20; `pc` 50 / 50 / 50;
+  `ubo` 215 / 108 / 108; `vb` 39 / 40 / 40; `pipe` 550 / 470 / 530; `tex`
+  300 / 134 / 326; `texsame` 20 / 20 / 20; `all` 630 / 569 / 620;
+  `rebind` 28 / 29 / 29. A build with the first two changes only gave
+  `ubo` 130 and `tex` 159 (the unit-state narrowing alone was not built;
+  `ubo` has no sampler, so its gain is that change's). Sampler sharing
+  alone is worth 326 to 134 on `tex` (WM_STATE emitted 4 times in 30
+  frames instead of 30030, relocations 106 instead of 270990: on the
+  X200s the unit reloads behind the GPU wait go away); the pipeline-bind
+  change `pipe` 530 to 470 and `all` 620 to 569 (594 of 600 binds
+  narrowed, the rest full or skipped).
+* Host checks on the final tree (g4vk-479f31a44138): zero warnings;
+  simtest PASS; g4val quick tier CLEAN (A/B EQUAL 280 DATA 6, A/N EQUAL
+  281 DATA 5, as before: mode B has no binding cache and so no sampler
+  sharing, and the differential compares what each draw's state resolves
+  to, so a shared array at another offset compares equal); the quick tier
+  with checkdirty in mode A CLEAN (no abort; every shared sampler array
+  read back, every skipped or narrowed pipeline bind compared with the
+  full copy); checkdirty over every g4bench draws variant (2 and 16 sets)
+  and toggle class, the new ones included: no abort, no refusal. The quick
+  tier with all five `x*` switches in mode A: no rule finding above WARN,
+  A/N EQUAL 277 DATA 9 (contents of objects the shim never wrote), O-15
+  (an execbuf without its own MI_FLUSH after its last draw, ruled not
+  required on Gen4) 12616 against 10854 without them: `xtailflush` takes
+  effect. On the host the switches show as one MI_FLUSH less per frame
+  with `xfbflush` and 1.6 KB less batch per 100 frames with `xsbatexinv`.
+  One earlier quick-tier run (before the pipeline-bind change) lost
+  `image.sample_cubemap.write_face_0` to SIGKILL in all four modes,
+  including B; it passed in every later run (host memory, not reproduced).
+* Hardware to run (integrator): g4bench `run-perf.sh`, `run-toggle.sh`
+  (now with the `noshare` mode and the sampler classes and `pipedyn`) and
+  `run-bindcache.sh` with image compare; perfvfy all modes including
+  ksweep; `draws 1000` same/pc/ubo/vb/pipe/tex/texsame/all/rebind/one and
+  `draws 10` against crocus; each `x*` switch alone on `draws 10 same`,
+  `one`, vkcube and vkmark (by exclusion), then with checkdirty; dEQP
+  `texture.*`, `binding_model.*`, `pipeline.*sampler*`, a `pipeline.*`
+  fraction, `dynamic_state.*`, `draw.*`, a `glsl.*` fraction, also with
+  `G4VK_DEBUG=checkdirty`; vkcube and vkmark. A regression from sampler
+  sharing shows as a cell of a sampler toggle image or a textured dEQP
+  case that takes another draw's filter, LOD range or border colour and
+  passes with `nosamplershare`, or a checkdirty abort "a shared sampler
+  array"; from the pipeline-bind change as a draw with an earlier
+  pipeline's static state (blend, cull, stencil masks, viewport count)
+  that passes with `nodynskip`, or the checkdirty abort "pipeline bind
+  leaves other dynamic state"; from the unit-state narrowing as a stale
+  binding-table entry count (a texture or UBO read as null) that passes
+  with `nodirty`; from an `x*` switch as stale render-cache or texture
+  data at a frame or segment boundary, or a GPU hang.
 
 ## g4sim (host EU simulator), tier 1
 
