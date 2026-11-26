@@ -1883,6 +1883,22 @@ after the dirty tracking (hw-int5: `ubo`, `tex`).
   g4bench toggle class `pipedyn` (a static compare mask restored by a bind
   after a dynamic one changed it, without a draw in between);
   `run-toggle.sh` compares with `nosamplershare,nodynskip`.
+* Per-frame fixed cost (`draws 10` 0.214 against crocus 0.183 ms, `one`
+  0.341 against 0.276): experiment switches only, defaults unchanged.
+  A frame of g4bench records four flushes before its first triangle and
+  after its last: the render pass's barrier (MI_FLUSH), the render
+  context's MI_FLUSH, the framebuffer's MI_FLUSH, and the barrier at the
+  end of the pass; the kernel (v6.8 `gen3_emit_breadcrumb`,
+  `ring_request_alloc`) flushes after and invalidates before every batch.
+  `G4VK_DEBUG=xflushdedup` (an MI_FLUSH right after one with at least its
+  invalidation), `xfbflush` (the framebuffer's MI_FLUSH right after the
+  render context), `xsplitflush` (the barrier at a segment split),
+  `xtailflush` (a barrier that ends the command buffer), `xsbatexinv`
+  (STATE_BASE_ADDRESS's texture cache invalidate right after the render
+  context's). Each is to be measured by exclusion on the X200s and
+  checked with the groups listed below before any becomes the default;
+  the render context and STATE_BASE_ADDRESS stay once per execbuf (no
+  hardware contexts on Gen4).
 
 ## g4sim (host EU simulator), tier 1
 

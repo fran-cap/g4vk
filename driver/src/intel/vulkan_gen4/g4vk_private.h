@@ -1434,6 +1434,18 @@ struct g4vk_cmd_buffer {
       uint64_t draw_ctx[G4VK_DRAW_CTX_QWORDS];
       /* Pipeline dynamic state in force (struct g4vk_dyn_track). */
       struct g4vk_dyn_track dyn;
+      /* Experiment switches xflushdedup and xtailflush (g4vk_stats.h):
+       * where the last MI_FLUSH and the last barrier end in the batch.
+       */
+      struct {
+         const struct g4vk_batch_bo *batch;
+         uint32_t used;
+         bool invalidate;
+      } flush_at;
+      struct {
+         const struct g4vk_batch_bo *batch;
+         uint32_t start, end;
+      } barrier_at;
    } state;
 
    struct {

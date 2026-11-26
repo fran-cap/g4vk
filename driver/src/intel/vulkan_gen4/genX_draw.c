@@ -413,6 +413,7 @@ emit_state_base_address(struct g4vk_cmd_buffer *cmd, bool flush)
     */
    if (flush)
       g4vk_emit_mi_flush(cmd, true);
+   const bool after_context = !flush;
    /* General State Base Address 0: unit states, kernels, viewports,
     * samplers, scratch and CURBE are addressed by relocated absolute
     * addresses.  Surface State Base Address is the current state BO.
@@ -438,8 +439,11 @@ emit_state_base_address(struct g4vk_cmd_buffer *cmd, bool flush)
     * G4B_SETS=4 and the binding cache, whose surfaces stay at low offsets
     * and stay cached).  Only after PIPELINE_SELECT, which
     * emit_render_context has emitted before any of this.
+    * G4VK_DEBUG=xsbatexinv (experiment, off by default): left out right
+    * after the render context's own texture cache invalidate.
     */
-   g4vk_emit_texture_cache_invalidate(cmd);
+   if (likely(!(after_context && (g4vk_debug & G4VK_DEBUG_XSBATEXINV))))
+      g4vk_emit_texture_cache_invalidate(cmd);
    cmd->state.sba_valid = true;
    /* A2: PIPELINED_POINTERS and BINDING_TABLE_POINTERS follow every
     * STATE_BASE_ADDRESS.  Every place that clears sba_valid invalidates
@@ -493,13 +497,18 @@ emit_urb_fence(struct g4vk_cmd_buffer *cmd, const struct urb_layout *l)
  * depth buffer change never overlaps rendering to the previous one.
  */
 static void
-emit_framebuffer(struct g4vk_cmd_buffer *cmd)
+emit_framebuffer(struct g4vk_cmd_buffer *cmd, bool after_context)
 {
    struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
    const struct isl_device *isl_dev = &device->physical->isl_dev;
    const struct g4vk_rendering *r = &cmd->state.rendering;
 
-   g4vk_emit_mi_flush(cmd, false);
+   /* G4VK_DEBUG=xfbflush (experiment, off by default): left out when the
+    * render context was emitted in the same prologue (@after_context):
+    * nothing has rendered since its MI_FLUSH.
+    */
+   if (likely(!(after_context && (g4vk_debug & G4VK_DEBUG_XFBFLUSH))))
+      g4vk_emit_mi_flush(cmd, false);
 
    if (r->ds.image != NULL) {
       struct g4vk_image *image = r->ds.image;
@@ -747,7 +756,7 @@ emit_draw_prologue(struct g4vk_cmd_buffer *cmd)
    if (!cmd->state.sba_valid)
       emit_state_base_address(cmd, !flushed);
    if (!cmd->state.fb_emitted)
-      emit_framebuffer(cmd);
+      emit_framebuffer(cmd, flushed);
 }
 
 /* ------------------------------------------------------------------------

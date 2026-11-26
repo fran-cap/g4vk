@@ -110,10 +110,19 @@ genX(cmd_buffer_emit_barrier)(struct g4vk_cmd_buffer *cmd)
     * to emit_render_context (genX_draw.c), which every segment's first
     * draw runs.
     */
+   const struct g4vk_batch_bo *batch = cmd->current;
+   const uint32_t start = batch != NULL ? batch->used : 0;
    g4vk_emit_mi_flush(cmd, true);
    if (cmd->state.render_ready)
       g4vk_emit_texture_cache_invalidate(cmd);
    g4vk_stat_cmd(cmd, barriers, 1);
+   /* G4VK_DEBUG=xtailflush (g4vk_EndCommandBuffer). */
+   if (unlikely(g4vk_debug & G4VK_DEBUG_XTAILFLUSH)) {
+      const bool same = batch != NULL && cmd->current == batch;
+      cmd->state.barrier_at.batch = same ? batch : NULL;
+      cmd->state.barrier_at.start = start;
+      cmd->state.barrier_at.end = same ? batch->used : 0;
+   }
 }
 
 void

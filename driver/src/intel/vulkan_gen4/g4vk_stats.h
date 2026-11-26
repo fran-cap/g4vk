@@ -62,6 +62,21 @@
  *                 state with the runtime's full compare, as before
  *                 (g4vk_shader.c g4vk_cmd_set_dynamic_graphics_state).
  *
+ * Experiment switches for the per-frame fixed cost, off by default; each
+ * leaves out one flush that the kernel's flushes around every batch
+ * (v6.8 gen3_emit_breadcrumb: MI_FLUSH before the seqno write;
+ * ring_request_alloc: MI_FLUSH | MI_INVALIDATE_ISP before the batch) or a
+ * neighbouring flush already covers.  For measurement by exclusion on the
+ * X200s only, until hardware shows each one safe:
+ *   xflushdedup   an MI_FLUSH right after one with at least its
+ *                 invalidation (a barrier, then the render context).
+ *   xfbflush      the framebuffer's MI_FLUSH when the render context was
+ *                 emitted in the same draw prologue.
+ *   xsplitflush   the barrier at a segment split.
+ *   xtailflush    a barrier that is the last command of the command
+ *                 buffer (the end of a render pass).
+ *   xsbatexinv    STATE_BASE_ADDRESS's texture cache invalidate right
+ *                 after the render context's. *
  * noidivlower and nofpowlower change the compiled code, so they are taken
  * from the first parse in the process (the first physical device, before
  * its compiler is set up) and never change afterwards; they are part of
@@ -222,6 +237,12 @@ extern uint32_t g4vk_debug;
 #define G4VK_DEBUG_CHECKDIRTY   (1u << 20)
 #define G4VK_DEBUG_NOSAMPLERSHARE (1u << 21)
 #define G4VK_DEBUG_NODYNSKIP    (1u << 22)
+/* Experiment switches (see above), off by default. */
+#define G4VK_DEBUG_XFLUSHDEDUP  (1u << 23)
+#define G4VK_DEBUG_XFBFLUSH     (1u << 24)
+#define G4VK_DEBUG_XSPLITFLUSH  (1u << 25)
+#define G4VK_DEBUG_XTAILFLUSH   (1u << 26)
+#define G4VK_DEBUG_XSBATEXINV   (1u << 27)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 
