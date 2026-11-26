@@ -577,9 +577,16 @@ g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
       return NULL;
    }
 
+   /* An input attachment is read with a 2D fetch of one layer
+    * (lower_tex_binding), and Vulkan allows only 2D and 2D array views
+    * there (SubpassData).  A cube view reaching this path (invalid usage)
+    * is packed as the 2D surface of its base face, never as a cube: one
+    * layer of a SURFTYPE_CUBE has no Depth encoding (array_len / 6 - 1).
+    */
    isl_surf_usage_flags_t usage = ISL_SURF_USAGE_TEXTURE_BIT;
-   if (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
-       view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+   if (!input_attachment &&
+       (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+        view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)) {
       /* docs/research/07 D8: Gen4 cube maps are a 6-deep 3D-like layout
        * and MinimumArrayElement does not work for them.  Surface Min LOD
        * (a base mip level) selects the right level, but linear filtering
@@ -648,6 +655,11 @@ g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
 
 /* @t for @view (sampled, or as an input attachment without multiview) if
  * @usage allows that use; else left NONE, packed at draw time as before.
+ * The input-attachment template only for the view types an input
+ * attachment can have (2D, 2D array, not of a 3D image): a cube, 1D or 3D
+ * view of an image with INPUT_ATTACHMENT usage is valid, its use as an
+ * input attachment is not (dEQP-VK.image.sample_cubemap.write_face_0
+ * creates cube views of such an image).  Such a use is packed at draw time.
  */
 static void
 init_view_template(const struct isl_device *isl_dev,
@@ -661,6 +673,11 @@ init_view_template(const struct isl_device *isl_dev,
       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
    if (!(view->vk.usage & need) || image->bo == NULL ||
        isl_dev->ss.size > sizeof(t->dw))
+      return;
+   if (input_attachment &&
+       ((view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D &&
+         view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) ||
+        image->vk.image_type == VK_IMAGE_TYPE_3D))
       return;
    /* isl asserts that a texture format can be sampled.  A view whose
     * format the 3D sampler cannot read (a compute-only use, for one) is

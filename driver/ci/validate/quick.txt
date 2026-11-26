@@ -21,6 +21,7 @@ deqp ia         dEQP-VK\.pipeline\.monolithic\.input_assembly\..*     2
 deqp vi         dEQP-VK\.pipeline\.monolithic\.vertex_input\..*       40
 deqp sampler    dEQP-VK\.pipeline\.monolithic\.sampler\..*            40
 deqp pimage     dEQP-VK\.pipeline\.monolithic\.image\..*              40
+deqp cubeview   dEQP-VK\.image\.sample_cubemap\..*
 deqp ms         dEQP-VK\.pipeline\.monolithic\.multisample\..*        40
 deqp pc         dEQP-VK\.pipeline\.monolithic\.push_constant\..*      4
 deqp rti        dEQP-VK\.pipeline\.monolithic\.render_to_image\..*    8
