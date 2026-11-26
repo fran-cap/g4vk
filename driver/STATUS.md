@@ -1681,12 +1681,15 @@ g4bench, counters off, 100 frames, median of three runs, ms per frame
 | + S | 77671316af99 | 3.76 (3.08 / 0.07 / 0.61) | - | 13.49 (10.51 / 0.33 / 2.65) | 0 | 261 | 430 / 138 |
 | + D, final | 10953065dd2c | 2.47 (2.18 / 0.03 / 0.26) | 0.231 | 9.70 (7.05 / 0.25 / 2.40) | 0 | 260 | 429 / 137 |
 | + dirty tracking | 6fd3c4d69776 | 0.444 (0.161 / 0.029 / 0.255) | 0.214 | 9.40 (6.75 / 0.25 / 2.40) | 0 | 260 | - / 138 |
+| + second round | 8fbc90a9face | 0.445 (0.160 / 0.029 / 0.256) | 0.215 | 8.75 (6.09 / 0.25 / 2.40) | 0 | 261 | - / 139 |
 
 vkcube from S on: wall fps of 2300 frames (3000 before). The S row is
 the before-D run of the D session, on the S build. The dirty-tracking
 row: median of five runs interleaved with 158a1d148871 (the D row's
 code), vkmark IMMEDIATE median of three; see "Dirty tracking of
-application draws".
+application draws". The second-round row: median of five runs
+interleaved with 8c37136a0d81 (the dirty-tracking code) and
+d0cf8009b408; see "Second perf round".
 
 * 1000 identical draws: 14.4 to 3.85 ms per frame (3.7x). The GPU time
   falls with the CPU time (wait 4.07 to 0.61 ms) because the GPU no longer
@@ -1918,10 +1921,12 @@ Counters `dirty_fast`, `dirty_partial`.
   1.0 instructions per cycle. Not changed here; the ranked list of next
   items is in the hw-int5 report (`artifacts/SESSION-STATE.md`).
 
-### Second perf round: textured draws and pipeline binds (host-verified only)
+### Second perf round: textured draws and pipeline binds
 
-Not run on the X200s yet. Aimed at the cases where crocus was still ahead
-after the dirty tracking (hw-int5: `ubo`, `tex`).
+Verified on the X200s (build g4vk-d0cf8009b408, then 8fbc90a9face with
+the fast-path fix below); results at the end of this section. Aimed at
+the cases where crocus was still ahead after the dirty tracking (hw-int5:
+`ubo`, `tex`).
 
 * Binding changes no longer rerun the unit states when only binding-table
   offsets move: the unit-state group (VS/GS/CLIP/SF/WM/CC state) is added
@@ -2034,6 +2039,97 @@ after the dirty tracking (hw-int5: `ubo`, `tex`).
   binding-table entry count (a texture or UBO read as null) that passes
   with `nodirty`; from an `x*` switch as stale render-cache or texture
   data at a frame or segment boundary, or a GPU hang.
+* Fast-path fix (found on the X200s): the pipeline-bind change made the
+  draws that change nothing slower in record time, `draws 1000 same`
+  0.443 to 0.466 ms per frame and 483 to 533 user instructions per draw
+  (perf stat; IPC unchanged), likewise `texsame`, `rebind` and `draws
+  4096 same` (1.164 to 1.247): `g4vk_cmd_dyn_fold` wrote the touched,
+  dirty and pending words on every draw, and `prepare_app_draw` was no
+  longer inlined into the draw entry points. The fold now returns the
+  union of the dirty words and writes nothing when no dirty and no
+  pending bit is set; `prepare_app_draw` is an always-inlined early-out
+  with the rest in a function of its own. After it: 481 instructions per
+  draw, `same` 0.447, `draws 4096 same` 1.171 (8c37136a0d81: 0.441,
+  1.171).
+* X200s, against `driver/ci/g4vk-gm45-fails.txt` (fraction 1 unless
+  given), no unexpected result, build 8fbc90a9face: `dynamic_state.*`
+  64 Pass; `api.command_buffers.*` 51; `draw.*` 948; `wsi.xcb.*` 49, 3980
+  Skip; `texture.*` 4769, 260 expected; `binding_model.*` 14085, 124
+  expected; `pipeline.*sampler*` 17045; `renderpasses.*` (1/2) 11422, 6
+  expected; `glsl.*` (1/4) 3950, 44 expected; `image.*` (1/4) 3281, 37
+  expected; `pipeline.*` (1/4) 14367, 13 expected. With
+  `G4VK_DEBUG=checkdirty`, every group at 1/8: no abort, no unexpected
+  result (`dynamic_state.*` 4, `api.command_buffers.*` 7, `draw.*` 125,
+  `wsi.xcb.*` 6, `texture.*` 623 and 21 expected, `binding_model.*` 1663
+  and 11, `renderpasses.*` 2919 and 1, `glsl.*` 1981 and 18, `image.*`
+  1635 and 19, `pipeline.*` 7223 and 7). Error state
+  clear after every group; dmesg GPU HANG count 10 throughout (all
+  older). Baseline unchanged.
+* g4bench on the X200s, on d0cf8009b408 and again on 8fbc90a9face:
+  `run-toggle.sh` 45 classes same in all four modes (caches, `nodirty`,
+  `nostatecache,noprogcache`, `nosamplershare,nodynskip`), the sampler
+  classes and `pipedyn` included; `run-bindcache.sh` 16 cases same;
+  every `draws` variant of `run-perf.sh` with `G4B_SETS` 2 and 16,
+  `draws 4096` all/pc/tex with 4 and 16 sets, `draws 10` same/tex, `fill`
+  flat/tex/tex4: 31 images identical with the defaults, `nodirty`,
+  `nosamplershare,nodynskip`, every cache and both new switches off, and
+  `checkdirty`, and identical between the two builds; `uboedge 8` PASS in
+  each. checkdirty over every draws variant, toggle class and bindcache
+  case: no abort (`samp_shared` and `dyn_delta` nonzero, so the
+  read-backs and shadow compares ran). perfvfy ksweep 400 (two seeds),
+  threads 4 x 150, multidev, heapfull, pingpong, wsi 64 frames with X
+  GetImage, views: 0 failed, with and without checkdirty. vkcube
+  (IMMEDIATE, MAILBOX) and vkmark cube, texture and phong (IMMEDIATE,
+  MAILBOX) screenshots correct.
+* Deployed as current: g4vk-8fbc90a9face (the driver of `g4vk: unchanged
+  draws skip the dynamic-state fold and its call`); 8c37136a0d81 and
+  d0cf8009b408 kept on the laptop for A/B.
+* Performance in the same session, counters off, median of five runs
+  interleaved, ms per frame (8fbc90a9face / 8c37136a0d81, after the CTS):
+  `draws 1000` same 0.445 / 0.447, pc 1.302 / 1.290, ubo 1.222 / 2.064,
+  vb 0.841 / 0.830, pipe 6.845 / 7.779, tex 1.464 / 4.999, texsame 0.464
+  / 0.465, all 8.746 / 9.465, rebind 0.530 / 0.528, one 0.347 / 0.344;
+  `draws 10 same` 0.215 / 0.213; `draws 4096` same 1.169 / 1.177, pc
+  4.749 / 4.706, tex 5.296 / 22.951, all 35.08 / 37.49, all with 16 sets
+  45.06 / 46.29. `tex` GPU wait 0.49 ms (was 2.33): WM_STATE 70 times in
+  35 frames instead of per draw, `samp_shared` once per frame. vkcube
+  IMMEDIATE 1280x800 138.6 / 138.6 fps; vkmark IMMEDIATE 261 / 261,
+  MAILBOX 507 / 507 (d0cf8009b408, five each; the fix does not reach
+  them).
+* crocus on the same machine the same day (gldraws, median of five, ms;
+  distro 23.2.1 / the deployed build's crocus): same 0.456 / 0.498,
+  uniform per draw 1.906 / 1.772, texture per draw 2.286 / 2.786, one
+  draw of 1000 triangles 0.276 / 0.296, 10 draws 0.177 / 0.192. g4vk is
+  ahead on `same` (0.445), push constants per draw (1.302), uniform
+  buffers per draw (1.222) and textures per draw (1.464, before this
+  round 5.00); crocus is ahead on `one` (by 0.05 to 0.07 ms) and on 10
+  draws (by 0.02 to 0.04 ms). One draw of N small triangles: g4vk 1.34 ms
+  (N = 10000) and 10.74 (100000), crocus 1.02 / 8.22 and 1.13 / 9.11:
+  the GPU takes about 29 % longer per triangle (the geometry, not the
+  command stream).
+* Per-frame experiment switches, each alone and all five together, five
+  runs interleaved, ms per frame (base / xflushdedup / xfbflush /
+  xsplitflush / xtailflush / xsbatexinv / all): `draws 10 same` 0.217 /
+  0.216 / 0.215 / 0.215 / 0.215 / 0.216 / 0.214 (GPU wait 0.144 in each,
+  0.142 with all); `one` 0.346 / 0.341 / 0.342 / 0.342 / 0.342 / 0.348 /
+  0.341; `draws 1000 same` 0.466 / 0.464 / 0.464 / 0.459 / 0.462 / 0.463
+  / 0.461; vkcube 1280x800 138.2 to 138.9 fps and vkmark IMMEDIATE 260 to
+  261 in every mode. `xfbflush` removes one of four MI_FLUSH per frame;
+  no switch gains beyond the run-to-run spread, so none became the
+  default and the correctness runs under them were not owed. The
+  per-frame GPU time of a small frame is not in the flush count.
+* Where the time goes now (perf record and stat on d0cf8009b408; the
+  L1i counts on a build with the fold early-out only): `tex`
+  and `ubo` spend 22 to 25 % of the CPU in `emit_bindings_cached` and
+  7 to 10 % in memcmp (the binding-cache key compare); `pipe` and `all`
+  have a GPU wait of 2.25 and 2.40 ms (unit-state reload after each
+  pipeline switch), and on the CPU relocations 5 to 9 %, `emit_units` 8 to
+  9 %, `pack_commit` 5 to 6 % and the runtime's dynamic-state copy still
+  about 6 % (the narrowed copy); L1 instruction-cache misses per draw
+  151 / 249 (`pipe` / `all`, 211 / 295 before this round), `same` 5.5.
+  `draws 10` and `one`: half of the CPU in the kernel's execbuf path,
+  the rest per-frame setup. The ranked list of next items is in the
+  hw-int6 report (`artifacts/SESSION-STATE.md`).
 
 ## g4sim (host EU simulator), tier 1
 
