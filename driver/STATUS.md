@@ -2350,11 +2350,16 @@ changes no driver behaviour. Run by `toolchain\run.ps1 -Action simtest`.
   divergent loops at depth 9, and the sin/cos argument reduction above
   2^20 (no model fits; replays below 2^20 only).
 
-* Open item (from the probes): elk's `isinf`/`isnan`/`==` lowering gives
-  `isinf(+-inf) == false`, `isnan(+-inf) == true` and `inf == inf` false on
-  hardware. Vulkan 1.1 without `shaderSignedZeroInfNanPreserve` does not
-  require infinities to be preserved, so no driver change was made; listed
-  as upstream candidate 12 in `docs/research/08-upstream-bug-candidates.md`.
+* Accepted behaviour (owner's ruling 2026-11-26: same behaviour as
+  crocus): elk's `isinf`/`isnan`/`==` lowering gives `isinf(+-inf) ==
+  false`, `isnan(+-inf) == true` and `inf == inf` false on hardware (`cmp.z`
+  of equal infinities is false on GM45, measured by the probes). crocus
+  uses the same compiler and behaves the same on G4x; Vulkan 1.1 without
+  `shaderSignedZeroInfNanPreserve` (not claimed) does not require
+  infinities to be preserved. No driver change. Upstream candidate 12 in
+  `docs/research/08-upstream-bug-candidates.md` stays for the owner to
+  report or not.
+
 ## Buffer reads at the end of a range (open items 18 and 19)
 
 What each path of a UBO or storage-buffer read in the VS and FS can reach,
