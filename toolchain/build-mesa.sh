@@ -26,6 +26,14 @@ usage: build-mesa.sh [options]
   --march ARCH       add -march=ARCH -mtune=ARCH to c_args/cpp_args (default: core2)
                      use "penryn" for SSE4.1 code generation, "none" for no flag
   --buildtype TYPE   meson buildtype                   (default: debugoptimized)
+                     any other type is an EXPERIMENT BUILD: own build dir, stage
+                     tree and artifact name suffix -<type>
+  --lto              EXPERIMENT BUILD: -Db_lto=true (Mesa refuses LTO unless
+                     -Dallow-broken-lto=true, which this sets; LTO link jobs =
+                     --jobs); suffix -lto
+  --driver-only      build only libvulkan_intel_gen4.so and copy it to
+                     $X200_OUT/libvulkan_intel_gen4-<version>-<shortsha>-<march>.so
+                     (no install, no tarball); for build-setting experiments
   --tests            also configure unit tests (-Dbuild-tests=true) and run the
                      Intel compiler suites (elk) after the build
   --jobs N           parallel jobs                     (default: min(nproc, RAM/2GiB))
@@ -55,7 +63,7 @@ load_versions
 
 SRC="" REPO="${MESA_REPO}" COMMIT="${MESA_COMMIT}" FETCH=1 BUILD="" PREFIX=/opt/x200-mesa
 MARCH="${X200_MARCH:-core2}" BUILDTYPE=debugoptimized TESTS=0 JOBS="" COMP=zst CLEAN=0 CONFIGURE_ONLY=0
-DRIVER="${X200_DRIVER_DIR:-/driver}" OVERLAY=1 SKIP_PATCHES=0
+DRIVER="${X200_DRIVER_DIR:-/driver}" OVERLAY=1 SKIP_PATCHES=0 LTO=0 DRIVER_ONLY=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -75,6 +83,8 @@ while [ $# -gt 0 ]; do
     --driver) DRIVER="$2"; shift 2 ;;
     --no-overlay) OVERLAY=0; shift ;;
     --skip-patches) SKIP_PATCHES=1; shift ;;
+    --lto) LTO=1; shift ;;
+    --driver-only) DRIVER_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown option: $1" ;;
   esac
@@ -95,6 +105,15 @@ if [ "$SKIP_PATCHES" = "1" ]; then
   [ "$(realpath -m "$BUILD")" != "$(realpath -m "$NORMAL_BUILD")" ] ||
     die "--skip-patches must not build into the normal build directory $NORMAL_BUILD"
   warn "EXPERIMENT BUILD without $DRIVER/patches/*.patch: not for deployment"
+fi
+# Build settings other than the deployed ones (debugoptimized, no LTO).
+if [ "$BUILDTYPE" != "debugoptimized" ]; then EXPERIMENT="$EXPERIMENT-$BUILDTYPE"; fi
+if [ "$LTO" = "1" ]; then EXPERIMENT="$EXPERIMENT-lto"; fi
+if [ -n "$EXPERIMENT" ] && [ "$SKIP_PATCHES" = "0" ]; then
+  BUILD="${BUILD:-$NORMAL_BUILD$EXPERIMENT}"
+  [ "$(realpath -m "$BUILD")" != "$(realpath -m "$NORMAL_BUILD")" ] ||
+    die "an experiment build must not build into the normal build directory $NORMAL_BUILD"
+  warn "EXPERIMENT BUILD ($EXPERIMENT): not for deployment as current"
 fi
 BUILD="${BUILD:-$NORMAL_BUILD}"
 JOBS="${JOBS:-$(default_jobs 2)}"
@@ -241,6 +260,11 @@ MESON_ARGS=(
   -Dperfetto=false
 )
 if [ "$TESTS" = "1" ]; then MESON_ARGS+=(-Dbuild-tests=true); else MESON_ARGS+=(-Dbuild-tests=false); fi
+if [ "$LTO" = "1" ]; then
+  MESON_ARGS+=(-Db_lto=true -Dallow-broken-lto=true -Db_lto_threads="$JOBS")
+else
+  MESON_ARGS+=(-Db_lto=false)
+fi
 
 if [ "$CLEAN" = "1" ]; then log "removing $BUILD"; rm -rf "$BUILD"; fi
 # meson --reconfigure validates -D values against the option choices cached
@@ -259,6 +283,20 @@ else
 fi
 echo "$OVERLAY" > "$BUILD/x200-overlay-state"
 [ "$CONFIGURE_ONLY" = "1" ] && { log "configure-only: done ($BUILD)"; exit 0; }
+
+if [ "$DRIVER_ONLY" = "1" ]; then
+  [ "$OVERLAY" = "1" ] || die "--driver-only needs the driver overlay"
+  LIB=src/intel/vulkan_gen4/libvulkan_intel_gen4.so
+  log "ninja $LIB (driver only)"
+  ninja -C "$BUILD" -j "$JOBS" "$LIB"
+  OUTLIB="$X200_OUT/libvulkan_intel_gen4-${MESA_VERSION}-${MESA_SHORT}-${MARCH}.so"
+  cp "$BUILD/$LIB" "$OUTLIB"
+  meson introspect --buildoptions "$BUILD" |
+    python3 -c 'import json,sys; o={x["name"]:x["value"] for x in json.load(sys.stdin)}; print(" ".join("%s=%s" % (k, o[k]) for k in ("buildtype","optimization","debug","b_ndebug","b_lto","b_lto_threads","allow-broken-lto") if k in o))' \
+    > "$OUTLIB.options.txt"
+  log "driver only: $OUTLIB ($(cat "$OUTLIB.options.txt"))"
+  exit 0
+fi
 
 log "ninja"
 ninja -C "$BUILD" -j "$JOBS"

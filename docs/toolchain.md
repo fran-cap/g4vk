@@ -694,3 +694,22 @@ for the open findings listed in its `summary.txt`.
   `g4vk_patches=SKIPPED` in `X200-BUILD-INFO.txt`, and names the artifact
   `x200-mesa-<version>-<sha>-g4vk-<hash>-EXPERIMENT-nopatches-<march>.tar.zst`.
   The next normal build re-applies the patches to the shared source tree.
+
+### `build-mesa.sh` options for build-setting experiments
+
+- `--buildtype <type>` other than `debugoptimized` and `--lto` are
+  experiment builds: build directory `/work/build/mesa-<march>-<type>[-lto]`,
+  artifact name suffix `-EXPERIMENT-<type>[-lto]`, never the normal build
+  directory or artifact. `--lto` sets `-Db_lto=true -Dallow-broken-lto=true
+  -Db_lto_threads=<jobs>` (Mesa refuses LTO without the second option; LTO
+  builds are not supported upstream).
+- `--driver-only`: builds only `libvulkan_intel_gen4.so` and copies it to
+  `artifacts/libvulkan_intel_gen4-<version>-<sha>-g4vk-<hash>[-EXPERIMENT-...]-<march>.so`
+  with the effective meson options in `<same>.options.txt`; no install, no
+  tarball. On the laptop, prepending the directory of such a library to
+  `LD_LIBRARY_PATH` after sourcing `x200-env.sh` selects it (the ICD
+  manifest names the bare soname), without deploying it.
+- `release` compiles with `-O3 -DNDEBUG` (meson `optimization=3`,
+  `debug=false`, Mesa's `b_ndebug=if-release` turns assertions off), the
+  deployed `debugoptimized` with `-O2 -g` and assertions on; both
+  `-DMESA_DEBUG=0 -march=core2`.
