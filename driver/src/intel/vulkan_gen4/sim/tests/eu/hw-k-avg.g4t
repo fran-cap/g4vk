@@ -1,0 +1,27 @@
+# AVG on D and UD as measured on the X200s (hand kernel hw-k-avg):
+# (a + b + 1) >> 1 with a 33-bit intermediate, arithmetic shift for D.
+name: eu-hw-k-avg
+kind: eu
+origin: driver/STATUS.md "g4sim" (hand kernels, tests/hw/kernels.py)
+asm: |
+  mov(1)          g22.0<1>D        0x00000001D                    { align1 nomask };
+  mov(1)          g22.1<1>D        0x00000002D                    { align1 nomask };
+  mov(1)          g22.2<1>D        0xffffffffD                    { align1 nomask };
+  mov(1)          g22.3<1>D        0xfffffffeD                    { align1 nomask };
+  mov(1)          g22.4<1>D        0x7fffffffD                    { align1 nomask };
+  mov(1)          g22.5<1>D        0x80000000D                    { align1 nomask };
+  mov(1)          g22.6<1>D        0x00000003D                    { align1 nomask };
+  mov(1)          g22.7<1>D        0xfffffffdD                    { align1 nomask };
+  mov(1)          g23.0<1>D        0x00000002D                    { align1 nomask };
+  mov(1)          g23.1<1>D        0x00000002D                    { align1 nomask };
+  mov(1)          g23.2<1>D        0x00000000D                    { align1 nomask };
+  mov(1)          g23.3<1>D        0xfffffffdD                    { align1 nomask };
+  mov(1)          g23.4<1>D        0x7fffffffD                    { align1 nomask };
+  mov(1)          g23.5<1>D        0x80000000D                    { align1 nomask };
+  mov(1)          g23.6<1>D        0xfffffffcD                    { align1 nomask };
+  mov(1)          g23.7<1>D        0x00000004D                    { align1 nomask };
+  avg(8)          g24<1>D         g22<8,8,1>D     g23<8,8,1>D     { align1 };
+  avg(8)          g25<1>UD        g22<8,8,1>UD    g23<8,8,1>UD    { align1 };
+expect: g24:d = 0x00000002, 0x00000002, 0x00000000, 0xfffffffe, 0x7fffffff, 0x80000000, 0x00000000, 0x00000001
+expect: g25:d = 0x00000002, 0x00000002, 0x80000000, 0xfffffffe, 0x7fffffff, 0x80000000, 0x80000000, 0x80000001
+expect: no-check

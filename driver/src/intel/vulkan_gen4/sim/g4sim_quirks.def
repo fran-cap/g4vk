@@ -40,12 +40,15 @@ G4SIM_QUIRK(maskstack_persist, false, MEASURED, MODEL,
             "driver/STATUS.md M6 (glsl.discard.dynamic_loop_*, demote in a loop); PRM V4 L16182-16187 states it for DevBW/DevCL only",
             "mask stack counters and depths are not reset at thread dispatch: a thread starts with the previous thread's stacks")
             /* P5: the replay copies istack/lstack/imsd/lmsd from the previous thread of the stage after g4_thread_init() */
-G4SIM_QUIRK(flag_write_all, false, PRM_CONFLICT, MODEL, "PRM V4 11.3.4.6 L15896-15899 against 14.2.6 L22868-22941",
+G4SIM_QUIRK(flag_write_all, false, MEASURED, MODEL, "driver/STATUS.md \"g4sim\", hand kernel hw-k-flag (refuted); PRM V4 11.3.4.6 L15896-15899 against 14.2.6 L22868-22941",
             "a conditional modifier writes the flag bits of disabled channels too (cmp pseudocode) instead of the enabled channels only")
             /* P1, g4sim_mask.c */
-G4SIM_QUIRK(implied_move_region, false, PRM_CONFLICT, MODEL, "PRM V4 14.2.44 L25830-25836 against 2.6.7 L1976-1978",
+G4SIM_QUIRK(implied_move_region, false, MEASURED, MODEL, "driver/STATUS.md \"g4sim\", hand kernel hw-k-rtw-imov (refuted); PRM V4 14.2.44 L25830-25836 against 2.6.7 L1976-1978",
             "the implied move of a SEND writes only the region of move_dest (8 words for send(8) with a UW post_dest), the rest of m(n) undefined, instead of one whole register")
-            /* P1, g4sim_exec.c implied_move(); off: whole register, what elk's SIMD8 render-target header (FFTID in g0) relies on; hardware probe in driver/STATUS.md "g4sim" */
+            /* P1, g4sim_exec.c implied_move(); off: whole register, what elk's SIMD8 render-target header (FFTID in g0) relies on; measured: an EOT write after m1 was cleared completes on every thread */
+G4SIM_QUIRK(implied_move_convert, true, MEASURED, MODEL, "driver/STATUS.md \"g4sim\", hand kernel hw-k-imov; PRM V4 14.2.44 L25828-25835",
+            "the implied move of a SEND with an integer src0 and a float post_dest converts (a typed mov), instead of reading src0 as post_dest-typed elements (other type pairs: not measured, read as before)")
+            /* P1, g4sim_exec.c implied_move() */
 G4SIM_QUIRK(fp_round_toward_zero, true, MEASURED, MODEL,
             "driver/STATUS.md \"g4sim\", hardware probes hw-alu-round, hw-conv, hw-alu-rnd; PRM V4 10.3.1 L14337-14751",
             "float arithmetic rounds toward zero (ADD: smaller operand aligned with a floor shift, G4_ADD_GUARD guard bits, then the sum truncated; MUL and the others: FE_TOWARDZERO) and int/uint to float conversion truncates, instead of the host's round to nearest even")

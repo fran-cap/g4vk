@@ -848,7 +848,9 @@ fs_payload_layout(struct replay *r)
    return true;
 }
 
-/* One FS thread over subspans ss[0..n) of a triangle. */
+/* One FS thread over subspans ss[0..n) of a triangle; a slot whose
+ * covered mask is 0 is an empty slot (not dispatched, EMask bits clear).
+ */
 static enum g4_status
 run_fs_thread(struct replay *r, unsigned width, const struct g4_setup *su,
               const struct g4_subspan *ss, unsigned n, int index)
@@ -868,7 +870,8 @@ run_fs_thread(struct replay *r, unsigned width, const struct g4_setup *su,
       d.subspan_x[i] = ss[i].x;
       d.subspan_y[i] = ss[i].y;
       pixel_mask |= (uint16_t)(ss[i].covered << (4 * i));
-      dispatch_mask |= (uint16_t)(0xfu << (4 * i));
+      if (ss[i].covered != 0)
+         dispatch_mask |= (uint16_t)(0xfu << (4 * i));
       for (unsigned p = 0; p < 4; p++) {
          const float px = (float)(ss[i].x + (p & 1)), py = (float)(ss[i].y + (p >> 1));
          depth[4 * i + p] = su->z0 + su->dzdx * (px - su->xstart) + su->dzdy * (py - su->ystart);
@@ -998,6 +1001,32 @@ run_fs(struct replay *r, unsigned width, const struct g4_setup_params *sp)
          st = G4_ERR_NOMEM;
          break;
       }
+      if (width == 8) {
+         /* SIMD8: the subspans of one aligned 4x2 block share a thread,
+          * the left one in channels 0-3 and the right one in 4-7; a
+          * block with one lit subspan leaves the other slot empty
+          * (measured: hand kernels hw-k-loop7/8 and hw-k-iff12..16 on
+          * the X200s write the channel index; driver/STATUS.md "g4sim").
+          */
+         for (unsigned i = 0; i < count && st == G4_OK;) {
+            struct g4_subspan pair[2];
+            const unsigned slot = (unsigned)(ss[i].x >> 1) & 1;
+            pair[slot] = ss[i];
+            pair[slot ^ 1] = ss[i];
+            pair[slot ^ 1].x = slot ? ss[i].x - 2 : ss[i].x + 2;
+            pair[slot ^ 1].covered = 0;
+            unsigned used = 1;
+            if (slot == 0 && i + 1 < count && ss[i + 1].y == ss[i].y &&
+                ss[i + 1].x == ss[i].x + 2) {
+               pair[1] = ss[i + 1];
+               used = 2;
+            }
+            st = run_fs_thread(r, width, su, pair, 2, index++);
+            i += used;
+         }
+         continue;
+      }
+      /* SIMD16: four subspans in scan order (not measured). */
       for (unsigned i = 0; i < count && st == G4_OK; i += per_thread) {
          const unsigned n = MIN2(per_thread, count - i);
          st = run_fs_thread(r, width, su, ss + i, n, index++);

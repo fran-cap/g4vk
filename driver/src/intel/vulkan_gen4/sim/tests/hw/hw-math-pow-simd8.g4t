@@ -15,5 +15,4 @@ regenerate: |
   libvulkan_intel_gen4.so> --spv-dir <kit>/<probe>/spv --capture-dir ... --out
   ... --env INTEL_SIMD_DEBUG=fs8); then probes.py fixtures <run> tests/hw <build> <date>.
 expect: pass
-expect[+math_pow_src1_scalar]: fail
 expect[+math_pow_special_poison]: check POISON_USED

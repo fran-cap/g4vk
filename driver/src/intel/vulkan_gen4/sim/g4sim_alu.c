@@ -391,8 +391,18 @@ exec_alu(struct g4_thread *t, const struct g4_insn *in, unsigned half,
           g4_report(t->env, G4_CHECK_MUL_DD_DST, t, t->kernel, in->ip, -1,
                     "D x D mul to a non-accumulator destination: low 32 bits of the 32x16 product written"))
          return G4_ERR_CHECK;
+      /* A float product written to the accumulator keeps its full
+       * precision and range (measured, hand kernel hw-k-mac: (1 + 2^-12)^2
+       * - 1 by mul acc0 + mac is 2^-11 + 2^-24, FLT_MAX * 2 - FLT_MAX is
+       * FLT_MAX, FLT_MIN * 0.5 + FLT_MIN is 1.5 FLT_MIN).  Modelled as the
+       * exact double product; g4_store_dst keeps r->f for acc.
+       */
+      const bool exact_acc = fl && dst_is_acc(in) && t->env->quirks.fp_round_toward_zero;
       for (unsigned c = 0; c < n; c++) {
-         if (fl)
+         if (exact_acc) {
+            set_f(r, c, (double)src_f(a, c) * (double)src_f(b, c));
+            r->f[c] = (double)src_f(a, c) * (double)src_f(b, c);
+         } else if (fl)
             set_f(r, c, fout(t, src_f(a, c) * src_f(b, c)));
          else if (dd)
             /* Only the low 16 bits of src0 (PRM V4 14.2.29). */
@@ -435,8 +445,17 @@ exec_alu(struct g4_thread *t, const struct g4_insn *in, unsigned half,
       for (unsigned c = 0; c < n; c++) {
          const bool af = (t->acc.is_float[ai] >> c) & 1;
          if (fl) {
-            const float acc = af ? fin(t->acc.f[ai][c]) : (float)t->acc.i[ai][c];
-            set_f(r, c, fout(t, src_f(a, c) * src_f(b, c) + acc));
+            if (t->env->quirks.fp_round_toward_zero) {
+               /* Extended accumulator (see MUL): the sum in double, then
+                * truncated to float (fesetround toward zero is in effect).
+                */
+               const double acc = af ? t->acc.f[ai][c] : (double)t->acc.i[ai][c];
+               const double sum = (double)src_f(a, c) * (double)src_f(b, c) + acc;
+               set_f(r, c, fout(t, (float)sum));
+            } else {
+               const float acc = af ? fin(t->acc.f[ai][c]) : (float)t->acc.i[ai][c];
+               set_f(r, c, fout(t, src_f(a, c) * src_f(b, c) + acc));
+            }
          } else {
             const int64_t acc = af ? (int64_t)t->acc.f[ai][c] : t->acc.i[ai][c];
             set_i(r, c, a->i[c] * b->i[c] + acc);

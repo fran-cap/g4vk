@@ -444,8 +444,7 @@ PROBE_BY_NAME = {p.name: p for p in PROBES}
 FIXTURES = {
     "hw-math-a": ("fbits ulp 1", ["+math_log2_zero_nan: fail", "-nan_canonical: fail"]),
     "hw-math-b": ("fbits ulp 1", ["-nan_canonical: fail"]),
-    "hw-math-pow": ("fbits ulp 64", ["+math_pow_src1_scalar: fail",
-                                     "+math_pow_special_poison: check POISON_USED"]),
+    "hw-math-pow": ("fbits ulp 64", ["+math_pow_special_poison: check POISON_USED"]),
     "hw-pow-lowered": ("fbits ulp 1", ["+math_log2_zero_nan: fail"]),
     "hw-math-idiv": ("exact", ["+math_idiv_zero_poison: check POISON_USED"]),
     "hw-idiv-lowered": ("exact", []),
