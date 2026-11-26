@@ -2321,6 +2321,28 @@ count 10 (all older) and the error state clear after every step.
   the scenes are bound by present and fragment work. In frame time the
   gaps are 0.4 ms (vertex), 0.8 ms (gouraud) and 0.6 to 0.8 ms (other
   shading scenes) per frame.
+* Build settings (experiment, not deployed): the same sources
+  (e4ad3d0fc82d) as `release` (`-O3 -DNDEBUG`, assertions off) and
+  `release` with LTO (`-flto`, `allow-broken-lto`; the driver library's
+  LTO link fits the 4 GiB container cap with 2 LTO jobs), driver library
+  only (`build-mesa.sh --driver-only`), against the deployed
+  `debugoptimized` (`-O2 -g`, assertions on). 70 images (run-perf, geom,
+  every toggle class) identical across the three. Median of five
+  interleaved, ms per frame (debugoptimized / release / release+LTO):
+  `draws 1000` same 0.427 / 0.391 / 0.384, pc 1.276 / 1.235 / 1.222, ubo
+  1.263 / 1.209 / 1.213, tex 1.510 / 1.453 / 1.459, pipe 7.705 / 7.208 /
+  6.795, all 8.997 / 8.579 / 8.434, one 0.307 / 0.301 / 0.299; `draws 10
+  same` 0.214 / 0.210 / 0.208; `draws 4096 all` 36.29 / 34.45 / 34.35.
+  GPU wait identical; the gain is user-space recording only (same: record
+  0.166 / 0.131 / 0.125). perf stat per draw (user instructions, user
+  cycles, kernel cycles, L1i misses): same 795 / 667 / 647, 527 / 440 /
+  424, 267 / 272 / 272, 2.8 / 2.3 / 2.2; ubo 2268 / 2052 / 2036, 1483 /
+  1357 / 1337, 294 / 293 / 294, 3.2 / 2.4 / 2.4; pipe 9006 / 7893 / 7722,
+  8649 / 7903 / 7194, 390 / 397 / 372, 193 / 174 / 149. vkmark IMMEDIATE
+  261 in all three (no scene differs by more than 2 fps). The release
+  build has two `-Wmaybe-uninitialized` warnings in vulkan_gen4 at -O3
+  (`g4vk_cmd_buffer.c` cmd_buffer_add_batch_bo `batch`,
+  g4vk_cmd_buffer_state_reserve `state`, through batch_bo_create).
 
 ## g4sim (host EU simulator), tier 1
 
