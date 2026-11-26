@@ -618,7 +618,8 @@ requirements), with the planned route. Closed items keep their number.
     two when the alignment lets the vector straddle a block) and selects
     the components in the shader; buffer memory requirements are whole
     16-byte blocks, so the last partial block of a range is memory bound to
-    the buffer.
+    the buffer. Host evidence and hardware list: "Buffer reads at the end
+    of a range" below.
 19. (Fixed in the driver, hardware verification pending.)
     robustBufferAccess did not hold for UBO and storage-buffer reads
     through the data port: the VS pull load (OWord dual block read) and
@@ -1833,3 +1834,60 @@ changes no driver behaviour. Run by `toolchain\run.ps1 -Action simtest`.
   back undefined; the r1.6 depth/stencil/AA presence bits are 0;
   back-facing follows the pipeline's front face; integer targets clamp
   and UNORM rounds to nearest even on conversion.
+## Buffer reads at the end of a range (open items 18 and 19)
+
+What each path of a UBO or storage-buffer read in the VS and FS can reach,
+and whether a read outside the bound range was possible before and is
+possible after the fixes (open items 18 and 19; R = range in bytes, base
+64-byte aligned in a page-sized BO):
+
+| Path | Message | Before | After |
+|---|---|---|---|
+| FS, dynamic offset | sampler `ld`, 16 bytes | from any 4-byte offset below R: up to 12 bytes past R, past the BO at its end | aligned 16-byte entries below `align(R, 16)` (`align_ubo_load`, entry index by patch 0003); none past the BO |
+| FS, constant offset | OWord block read, 64 bytes at 64-byte aligned offsets | bound at 16 R: an out-of-range constant index read up to 15 R past the range, into the next GTT objects, and the data reached the shader | bound at `align(R, 16)`, OWords beyond return zero |
+| VS, any offset | OWord dual block read, 16 bytes | bound at 16 R (as above); every unaligned dynamic load also fetched the block after the value, past the BO when the range ended there | bound at `align(R, 16)`; the second block only when the alignment lets the vector straddle |
+| Push/pull split | nothing is pushed from UBOs (elk `ubo_ranges` empty) | as the pull paths above | as the pull paths above |
+| Storage buffers in VS/FS | the UBO paths (`load_ssbo` becomes `load_ubo`); stores and atomics are refused (`lower_ssbo`) | as UBOs | as UBOs |
+| Texel buffers | sampler `ld` of one element, pitch = element size, entries = elements | inside the view | unchanged |
+| Range not a multiple of 16 | last partial entry | read up to the end of the 16-byte block (FS dynamic) or past it | the block's tail is read: memory bound to the buffer (memory requirements are rounded to 16 bytes) and no other resource starts there (64-byte buffer, 4 KiB image alignment); out-of-range lanes are selected only by accesses outside the range |
+
+Host evidence (2026-11-26):
+
+* Validator: rule K-05 now takes the reach of a buffer surface from the
+  messages the stage's kernel sends to it (sampler: (entries - 1) x pitch
+  + element size; OWord block / dual block read: entries x 16). On main
+  (66399e4) with that model the quick tier gives 72 K-05 findings
+  (`ubo.2_level_array.std140.*`: VS and WM surfaces of [+0, +0x2400) in a
+  4 KiB object) and `g4bench uboedge 8` 960 (VS and WM surfaces of
+  [+0, +0x10000) in 4 KiB objects); on the fixed driver none. Quick tier
+  on main with the old model: clean; on the fixed driver: clean, the
+  differential unchanged (DATA 6, EQUAL 273 + uboedge), no crash.
+* Simulator corpus: 846 Pass before and after.
+* Code: the FS varying pulls of the measured dEQP cases send
+  `shr(16) m14, offset, 4` (the entry index). Over 154 FS and 154 VS
+  programs of 234 dynamic-index cases (`glsl.indexing.uniform_array`,
+  `glsl.indexing.tmp_array`, `glsl.struct.uniform`, `ubo` arrays) under the
+  no-op shim: SIMD16 FS 9172 -> 9210 instructions (+0.4%), elk's cycle
+  estimate +1.1%, 11 programs changed (+1 to +12: one SHR per varying
+  pull, which compute-to-MRF no longer folds); VS unchanged.
+
+To be run on the X200 (none of this has run on the hardware yet):
+
+* `G4B_CHECK=1 ./g4bench uboedge 8` (driver/tools/g4bench): eight
+  page-sized buffers whose ranges end at their BO, each created next to
+  three allocations of 0xa5a5a5a5 that the same command buffer fills, read
+  in the VS and FS at dynamic, unaligned (scalar layout, not claimed) and
+  out-of-range offsets. Exit 0: every in-range value right and every
+  out-of-range value zero or this buffer's; 1: a 0xa5a5a5a5 value, a read
+  past the BO (GTT placement decides whether the pattern sits behind the
+  buffer, so a pass on the old driver proves nothing); 3: other wrong
+  values (a broken entry index of patch 0003 shows as wrong in-range
+  values).
+* `ubo.*`, `ssbo.*` (VS/FS reads), `binding_model.*` with dynamic offsets
+  (`*uniform_buffer_dynamic*`, `*storage_buffer_dynamic*`),
+  `glsl.indexing.uniform_array.*`, `glsl.struct.uniform.*`,
+  `robustness.*`, a fraction of `memory_model.*`, against the baseline.
+  A regression: Fail on in-range values (entry index or component
+  selection wrong), a non-zero out-of-range value in `robustness.*`, or a
+  refusal ("uniform or storage buffer reads of other than 32-bit values at
+  a dynamic offset").

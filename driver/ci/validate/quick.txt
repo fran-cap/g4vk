@@ -84,3 +84,7 @@ g4bench toggle-rtunused     toggle rtunused 1
 g4bench toggle-msmask       toggle msmask 1
 g4bench toggle-all          toggle all 1
 g4bench toggle-progs        toggle progs 1
+# UBO/SSBO ranges that end at the end of their buffer object, read in the
+# VS and FS at dynamic, unaligned and out-of-range offsets (K-05 with the
+# message reach of buffer surfaces; STATUS open items 18 and 19).
+g4bench uboedge             uboedge 8

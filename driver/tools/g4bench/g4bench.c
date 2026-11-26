@@ -70,6 +70,18 @@
  *        target: the last draws over row 0.  Compare with
  *        G4VK_DEBUG=nostatecache,noprogcache.
  *
+ *   g4bench uboedge <N>
+ *        Not a benchmark: N (1-8) page-sized buffers whose UBO/SSBO ranges
+ *        end at the end of their buffer object, read in the VS and FS at
+ *        dynamic, unaligned and out-of-range offsets (shaders/edge.*), each
+ *        created next to three allocations filled with 0xa5a5a5a5 by the
+ *        same command buffer.  Prints whether every value is the buffer's
+ *        own (in range), zero or the buffer's (out of range), or a pattern
+ *        value (a read past the buffer object).  G4B_CHECK=1 makes that the
+ *        exit status (0 pass, 1 pattern, 3 other wrong values); without it
+ *        the exit status is 0 (for the validator's shim, which executes
+ *        nothing).
+ *
  * Output per run: ms per frame (record, submit, wait), CPU time per frame,
  * the cost per draw / dispatch / Mpixel and the rate per second, and a
  * checksum of the final frame.
@@ -104,6 +116,8 @@
 #include "cs_ssbo.h"
 #include "cs_img.h"
 #include "cs_imgrw.h"
+#include "vs_edge.h"
+#include "fs_edge.h"
 
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { \
    fprintf(stderr, "%s:%d: %s = %d\n", __FILE__, __LINE__, #x, r_); exit(2); } } while (0)
@@ -2482,6 +2496,309 @@ run_compute(uint32_t n, const char *variant, int frames, uint32_t size)
  * driver), the device and the instance, so that the driver prints its
  * G4VK_PERF totals.  The other objects are left to process exit.
  */
+/* ------------------------------------------------------------------ */
+/* uboedge: buffer reads at the end of a buffer object                 */
+
+#define EDGE_W        32
+#define EDGE_ROWS     8      /* rows per edge buffer */
+#define EDGE_SIZE     4096   /* one page: buffer, memory and BO end together */
+#define EDGE_PATTERN  0xa5a5a5a5u
+#define EDGE_PAD      3      /* pattern allocations after each edge buffer */
+
+/* Row r of an edge buffer: (mode, base index); see shaders/edge.*. */
+static const int edge_rows[EDGE_ROWS][2] = {
+   { 3, 240 },  /* FS, u.v[240 + x]: std140 vec4, from index 256 out of range */
+   { 4, 224 },  /* FS, s.v[224 + x]: scalar vec4 at 4 + 16 i, v[255] straddles */
+   { 5, 0 },    /* FS, u.v[300]: constant offset past the range */
+   { 6, 1000 }, /* FS, b.f[1000 + x]: std430 float, from index 1024 out of range */
+   { 1, 240 },  /* VS, u.v[240 + x] */
+   { 2, 224 },  /* VS, s.v[224 + x] */
+   { 0, 0 },    /* zero */
+   { 0, 0 },
+};
+
+/* Byte offset in the edge buffer of component @c read by row @r at pixel @x,
+ * or -1 for a constant zero.
+ */
+static int64_t
+edge_offset(uint32_t r, uint32_t x, uint32_t c)
+{
+   const int mode = edge_rows[r][0], i = edge_rows[r][1] + (int)x;
+   switch (mode) {
+   case 1: case 3: return 16 * i + 4 * c;
+   case 2: case 4: return 4 + 16 * i + 4 * c;
+   case 5: return 16 * 300 + 4 * c;
+   case 6: return c == 0 ? 4 * i : -1;
+   default: return -1;
+   }
+}
+
+static uint32_t
+edge_value(uint32_t k, uint32_t dword)
+{
+   return 0x0e000000u | k << 16 | dword;
+}
+
+/* Exit status with G4B_CHECK=1: 0 every value as allowed, 1 a pattern value
+ * of another allocation (a read past the buffer object), 3 another wrong
+ * value.  Without G4B_CHECK (the validator's shim executes nothing) the
+ * verdict is printed and the exit status is 0.
+ */
+static int
+run_uboedge(uint32_t nedge)
+{
+   if (nedge < 1 || nedge > 8)
+      return 2;
+   const VkFormat fmt = VK_FORMAT_R32G32B32A32_UINT;
+   VkFormatProperties fp;
+   vkGetPhysicalDeviceFormatProperties(pdev, fmt, &fp);
+   if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+      fprintf(stderr, "uboedge: no R32G32B32A32_UINT colour attachment\n");
+      return 2;
+   }
+   const uint32_t h = EDGE_ROWS * nedge;
+
+   /* Edge buffers, each followed (in creation order) by pattern
+    * allocations; all of them are referenced by the one command buffer, so
+    * that they are bound to the GTT for the same execbuf.
+    */
+   VkBuffer edge[8], pad[8][EDGE_PAD];
+   for (uint32_t k = 0; k < nedge; k++) {
+      void *map;
+      edge[k] = host_buffer(EDGE_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &map);
+      for (uint32_t d = 0; d < EDGE_SIZE / 4; d++)
+         ((uint32_t *)map)[d] = edge_value(k, d);
+      for (uint32_t p = 0; p < EDGE_PAD; p++) {
+         pad[k][p] = host_buffer(EDGE_SIZE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                                            VK_BUFFER_USAGE_TRANSFER_DST_BIT, &map);
+         memset(map, 0xa5, EDGE_SIZE);
+      }
+   }
+
+   VkImage img = make_image(fmt, EDGE_W, h, 1,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   VkImageView view = make_view(img, fmt, 1);
+   void *out_map;
+   VkBuffer out = host_buffer((VkDeviceSize)EDGE_W * h * 16,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &out_map);
+   memset(out_map, 0, (size_t)EDGE_W * h * 16);
+
+   VkAttachmentDescription att = { 0 };
+   att.format = fmt;
+   att.samples = VK_SAMPLE_COUNT_1_BIT;
+   att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+   att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+   att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+   VkAttachmentReference ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+   VkSubpassDescription sub = { 0 };
+   sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+   sub.colorAttachmentCount = 1;
+   sub.pColorAttachments = &ref;
+   VkRenderPassCreateInfo rpi = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+   rpi.attachmentCount = 1;
+   rpi.pAttachments = &att;
+   rpi.subpassCount = 1;
+   rpi.pSubpasses = &sub;
+   VkRenderPass rp;
+   CHECK(vkCreateRenderPass(dev, &rpi, NULL, &rp));
+   VkFramebufferCreateInfo fbi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+   fbi.renderPass = rp;
+   fbi.attachmentCount = 1;
+   fbi.pAttachments = &view;
+   fbi.width = EDGE_W;
+   fbi.height = h;
+   fbi.layers = 1;
+   VkFramebuffer fb;
+   CHECK(vkCreateFramebuffer(dev, &fbi, NULL, &fb));
+
+   const VkShaderStageFlags st = VK_SHADER_STAGE_VERTEX_BIT |
+                                 VK_SHADER_STAGE_FRAGMENT_BIT;
+   const VkDescriptorSetLayoutBinding bind[3] = {
+      { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, st, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, st, NULL },
+      { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+   };
+   VkDescriptorSetLayoutCreateInfo dli = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+   dli.bindingCount = 3;
+   dli.pBindings = bind;
+   VkDescriptorSetLayout dsl;
+   CHECK(vkCreateDescriptorSetLayout(dev, &dli, NULL, &dsl));
+   const VkPushConstantRange pcr = { st, 0, 12 };
+   VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+   pli.setLayoutCount = 1;
+   pli.pSetLayouts = &dsl;
+   pli.pushConstantRangeCount = 1;
+   pli.pPushConstantRanges = &pcr;
+   VkPipelineLayout layout;
+   CHECK(vkCreatePipelineLayout(dev, &pli, NULL, &layout));
+
+   const VkDescriptorPoolSize ps[2] = {
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * nedge },
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nedge },
+   };
+   VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+   dpi.maxSets = nedge;
+   dpi.poolSizeCount = 2;
+   dpi.pPoolSizes = ps;
+   VkDescriptorPool dpool;
+   CHECK(vkCreateDescriptorPool(dev, &dpi, NULL, &dpool));
+   VkDescriptorSet set[8];
+   for (uint32_t k = 0; k < nedge; k++) {
+      VkDescriptorSetAllocateInfo ai = {
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, dpool, 1, &dsl };
+      CHECK(vkAllocateDescriptorSets(dev, &ai, &set[k]));
+      const VkDescriptorBufferInfo bi = { edge[k], 0, VK_WHOLE_SIZE };
+      VkWriteDescriptorSet w[3];
+      for (uint32_t b = 0; b < 3; b++) {
+         w[b] = (VkWriteDescriptorSet) { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+         w[b].dstSet = set[k];
+         w[b].dstBinding = b;
+         w[b].descriptorCount = 1;
+         w[b].descriptorType = bind[b].descriptorType;
+         w[b].pBufferInfo = &bi;
+      }
+      vkUpdateDescriptorSets(dev, 3, w, 0, NULL);
+   }
+
+   VkShaderModule vsm = module(vs_edge_spv, sizeof(vs_edge_spv));
+   VkShaderModule fsm = module(fs_edge_spv, sizeof(fs_edge_spv));
+   VkPipelineShaderStageCreateInfo stages[2] = {
+      { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
+        VK_SHADER_STAGE_VERTEX_BIT, vsm, "main", NULL },
+      { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
+        VK_SHADER_STAGE_FRAGMENT_BIT, fsm, "main", NULL },
+   };
+   VkPipelineVertexInputStateCreateInfo vi = {
+      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+   VkPipelineInputAssemblyStateCreateInfo ia = {
+      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+   ia.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+   const VkViewport vp = { 0, 0, EDGE_W, (float)h, 0, 1 };
+   const VkRect2D sc = { { 0, 0 }, { EDGE_W, h } };
+   VkPipelineViewportStateCreateInfo vps = {
+      VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+   vps.viewportCount = 1;
+   vps.pViewports = &vp;
+   vps.scissorCount = 1;
+   vps.pScissors = &sc;
+   VkPipelineRasterizationStateCreateInfo rs = {
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+   rs.polygonMode = VK_POLYGON_MODE_FILL;
+   rs.cullMode = VK_CULL_MODE_NONE;
+   rs.lineWidth = 1.0f;
+   VkPipelineMultisampleStateCreateInfo ms = {
+      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+   ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+   VkPipelineColorBlendAttachmentState cba = { 0 };
+   cba.colorWriteMask = 0xf;
+   VkPipelineColorBlendStateCreateInfo cb = {
+      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+   cb.attachmentCount = 1;
+   cb.pAttachments = &cba;
+   VkGraphicsPipelineCreateInfo gpi = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+   gpi.stageCount = 2;
+   gpi.pStages = stages;
+   gpi.pVertexInputState = &vi;
+   gpi.pInputAssemblyState = &ia;
+   gpi.pViewportState = &vps;
+   gpi.pRasterizationState = &rs;
+   gpi.pMultisampleState = &ms;
+   gpi.pColorBlendState = &cb;
+   gpi.layout = layout;
+   gpi.renderPass = rp;
+   VkPipeline pipe;
+   CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpi, NULL, &pipe));
+
+   VkCommandBuffer cmd = cmd_begin();
+   /* The pattern allocations are written by the GPU too, so that they are
+    * part of the execbuf that draws.
+    */
+   for (uint32_t k = 0; k < nedge; k++)
+      for (uint32_t p = 0; p < EDGE_PAD; p++)
+         vkCmdFillBuffer(cmd, pad[k][p], 0, VK_WHOLE_SIZE, EDGE_PATTERN);
+   VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                          VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT };
+   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                        0, 1, &mb, 0, NULL, 0, NULL);
+   VkClearValue clear = { 0 };
+   VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+   rbi.renderPass = rp;
+   rbi.framebuffer = fb;
+   rbi.renderArea = sc;
+   rbi.clearValueCount = 1;
+   rbi.pClearValues = &clear;
+   vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   for (uint32_t k = 0; k < nedge; k++) {
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
+                              1, &set[k], 0, NULL);
+      for (uint32_t r = 0; r < EDGE_ROWS; r++) {
+         const int32_t pc[3] = { (int32_t)(k * EDGE_ROWS + r),
+                                 edge_rows[r][1], edge_rows[r][0] };
+         vkCmdPushConstants(cmd, layout, st, 0, sizeof(pc), pc);
+         vkCmdDraw(cmd, EDGE_W, 1, 0, 0);
+      }
+   }
+   vkCmdEndRenderPass(cmd);
+   VkBufferImageCopy reg = { 0 };
+   reg.imageSubresource = (VkImageSubresourceLayers) {
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+   reg.imageExtent = (VkExtent3D) { EDGE_W, h, 1 };
+   vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out,
+                          1, &reg);
+   cmd_run(cmd);
+
+   /* In range: the buffer's own value.  Out of range: zero or a value of
+    * this buffer (robustBufferAccess).  A pattern value is a read past the
+    * buffer object.
+    */
+   const uint32_t *res = out_map;
+   uint32_t leaks = 0, wrong = 0, shown = 0;
+   for (uint32_t k = 0; k < nedge; k++) {
+      for (uint32_t r = 0; r < EDGE_ROWS; r++) {
+         for (uint32_t x = 0; x < EDGE_W; x++) {
+            for (uint32_t c = 0; c < 4; c++) {
+               const uint32_t v = res[((k * EDGE_ROWS + r) * EDGE_W + x) * 4 + c];
+               const int64_t off = edge_offset(r, x, c);
+               bool ok;
+               if (off < 0)
+                  ok = v == 0;
+               else if (off + 4 <= EDGE_SIZE)
+                  ok = v == edge_value(k, (uint32_t)off / 4);
+               else
+                  ok = v == 0 || (v & 0xffff0000u) == edge_value(k, 0);
+               if (ok)
+                  continue;
+               const bool leak = v == EDGE_PATTERN;
+               leaks += leak;
+               wrong += !leak;
+               if (shown++ < 16)
+                  printf("uboedge: buffer %u mode %d x %u comp %u (offset %lld): "
+                         "0x%08x%s\n", k, edge_rows[r][0], x, c, (long long)off,
+                         v, leak ? " (pattern of another allocation)" : "");
+            }
+         }
+      }
+   }
+   printf("uboedge: %u edge buffers, %u values read past the buffer object, "
+          "%u other wrong values: %s\n", nedge, leaks, wrong,
+          leaks ? "FAIL (read past the BO)" : wrong ? "FAIL (wrong values)" :
+          "PASS");
+   const char *chk = getenv("G4B_CHECK");
+   if (chk == NULL || strcmp(chk, "1") != 0)
+      return 0;
+   return leaks ? 1 : wrong ? 3 : 0;
+}
+
 static void
 finish(void)
 {
@@ -2494,15 +2811,21 @@ finish(void)
 int
 main(int argc, char **argv)
 {
-   if (argc < 3 || (argc < 4 && strcmp(argv[1], "toggle") != 0)) {
+   if (argc < 3 || (argc < 4 && strcmp(argv[1], "toggle") != 0 &&
+                    strcmp(argv[1], "uboedge") != 0)) {
       fprintf(stderr, "usage: g4bench draws N variant [frames]\n"
                       "       g4bench fill W H layers flat|tex|tex4 [frames] [uvscale]\n"
                       "       g4bench compute N ssbo|img|imgrw [frames] [size]\n"
-                      "       g4bench toggle class|all|progs [frames]\n");
+                      "       g4bench toggle class|all|progs [frames]\n"
+                      "       g4bench uboedge N\n");
       return 2;
    }
    init();
-   if (strcmp(argv[1], "toggle") == 0) {
+   if (strcmp(argv[1], "uboedge") == 0) {
+      const int rc = run_uboedge((uint32_t)atoi(argv[2]));
+      finish();
+      return rc;
+   } else if (strcmp(argv[1], "toggle") == 0) {
       const int rc = run_toggle(argv[2], argc > 3 ? atoi(argv[3]) : 1);
       if (rc != 0)
          return rc;
