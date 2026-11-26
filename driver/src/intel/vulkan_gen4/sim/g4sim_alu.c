@@ -139,6 +139,90 @@ set_f(struct g4_vals *r, unsigned c, double f)
    memcpy(&r->raw[c], &ff, 4);
 }
 
+static uint32_t
+f2bits(float f)
+{
+   uint32_t u;
+   memcpy(&u, &f, 4);
+   return u;
+}
+
+static float
+bits2f(uint32_t u)
+{
+   float f;
+   memcpy(&f, &u, 4);
+   return f;
+}
+
+/* Float ADD as measured on the X200s (quirk fp_round_toward_zero; probe
+ * hw-alu-round, driver/STATUS.md "g4sim"): the operand of smaller
+ * magnitude is aligned to the larger one in two's complement with an
+ * arithmetic right shift, keeping G4_ADD_GUARD bits below the larger
+ * operand's LSB (bits shifted out beyond them are dropped, which rounds a
+ * negative operand toward -inf and a positive one toward zero); the sum is
+ * exact from there and its magnitude is truncated to 24 bits.  An
+ * overflow gives +-FLT_MAX, a result below FLT_MIN a signed zero.  Inputs
+ * are flushed (fin()) by the caller; infinities and NaN are handled here.
+ * Probe hw-alu-round bounds the guard bit count to 7..78; probe hw-add-guard
+ * pins it: +-(1..2) + 2^-k changes the truncated sum for k <= 46 and not for
+ * k >= 47 (a positive operand shifted out entirely counts 0), so 23 guard
+ * bits below the 24-bit significand of the larger operand.
+ */
+#define G4_ADD_GUARD 23
+
+static float
+hw_fadd(float x, float y)
+{
+   if (isnan(x) || isnan(y))
+      return NAN;
+   if (isinf(x) || isinf(y)) {
+      if (isinf(x) && isinf(y) && signbit(x) != signbit(y))
+         return NAN;
+      return isinf(x) ? x : y;
+   }
+   if (x == 0.0f && y == 0.0f)
+      return (signbit(x) && signbit(y)) ? -0.0f : 0.0f;
+   if (x == 0.0f)
+      return y;
+   if (y == 0.0f)
+      return x;
+
+   uint32_t a = f2bits(x), b = f2bits(y);
+   /* The operand with the larger magnitude first. */
+   if ((b & 0x7fffffffu) > (a & 0x7fffffffu)) {
+      const uint32_t s = a;
+      a = b;
+      b = s;
+   }
+   const int ea = (int)((a >> 23) & 0xff), eb = (int)((b >> 23) & 0xff);
+   int64_t A = (int64_t)((a & 0x7fffffu) | 0x800000u) << G4_ADD_GUARD;
+   int64_t B = (int64_t)((b & 0x7fffffu) | 0x800000u) << G4_ADD_GUARD;
+   if (a >> 31)
+      A = -A;
+   if (b >> 31)
+      B = -B;
+   const int d = ea - eb;
+   if (d >= 62)
+      B = B < 0 ? -1 : 0;
+   else
+      B >>= d;                          /* arithmetic: floor */
+   const int64_t S = A + B;
+   if (S == 0)
+      return 0.0f;
+   const uint32_t sign = S < 0 ? 0x80000000u : 0;
+   uint64_t mag = S < 0 ? (uint64_t)(-S) : (uint64_t)S;
+   /* value = mag * 2^(ea - 127 - 23 - G4_ADD_GUARD) */
+   const int n = 64 - __builtin_clzll(mag);
+   const int e = ea - 127 - 23 - G4_ADD_GUARD + (n - 1);   /* unbiased exponent */
+   const uint64_t mant = n > 24 ? mag >> (n - 24) : mag << (24 - n);
+   if (e > 127)
+      return bits2f(sign | 0x7f7fffffu);
+   if (e < -126)
+      return bits2f(sign);
+   return bits2f(sign | ((uint32_t)(e + 127) << 23) | ((uint32_t)mant & 0x7fffffu));
+}
+
 static void
 set_i(struct g4_vals *r, unsigned c, int64_t i)
 {
@@ -187,13 +271,20 @@ exec_alu(struct g4_thread *t, const struct g4_insn *in, unsigned half,
    case ELK_OPCODE_MOV: {
       const bool raw = in->src[0].type == in->dst.type && !in->src[0].negate &&
                        !in->src[0].abs && !in->saturate;
+      /* A saturating float-to-float move without abs/negate keeps a
+       * positive denormal (quirk sat_keeps_denorm, probe hw-alu-rnd2); the
+       * clamp itself is the destination conversion's.
+       */
+      const bool sat_raw = in->saturate && a->is_float && !in->src[0].negate &&
+                           !in->src[0].abs && in->dst.type == ELK_REGISTER_TYPE_F &&
+                           t->env->quirks.sat_keeps_denorm;
       r->is_float = a->is_float;
       r->taint = a->taint;
       for (unsigned c = 0; c < n; c++) {
          r->raw[c] = a->raw[c];
          r->i[c] = a->i[c];
          r->f[c] = a->f[c];
-         if (a->is_float && !raw) {
+         if (a->is_float && !raw && !sat_raw) {
             const double f = fout(t, fin(a->f[c]));
             r->f[c] = f;
          }
@@ -274,7 +365,7 @@ exec_alu(struct g4_thread *t, const struct g4_insn *in, unsigned half,
 
    case ELK_OPCODE_CMP:
    case ELK_OPCODE_CMPN: {
-      const uint16_t cond = g4_compute_cond(in, a, b, r);
+      const uint16_t cond = g4_compute_cond(&t->env->quirks, in, a, b, r);
       r->is_float = false;
       r->poison = a->poison | b->poison;
       for (unsigned c = 0; c < n; c++)
@@ -284,7 +375,9 @@ exec_alu(struct g4_thread *t, const struct g4_insn *in, unsigned half,
 
    case ELK_OPCODE_ADD:
       for (unsigned c = 0; c < n; c++) {
-         if (fl)
+         if (fl && t->env->quirks.fp_round_toward_zero && !fp_alt(t))
+            set_f(r, c, fout(t, hw_fadd(src_f(a, c), src_f(b, c))));
+         else if (fl)
             set_f(r, c, fout(t, src_f(a, c) + src_f(b, c)));
          else
             set_i(r, c, a->i[c] + b->i[c]);
@@ -445,6 +538,19 @@ exec_alu(struct g4_thread *t, const struct g4_insn *in, unsigned half,
       return g4_unimplemented(t, in, "opcode outside the model");
    }
 
+   /* A NaN produced by float arithmetic is 0xffc00000 whatever the input
+    * NaNs were (quirk nan_canonical, probes hw-alu-round, hw-alu-rnd,
+    * hw-math-a).  mov and sel pass the source bits (with abs/negate applied
+    * to the sign bit only, g4_fetch_src).
+    */
+   if (r->is_float && in->opcode != ELK_OPCODE_MOV && in->opcode != ELK_OPCODE_SEL &&
+       t->env->quirks.nan_canonical) {
+      for (unsigned c = 0; c < n; c++) {
+         if (isnan(r->f[c]))
+            r->raw[c] = G4_NAN_CANONICAL;
+      }
+   }
+
    if (in->opcode == ELK_OPCODE_AND || in->opcode == ELK_OPCODE_OR ||
        in->opcode == ELK_OPCODE_XOR || in->opcode == ELK_OPCODE_NOT)
       r->taint = a->taint | (two ? b->taint : 0);
@@ -558,9 +664,14 @@ cond_int(unsigned cmod, int64_t v, bool overflow)
  * conversion.  cmpn: a NaN in src1 makes z/g/ge/l/le true and nz false;
  * otherwise a NaN in src0 makes them false and nz true (PRM V4
  * 10.3.1.1).  cmp: any NaN makes every condition false except nz.
+ * Measured on the X200s (probe hw-alu-minmax): with quirk
+ * cmpn_src0_nan a NaN in src0 decides first (cmpn of two NaNs is false,
+ * so min/max of two NaNs returns src1); with quirk cmp_inf_eq two
+ * infinities of the same sign are not equal for .z/.nz (z false, nz
+ * true), while the ordered conditions treat them as equal.
  */
 static bool
-cond_compare(const struct g4_insn *in, unsigned cmod,
+cond_compare(const struct g4_quirks *q, const struct g4_insn *in, unsigned cmod,
              const struct g4_vals *a, const struct g4_vals *b, unsigned c)
 {
    if (a->is_float || b->is_float) {
@@ -570,9 +681,12 @@ cond_compare(const struct g4_insn *in, unsigned cmod,
          return xn || yn;
       if (cmod == ELK_CONDITIONAL_O || cmod == ELK_CONDITIONAL_R)
          return false;
-      if (in->opcode == ELK_OPCODE_CMPN && yn)
+      if (in->opcode == ELK_OPCODE_CMPN && yn && !(xn && q->cmpn_src0_nan))
          return cmod != ELK_CONDITIONAL_NZ;
       if (xn || yn)
+         return cmod == ELK_CONDITIONAL_NZ;
+      if (q->cmp_inf_eq && isinf(x) && x == y &&
+          (cmod == ELK_CONDITIONAL_Z || cmod == ELK_CONDITIONAL_NZ))
          return cmod == ELK_CONDITIONAL_NZ;
       switch (cmod) {
       case ELK_CONDITIONAL_Z:
@@ -639,8 +753,9 @@ round_increment(const struct g4_insn *in, const struct g4_vals *a,
 }
 
 uint16_t
-g4_compute_cond(const struct g4_insn *in, const struct g4_vals *a,
-                const struct g4_vals *b, const struct g4_vals *r)
+g4_compute_cond(const struct g4_quirks *q, const struct g4_insn *in,
+                const struct g4_vals *a, const struct g4_vals *b,
+                const struct g4_vals *r)
 {
    const unsigned cmod = in->cmod;
    uint16_t cond = 0;
@@ -651,7 +766,7 @@ g4_compute_cond(const struct g4_insn *in, const struct g4_vals *a,
    for (unsigned c = 0; c < n; c++) {
       bool v;
       if (in->opcode == ELK_OPCODE_CMP || in->opcode == ELK_OPCODE_CMPN) {
-         v = cond_compare(in, cmod, a, b, c);
+         v = cond_compare(q, in, cmod, a, b, c);
       } else if (cmod == ELK_CONDITIONAL_R) {
          v = round_increment(in, a, c);
       } else {

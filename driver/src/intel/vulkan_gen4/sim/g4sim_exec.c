@@ -267,7 +267,7 @@ exec_alu_insn(struct g4_thread *t, const struct g4_insn *in)
       if (st != G4_OK)
          return st;
       if (in->cmod != ELK_CONDITIONAL_NONE) {
-         const uint16_t cond = g4_compute_cond(in, &a, &b, &r);
+         const uint16_t cond = g4_compute_cond(&t->env->quirks, in, &a, &b, &r);
          g4_write_flag(t, in, h, cond, emask);
       }
    }

@@ -362,8 +362,9 @@ test_quirks(void)
    struct g4_quirks q;
    char err[128] = "";
    g4_quirks_set_defaults(&q);
-   T(q.math_scalar_group && !q.flag_write_all && q.math_log2_zero_nan &&
-     !q.math_cos_zero_is_zero && q.math_idiv_zero_poison, "defaults");
+   T(q.math_scalar_group && !q.flag_write_all && !q.math_log2_zero_nan &&
+     !q.math_cos_zero_is_zero && !q.math_idiv_zero_poison && q.fp_round_toward_zero &&
+     q.nan_canonical, "defaults");
    for (unsigned i = 0; i < G4_QUIRK_COUNT; i++) {
       const struct g4_quirk_desc *d = g4_quirk_info((enum g4_quirk)i);
       T(d != NULL && g4_quirk_get(&q, (enum g4_quirk)i) == d->default_on,
@@ -826,17 +827,19 @@ test_math_functions(void)
       math(t, &r, ELK_MATH_FUNCTION_INV | 0x20, 8, 0xff, 1, 1, a, NULL, false);
       expect_f(&r, 0, w, 8, "inv partial ieee");
    }
-   {  /* LOG (6.3.2) with and without the measured log2(0) = NaN */
+   {  /* LOG (6.3.2): -inf for +-0 and denormals (PRM, measured: probe
+       * hw-math-a), NaN with the refuted quirk math_log2_zero_nan */
       const uint32_t a[8] = { fu(8), fu(1), fu(0.5f), fu(0.0f), fu(-1), fu(inf),
                               fu(-inf), denorm };
+      const float wp[8] = { 3, 0, -1, -inf, nan, inf, nan, -inf };
+      math(t, &r, ELK_MATH_FUNCTION_LOG, 8, 0xff, 1, 1, a, NULL, false);
+      expect_f(&r, 0, wp, 8, "log2 ieee, PRM and hardware (-inf)");
+      T(r.m.response[0].ud[4] == 0xffc00000u, "log2(-1) is the canonical NaN");
+      env.quirks.math_log2_zero_nan = true;
       const float w[8] = { 3, 0, -1, nan, nan, inf, nan, nan };
       math(t, &r, ELK_MATH_FUNCTION_LOG, 8, 0xff, 1, 1, a, NULL, false);
       expect_f(&r, 0, w, 8, "log2 ieee, math_log2_zero_nan");
       env.quirks.math_log2_zero_nan = false;
-      const float wp[8] = { 3, 0, -1, -inf, nan, inf, nan, -inf };
-      math(t, &r, ELK_MATH_FUNCTION_LOG, 8, 0xff, 1, 1, a, NULL, false);
-      expect_f(&r, 0, wp, 8, "log2 ieee, PRM (-inf)");
-      env.quirks.math_log2_zero_nan = true;
       const uint32_t b[8] = { fu(-8), fu(0.0f), fu(-0.0f), fu(2), fu(4), fu(1), fu(1), fu(1) };
       const float wa[8] = { 3, -FLT_MAX, -FLT_MAX, 1, 2, 0, 0, 0 };
       math(t, &r, ELK_MATH_FUNCTION_LOG, 8, 0xff, 1, 1, b, NULL, true);
@@ -901,10 +904,15 @@ test_math_functions(void)
       const uint32_t a[8] = { fu(2), fu(-2), fu(4), fu(0.0f), fu(2), fu(inf), fu(1), fu(8) };
       const uint32_t e[8] = { fu(3), fu(2), fu(0.5f), fu(0.0f), fu(-1), fu(1), fu(inf), fu(1.0f / 3) };
       math(t, &r, ELK_MATH_FUNCTION_POW, 8, 0xff, 2, 1, a, e, false);
-      const float w[5] = { 8, 4, 2, nan, 0.5f };
-      expect_f(&r, 0, w, 5, "pow = exp2(e * log2|a|)");
+      const float w[7] = { 8, 4, 2, nan, 0.5f, inf, 1 };
+      expect_f(&r, 0, w, 7, "pow = exp2(e * log2|a|), pow(1, inf) = 1 (measured)");
+      T(r.m.response_poison[0] == 0, "pow: specials modelled, not poisoned (0x%08x)",
+        r.m.response_poison[0]);
+      env.quirks.math_pow_special_poison = true;
+      math(t, &r, ELK_MATH_FUNCTION_POW, 8, 0xff, 2, 1, a, e, false);
       T(r.m.response_poison[0] == 0x0ff0f000u,
         "pow: special operands poisoned, channels 3, 5, 6 (0x%08x)", r.m.response_poison[0]);
+      env.quirks.math_pow_special_poison = false;
    }
    free(t);
 }
@@ -918,6 +926,7 @@ test_math_pow_poison(void)
    struct math_run r;
    const uint32_t a[8] = { fu(2), fu(0.0f), fu(INFINITY), fu(NAN), fu(2), fu(2), fu(2), fu(2) };
    const uint32_t e[8] = { fu(3), fu(1), fu(1), fu(1), fu(0.0f), fu(INFINITY), fu(NAN), fu(0.5f) };
+   env.quirks.math_pow_special_poison = true;
    math(t, &r, ELK_MATH_FUNCTION_POW, 8, 0xff, 2, 1, a, e, false);
    T(r.status == G4_OK, "pow status");
    T(r.m.response_poison[0] == 0x0ffffff0u,
@@ -949,13 +958,16 @@ test_math_int(void)
    struct math_run r;
 
    /* Operand 0 = denominator, operand 1 = numerator (payload table). */
+   env.quirks.math_idiv_zero_poison = true;
+   env.quirks.math_idiv_overflow_poison = true;
    const uint32_t den[8] = { 2, 2, (uint32_t)-2, (uint32_t)-2, 0, 0, (uint32_t)-1, 3 };
    const uint32_t num[8] = { 7, (uint32_t)-7, 7, (uint32_t)-7, 5, (uint32_t)-5,
                              0x80000000u, 0 };
    math(t, &r, ELK_MATH_FUNCTION_INT_DIV_QUOTIENT_AND_REMAINDER | 0x10, 8, 0xff, 2, 2,
         den, num, false);
+   /* 0x80000000 / -1 saturates (measured, probe hw-math-idiv). */
    const uint32_t q[8] = { 3, (uint32_t)-3, (uint32_t)-3, 3, 0x7fffffff, 0x80000000u,
-                           0x80000000u, 0 };
+                           0x7fffffffu, 0 };
    const uint32_t rm[8] = { 1, (uint32_t)-1, 1, (uint32_t)-1, 0x7fffffff, 0x80000000u, 0, 0 };
    expect_u(&r, 0, q, 8, "idiv signed quotient");
    expect_u(&r, 1, rm, 8, "idiv signed remainder");

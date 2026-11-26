@@ -566,8 +566,20 @@ g4_fetch_src(struct g4_thread *t, const struct g4_insn *in, unsigned src,
             if (op.negate)
                f = -f;
             v->f[c] = f;
-            const float ff = (float)f;
-            memcpy(&v->raw[c], &ff, 4);
+            if (isnan(f) && t->env->quirks.nan_canonical) {
+               /* Sign bit only; an sNaN stays signalling (probe
+                * hw-math-b).
+                */
+               uint32_t bits = v->raw[c];
+               if (op.abs)
+                  bits &= 0x7fffffffu;
+               if (op.negate)
+                  bits ^= 0x80000000u;
+               v->raw[c] = bits;
+            } else {
+               const float ff = (float)f;
+               memcpy(&v->raw[c], &ff, 4);
+            }
          } else {
             int64_t i = v->i[c];
             if (op.abs && i < 0)
@@ -664,10 +676,25 @@ int_from_bits(enum elk_reg_type t, uint32_t bits)
  * [0, 1] with NaN -> 0.  *inexact is set for an int-to-float conversion
  * that loses bits.
  */
+/* int64 to float, rounded toward zero (quirk fp_round_toward_zero, probe
+ * hw-conv: int and uint sources alike).
+ */
+static float
+int_to_float_rtz(int64_t v)
+{
+   const uint64_t m = v < 0 ? (uint64_t)(-v) : (uint64_t)v;
+   if (m == 0)
+      return 0.0f;
+   const int n = 64 - __builtin_clzll(m);
+   const uint64_t t = n > 24 ? (m >> (n - 24)) << (n - 24) : m;
+   const float f = (float)t;            /* exact: at most 24 significant bits */
+   return v < 0 ? -f : f;
+}
+
 static void
-convert(const struct g4_insn *in, const struct g4_vals *r, unsigned c,
-        enum elk_reg_type dt, uint32_t *bits, bool *is_f, double *fv,
-        int64_t *iv, bool *inexact)
+convert(const struct g4_quirks *q, const struct g4_insn *in,
+        const struct g4_vals *r, unsigned c, enum elk_reg_type dt,
+        uint32_t *bits, bool *is_f, double *fv, int64_t *iv, bool *inexact)
 {
    const unsigned size = type_size(dt);
    const uint32_t mask = size >= 4 ? 0xffffffffu : (1u << (8 * size)) - 1;
@@ -700,20 +727,32 @@ convert(const struct g4_insn *in, const struct g4_vals *r, unsigned c,
 
    if (type_is_float(dt)) {
       float f;
+      bool nan_bits = false;
       if (r->is_float) {
          f = (float)r->f[c];
+         /* NaN bits as produced (canonical, or a source NaN with its sign
+          * changed by abs/negate): the double does not carry them.
+          */
+         nan_bits = isnan(f) && q != NULL && q->nan_canonical;
+      } else if (q != NULL && q->fp_round_toward_zero) {
+         f = int_to_float_rtz(r->i[c]);
+         *inexact = (int64_t)(double)f != r->i[c];
       } else {
          f = (float)r->i[c];             /* host conversion: round to nearest even */
          *inexact = (int64_t)(double)f != r->i[c];
       }
       if (in->saturate) {
+         /* -0 and negative denormals give +0 too (probe hw-alu-rnd2). */
          if (isnan(f))
             f = 0.0f;
-         else if (f < 0.0f)
+         else if (f < 0.0f || (signbit(f) && q != NULL && q->sat_keeps_denorm))
             f = 0.0f;
          else if (f > 1.0f)
             f = 1.0f;
+         nan_bits = false;
       }
+      if (nan_bits)
+         memcpy(&f, &r->raw[c], 4);
       memcpy(bits, &f, 4);
       *is_f = true;
       *fv = f;
@@ -760,7 +799,7 @@ g4_dst_value(const struct g4_insn *in, const struct g4_vals *r, unsigned c,
    }
    uint32_t bits;
    bool inexact;
-   convert(in, r, c, in->dst.type, &bits, is_float, f, i, &inexact);
+   convert(NULL, in, r, c, in->dst.type, &bits, is_float, f, i, &inexact);
 }
 
 /* ------------------------------------------------------------------------
@@ -862,7 +901,7 @@ g4_store_dst_flags(struct g4_thread *t, const struct g4_insn *in,
          bool is_f, inexact;
          double fv;
          int64_t iv;
-         convert(in, r, c, op.type, &bits, &is_f, &fv, &iv, &inexact);
+         convert(&t->env->quirks, in, r, c, op.type, &bits, &is_f, &fv, &iv, &inexact);
          memcpy(&view.ub[off], &bits, size);
          bytes |= ((size >= 4 ? 0xfu : (1u << size) - 1)) << off;
       }
@@ -928,12 +967,13 @@ g4_store_dst_flags(struct g4_thread *t, const struct g4_insn *in,
       bool is_f, inexact;
       double fv;
       int64_t iv;
-      convert(in, r, c, op.type, &bits_of[c], &is_f, &fv, &iv, &inexact);
+      convert(&t->env->quirks, in, r, c, op.type, &bits_of[c], &is_f, &fv, &iv, &inexact);
       if (inexact &&
           g4_report(t->env, G4_CHECK_INT_TO_FLOAT_ROUNDING, t, t->kernel,
                     in->ip, (int)c,
-                    "int %lld to float is not exact (rounded to nearest even)",
-                    (long long)r->i[c]))
+                    "int %lld to float is not exact (rounded %s)",
+                    (long long)r->i[c],
+                    t->env->quirks.fp_round_toward_zero ? "toward zero" : "to nearest even"))
          return G4_ERR_CHECK;
    }
    if (crossed &&

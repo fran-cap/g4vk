@@ -1,0 +1,28 @@
+# Math special values as measured on the X200s (probes hw-math-a,
+# hw-math-pow, hw-math-idiv): LOG(+0) = LOG(-0) = LOG(denormal) = -inf;
+# POW(+-1, +-inf) = 1, POW(+inf, 0) = POW(0, 0) = NaN, POW(0, -1) = +inf,
+# POW(-2, 3) = 8; every NaN result is 0xffc00000; signed INT DIV of
+# 0x80000000 by -1 gives Q = 0x7fffffff, R = 0.
+name: eu-hw-math-special
+kind: eu
+origin: driver/STATUS.md "g4sim" (hardware probes hw-math-a, hw-math-pow, hw-math-idiv)
+simd: 8
+set: g2:f = 0.0, -0.0, 0x00000001, -1.0, nan, 1.0, 4.0, 0x7f800001
+set: g3:f = 1.0, -1.0, 0.0, inf, 0.0, -2.0, -1.0, inf
+set: g4:f = 1.0, inf, 0.0, -2.0, -1.0, 3.0, nan, 0.0
+set: g5:d = -1, 7, -2147483648, 0, 0, 0, 0, 0
+set: g6:d = -2147483648, -7, -1, 0, 0, 0, 0, 0
+asm: |
+  send(8) 2       g10<1>F         g2<8,8,1>F      0x01110002
+                  math MsgDesc: log mlen 1 rlen 1                 { align1 };
+  mov(8)          m3<1>F          g4<8,8,1>F                      { align1 };
+  send(8) 2       g11<1>F         g3<8,8,1>F      0x0121000a
+                  math MsgDesc: pow mlen 2 rlen 1                 { align1 };
+  mov(8)          m3<1>D          g6<8,8,1>D                      { align1 };
+  send(8) 2       g12<1>D         g5<8,8,1>D      0x0122001b
+                  math MsgDesc: intdivmod signed mlen 2 rlen 2    { align1 };
+expect: g10:f = -inf, -inf, -inf, 0xffc00000, 0xffc00000, 0.0, 2.0, 0xffc00000
+expect: g11:f = 1.0, 1.0, 0xffc00000, 0.0, inf, 8.0, 0xffc00000, 0xffc00000
+expect: g12:d = 0x7fffffff, -1, 0, 0x7fffffff*5
+expect: g13:d = 0, 0, -1, 0x7fffffff*5
+expect: no-check

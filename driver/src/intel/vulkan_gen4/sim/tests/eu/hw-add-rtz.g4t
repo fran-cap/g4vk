@@ -1,0 +1,20 @@
+# Float ADD as measured on the X200s (probe hw-alu-round, quirk
+# fp_round_toward_zero): the sum is truncated toward zero, and the smaller
+# operand is aligned with an arithmetic (floor) shift, so that an operand
+# lying entirely below the guard bits counts as 0 when positive and as -1
+# guard unit when negative: -FLT_MAX + 1.5*2^-24 stays -FLT_MAX and
+# FLT_MIN - 1.5*2^-24 is exactly -1.5*2^-24, while FLT_MAX - 1.5*2^-24
+# drops to the next float below.  Overflow saturates to +-FLT_MAX.
+# Lanes: 1 + 1.5*2^-24, -1 - 1.5*2^-24, -FLT_MAX + 1.5*2^-24,
+# FLT_MAX - 1.5*2^-24, FLT_MIN - 1.5*2^-24, FLT_MAX + FLT_MAX, 1 + -1,
+# -0 + -0.
+name: eu-hw-add-rtz
+kind: eu
+origin: driver/STATUS.md "g4sim" (hardware probes, hw-alu-round); PRM V4 10.3.1
+set: g2:f = 1.0, -1.0, 0xff7fffff, 0x7f7fffff, 0x00800000, 0x7f7fffff, 1.0, -0.0
+set: g3:f = 0x33c00000, 0xb3c00000, 0x33c00000, 0xb3c00000, 0xb3c00000, 0x7f7fffff, -1.0, -0.0
+asm: |
+  add(8)          g4<1>F          g2<8,8,1>F      g3<8,8,1>F      { align1 };
+expect: g4:f = 1.0, -1.0, 0xff7fffff, 0x7f7ffffe, 0xb3c00000, 0x7f7fffff, 0.0, -0.0
+expect[-fp_round_toward_zero]: g4:f = 0x3f800001, 0xbf800001, 0xff7fffff, 0x7f7fffff, 0xb3c00000, inf, 0.0, -0.0
+expect: no-check

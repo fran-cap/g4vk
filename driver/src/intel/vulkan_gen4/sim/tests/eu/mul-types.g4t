@@ -1,6 +1,7 @@
 # mul on floats, on D x W (full 32-bit product, truncated to the
 # destination) and D x D to a GRF destination, which writes the low 32
-# bits of the 32x16 product (MUL_DD_DST warning).
+# bits of the 32x16 product (MUL_DD_DST warning).  A float overflow gives
+# FLT_MAX with the measured round toward zero (probe hw-alu-round).
 name: eu-mul-types
 kind: eu
 origin: PRM V4 instruction reference mul; elk tests/gen4.5/mul.asm for the syntax
@@ -14,7 +15,8 @@ asm: |
   mul(8)          g4<1>F          g2<8,8,1>F      g3<8,8,1>F      { align1 };
   mul(8)          g5<1>D          g6<8,8,1>D      g7<8,8,1>W      { align1 };
   mul(8)          g8<1>D          g9<8,8,1>D      g10<8,8,1>D     { align1 };
-expect: g4:f = 3.0, -4.0, -0.0, 9.0, inf, -1.0, 1.0, -0.25
+expect: g4:f = 3.0, -4.0, -0.0, 9.0, 0x7f7fffff, -1.0, 1.0, -0.25
+expect[-fp_round_toward_zero]: g4:f = 3.0, -4.0, -0.0, 9.0, inf, -1.0, 1.0, -0.25
 expect: g5:d = 21, -21, 100000000, 1, -2, -65536, 0, 131070
 expect: g8:d = 6, 0x00060000, 0, 0, 0, 0, 0, 0
 expect: check MUL_DD_DST

@@ -230,11 +230,19 @@ float_fn(const struct math_ctx *c, unsigned fn, float a, float b, unsigned ch,
       break;
    }
    case ELK_MATH_FUNCTION_POW: {
-      /* 6.3.6: dst = 2^(src1 * log2(abs(src0))). */
+      /* 6.3.6: dst = 2^(src1 * log2(abs(src0))).  Measured (probe
+       * hw-math-pow, every special base and exponent): the formula with the
+       * LOG and EXP special values and an IEEE product (0 * inf = NaN),
+       * except that a zero logarithm (base +-1) gives 1 for any non-NaN
+       * exponent, +-inf included.
+       */
       cls = FUZZ_REL_POW;
       const float base = fabsf(a);
       const float l = math_log2(c, base);
-      r = math_exp2((float)((double)b * (double)l));
+      if (l == 0.0f && !isnan(b))
+         r = 1.0f;
+      else
+         r = math_exp2((float)((double)b * (double)l));
       if (q->math_pow_special_poison &&
           (base == 0.0f || !isfinite(base) || b == 0.0f || !isfinite(b)))
          *poison = true;
@@ -246,6 +254,15 @@ float_fn(const struct math_ctx *c, unsigned fn, float a, float b, unsigned ch,
 
    r = apply_fuzz(c, r, cls, ch, 0);
    r1 = apply_fuzz(c, r1, cls, ch, 1);
+   if (q->nan_canonical) {
+      /* Every NaN result is 0xffc00000, NaN inputs included (probes
+       * hw-math-a, hw-math-b, hw-math-trig, hw-math-pow).
+       */
+      if (isnan(r))
+         r = u2f(G4_NAN_CANONICAL);
+      if (isnan(r1))
+         r1 = u2f(G4_NAN_CANONICAL);
+   }
    if (c->alt) {
       if (isinf(r))
          r = copysignf(FLT_MAX, r);
@@ -268,7 +285,8 @@ int_div(const struct g4_quirks *q, bool is_signed, uint32_t den, uint32_t num,
          if (q->math_idiv_zero_poison)
             *poison = true;
       } else if (n == INT32_MIN && d == -1) {
-         *quo = 0x80000000u;
+         /* Measured (probe hw-math-idiv): the quotient saturates. */
+         *quo = 0x7fffffffu;
          *rem = 0;
          if (q->math_idiv_overflow_poison)
             *poison = true;

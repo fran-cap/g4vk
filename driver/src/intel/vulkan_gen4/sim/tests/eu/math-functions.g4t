@@ -1,11 +1,11 @@
 # Extended math, vector source structure, SIMD8, IEEE mode: INV, LOG,
 # SQRT, RSQ, EXP with the special values of the PRM tables.  Each SEND
 # loads its operand through the implied move (src0 -> m2).  LOG of +0 is
-# NaN by the measured quirk math_log2_zero_nan (not compared: the NaN bit
-# pattern is not specified); with the quirk off it is the PRM's -inf.
+# the PRM's -inf, measured on the X200s (probe hw-math-a); the refuted
+# quirk math_log2_zero_nan makes it NaN.
 name: eu-math-functions
 kind: eu
-origin: PRM V4 6.3.1-6.3.5 (special-value tables, IEEE rows); driver/STATUS.md "After M6 acceptance" item 11 (log2(0) = NaN)
+origin: PRM V4 6.3.1-6.3.5 (special-value tables, IEEE rows); driver/STATUS.md "g4sim" (hardware probe hw-math-a)
 simd: 8
 set: g2:f = 2.0, 4.0, -0.5, 0.0, -0.0, inf, -inf, 0.25
 set: g3:f = 8.0, 1.0, 0.5, 0.0, 4.0, inf, 16.0, 0.25
@@ -23,10 +23,10 @@ asm: |
   send(8) 2       g14<1>F         g5<8,8,1>F      0x01110003
                   math MsgDesc: exp mlen 1 rlen 1                 { align1 };
 expect: g10:f = 0.5, 0.25, -2.0, inf, -inf, 0.0, -0.0, 4.0
-expect: g11:f = 3.0, 0.0, -1.0, undef, 2.0, inf, 4.0, -2.0
+expect: g11:f = 3.0, 0.0, -1.0, -inf, 2.0, inf, 4.0, -2.0
 expect: g12:f = 2.0, 1.0, 0.5, 0.0, -0.0, inf, 4.0, 8.0
 expect: g13:f = 0.5, 1.0, 2.0, inf, -inf, 0.0, 0.25, 0.125
 expect: g14:f = 8.0, 1.0, 0.5, 0.0, 1024.0, 1.0, 2.0, 4.0
 expect: send[1] sfid=1 mlen=1 rlen=1 desc=0x110002
 expect: no-check
-expect[-math_log2_zero_nan]: g11:f = 3.0, 0.0, -1.0, -inf, 2.0, inf, 4.0, -2.0
+expect[+math_log2_zero_nan]: g11:f = 3.0, 0.0, -1.0, undef, 2.0, inf, 4.0, -2.0
