@@ -560,13 +560,20 @@ emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
              face_image_surf(isl_dev, dsi, r->ds.level,
                              r->ds.layer + r->layer_offset, &face,
                              &face_off, &fx, &fy)) {
-            /* Depth on a cube face: a single-image 2D depth buffer (grown
-             * by the drawing rectangle origin, if any).
+            /* Depth on a cube face: a single-image 2D depth buffer at
+             * the tile of the face, grown by the position of the face in
+             * that tile (emit_framebuffer: reached through Depth
+             * Coordinate Offset or, when that is not 8-pixel aligned,
+             * through the drawing rectangle origin).  The null surface
+             * takes the Width and Height 3DSTATE_DEPTH_BUFFER has in
+             * both cases (PRM Vol. 4 SURFACE_STATE Surface Type: they
+             * "must match the depth buffer's corresponding state for all
+             * render target surfaces, including null").
              */
             isl_null_fill_state(isl_dev, ss,
                                 .size = isl_extent3d(
-                                   face.logical_level0_px.width + r->origin_x,
-                                   face.logical_level0_px.height + r->origin_y,
+                                   face.logical_level0_px.width + fx,
+                                   face.logical_level0_px.height + fy,
                                    1));
          } else {
             isl_null_fill_state(isl_dev, ss,
