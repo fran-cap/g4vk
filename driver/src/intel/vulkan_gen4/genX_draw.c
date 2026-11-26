@@ -413,6 +413,7 @@ emit_state_base_address(struct g4vk_cmd_buffer *cmd, bool flush)
     */
    if (flush)
       g4vk_emit_mi_flush(cmd, true);
+   const bool after_context = !flush;
    /* General State Base Address 0: unit states, kernels, viewports,
     * samplers, scratch and CURBE are addressed by relocated absolute
     * addresses.  Surface State Base Address is the current state BO.
@@ -438,8 +439,11 @@ emit_state_base_address(struct g4vk_cmd_buffer *cmd, bool flush)
     * G4B_SETS=4 and the binding cache, whose surfaces stay at low offsets
     * and stay cached).  Only after PIPELINE_SELECT, which
     * emit_render_context has emitted before any of this.
+    * G4VK_DEBUG=xsbatexinv (experiment, off by default): left out right
+    * after the render context's own texture cache invalidate.
     */
-   g4vk_emit_texture_cache_invalidate(cmd);
+   if (likely(!(after_context && (g4vk_debug & G4VK_DEBUG_XSBATEXINV))))
+      g4vk_emit_texture_cache_invalidate(cmd);
    cmd->state.sba_valid = true;
    /* A2: PIPELINED_POINTERS and BINDING_TABLE_POINTERS follow every
     * STATE_BASE_ADDRESS.  Every place that clears sba_valid invalidates
@@ -493,13 +497,18 @@ emit_urb_fence(struct g4vk_cmd_buffer *cmd, const struct urb_layout *l)
  * depth buffer change never overlaps rendering to the previous one.
  */
 static void
-emit_framebuffer(struct g4vk_cmd_buffer *cmd)
+emit_framebuffer(struct g4vk_cmd_buffer *cmd, bool after_context)
 {
    struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
    const struct isl_device *isl_dev = &device->physical->isl_dev;
    const struct g4vk_rendering *r = &cmd->state.rendering;
 
-   g4vk_emit_mi_flush(cmd, false);
+   /* G4VK_DEBUG=xfbflush (experiment, off by default): left out when the
+    * render context was emitted in the same prologue (@after_context):
+    * nothing has rendered since its MI_FLUSH.
+    */
+   if (likely(!(after_context && (g4vk_debug & G4VK_DEBUG_XFBFLUSH))))
+      g4vk_emit_mi_flush(cmd, false);
 
    if (r->ds.image != NULL) {
       struct g4vk_image *image = r->ds.image;
@@ -747,7 +756,7 @@ emit_draw_prologue(struct g4vk_cmd_buffer *cmd)
    if (!cmd->state.sba_valid)
       emit_state_base_address(cmd, !flushed);
    if (!cmd->state.fb_emitted)
-      emit_framebuffer(cmd);
+      emit_framebuffer(cmd, flushed);
 }
 
 /* ------------------------------------------------------------------------
@@ -2167,26 +2176,27 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    }
 
    if (g & G_BIND) {
-      /* Table and sampler offsets and entry counts are unit-state fields;
-       * the buffer sizes are CURBE parameters (not compared when G_CURBE
-       * runs anyway).
+      /* Entry counts and sampler offsets are unit-state fields (VS_STATE,
+       * WM_STATE); the binding-table offsets are not: only
+       * BINDING_TABLE_POINTERS reads them, and the pointer group runs with
+       * G_BIND.  The buffer sizes are CURBE parameters (not compared when
+       * G_CURBE runs anyway).
        */
       const uint32_t vs_n = ds->vs->bind.surface_count;
       const uint32_t fs_n = ds->fs->bind.surface_count;
       const bool sizes = !(g & G_CURBE);
       uint32_t vs_sizes[G4VK_MAX_STAGE_SURFACES];
       uint32_t fs_sizes[G4VK_MAX_STAGE_SURFACES];
-      const uint32_t old[6] = { c->b.vs_bt, c->b.fs_bt, c->b.vs_bt_count,
-                                c->b.fs_bt_count, c->b.vs_samp, c->b.fs_samp };
+      const uint32_t old[4] = { c->b.vs_bt_count, c->b.fs_bt_count,
+                                c->b.vs_samp, c->b.fs_samp };
       if (sizes) {
          memcpy(vs_sizes, c->b.vs_sizes, vs_n * 4);
          memcpy(fs_sizes, c->b.fs_sizes, fs_n * 4);
       }
       if (!genX(draw_emit_bindings)(cmd, ds, &c->p, &c->b))
          return;
-      if (c->b.vs_bt != old[0] || c->b.fs_bt != old[1] ||
-          c->b.vs_bt_count != old[2] || c->b.fs_bt_count != old[3] ||
-          c->b.vs_samp != old[4] || c->b.fs_samp != old[5])
+      if (c->b.vs_bt_count != old[0] || c->b.fs_bt_count != old[1] ||
+          c->b.vs_samp != old[2] || c->b.fs_samp != old[3])
          g |= G_UNITS;
       if (sizes && (memcmp(c->b.vs_sizes, vs_sizes, vs_n * 4) != 0 ||
                     memcmp(c->b.fs_sizes, fs_sizes, fs_n * 4) != 0))
@@ -2421,8 +2431,10 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
  *
  * Derived inputs (emit_draw_body): G_PROG coming out different adds
  * G_BIND, G_UNITS, G_CURBE, G_CLAMP, G_VE, G_VB; viewport offsets that
- * moved add G_UNITS; binding-table or sampler offsets or counts that moved
- * add G_UNITS, buffer sizes that changed add G_CURBE; vertex elements that
+ * moved add G_UNITS; binding-table entry counts or sampler offsets that
+ * moved add G_UNITS (binding-table offsets are read only by
+ * BINDING_TABLE_POINTERS, in the pointer group that G_BIND runs), buffer
+ * sizes that changed add G_CURBE; vertex elements that
  * read other bindings add G_VB.  The pointer group runs with any of G_PROG,
  * G_BIND, G_UNITS, G_CURBE.
  *
@@ -2981,6 +2993,7 @@ prepare_app_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
+   g4vk_cmd_dyn_fold(cmd);
    BITSET_WORD dyn_dirty = 0;
    for (uint32_t w = 0; w < ARRAY_SIZE(dyn->dirty); w++)
       dyn_dirty |= dyn->dirty[w];

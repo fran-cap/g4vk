@@ -1918,6 +1918,123 @@ Counters `dirty_fast`, `dirty_partial`.
   1.0 instructions per cycle. Not changed here; the ranked list of next
   items is in the hw-int5 report (`artifacts/SESSION-STATE.md`).
 
+### Second perf round: textured draws and pipeline binds (host-verified only)
+
+Not run on the X200s yet. Aimed at the cases where crocus was still ahead
+after the dirty tracking (hw-int5: `ubo`, `tex`).
+
+* Binding changes no longer rerun the unit states when only binding-table
+  offsets move: the unit-state group (VS/GS/CLIP/SF/WM/CC state) is added
+  to a draw whose binding group ran only when a binding-table entry count
+  or a sampler array offset moved. Binding-table offsets are read only by
+  3DSTATE_BINDING_TABLE_POINTERS, in the pointer group, which runs with
+  every binding change. The command stream is the same as before (those
+  unit states were packed equal and not emitted).
+* Sampler arrays are shared by contents: before an application draw
+  writes a SAMPLER_STATE array and its border colours (a binding-cache
+  miss), it looks for an array written earlier in the same binding-cache
+  epoch (ended by a state BO switch, a segment split, the render context,
+  STATE_BASE_ADDRESS and framebuffer emission) whose
+  packed dwords, Border Color Pointer aside, and border colours are equal,
+  and uses its offset instead (4 entries, LRU). Two descriptor sets that
+  differ only in their textures then give WM_STATE and VS_STATE the same
+  Sampler State Pointer, so a texture change no longer reloads the unit
+  states and PIPELINED_POINTERS (hw-int5: `tex` GPU wait 2.34 ms against
+  0.49 for `ubo`). An array is never rewritten at an offset (state BOs only
+  grow), and a new state BO starts a new epoch with its own copies.
+  Internal draws and `G4VK_DEBUG=nobindcache` do not share.
+  `G4VK_DEBUG=nosamplershare` turns it off (counter `samp_shared`); with
+  checkdirty, every shared array is read back from the state BO and
+  compared with the samplers in force (abort on a difference). g4bench
+  toggle classes `sampswap`, `sampborder` (border colour alone differing),
+  `sampcount`, `sampimm`, `sampsep` and the group `samplers`;
+  `run-toggle.sh` also compares with `nosamplershare`.
+* Graphics pipeline binds copy less dynamic state. The runtime's copy of
+  a pipeline's static state compares every field the pipeline sets
+  (`vk_dynamic_graphics_state_copy`, about 12 % of the CPU time of `pipe`
+  and `all` on the X200s). The driver keeps the last two pipeline states
+  applied with the dirty bits seen since each: a bind of a pipeline whose
+  state is in force (no bit of what it sets changed) does nothing, and a
+  bind seen before from the same pipeline in force applies a copy of the
+  new pipeline's state whose set mask holds only the bits that changed
+  then (4 transitions, LRU), which gives what the full copy gives. To see
+  a change after a bind whose bit was already set, a bind moves the dirty
+  bits aside and the draw path merges them back before reading them
+  (`g4vk_cmd_dyn_fold`). Unknown bits keep their meaning: the draw path
+  still sees every bit the full copy would have set. `G4VK_DEBUG=nodynskip`
+  turns it off (counters `dyn_full`, `dyn_delta`, `dyn_skip`); with
+  checkdirty every skipped or narrowed bind is compared with the runtime's
+  full copy into a shadow of the state before it (abort on a difference).
+  g4bench toggle class `pipedyn` (a static compare mask restored by a bind
+  after a dynamic one changed it, without a draw in between);
+  `run-toggle.sh` compares with `nosamplershare,nodynskip`.
+* Per-frame fixed cost (`draws 10` 0.214 against crocus 0.183 ms, `one`
+  0.341 against 0.276): experiment switches only, defaults unchanged.
+  A frame of g4bench records four flushes before its first triangle and
+  after its last: the render pass's barrier (MI_FLUSH), the render
+  context's MI_FLUSH, the framebuffer's MI_FLUSH, and the barrier at the
+  end of the pass; the kernel (v6.8 `gen3_emit_breadcrumb`,
+  `ring_request_alloc`) flushes after and invalidates before every batch.
+  `G4VK_DEBUG=xflushdedup` (an MI_FLUSH right after one with at least its
+  invalidation), `xfbflush` (the framebuffer's MI_FLUSH right after the
+  render context), `xsplitflush` (the barrier at a segment split),
+  `xtailflush` (a barrier that ends the command buffer), `xsbatexinv`
+  (STATE_BASE_ADDRESS's texture cache invalidate right after the render
+  context's). Each is to be measured by exclusion on the X200s and
+  checked with the groups listed below before any becomes the default;
+  the render context and STATE_BASE_ADDRESS stay once per execbuf (no
+  hardware contexts on Gen4).
+* Host record time, noop drm-shim, g4bench `draws 1000`, 300 frames,
+  median of five, ns per draw (main da1fcb9 / this round /
+  `nosamplershare,nodynskip`): `same` 20 / 20 / 20; `pc` 50 / 50 / 50;
+  `ubo` 215 / 108 / 108; `vb` 39 / 40 / 40; `pipe` 550 / 470 / 530; `tex`
+  300 / 134 / 326; `texsame` 20 / 20 / 20; `all` 630 / 569 / 620;
+  `rebind` 28 / 29 / 29. A build with the first two changes only gave
+  `ubo` 130 and `tex` 159 (the unit-state narrowing alone was not built;
+  `ubo` has no sampler, so its gain is that change's). Sampler sharing
+  alone is worth 326 to 134 on `tex` (WM_STATE emitted 4 times in 30
+  frames instead of 30030, relocations 106 instead of 270990: on the
+  X200s the unit reloads behind the GPU wait go away); the pipeline-bind
+  change `pipe` 530 to 470 and `all` 620 to 569 (594 of 600 binds
+  narrowed, the rest full or skipped).
+* Host checks on the final tree (g4vk-479f31a44138): zero warnings;
+  simtest PASS; g4val quick tier CLEAN (A/B EQUAL 280 DATA 6, A/N EQUAL
+  281 DATA 5, as before: mode B has no binding cache and so no sampler
+  sharing, and the differential compares what each draw's state resolves
+  to, so a shared array at another offset compares equal); the quick tier
+  with checkdirty in mode A CLEAN (no abort; every shared sampler array
+  read back, every skipped or narrowed pipeline bind compared with the
+  full copy); checkdirty over every g4bench draws variant (2 and 16 sets)
+  and toggle class, the new ones included: no abort, no refusal. The quick
+  tier with all five `x*` switches in mode A: no rule finding above WARN,
+  A/N EQUAL 277 DATA 9 (contents of objects the shim never wrote), O-15
+  (an execbuf without its own MI_FLUSH after its last draw, ruled not
+  required on Gen4) 12616 against 10854 without them: `xtailflush` takes
+  effect. On the host the switches show as one MI_FLUSH less per frame
+  with `xfbflush` and 1.6 KB less batch per 100 frames with `xsbatexinv`.
+  One earlier quick-tier run (before the pipeline-bind change) lost
+  `image.sample_cubemap.write_face_0` to SIGKILL in all four modes,
+  including B; it passed in every later run (host memory, not reproduced).
+* Hardware to run (integrator): g4bench `run-perf.sh`, `run-toggle.sh`
+  (now with the `noshare` mode and the sampler classes and `pipedyn`) and
+  `run-bindcache.sh` with image compare; perfvfy all modes including
+  ksweep; `draws 1000` same/pc/ubo/vb/pipe/tex/texsame/all/rebind/one and
+  `draws 10` against crocus; each `x*` switch alone on `draws 10 same`,
+  `one`, vkcube and vkmark (by exclusion), then with checkdirty; dEQP
+  `texture.*`, `binding_model.*`, `pipeline.*sampler*`, a `pipeline.*`
+  fraction, `dynamic_state.*`, `draw.*`, a `glsl.*` fraction, also with
+  `G4VK_DEBUG=checkdirty`; vkcube and vkmark. A regression from sampler
+  sharing shows as a cell of a sampler toggle image or a textured dEQP
+  case that takes another draw's filter, LOD range or border colour and
+  passes with `nosamplershare`, or a checkdirty abort "a shared sampler
+  array"; from the pipeline-bind change as a draw with an earlier
+  pipeline's static state (blend, cull, stencil masks, viewport count)
+  that passes with `nodynskip`, or the checkdirty abort "pipeline bind
+  leaves other dynamic state"; from the unit-state narrowing as a stale
+  binding-table entry count (a texture or UBO read as null) that passes
+  with `nodirty`; from an `x*` switch as stale render-cache or texture
+  data at a frame or segment boundary, or a GPU hang.
+
 ## g4sim (host EU simulator), tier 1
 
 `g4sim` (`src/intel/vulkan_gen4/sim/`, design `docs/design/eu-simulator.md`)

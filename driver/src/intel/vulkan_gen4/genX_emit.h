@@ -106,11 +106,26 @@ g4vk_state_addr(struct g4vk_cmd_buffer *cmd, uint32_t offset)
 static inline void
 g4vk_emit_mi_flush(struct g4vk_cmd_buffer *cmd, bool invalidate)
 {
+   /* G4VK_DEBUG=xflushdedup (experiment, off by default): an MI_FLUSH right
+    * after one with at least its invalidation, nothing in between, is
+    * left out.
+    */
+   const bool dedup = unlikely(g4vk_debug & G4VK_DEBUG_XFLUSHDEDUP);
+   if (dedup && cmd->current != NULL &&
+       cmd->state.flush_at.batch == cmd->current &&
+       cmd->state.flush_at.used == cmd->current->used &&
+       (cmd->state.flush_at.invalidate || !invalidate))
+      return;
    g4vk_emit(cmd, GENX(MI_FLUSH), flush) {
       flush.StateInstructionCacheInvalidate = invalidate;
       flush.RenderCacheFlushInhibit = false;
    }
    g4vk_stat_cmd(cmd, mi_flushes, 1);
+   if (dedup && cmd->current != NULL) {
+      cmd->state.flush_at.batch = cmd->current;
+      cmd->state.flush_at.used = cmd->current->used;
+      cmd->state.flush_at.invalidate = invalidate;
+   }
 }
 
 /* Invalidates the texture (sampler) cache.  On the G45 MI_FLUSH does not:

@@ -165,6 +165,10 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    memset(cmd->state.push, 0, sizeof(cmd->state.push));
    memset(&cmd->stats, 0, sizeof(cmd->stats));
    memset(cmd->state.desc_set_serial, 0, sizeof(cmd->state.desc_set_serial));
+   /* The runtime resets the dynamic state with the recording. */
+   memset(&cmd->state.dyn, 0, sizeof(cmd->state.dyn));
+   memset(&cmd->state.flush_at, 0, sizeof(cmd->state.flush_at));
+   memset(&cmd->state.barrier_at, 0, sizeof(cmd->state.barrier_at));
    /* Nothing derived: the first draw runs every group (genX_draw.c). */
    cmd->state.dirty = G4VK_DIRTY_ALL;
    cmd->state.dirty_check = false;
@@ -437,7 +441,12 @@ g4vk_cmd_buffer_split(struct g4vk_cmd_buffer *cmd)
     * MI_FLUSH makes the segment's render-cache writes visible to a host
     * operation, which reads them through a WC map once the batch is idle.
     */
-   gfx45_cmd_buffer_emit_barrier(cmd);
+   /* G4VK_DEBUG=xsplitflush (experiment, off by default): no barrier; the
+    * kernel's flush after every batch (gen3_emit_breadcrumb) and the next
+    * segment's render context stand in for it.
+    */
+   if (likely(!(g4vk_debug & G4VK_DEBUG_XSPLITFLUSH)))
+      gfx45_cmd_buffer_emit_barrier(cmd);
    gfx45_cmd_buffer_end_batch(cmd);
    cmd->current = NULL;
    VkResult result = cmd_buffer_add_batch_bo(cmd, G4VK_BATCH_BO_SEGMENT_SIZE);
@@ -650,6 +659,16 @@ g4vk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    if (cmd->state.rendering.active)
       g4vk_cmd_invalid(cmd);
 
+   /* G4VK_DEBUG=xtailflush (experiment, off by default): a barrier that is
+    * the last command of the batch is dropped; the kernel flushes after
+    * every batch (gen3_emit_breadcrumb) and invalidates before the next
+    * (MI_FLUSH | MI_INVALIDATE_ISP), whose render context invalidates the
+    * texture cache.  The barrier has no relocations.
+    */
+   if (unlikely(g4vk_debug & G4VK_DEBUG_XTAILFLUSH) && cmd->current != NULL &&
+       cmd->state.barrier_at.batch == cmd->current &&
+       cmd->state.barrier_at.end == cmd->current->used)
+      cmd->current->used = cmd->state.barrier_at.start;
    if (cmd->current != NULL && !vk_command_buffer_has_error(&cmd->vk))
       gfx45_cmd_buffer_end_batch(cmd);
 

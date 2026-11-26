@@ -37,7 +37,7 @@
  *        each class one row (each row starts from the same base state).
  *        Classes: viewport scissor blendconst bias pc vb ib desc pipe
  *        stencil cull clear indirect descalt descupd redund stencilmask
- *        pcpart placed.  Run with G4B_DUMP, again with G4VK_DEBUG=nodirty and
+ *        pcpart placed pipedyn.  Run with G4B_DUMP, again with G4VK_DEBUG=nodirty and
  *        nostatecache (run-toggle.sh) or nobindcache (run-bindcache.sh),
  *        and compare the images: any difference is a missed invalidation,
  *        a missed dirty bit (or a stale compare) in the driver.  redund
@@ -59,6 +59,16 @@
  *        descriptors at execution shows the last update everywhere: the
  *        class only compares g4vk with itself, which reads them when the
  *        draw is recorded.
+ *        Sampler classes ("samplers" gives each one row), for the sharing
+ *        of sampler arrays by contents: sampswap (one texture, samplers
+ *        that differ in the LOD range, and one with the contents of the
+ *        first as another object), sampborder (clamp to border with a
+ *        white and a black border colour, nothing else differing; clamp
+ *        to edge), sampcount (one and four samplers of the same set),
+ *        sampimm (immutable samplers in three set layouts, then the same
+ *        sampler from a set), sampsep (a combined image sampler, then
+ *        separate sampled images and samplers).  descalt already covers
+ *        the same sampler with different textures.
  *        Program classes ("progs" gives each one row): between two
  *        consecutive draws one input of the program signature changes
  *        (genX_draw_programs.c), so that a signature missing it reuses
@@ -119,6 +129,7 @@
 #include "fs_flat.h"
 #include "fs_tex.h"
 #include "fs_tex4.h"
+#include "fs_texsep.h"
 #include "fs_flat2.h"
 #include "fs_mrt2.h"
 #include "vs2.h"
@@ -871,33 +882,41 @@ checksum(struct gfx *g)
 /* ------------------------------------------------------------------ */
 /* Toggle: one state class changed between draws                       */
 
-/* T_VIEWPORT .. T_PLACED: the draw state classes ("all"; rows from TG_GRID
- * on draw over row 0 again).  T_REDUND .. T_PLACED test the dirty tracking
+/* T_VIEWPORT .. T_PIPEDYN: the draw state classes ("all"; rows from TG_GRID
+ * on draw over row 0 again).  T_REDUND .. T_PIPEDYN test the dirty tracking
  * of g4vk (genX_draw.c "Dirty tracking"): state set again to the value in
  * force, inputs no other class changes between draws, and objects the
  * recording refers to placed by another submission.  T_STENCILTEST
  * .. T_BLITSWZ: the program classes ("progs"), one per input of the
  * program signature (genX_draw_programs.c program_signature): between two
  * consecutive draws exactly one input changes, so that a signature that
- * leaves it out reuses the other draw's programs.
+ * leaves it out reuses the other draw's programs.  T_SAMPSWAP
+ * .. T_SAMPSEP: the sampler classes ("samplers"), for the sharing of
+ * sampler arrays by contents in g4vk (genX_draw_bindings.c emit_samplers):
+ * samplers that differ in one SAMPLER_STATE field, only in the border
+ * colour, or not at all (two objects with the same create info); one and
+ * four samplers; immutable samplers; separate sampler descriptors.
  */
 enum {
    T_VIEWPORT, T_SCISSOR, T_BLENDCONST, T_BIAS, T_PC, T_VB, T_IB, T_DESC,
    T_PIPE, T_STENCIL, T_CULL, T_CLEAR, T_INDIRECT, T_DESCALT, T_DESCUPD,
-   T_REDUND, T_STENCILMASK, T_PCPART, T_PLACED,
+   T_REDUND, T_STENCILMASK, T_PCPART, T_PLACED, T_PIPEDYN,
    T_STENCILTEST, T_DEPTHTEST, T_BIASLINE, T_POLYMODE, T_CULLFB, T_CULLLINE,
    T_FLIPLINE, T_SAMPLEMASK, T_STATS, T_PRIM, T_FSSWAP, T_VSSWAP,
    T_SUBPASS, T_BLITSWZ, T_STATSKILL, T_RTUNUSED, T_MSMASK,
+   T_SAMPSWAP, T_SAMPBORDER, T_SAMPCOUNT, T_SAMPIMM, T_SAMPSEP,
    T_COUNT
 };
 #define T_FIRST_PROG T_STENCILTEST
+#define T_FIRST_SAMP T_SAMPSWAP
 static const char *const toggle_names[T_COUNT] = {
    "viewport", "scissor", "blendconst", "bias", "pc", "vb", "ib", "desc",
    "pipe", "stencil", "cull", "clear", "indirect", "descalt", "descupd",
-   "redund", "stencilmask", "pcpart", "placed",
+   "redund", "stencilmask", "pcpart", "placed", "pipedyn",
    "stenciltest", "depthtest", "biasline", "polymode", "cullfb", "cullline",
    "flipline", "samplemask", "stats", "prim", "fsswap", "vsswap",
-   "subpass", "blitswz", "statskill", "rtunused", "msmask" };
+   "subpass", "blitswz", "statskill", "rtunused", "msmask",
+   "sampswap", "sampborder", "sampcount", "sampimm", "sampsep" };
 
 #define TG_GRID  16                       /* cells per row and column */
 #define TG_CELLS (TG_GRID * TG_GRID)
@@ -967,6 +986,13 @@ struct toggle {
    VkDescriptorSet alt[4], upd;
    VkImageView upd_tex[3];
    VkSampler samp;
+   /* Sampler classes (toggle_init_samplers): sets of texture and sampler
+    * per class, the four-texture pipeline, pipelines with immutable
+    * samplers and with a separate sampler, and their layouts.
+    */
+   VkDescriptorSet ss_swap[4], ss_border[4], ss_count[2], ss_imm[3], ss_sep[3];
+   VkPipeline tex4, imm[3], sep;
+   VkPipelineLayout imm_layout[3], sep_layout;
 };
 
 struct tpipe_opts {
@@ -991,6 +1017,7 @@ struct tpipe_opts {
    VkRenderPass rp;              /* 0: the toggle render pass */
    uint32_t subpass;
    int dyn_compare_mask;         /* VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK */
+   VkPipelineLayout layout;      /* 0: the gfx layout */
 };
 
 /* Every pipeline has the viewport, scissor, blend constants, depth bias and
@@ -1106,7 +1133,7 @@ make_toggle_pipeline(struct toggle *t, VkShaderModule vsm,
    gp.pDepthStencilState = &dss;
    gp.pColorBlendState = &cb;
    gp.pDynamicState = &dy;
-   gp.layout = t->g.layout;
+   gp.layout = o->layout ? o->layout : t->g.layout;
    gp.renderPass = o->rp ? o->rp : t->rp;
    gp.subpass = o->subpass;
    /* One pipeline cache for every toggle pipeline: the Vulkan runtime
@@ -1241,6 +1268,202 @@ toggle_init_sets(struct toggle *t)
    for (uint32_t i = 0; i < 4; i++)
       t->alt[i] = toggle_set(t, dpool, ub, t->upd_tex[i % 3]);
    t->upd = toggle_set(t, dpool, ub, t->upd_tex[0]);
+}
+
+/* Sampler classes: a nearest-filtered sampler with @mode on every axis,
+ * @border and the LOD range [@min_lod, @max_lod].
+ */
+static VkSampler
+toggle_sampler(VkSamplerAddressMode mode, VkBorderColor border, float min_lod,
+               float max_lod)
+{
+   VkSamplerCreateInfo si = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+   si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+   si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+   si.addressModeU = si.addressModeV = si.addressModeW = mode;
+   si.borderColor = border;
+   si.minLod = min_lod;
+   si.maxLod = max_lod;
+   VkSampler s;
+   CHECK(vkCreateSampler(dev, &si, NULL, &s));
+   return s;
+}
+
+/* A set of @dsl: uniform buffer @ub at binding 0, then @n image bindings
+ * of @type from 1 on with @views and @samps (a separate sampler binding
+ * takes samps[i] alone, a sampled image views[i] alone).
+ */
+static VkDescriptorSet
+samp_set(VkDescriptorPool dpool, VkDescriptorSetLayout dsl, VkBuffer ub,
+         uint32_t n, const VkDescriptorType *type, const VkImageView *views,
+         const VkSampler *samps)
+{
+   VkDescriptorSetAllocateInfo dai = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, dpool, 1, &dsl };
+   VkDescriptorSet set;
+   CHECK(vkAllocateDescriptorSets(dev, &dai, &set));
+   const VkDescriptorBufferInfo bi = { ub, 0, 32 };
+   VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+   wr.dstSet = set;
+   wr.dstBinding = 0;
+   wr.descriptorCount = 1;
+   wr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+   wr.pBufferInfo = &bi;
+   vkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
+   for (uint32_t i = 0; i < n; i++) {
+      const VkDescriptorImageInfo ii = {
+         type[i] == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ? VK_NULL_HANDLE : samps[i],
+         type[i] == VK_DESCRIPTOR_TYPE_SAMPLER ? VK_NULL_HANDLE : views[i],
+         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkWriteDescriptorSet wi = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+      wi.dstSet = set;
+      wi.dstBinding = 1 + i;
+      wi.descriptorCount = 1;
+      wi.descriptorType = type[i];
+      wi.pImageInfo = &ii;
+      vkUpdateDescriptorSets(dev, 1, &wi, 0, NULL);
+   }
+   return set;
+}
+
+/* A pipeline layout like the gfx layout (push constants 0..31 to the VS)
+ * over a set layout of a uniform buffer and the @n image bindings @b.
+ */
+static VkPipelineLayout
+samp_layout(uint32_t n, const VkDescriptorSetLayoutBinding *b,
+            VkDescriptorSetLayout *dsl_out)
+{
+   VkDescriptorSetLayoutBinding binds[5] = {
+      { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT },
+   };
+   for (uint32_t i = 0; i < n; i++)
+      binds[1 + i] = b[i];
+   VkDescriptorSetLayoutCreateInfo li = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+   li.bindingCount = 1 + n;
+   li.pBindings = binds;
+   CHECK(vkCreateDescriptorSetLayout(dev, &li, NULL, dsl_out));
+   const VkPushConstantRange pcr = { VK_SHADER_STAGE_VERTEX_BIT, 0, 32 };
+   VkPipelineLayoutCreateInfo pli = {
+      VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+   pli.setLayoutCount = 1;
+   pli.pSetLayouts = dsl_out;
+   pli.pushConstantRangeCount = 1;
+   pli.pPushConstantRanges = &pcr;
+   VkPipelineLayout layout;
+   CHECK(vkCreatePipelineLayout(dev, &pli, NULL, &layout));
+   return layout;
+}
+
+/* The sampler classes' samplers, sets and pipelines.  Samplers: A (as
+ * t->samp: nearest, repeat, every level), A2 (A's create info, another
+ * object), L0 and L4 (levels 0 and 4 only), BW and BW2 (clamp to an opaque
+ * white border, two objects), BB (opaque black border), E (clamp to edge).
+ * The 64x64 texture is drawn into 16x16 cells, so A reads level 2; the
+ * border sets scale the coordinates by 2, so three quarters of the cell
+ * are border.
+ */
+static void
+toggle_init_samplers(struct toggle *t, VkShaderModule vsm, VkShaderModule tex)
+{
+   const VkSamplerAddressMode rep = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+   const VkSamplerAddressMode brd = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+   const VkBorderColor tblack = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+   const VkSampler s_a = toggle_sampler(rep, tblack, 0.0f, 1000.0f);
+   const VkSampler s_a2 = toggle_sampler(rep, tblack, 0.0f, 1000.0f);
+   const VkSampler s_l0 = toggle_sampler(rep, tblack, 0.0f, 0.0f);
+   const VkSampler s_l4 = toggle_sampler(rep, tblack, 4.0f, 4.0f);
+   const VkSampler s_bw =
+      toggle_sampler(brd, VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, 0.0f, 1000.0f);
+   const VkSampler s_bw2 =
+      toggle_sampler(brd, VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, 0.0f, 1000.0f);
+   const VkSampler s_bb =
+      toggle_sampler(brd, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, 0.0f, 1000.0f);
+   const VkSampler s_e = toggle_sampler(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                        tblack, 0.0f, 1000.0f);
+   const VkImageView ta = t->upd_tex[0], tb = t->upd_tex[1];
+
+   void *map;
+   VkBuffer ub = host_buffer(32, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &map);
+   const float u[8] = { 1, 1, 1, 1, 0, 0, 1, 1 };
+   memcpy(map, u, sizeof(u));
+   VkBuffer ub2 = host_buffer(32, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &map);
+   const float u2[8] = { 1, 1, 1, 1, 0, 0, 2, 2 };
+   memcpy(map, u2, sizeof(u2));
+
+   const VkDescriptorPoolSize sizes[4] = {
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16 },
+      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 48 },
+      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4 },
+      { VK_DESCRIPTOR_TYPE_SAMPLER, 4 },
+   };
+   VkDescriptorPoolCreateInfo dpi = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+   dpi.maxSets = 16;
+   dpi.poolSizeCount = 4;
+   dpi.pPoolSizes = sizes;
+   VkDescriptorPool dpool;
+   CHECK(vkCreateDescriptorPool(dev, &dpi, NULL, &dpool));
+
+   const VkDescriptorType comb[4] = {
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER };
+   const VkImageView va[4] = { ta, ta, ta, ta };
+   /* sampswap: texture A with A, L0, L4, A2. */
+   const VkSampler swap[4] = { s_a, s_l0, s_l4, s_a2 };
+   for (uint32_t i = 0; i < 4; i++) {
+      const VkSampler s4[4] = { swap[i], swap[i], swap[i], swap[i] };
+      t->ss_swap[i] = samp_set(dpool, t->g.dsl, ub, 4, comb, va, s4);
+   }
+   /* sampborder: coordinates 0..2 with BW, BB, E, BW2. */
+   const VkSampler border[4] = { s_bw, s_bb, s_e, s_bw2 };
+   for (uint32_t i = 0; i < 4; i++) {
+      const VkSampler s4[4] = { border[i], border[i], border[i], border[i] };
+      t->ss_border[i] = samp_set(dpool, t->g.dsl, ub2, 4, comb, va, s4);
+   }
+   /* sampcount: one or four samplers of the same set. */
+   const VkSampler c0[4] = { s_a, s_l0, s_l4, s_a };
+   const VkSampler c1[4] = { s_l4, s_a, s_a2, s_l0 };
+   t->ss_count[0] = samp_set(dpool, t->g.dsl, ub, 4, comb, va, c0);
+   t->ss_count[1] = samp_set(dpool, t->g.dsl, ub, 4, comb, va, c1);
+   t->tex4 = make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
+      .fs = module(fs_tex4_spv, sizeof(fs_tex4_spv)),
+      .front = VK_FRONT_FACE_COUNTER_CLOCKWISE });
+
+   /* sampimm: immutable A, L4, A2 (the sampler written is ignored). */
+   const VkSampler imm[3] = { s_a, s_l4, s_a2 };
+   for (uint32_t i = 0; i < 3; i++) {
+      const VkDescriptorSetLayoutBinding b = {
+         1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+         VK_SHADER_STAGE_FRAGMENT_BIT, &imm[i] };
+      VkDescriptorSetLayout dsl;
+      t->imm_layout[i] = samp_layout(1, &b, &dsl);
+      const VkSampler ignored = s_e;
+      t->ss_imm[i] = samp_set(dpool, dsl, ub, 1, comb, va, &ignored);
+      t->imm[i] = make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
+         .fs = tex, .front = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+         .layout = t->imm_layout[i] });
+   }
+
+   /* sampsep: a sampled image and a sampler: (A, A), (B, L0), (A, A2). */
+   const VkDescriptorSetLayoutBinding sb[2] = {
+      { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+      { 2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+   };
+   VkDescriptorSetLayout sep_dsl;
+   t->sep_layout = samp_layout(2, sb, &sep_dsl);
+   const VkDescriptorType sept[2] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                      VK_DESCRIPTOR_TYPE_SAMPLER };
+   const VkImageView sv[3][2] = { { ta, ta }, { tb, tb }, { ta, ta } };
+   const VkSampler ssm[3][2] = { { s_a, s_a }, { s_l0, s_l0 }, { s_a2, s_a2 } };
+   for (uint32_t i = 0; i < 3; i++)
+      t->ss_sep[i] = samp_set(dpool, sep_dsl, ub, 2, sept, sv[i], ssm[i]);
+   t->sep = make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
+      .fs = module(fs_texsep_spv, sizeof(fs_texsep_spv)),
+      .front = VK_FRONT_FACE_COUNTER_CLOCKWISE, .layout = t->sep_layout });
 }
 
 static int
@@ -1902,6 +2125,7 @@ toggle_init(struct toggle *t)
    for (uint32_t c = 0; c < TG_CELLS; c++)
       ic[c] = (VkDrawIndirectCommand) { 6, 1, c * 6, 0 };
    toggle_init_sets(t);
+   toggle_init_samplers(t, vsm, tex);
 }
 
 static void
@@ -2158,6 +2382,27 @@ toggle_draw(struct toggle *t, VkCommandBuffer cmd, int cls, uint32_t k,
       }
       break;
 
+   case T_PIPEDYN:
+      /* Pipeline binds against dynamic state set in between (g4vk skips
+       * or narrows the copy of a pipeline's static state when it is in
+       * force).  Stencil cleared to 5, reference 6, test EQUAL.  Even
+       * draws: the pipeline with a dynamic compare mask, mask 0x04
+       * (passes, drawn).  Odd draws: the same, then the pipeline with the
+       * static mask 0xff bound again without a draw in between (fails:
+       * its static mask is in force again).
+       */
+      if (t->stencil_mask == VK_NULL_HANDLE)
+         break;
+      if (k == 0)
+         vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 6);
+      if (k & 1)
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->stencil);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->stencil_mask);
+      vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0x04);
+      if (k & 1)
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->stencil);
+      break;
+
    /* Program classes. */
    case T_STENCILTEST: {
       /* Reference 6: base drawn, EQUAL fails, NOT_EQUAL (writing) drawn. */
@@ -2279,6 +2524,63 @@ toggle_draw(struct toggle *t, VkCommandBuffer cmd, int cls, uint32_t k,
    case T_VSSWAP:
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                         (k & 1) ? t->vs2 : t->base);
+      break;
+
+   /* Sampler classes (toggle_init_samplers). */
+   case T_SAMPSWAP:
+      /* Texture A with samplers A, L0, L4, A2 (A2 has A's contents). */
+      if (k == 0)
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->tex);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              t->g.layout, 0, 1, &t->ss_swap[k % 4], 0, NULL);
+      break;
+   case T_SAMPBORDER:
+      /* White border, black border, clamp to edge, white border (another
+       * object): the second differs from the first in the border colour
+       * alone.
+       */
+      if (k == 0)
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->tex);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              t->g.layout, 0, 1, &t->ss_border[k % 4], 0,
+                              NULL);
+      break;
+   case T_SAMPCOUNT:
+      /* One sampler (fs_tex), four (fs_tex4), over two sets whose first
+       * samplers differ.
+       */
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        (k & 1) ? t->tex4 : t->tex);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              t->g.layout, 0, 1, &t->ss_count[(k >> 1) & 1], 0,
+                              NULL);
+      break;
+   case T_SAMPIMM:
+      /* Immutable A, L4, A2, then A from the set. */
+      if (k % 4 == 3) {
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->tex);
+         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                 t->g.layout, 0, 1, &t->ss_swap[0], 0, NULL);
+      } else {
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                           t->imm[k % 4]);
+         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                 t->imm_layout[k % 4], 0, 1,
+                                 &t->ss_imm[k % 4], 0, NULL);
+      }
+      break;
+   case T_SAMPSEP:
+      /* Combined (A, A), then separate (A, A), (B, L0), (A, A2). */
+      if (k % 4 == 0) {
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->tex);
+         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                 t->g.layout, 0, 1, &t->ss_swap[0], 0, NULL);
+      } else {
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->sep);
+         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                 t->sep_layout, 0, 1, &t->ss_sep[k % 4 - 1], 0,
+                                 NULL);
+      }
       break;
    default:
       break;
@@ -2408,8 +2710,10 @@ toggle_row_class(const struct toggle *t, uint32_t row)
 {
    if (t->cls >= 0)
       return row < TG_GRID ? t->cls : -1;
-   const int first = t->cls == -1 ? 0 : T_FIRST_PROG;
-   const int end = t->cls == -1 ? T_FIRST_PROG : T_COUNT;
+   const int first = t->cls == -1 ? 0 :
+                     t->cls == -3 ? T_FIRST_PROG : T_FIRST_SAMP;
+   const int end = t->cls == -1 ? T_FIRST_PROG :
+                   t->cls == -3 ? T_FIRST_SAMP : T_COUNT;
    return first + (int)row < end ? first + (int)row : -1;
 }
 
@@ -2418,7 +2722,8 @@ static uint32_t
 toggle_rows(const struct toggle *t)
 {
    return t->cls == -1 ? T_FIRST_PROG :
-          t->cls == -3 ? T_COUNT - T_FIRST_PROG : TG_GRID;
+          t->cls == -3 ? T_FIRST_SAMP - T_FIRST_PROG :
+          t->cls == -4 ? T_COUNT - T_FIRST_SAMP : TG_GRID;
 }
 
 static void
@@ -2466,6 +2771,8 @@ run_toggle(const char *cls, int frames)
       t.cls = -1;
    if (strcmp(cls, "progs") == 0)
       t.cls = -3;
+   if (strcmp(cls, "samplers") == 0)
+      t.cls = -4;
    for (int i = 0; i < T_COUNT; i++)
       if (strcmp(cls, toggle_names[i]) == 0)
          t.cls = i;

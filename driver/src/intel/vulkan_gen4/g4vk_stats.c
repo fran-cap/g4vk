@@ -35,7 +35,13 @@ static const struct debug_control debug_control[] = {
    { "nofpowlower", G4VK_DEBUG_NOFPOWLOWER },
    { "nodirty", G4VK_DEBUG_NODIRTY },
    { "checkdirty", G4VK_DEBUG_CHECKDIRTY },
-   { NULL, 0 },
+   { "nosamplershare", G4VK_DEBUG_NOSAMPLERSHARE },
+   { "nodynskip", G4VK_DEBUG_NODYNSKIP },
+   { "xflushdedup", G4VK_DEBUG_XFLUSHDEDUP },
+   { "xfbflush", G4VK_DEBUG_XFBFLUSH },
+   { "xsplitflush", G4VK_DEBUG_XSPLITFLUSH },
+   { "xtailflush", G4VK_DEBUG_XTAILFLUSH },
+   { "xsbatexinv", G4VK_DEBUG_XSBATEXINV },   { NULL, 0 },
 };
 
 static uint32_t
