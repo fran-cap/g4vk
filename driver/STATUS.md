@@ -2131,9 +2131,10 @@ the cases where crocus was still ahead after the dirty tracking (hw-int5:
   the rest per-frame setup. The ranked list of next items is in the
   hw-int6 report (`artifacts/SESSION-STATE.md`).
 
-### Geometry round: URB partition and varying linking (host-verified only)
+### Geometry round: URB partition and varying linking
 
-Not run on the X200s yet. Aimed at the per-triangle gap to crocus on the
+Verified on the X200s (hw-int7, build g4vk-e4ad3d0fc82d; results at the
+end of this section). Aimed at the per-triangle gap to crocus on the
 hardware (`draws 10000 one` 1.338 against 1.02-1.13 ms, `draws 100000
 one` 10.74 against 8.22-9.11 ms). Same simple draw on the no-op shim
 (g4vk `draws one`, crocus `gldraws draws one`, INTEL_DEBUG dumps):
@@ -2218,8 +2219,108 @@ one` 10.74 against 8.22-9.11 ms). Same simple draw on the no-op shim
   SF entries 1..64 and threads 1..24, VS entries in {16, 32, 64}, CLIP
   10 with 2 threads, fence order. Resting only on crocus precedent: the
   hysteresis (keeping a larger layout), SF threads = MIN2(24, SF entries)
-  (the PRM does not tie threads to entries explicitly; 24 threads with
-  64 entries were never run), and a CS fence at the end of the URB.
+  (the PRM does not tie threads to entries explicitly), and a CS fence at
+  the end of the URB. The list above ran on the X200s (below); SF 64
+  entries with 24 threads ran without a hang.
+
+#### Verification on the X200s (hw-int7, 2026-11-26)
+
+Build g4vk-e4ad3d0fc82d (main a22f760), zero warnings in vulkan_gen4,
+simtest PASS, g4val quick tier CLEAN (A/B EQUAL 280 DATA 6, A/N EQUAL 281
+DATA 5). Deployed as current; 8fbc90a9face kept for A/B. dmesg GPU HANG
+count 10 (all older) and the error state clear after every step.
+
+* First contact, one process per step: vkcube; `geom 1000`, `10000` and
+  `100000` with every case (pc, ubo, var8x1, var8x8, list, indexed,
+  offscreen): all rc 0, no hang. No bisection or fallback setting was
+  needed; the defaults stay as committed.
+* g4bench: `run-toggle.sh` 46 classes (fslink included) same in all four
+  modes, and again with `novarylink` (46 images identical to the
+  default); against 8fbc90a9face's images only `toggle progs` differs,
+  because that class now contains fslink (the new g4bench's `progs` on
+  both builds: identical). `run-bindcache.sh` 16 same. The 31 draws
+  images of the second perf round plus 14 `geom` images (1000 and 100000
+  triangles, every case): identical with the defaults, with
+  `nourbopt,novarylink` and with `novaryflat`, and the 31 identical to
+  8fbc90a9face; `uboedge 8` PASS in each. checkdirty over the 45 images,
+  every toggle class and every bindcache case: identical images, no
+  message, no abort. perfvfy ksweep 400 (two seeds), threads 4 x 150,
+  multidev, heapfull, pingpong, wsi 64 with X GetImage, views,
+  depthfilter: 0 failed, with and without checkdirty. vkcube (IMMEDIATE,
+  MAILBOX) and vkmark cube, texture and phong (IMMEDIATE, MAILBOX)
+  screenshots correct.
+* dEQP-VK against the baseline, 0 unexpected: `draw.*` 948 Pass;
+  `glsl.linkage.*` 69; `clipping.*` 56; `rasterization.*` 124;
+  `multiview.*` 214 and 128 expected; `glsl.*` (1/8) 1981 and 18;
+  `texture.*` (1/8) 623 and 21; `renderpasses.*` (1/8) 2919 and 1;
+  `pipeline.*` (1/16) 3625 and 4. Baseline unchanged.
+* `geom 100000`, ms per frame, median of five interleaved (default /
+  `nourbopt` / `novarylink` / `novaryflat` / 8fbc90a9face): pc 7.12 /
+  10.07 / 7.12 / 7.12 / 8.42; ubo 7.13 / 10.14 / 8.61 / 7.13 / 10.74;
+  var8x1 7.12 / 8.37 / 11.98 / 7.12 / 13.12; var8x8 13.12 / 21.17 /
+  13.13 / 13.12 / 21.17; list 7.13 / 10.39 / 8.61 / 7.13 / 10.73;
+  indexed 5.30 / 10.12 / 6.78 / 5.30 / 10.44; offscreen 4.91 / 4.91 /
+  5.14 / 4.91 / 5.13. The URB partition gives 3.0 ms (pc) to 8.0 ms
+  (var8x8) per 100000 triangles; removing unread outputs 1.5 ms for one
+  unread vec2 (ubo, list) and 4.9 ms for seven unread vec4 (var8x1); the
+  flat reads give nothing measurable (small triangles: the FS is not the
+  limit). `nourbopt` alone is slower than 8fbc90a9face on pc (10.07
+  against 8.42): with the old partition the shorter VUE does not help and
+  the 24-thread SF is what pays; offscreen (no setup) is unchanged by the
+  URB.
+* Against 8fbc90a9face and crocus the same day (g4vk new / old, median
+  of five interleaved; crocus gldraws distro 23.2.1 / the deployed
+  build's crocus, median of five):
+
+  | benchmark, ms per frame | g4vk new | g4vk old | crocus sys | crocus x200 | ahead |
+  |---|---|---|---|---|---|
+  | `draws 1000 same` | 0.423 | 0.445 | 0.456 | 0.498 | g4vk |
+  | `draws 1000 one` | 0.306 | 0.342 | 0.279 | 0.296 | crocus (0.01-0.03) |
+  | `draws 10 same` | 0.213 | 0.215 | 0.176 | 0.183 | crocus (0.03-0.04) |
+  | `draws 10000 one` | 0.982 | 1.342 | 1.022 | 1.122 | g4vk |
+  | `draws 100000 one` | 7.124 | 10.740 | 8.217 | 9.113 | g4vk (13-22 %) |
+  | `draws 1000 ubo` (GL: uniform per draw, hw-int6) | 1.271 | 1.225 | 1.906 | 1.772 | g4vk |
+  | `draws 1000 tex` | 1.504 | 1.474 | 2.274 | 2.785 | g4vk |
+
+  `ubo` and `tex` record 0.06 / 0.03 ms more per 1000 draws than on
+  8fbc90a9face with the same instruction count (perf stat: instructions
+  +0.5 %, cycles +9 % on `ubo`, L1i misses +4 %): code or data layout,
+  not added work; g4vk
+  stays ahead of crocus there. vkcube IMMEDIATE 1280x800 138.8 / 138.7
+  fps.
+* Small frame by exclusion (existing switches only): `draws 0` (the
+  load-op clear only) 0.213 ms with a GPU wait of 0.142, the same as
+  `draws 10` (0.215 / 0.142); recording once (`G4B_RESUBMIT=1`) removes
+  the CPU record time only. A clear-only frame (`fill W H 0 flat`) waits
+  0.037 ms at 16x16, 0.044 at 64x64, 0.140 at 256x256 and 0.385 at
+  512x512: about 1.6 ns per pixel, so of the 0.142 ms about 0.10 is the
+  256x256 clear and at most 0.04 the render-context prologue, submission
+  and completion. The small-frame gap to crocus is the clear (BLT or fast
+  clears), not the prologue.
+* vkmark against glmark2-es2 on crocus (distro), on-screen 800x600, fps
+  (vkmark IMMEDIATE on e4ad3d0fc82d / 8fbc90a9face; glmark2-es2 with
+  `vblank_mode=0`; the scene pairs of `artifacts/perf/baseline/REPORT.md`;
+  first-milestone g4vk value in brackets):
+
+  | vkmark scene | g4vk new | g4vk old | glmark2-es2 scene | crocus | ahead |
+  |---|---|---|---|---|---|
+  | vertex | 285 | 285 | build | 321 | crocus 13 % (209) |
+  | texture | 314 | 317 | texture linear | 323 | crocus 3 % (226) |
+  | shading gouraud | 220 | 220 | same | 265 | crocus 20 % (170) |
+  | shading blinn-phong | 206 | 207 | same | 233 | crocus 13 % (163) |
+  | shading phong | 169 | 168 | same | 196 | crocus 16 % (138) |
+  | shading cel | 163 | 163 | same | 189 | crocus 16 % (135) |
+  | effect2d edge | 200 | 200 | same | 171 | g4vk 17 % (202) |
+  | effect2d blur | 91 | 91 | same | 95 | crocus 4 % (91) |
+  | score | 261 | 261 | | | (197) |
+
+  MAILBOX (render rate, frames dropped): score 508 / 508, vertex 466,
+  texture 570, gouraud 308, blinn-phong 280, phong 211, cel 201, edge
+  267, blur 98, desktop 354, cube 1283, clear 1553. The geometry round
+  does not move vkmark: its meshes are small next to `geom 100000`, and
+  the scenes are bound by present and fragment work. In frame time the
+  gaps are 0.4 ms (vertex), 0.8 ms (gouraud) and 0.6 to 0.8 ms (other
+  shading scenes) per frame.
 
 ## g4sim (host EU simulator), tier 1
 
