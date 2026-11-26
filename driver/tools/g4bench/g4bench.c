@@ -36,11 +36,16 @@
  *        value.  <class> fills all 16 rows with that class, "all" gives
  *        each class one row (each row starts from the same base state).
  *        Classes: viewport scissor blendconst bias pc vb ib desc pipe
- *        stencil cull clear indirect descalt descupd.  Run twice with
- *        G4B_DUMP, once with G4VK_DEBUG=nostatecache (run-toggle.sh) or
- *        nobindcache (run-bindcache.sh), and compare the images: any
- *        difference is a missed invalidation (or a stale compare) in the
- *        driver.  descalt cycles a textured pipeline through four sets, the
+ *        stencil cull clear indirect descalt descupd redund stencilmask
+ *        pcpart.  Run with G4B_DUMP, again with G4VK_DEBUG=nodirty and
+ *        nostatecache (run-toggle.sh) or nobindcache (run-bindcache.sh),
+ *        and compare the images: any difference is a missed invalidation,
+ *        a missed dirty bit (or a stale compare) in the driver.  redund
+ *        sets the whole base state again before every draw (nothing
+ *        changes) plus one change in turn; stencilmask cycles a dynamic
+ *        stencil compare mask; pcpart updates parts of the push constants,
+ *        one of them with the bytes in force.  descalt cycles a
+ *        textured pipeline through four sets, the
  *        last with the same contents as the first; descupd rewrites the
  *        texture of one set with vkUpdateDescriptorSets every other draw
  *        and binds it again.  That update is outside valid usage (a set
@@ -861,7 +866,10 @@ checksum(struct gfx *g)
 /* ------------------------------------------------------------------ */
 /* Toggle: one state class changed between draws                       */
 
-/* T_VIEWPORT .. T_DESCUPD: the draw state classes ("all").  T_STENCILTEST
+/* T_VIEWPORT .. T_PCPART: the draw state classes ("all"; rows from TG_GRID
+ * on draw over row 0 again).  T_REDUND .. T_PCPART test the dirty tracking
+ * of g4vk (genX_draw.c "Dirty tracking"): state set again to the value in
+ * force, and inputs no other class changes between draws.  T_STENCILTEST
  * .. T_BLITSWZ: the program classes ("progs"), one per input of the
  * program signature (genX_draw_programs.c program_signature): between two
  * consecutive draws exactly one input changes, so that a signature that
@@ -870,6 +878,7 @@ checksum(struct gfx *g)
 enum {
    T_VIEWPORT, T_SCISSOR, T_BLENDCONST, T_BIAS, T_PC, T_VB, T_IB, T_DESC,
    T_PIPE, T_STENCIL, T_CULL, T_CLEAR, T_INDIRECT, T_DESCALT, T_DESCUPD,
+   T_REDUND, T_STENCILMASK, T_PCPART,
    T_STENCILTEST, T_DEPTHTEST, T_BIASLINE, T_POLYMODE, T_CULLFB, T_CULLLINE,
    T_FLIPLINE, T_SAMPLEMASK, T_STATS, T_PRIM, T_FSSWAP, T_VSSWAP,
    T_SUBPASS, T_BLITSWZ, T_STATSKILL, T_RTUNUSED, T_MSMASK,
@@ -879,6 +888,7 @@ enum {
 static const char *const toggle_names[T_COUNT] = {
    "viewport", "scissor", "blendconst", "bias", "pc", "vb", "ib", "desc",
    "pipe", "stencil", "cull", "clear", "indirect", "descalt", "descupd",
+   "redund", "stencilmask", "pcpart",
    "stenciltest", "depthtest", "biasline", "polymode", "cullfb", "cullline",
    "flipline", "samplemask", "stats", "prim", "fsswap", "vsswap",
    "subpass", "blitswz", "statskill", "rtunused", "msmask" };
@@ -920,6 +930,7 @@ struct toggle {
    VkPipelineCache pcache;       /* shared by every toggle pipeline */
    VkFramebuffer fb;
    VkPipeline base, blendc, bias, stencil, tex, cull_ccw, cull_cw;
+   VkPipeline stencil_mask;      /* stencil with a dynamic compare mask */
    /* Program classes. */
    VkPipeline st_fail, st_write, dt_fail, dt_write, dt_probe, biasline, cull_fab;
    VkPipeline cull_line[5], poly[3], prim[3], smask0, a2c, flat2, vs2;
@@ -973,6 +984,7 @@ struct tpipe_opts {
    VkSampleCountFlagBits samples;   /* 0: 1 sample */
    VkRenderPass rp;              /* 0: the toggle render pass */
    uint32_t subpass;
+   int dyn_compare_mask;         /* VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK */
 };
 
 /* Every pipeline has the viewport, scissor, blend constants, depth bias and
@@ -1069,11 +1081,12 @@ make_toggle_pipeline(struct toggle *t, VkShaderModule vsm,
    const VkDynamicState dyn[] = {
       VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
       VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS,
-      VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+      VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
    };
    VkPipelineDynamicStateCreateInfo dy = {
       VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-   dy.dynamicStateCount = sizeof(dyn) / sizeof(dyn[0]);
+   dy.dynamicStateCount = sizeof(dyn) / sizeof(dyn[0]) -
+                          (o->dyn_compare_mask ? 0 : 1);
    dy.pDynamicStates = dyn;
    VkGraphicsPipelineCreateInfo gp = {
       VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
@@ -1764,6 +1777,10 @@ toggle_init(struct toggle *t)
    t->stencil = t->has_stencil ?
       make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
          .fs = flat, .stencil = 1, .front = ccw }) : VK_NULL_HANDLE;
+   t->stencil_mask = t->has_stencil ?
+      make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
+         .fs = flat, .stencil = 1, .front = ccw, .dyn_compare_mask = 1 }) :
+      VK_NULL_HANDLE;
    t->tex = make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
       .fs = tex, .front = ccw });
    t->cull_ccw = make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
@@ -2037,6 +2054,84 @@ toggle_draw(struct toggle *t, VkCommandBuffer cmd, int cls, uint32_t k,
       vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                               t->g.layout, 0, 1, &t->upd, 0, NULL);
       break;
+   case T_REDUND: {
+      /* Every state of the base set again (pipeline, dynamic state, set,
+       * push constants, vertex buffer: nothing changes), then one change
+       * every fourth draw, in turn: the tint, an inset viewport, region B
+       * of the vertex buffer.  The next draw's base state undoes it; the
+       * two draws after that change nothing.
+       */
+      toggle_base_state(t, cmd);
+      switch (k % 4 != 3 ? 0 : 1 + (k / 4) % 3) {
+      case 1: {
+         const float tint[4] = { 1, 0.3f, 0.3f, 1 };
+         vkCmdPushConstants(cmd, t->g.layout, VK_SHADER_STAGE_VERTEX_BIT, 16,
+                            16, tint);
+         break;
+      }
+      case 2: {
+         const VkViewport vp = { 16, 16, TG_SIZE - 32, TG_SIZE - 32, 0, 1 };
+         vkCmdSetViewport(cmd, 0, 1, &vp);
+         break;
+      }
+      case 3: {
+         const VkDeviceSize off = TG_REGION_B;
+         vkCmdBindVertexBuffers(cmd, 0, 1, &t->vb[0], &off);
+         break;
+      }
+      default:
+         break;
+      }
+      break;
+   }
+   case T_STENCILMASK: {
+      /* Stencil cleared to 5, reference 6, test EQUAL under a dynamic
+       * compare mask: 0xff fails, 0x04 passes (both 4), 0x01 fails.
+       */
+      if (t->stencil_mask == VK_NULL_HANDLE)
+         break;
+      if (k == 0) {
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                           t->stencil_mask);
+         vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 6);
+      }
+      static const uint32_t masks[3] = { 0xff, 0x04, 0x01 };
+      vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK,
+                                 masks[k % 3]);
+      break;
+   }
+   case T_PCPART: {
+      /* Partial push constant updates: a tint channel, two at once, the
+       * scale again unchanged (bytes 0..7), the whole tint back.
+       */
+      switch (k % 4) {
+      case 0: {
+         const float r = 0.25f;
+         vkCmdPushConstants(cmd, t->g.layout, VK_SHADER_STAGE_VERTEX_BIT, 16,
+                            4, &r);
+         break;
+      }
+      case 1: {
+         const float gb[2] = { 0.5f, 0.25f };
+         vkCmdPushConstants(cmd, t->g.layout, VK_SHADER_STAGE_VERTEX_BIT, 20,
+                            8, gb);
+         break;
+      }
+      case 2: {
+         const float scale[2] = { 1, 1 };
+         vkCmdPushConstants(cmd, t->g.layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                            8, scale);
+         break;
+      }
+      default: {
+         const float white[4] = { 1, 1, 1, 1 };
+         vkCmdPushConstants(cmd, t->g.layout, VK_SHADER_STAGE_VERTEX_BIT, 16,
+                            16, white);
+         break;
+      }
+      }
+      break;
+   }
 
    /* Program classes. */
    case T_STENCILTEST: {
