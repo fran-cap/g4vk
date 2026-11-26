@@ -1664,6 +1664,15 @@ g4sim_cmd_cmp(int argc, char **argv)
    }
    enum tol_kind tk;
    double tx;
+   /* "fbits <tol>": the components of an integer image hold float bit
+    * patterns (the hardware probes of tests/hw write floatBitsToUint());
+    * compared as floats with <tol>, NaN bit-exact.
+    */
+   bool fbits = false;
+   if (tol != NULL && strncmp(tol, "fbits ", 6) == 0) {
+      fbits = true;
+      tol += 6;
+   }
    {
       const bool is_int = a.f->kind == K_U32 || a.f->kind == K_S32 ||
                           a.f->kind == K_UINT || a.f->kind == K_SINT;
@@ -1700,7 +1709,17 @@ g4sim_cmd_cmp(int argc, char **argv)
                bool ia, ib;
                decode_component(a.f, ta, c, &fva, &iva, &ia);
                decode_component(b.f, tb, c, &fvb, &ivb, &ib);
-               const bool ok = ia ? iva == ivb : value_ok(a.f, fvb, fva, tk, tx);
+               bool ok;
+            if (ia && fbits) {
+               const uint32_t ba = (uint32_t)iva, bb = (uint32_t)ivb;
+               float xa, xb;
+               memcpy(&xa, &ba, 4);
+               memcpy(&xb, &bb, 4);
+               ok = (isnan(xa) || isnan(xb)) ? ba == bb
+                                             : value_ok(a.f, xb, xa, tk, tx);
+            } else {
+               ok = ia ? iva == ivb : value_ok(a.f, fvb, fva, tk, tx);
+            }
                if (!ok) {
                   if (!pix_bad && bad == 0) {
                      fx = (int)x;
@@ -1741,6 +1760,6 @@ done:
    return rc;
 
 usage:
-   fprintf(stderr, "usage: g4sim cmp a.g4i b.g4i [--tol exact|unorm N|abs X|rel X|ulp N]\n");
+   fprintf(stderr, "usage: g4sim cmp a.g4i b.g4i [--tol [fbits ]exact|unorm N|abs X|rel X|ulp N]\n");
    return 2;
 }
