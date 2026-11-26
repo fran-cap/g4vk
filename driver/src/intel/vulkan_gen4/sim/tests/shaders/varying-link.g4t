@@ -1,0 +1,37 @@
+# VS/FS varying linking (g4vk_nir_lower.c "Varying linking"): the VS
+# writes two outputs the FS does not read (removed from the VS variant, so
+# the FS's inputs move to other VUE slots), a constant output (read flat)
+# and an interpolated one placed after the removed ones.  The constant and
+# all positions are dyadic, so interpolated and flat reads agree exactly
+# and the image must match the reference bit for bit.
+name: varying-link
+kind: shader
+origin: perf-geom round, varying linking
+target: 32x32 r32g32b32a32_sfloat
+vs: |
+  #version 450
+  layout(location = 0) in vec4 g4_position;
+  layout(location = 0) out vec4 v_unused0;
+  layout(location = 1) out vec4 v_const;
+  layout(location = 2) out vec2 v_unused2;
+  layout(location = 3) out vec2 v_uv;
+  void main()
+  {
+     v_unused0 = g4_position * 3.0;
+     v_const = vec4(0.25, 0.5, 0.75, 1.0);
+     v_unused2 = g4_position.yx;
+     v_uv = g4_position.xy * 0.5 + 0.5;
+     gl_Position = g4_position;
+  }
+fs: |
+  #version 450
+  layout(location = 1) in vec4 v_const;
+  layout(location = 3) in vec2 v_uv;
+  layout(location = 0) out vec4 o;
+  void main()
+  {
+     o = vec4(v_uv * 32.0, v_const.x + v_const.y, v_const.z * v_const.w);
+  }
+tolerance: exact
+expect: pass
+expect-with: INTEL_SIMD_DEBUG=fs8 -> pass

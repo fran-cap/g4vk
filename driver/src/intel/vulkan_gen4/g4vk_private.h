@@ -303,6 +303,10 @@ struct g4vk_tex_key {
 struct g4vk_vs_key {
    struct elk_vs_prog_key elk;
    struct g4vk_tex_key tex;
+   /* Varying linking: generic outputs (VARYING_SLOT_* bits) the FS of the
+    * draw does not read, removed from this variant (0: none).
+    */
+   uint64_t drop_outputs;
 };
 
 /* The draw-time FS variant key: elk's key plus the state of the
@@ -315,7 +319,10 @@ struct g4vk_fs_key {
    uint8_t sample_mask;        /* pipeline pSampleMask, low 4 bits */
    bool per_sample;            /* gl_FragCoord at the sample position */
    bool alpha_to_coverage;
-   uint32_t pad;
+   /* Varying linking: generic inputs (bit i = VARYING_SLOT_VAR0 + i) the
+    * VS writes with the same value for every vertex of a draw, read flat.
+    */
+   uint32_t flat_inputs;
 };
 
 /* g4vk_nir_lower.c: texelFetch/textureSize/textureSamples of a 4-sample
@@ -344,6 +351,10 @@ struct g4vk_shader {
    /* Descriptors the NIR refers to, by binding-table / sampler index. */
    struct g4vk_bind_map bind;
    struct g4vk_variant_cache variants;
+   /* VS: generic outputs written with one value for the whole draw
+    * (g4vk_nir_vs_convergent_outputs), read flat by the FS of a draw.
+    */
+   uint64_t vs_convergent;
 };
 
 /* A compute shader (g4vk_compute.c): llvmpipe state plus the descriptor
@@ -1675,6 +1686,10 @@ struct g4vk_bo *g4vk_cmd_buffer_temp_bo(struct g4vk_cmd_buffer *cmd,
 bool g4vk_nir_lower_half_floats(struct nir_shader *nir);
 bool g4vk_nir_zero_unwritten_inputs(struct nir_shader *nir,
                                     uint64_t slots_valid);
+/* VS/FS varying linking (g4vk_nir_lower.c, "Varying linking"). */
+uint64_t g4vk_nir_vs_convergent_outputs(const struct nir_shader *nir);
+bool g4vk_nir_drop_vs_outputs(struct nir_shader *nir, uint64_t drop);
+bool g4vk_nir_flat_fs_inputs(struct nir_shader *nir, uint64_t flat);
 bool g4vk_nir_defer_loop_demotes(struct nir_shader *nir);
 
 /* g4vk_nir_lower.c: returns NULL, or what the shader uses that is refused. */

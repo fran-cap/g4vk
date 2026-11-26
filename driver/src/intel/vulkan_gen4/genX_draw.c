@@ -2532,7 +2532,10 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
  * read other bindings add G_VB.  The pointer group runs with any of G_PROG,
  * G_BIND, G_UNITS, G_CURBE.
  *
- * Inputs of G_PROG without an entry of their own: the URB layout's
+ * Inputs of G_PROG without an entry of their own: the varying linking of
+ * the VS and FS variants (genX_draw_programs.c get_programs: drop_outputs,
+ * flat_inputs) is a function of state.vs and state.fs alone
+ * (G4VK_DIRTY_SHADERS; the program signature holds both); the URB layout's
  * hysteresis reads the layout of the previous application draw, which only
  * G_PROG writes (compute_urb_layout; check_draw passes the layout in force).
  *

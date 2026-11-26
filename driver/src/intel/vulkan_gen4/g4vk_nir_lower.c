@@ -1304,3 +1304,191 @@ g4vk_nir_zero_unwritten_inputs(nir_shader *nir, uint64_t slots_valid)
    NIR_PASS(_, nir, nir_lower_undef_to_zero, NULL);
    return true;
 }
+
+/* ------------------------------------------------------------------------
+ * Varying linking
+ *
+ * Vulkan compiles the VS and FS of a pipeline separately (and shader
+ * objects, pipeline libraries and pipelines that share a VS with another
+ * FS keep them so), but every g4vk draw compiles its VS and FS variants
+ * for the pair it draws with (genX_draw_programs.c).  On Gen4 every
+ * generic VS output costs a VUE slot written by the VS, attribute setup in
+ * the SF kernel for each triangle (the SF is an EU thread), a URB read and
+ * a payload register pair for the FS, and, interpolated, a PLN per
+ * component and a multiply by 1/w per pixel (elk_nir_lower_fs_inputs on
+ * Gen4).  GL's linker removes outputs the FS does not read and marks
+ * draw-uniform ones flat: for a VS writing a uniform colour and a texture
+ * coordinate the FS does not read, crocus draws with a VUE of four slots,
+ * one SF setup register pair and an FS of 6 instructions with no 1/w;
+ * g4vk drew with five slots, two pairs and an FS of 18 instructions
+ * (INTEL_DEBUG=vs,fs,sf on the no-op shim).  The same is done per variant
+ * here:
+ *
+ * - drop: generic VS outputs the FS does not read become temporaries and
+ *   are removed with the code and vertex inputs that only fed them
+ *   (VS variant key drop_outputs).  Position, point size, clip distances,
+ *   the edge flag and the other built-ins are never touched.  The VUE map,
+ *   the SF/CLIP keys (attrs) and the FS key (input_slots_valid) follow
+ *   from the trimmed VUE.
+ * - flat: an FS input whose VS output has one value for the whole draw
+ *   (a function of constants, push constants, uniform buffers and other
+ *   draw-uniform values: NIR divergence analysis of the VS, stored once
+ *   per shader in g4vk_shader::vs_convergent) is read flat (FS variant key
+ *   flat_inputs).  Interpolating a constant across a primitive gives the
+ *   constant up to rounding; flat gives it exactly.
+ * ------------------------------------------------------------------------ */
+
+static uint64_t
+var_slot_mask(const nir_variable *var)
+{
+   const unsigned slots = glsl_count_attribute_slots(var->type, false);
+   uint64_t mask = 0;
+   for (unsigned i = 0; i < slots; i++) {
+      const unsigned loc = var->data.location + i;
+      mask |= loc < 64 ? BITFIELD64_BIT(loc) : 0;
+   }
+   return mask;
+}
+
+/* The generic outputs (VARYING_SLOT_* bits) whose every store is in the
+ * last block of the VS, to the whole variable or a constant element, of a
+ * value that is uniform across the draw.  0 if the VS has an early return
+ * (the last block might not run).
+ */
+uint64_t
+g4vk_nir_vs_convergent_outputs(const nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_VERTEX)
+      return 0;
+   nir_shader *clone = nir_shader_clone(NULL, nir);
+   nir_function_impl *impl = nir_shader_get_entrypoint(clone);
+   nir_divergence_analysis(clone);
+   const nir_block *last = nir_impl_last_block(impl);
+
+   uint64_t written = 0, divergent = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_jump) {
+            const nir_jump_type t = nir_instr_as_jump(instr)->type;
+            if (t == nir_jump_return || t == nir_jump_halt)
+               divergent = ~0ull;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         /* Divergence analysis takes a load of writable memory at a
+          * uniform address as uniform, but another vertex or an FS of the
+          * same draw may have changed the memory in between: no output is
+          * flat in a VS that reads such memory.
+          */
+         const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
+         if (intr->intrinsic == nir_intrinsic_load_deref) {
+            const nir_variable_mode ro =
+               nir_var_shader_in | nir_var_shader_out | nir_var_function_temp |
+               nir_var_shader_temp | nir_var_mem_ubo | nir_var_mem_push_const |
+               nir_var_uniform | nir_var_system_value | nir_var_mem_constant;
+            if (nir_src_as_deref(intr->src[0])->modes & ~ro)
+               divergent = ~0ull;
+            continue;
+         }
+         if (info->has_dest && !(info->flags & NIR_INTRINSIC_CAN_REORDER)) {
+            divergent = ~0ull;
+            continue;
+         }
+         if (intr->intrinsic != nir_intrinsic_store_deref &&
+             intr->intrinsic != nir_intrinsic_copy_deref)
+            continue;
+         nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+         if (!nir_deref_mode_may_be(deref, nir_var_shader_out))
+            continue;
+         nir_variable *var = nir_deref_instr_get_variable(deref);
+         if (var == NULL) {
+            divergent = ~0ull;
+            continue;
+         }
+         if (var->data.location < VARYING_SLOT_VAR0)
+            continue;
+         const uint64_t mask = var_slot_mask(var);
+         written |= mask;
+         if (intr->intrinsic != nir_intrinsic_store_deref || block != last ||
+             nir_deref_instr_has_indirect(deref) ||
+             intr->src[1].ssa->divergent)
+            divergent |= mask;
+      }
+   }
+   ralloc_free(clone);
+   return written & ~divergent;
+}
+
+/* Removes the generic outputs all of whose slots are in @drop. */
+bool
+g4vk_nir_drop_vs_outputs(nir_shader *nir, uint64_t drop)
+{
+   bool progress = false;
+   nir_foreach_shader_out_variable(var, nir) {
+      if (var->data.location < VARYING_SLOT_VAR0)
+         continue;
+      const uint64_t mask = var_slot_mask(var);
+      if (mask == 0 || (mask & ~drop) != 0)
+         continue;
+      var->data.mode = nir_var_shader_temp;
+      progress = true;
+   }
+   if (!progress)
+      return false;
+   nir_fixup_deref_modes(nir);
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   bool more;
+   do {
+      more = false;
+      NIR_PASS(more, nir, nir_opt_copy_prop);
+      NIR_PASS(more, nir, nir_opt_dce);
+      NIR_PASS(more, nir, nir_opt_dead_cf);
+   } while (more);
+   NIR_PASS(_, nir, nir_remove_dead_variables,
+            nir_var_shader_temp | nir_var_function_temp, NULL);
+   return true;
+}
+
+/* Reads the generic inputs all of whose slots are in @flat with flat
+ * interpolation.  Only on the deref form the stored FS has (elk lowers the
+ * inputs with each variable's interpolation, elk_nir_lower_fs_inputs).
+ */
+bool
+g4vk_nir_flat_fs_inputs(nir_shader *nir, uint64_t flat)
+{
+   if (flat == 0)
+      return false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_input:
+            case nir_intrinsic_load_interpolated_input:
+            case nir_intrinsic_load_per_primitive_input:
+               return false;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   bool progress = false;
+   nir_foreach_shader_in_variable(var, nir) {
+      if (var->data.location < VARYING_SLOT_VAR0 ||
+          var->data.interpolation == INTERP_MODE_FLAT)
+         continue;
+      const uint64_t mask = var_slot_mask(var);
+      if (mask == 0 || (mask & ~flat) != 0)
+         continue;
+      var->data.interpolation = INTERP_MODE_FLAT;
+      var->data.centroid = false;
+      var->data.sample = false;
+      progress = true;
+   }
+   return progress;
+}
