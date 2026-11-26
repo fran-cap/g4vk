@@ -79,6 +79,12 @@ g4vk_physical_device_init_compiler(struct g4vk_physical_device *pdevice)
    /* As crocus: no NIR constant data (there is no buffer to put it in). */
    pdevice->compiler->supports_shader_constants = false;
    pdevice->compiler->constant_buffer_0_is_relative = true;
+   /* driver/patches/0003: the FS varying pull (sampler ld) addresses the
+    * UBO/SSBO surface in 16-byte entries, as the data port does whatever
+    * the pitch; the surfaces have a pitch of 16 (emit_ubo_surface) and
+    * every such load is 16-byte aligned (align_ubo_load).
+    */
+   pdevice->compiler->gfx4_pull_offset_in_vec4s = true;
    /* No CBIT on Gen4: bit_count is lowered (g4vk_preprocess_nir).  pow is
     * exp2(log2(a) * b): elk's Gen4 two-operand POW is wrong with a uniform
     * first operand (see the nir_lower_idiv comment in g4vk_preprocess_nir),

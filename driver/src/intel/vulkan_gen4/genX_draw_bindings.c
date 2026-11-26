@@ -189,9 +189,17 @@ emit_texel_buffer_surface(struct g4vk_cmd_buffer *cmd,
 }
 
 /* SURFACE_STATE at *@off for a UBO, or a storage buffer read as one: an
- * R32G32B32A32_FLOAT buffer with stride 1, as crocus emit_ubo_buffer() (elk
- * pull-constant loads address it in bytes; the sampler ld of the FS and the
- * data-port read of the VS return the bits unchanged, see g4vk_nir_lower.c).
+ * R32G32B32A32_FLOAT buffer of 16-byte entries, the range rounded up to
+ * whole entries (the sampler ld of the FS and the data-port reads of the
+ * VS and FS return the bits unchanged, see g4vk_nir_lower.c).  Every
+ * message is bounded by the entry count: the data port's OWord block and
+ * dual block reads check bounds with 16-byte elements whatever the pitch
+ * (PRM G45 V4 5.10.2, 5.10.3), and the FS varying pull sends the entry
+ * index (driver/patches/0003, gfx4_pull_offset_in_vec4s).  With crocus'
+ * pitch of 1 and the range in bytes as the count, the data port's bound
+ * was 16 times the range.  The rounded range stays inside the BO and the
+ * memory bound to the buffer: the base is 64-byte aligned, the BO
+ * page-sized, buffer sizes are rounded up to 16 (g4vk_memory.c).
  * *size: the bytes the shader may read (OpArrayLength).  Packed per draw:
  * range and dynamic offset are not properties of one object.
  */
@@ -235,10 +243,10 @@ emit_ubo_surface(struct g4vk_cmd_buffer *cmd,
                             buffer->bo, buffer->offset + offset, false);
    isl_buffer_fill_state(isl_dev, ss,
                          .address = address,
-                         .size_B = range,
+                         .size_B = align64(range, 16),
                          .format = ISL_FORMAT_R32G32B32A32_FLOAT,
                          .swizzle = ISL_SWIZZLE_IDENTITY,
-                         .stride_B = 1,
+                         .stride_B = 16,
                          .mocs = 0);
    g4vk_stat_cmd(cmd, ss_packed, 1);
    return g4vk_cmd_buffer_state_commit(cmd, ss, isl_dev->ss.size,

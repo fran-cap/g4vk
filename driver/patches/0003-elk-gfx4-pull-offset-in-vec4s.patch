@@ -1,0 +1,55 @@
+elk: Gen4-6 varying pull loads addressed in 16-byte entries (option)
+
+On ver < 7 the varying pull-constant load is a sampler ld whose U is the
+byte offset, on a buffer surface of pitch 1 (crocus, g4vk).  The
+sampler's bounds check is per entry, so a fetch of 16 bytes from an
+offset within 12 bytes of the end reads past the surface.  The same
+surface is read by the OWord block and dual block reads of the data port,
+which ignore the pitch and check bounds with 16-byte elements (PRM G45
+Vol. 4, 5.10.2 and 5.10.3), so with pitch 1 their bound lies 16 times
+past the range.  With elk_compiler::gfx4_pull_offset_in_vec4s set, the
+varying pull sends offset >> 4: a driver that gives its buffer surfaces a
+pitch of 16 and the entry count ceil(size / 16), and only issues
+16-byte aligned varying pulls, then has one bound for every message.
+The option defaults to off (crocus unchanged).
+
+Applied by toolchain/build-mesa.sh after mesa-wiring.patch.
+
+Generated-by: LLM
+diff --git a/src/intel/compiler/elk/elk_compiler.h b/src/intel/compiler/elk/elk_compiler.h
+index b28cd1e..ef71fa1 100644
+--- a/src/intel/compiler/elk/elk_compiler.h
++++ b/src/intel/compiler/elk/elk_compiler.h
+@@ -98,6 +98,16 @@ struct elk_compiler {
+    /** Whether we have an original 965G/GM clipping bug */
+    bool has_negative_rhw_bug;
+ 
++   /**
++    * Gfx4-6: the varying pull-constant load (sampler ld) addresses its
++    * surface in 16-byte entries: the byte offset is shifted right by 4.
++    * The driver's buffer surfaces then have a pitch of 16, so that the
++    * entry count bounds the sampler and the data port (which checks bounds
++    * in 16-byte units whatever the pitch) alike.  Offsets must be 16-byte
++    * aligned.
++    */
++   bool gfx4_pull_offset_in_vec4s;
++
+    /**
+     * Calling the ra_allocate function after each register spill can take
+     * several minutes. This option speeds up shader compilation by spilling
+diff --git a/src/intel/compiler/elk/elk_lower_logical_sends.cpp b/src/intel/compiler/elk/elk_lower_logical_sends.cpp
+index 3f30d93..1887561 100644
+--- a/src/intel/compiler/elk/elk_lower_logical_sends.cpp
++++ b/src/intel/compiler/elk/elk_lower_logical_sends.cpp
+@@ -1533,7 +1533,10 @@ lower_varying_pull_constant_logical_send(const fs_builder &bld, elk_fs_inst *ins
+       const elk_fs_reg payload(MRF, FIRST_PULL_LOAD_MRF(devinfo->ver),
+                            ELK_REGISTER_TYPE_UD);
+ 
+-      bld.MOV(byte_offset(payload, REG_SIZE), offset);
++      if (bld.shader->compiler->gfx4_pull_offset_in_vec4s)
++         bld.SHR(byte_offset(payload, REG_SIZE), offset, elk_imm_ud(4));
++      else
++         bld.MOV(byte_offset(payload, REG_SIZE), offset);
+ 
+       inst->opcode = ELK_FS_OPCODE_VARYING_PULL_CONSTANT_LOAD_GFX4;
+       inst->base_mrf = payload.nr;
