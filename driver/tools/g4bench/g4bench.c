@@ -24,6 +24,20 @@
  *   g4bench fill <W> <H> <layers> flat|tex|tex4 [frames] [uvscale]
  *        <layers> blended full-target triangles; tex samples one 1024x1024
  *        mipmapped trilinear texture, tex4 four of them.
+ *   g4bench geom <N> <case> [frames]
+ *        One draw of N small triangles per frame (the geometry cost, as
+ *        draws one), the VS/FS varying interface or the index use varied:
+ *        ubo      b.vert + flat.frag (= draws one): a UBO colour, a texture
+ *                 coordinate the FS does not read
+ *        pc       gpc.vert + flat.frag: position and colour from push
+ *                 constants only (the GL comparison program, gldraws.c)
+ *        var8x1   g8.vert (eight interpolated vec4) + an FS reading one
+ *        var8x8   the same VS + an FS reading all eight
+ *        list     N/2 quads of six vertices each (non-indexed)
+ *        indexed  the same quads indexed, rows sharing vertices
+ *        offscreen  ubo with every triangle outside the viewport (VS and
+ *                 clip test only)
+ *        Compare with G4VK_DEBUG=nourbopt, novarylink, novaryflat.
  *   g4bench compute <N> ssbo|img|imgrw [frames] [size]
  *        N dispatches per submit.  ssbo: <size> uints (default 4096) updated
  *        in place; img: imageStore to a <size>x<size> rgba8 image (default
@@ -86,7 +100,9 @@
  *        depth-tested draw whose FS kills: alpha to coverage), rtunused
  *        (two colour attachments, the second UNUSED in every other
  *        subpass, an FS writing both), msmask (1x and 4x subpasses with
- *        the same FS and sample mask 0x5).  "progs" has more rows than the
+ *        the same FS and sample mask 0x5), fslink (one VS, FSs that read
+ *        different varyings: VS variants with and without an output, and
+ *        a draw-uniform input read flat or not).  "progs" has more rows than the
  *        target: the last draws over row 0.  Compare with
  *        G4VK_DEBUG=nostatecache,noprogcache.
  *
@@ -139,6 +155,11 @@
 #include "cs_imgrw.h"
 #include "vs_edge.h"
 #include "fs_edge.h"
+#include "vs_gpc.h"
+#include "vs_g8.h"
+#include "fs_g8x1.h"
+#include "fs_g8x8.h"
+#include "fs_uvcol.h"
 
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { \
    fprintf(stderr, "%s:%d: %s = %d\n", __FILE__, __LINE__, #x, r_); exit(2); } } while (0)
@@ -903,7 +924,7 @@ enum {
    T_REDUND, T_STENCILMASK, T_PCPART, T_PLACED, T_PIPEDYN,
    T_STENCILTEST, T_DEPTHTEST, T_BIASLINE, T_POLYMODE, T_CULLFB, T_CULLLINE,
    T_FLIPLINE, T_SAMPLEMASK, T_STATS, T_PRIM, T_FSSWAP, T_VSSWAP,
-   T_SUBPASS, T_BLITSWZ, T_STATSKILL, T_RTUNUSED, T_MSMASK,
+   T_SUBPASS, T_BLITSWZ, T_STATSKILL, T_RTUNUSED, T_MSMASK, T_FSLINK,
    T_SAMPSWAP, T_SAMPBORDER, T_SAMPCOUNT, T_SAMPIMM, T_SAMPSEP,
    T_COUNT
 };
@@ -915,7 +936,7 @@ static const char *const toggle_names[T_COUNT] = {
    "redund", "stencilmask", "pcpart", "placed", "pipedyn",
    "stenciltest", "depthtest", "biasline", "polymode", "cullfb", "cullline",
    "flipline", "samplemask", "stats", "prim", "fsswap", "vsswap",
-   "subpass", "blitswz", "statskill", "rtunused", "msmask",
+   "subpass", "blitswz", "statskill", "rtunused", "msmask", "fslink",
    "sampswap", "sampborder", "sampcount", "sampimm", "sampsep" };
 
 #define TG_GRID  16                       /* cells per row and column */
@@ -958,7 +979,7 @@ struct toggle {
    VkPipeline stencil_mask;      /* stencil with a dynamic compare mask */
    /* Program classes. */
    VkPipeline st_fail, st_write, dt_fail, dt_write, dt_probe, biasline, cull_fab;
-   VkPipeline cull_line[5], poly[3], prim[3], smask0, a2c, flat2, vs2;
+   VkPipeline cull_line[5], poly[3], prim[3], smask0, a2c, flat2, vs2, uvcol;
    VkQueryPool queries;          /* stats: an occlusion query per cell */
    /* subpass: TG_SUBPASSES subpasses of different attachments, a pipeline
     * for each (sub_ok false: a format or sample count is missing).
@@ -2066,6 +2087,8 @@ toggle_init(struct toggle *t)
       .fs = flat2_m, .front = ccw });
    t->vs2 = make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
       .fs = flat, .vs = vs2_m, .front = ccw });
+   t->uvcol = make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
+      .fs = module(fs_uvcol_spv, sizeof(fs_uvcol_spv)), .front = ccw });
    static const VkPrimitiveTopology topo[3] = {
       VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
       VK_PRIMITIVE_TOPOLOGY_POINT_LIST };
@@ -2524,6 +2547,14 @@ toggle_draw(struct toggle *t, VkCommandBuffer cmd, int cls, uint32_t k,
    case T_VSSWAP:
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                         (k & 1) ? t->vs2 : t->base);
+      break;
+   case T_FSLINK:
+      /* b.vert with flat.frag (vcol only) and uvcol.frag (vuv and vcol):
+       * on g4vk the VS variant drops vuv for the first only; vcol is
+       * draw-uniform (UBO * push constants) and read flat by both.
+       */
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        (k & 1) ? t->uvcol : t->base);
       break;
 
    /* Sampler classes (toggle_init_samplers). */
@@ -3226,6 +3257,160 @@ run_uboedge(uint32_t nedge)
    return leaks ? 1 : wrong ? 3 : 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Geometry: one draw of N small triangles per frame                   */
+
+enum { GM_UBO, GM_PC, GM_VAR8X1, GM_VAR8X8, GM_LIST, GM_INDEXED, GM_OFFSCREEN,
+       GM_COUNT };
+static const char *const geom_names[GM_COUNT] = {
+   "ubo", "pc", "var8x1", "var8x8", "list", "indexed", "offscreen" };
+
+struct geom {
+   struct gfx g;
+   int kind;
+   VkPipeline pipe;
+   VkBuffer vb, ib;              /* vb VK_NULL_HANDLE: g.vb[0] */
+   VkIndexType itype;
+   uint32_t count;               /* vertices or indices per frame */
+   float pc[8];
+};
+
+static void
+record_geom(VkCommandBuffer cmd, void *ctx)
+{
+   struct geom *m = ctx;
+   const VkDeviceSize zero = 0;
+   begin_pass(&m->g, cmd);
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m->pipe);
+   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m->g.layout, 0,
+                           1, &m->g.sets[0], 0, NULL);
+   vkCmdPushConstants(cmd, m->g.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32,
+                      m->pc);
+   vkCmdBindVertexBuffers(cmd, 0, 1, m->vb ? &m->vb : &m->g.vb[0], &zero);
+   if (m->ib) {
+      vkCmdBindIndexBuffer(cmd, m->ib, 0, m->itype);
+      vkCmdDrawIndexed(cmd, m->count, 1, 0, 0, 0);
+   } else {
+      vkCmdDraw(cmd, m->count, 1, 0, 0);
+   }
+   vkCmdEndRenderPass(cmd);
+}
+
+/* list / indexed: N/2 quads in rows of 64 cells of the 64 x 64 grid of
+ * draws (rows past 64 draw over the first again), two triangles each.
+ * list has six vertices per quad; indexed shares the two vertex lines of a
+ * row, about two vertices per quad, which the post-transform vertex cache
+ * can reuse (PRM G45 Vol 2 s.2.5.3.2: the cache is off only for
+ * sequential indices or with VertexID / InstanceID read).
+ */
+static void
+geom_grid(struct geom *m, uint32_t ntri)
+{
+   const uint32_t quads = ntri / 2 ? ntri / 2 : 1, cols = 64;
+   const uint32_t rows = (quads + cols - 1) / cols;
+   const float c = 2.0f / 64.0f;
+   void *map;
+   if (m->kind == GM_LIST) {
+      m->vb = host_buffer(sizeof(struct vertex) * 6 * quads,
+                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &map);
+      struct vertex *v = map;
+      for (uint32_t q = 0; q < quads; q++) {
+         const float x = -1.0f + c * (q % cols), y = -1.0f + c * ((q / cols) % 64);
+         const struct vertex a = { x, y, 0, 0 }, b = { x + c, y, 1, 0 };
+         const struct vertex d = { x, y + c, 0, 1 }, e = { x + c, y + c, 1, 1 };
+         v[6 * q + 0] = a;
+         v[6 * q + 1] = b;
+         v[6 * q + 2] = d;
+         v[6 * q + 3] = d;
+         v[6 * q + 4] = b;
+         v[6 * q + 5] = e;
+      }
+      m->count = 6 * quads;
+      return;
+   }
+   const uint32_t line = cols + 1, nverts = rows * 2 * line;
+   m->vb = host_buffer(sizeof(struct vertex) * nverts,
+                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &map);
+   struct vertex *v = map;
+   for (uint32_t r = 0; r < rows; r++) {
+      const float y = -1.0f + c * (r % 64);
+      for (uint32_t i = 0; i < line; i++) {
+         v[r * 2 * line + i] = (struct vertex) { -1.0f + c * i, y, i & 1, 0 };
+         v[r * 2 * line + line + i] =
+            (struct vertex) { -1.0f + c * i, y + c, i & 1, 1 };
+      }
+   }
+   const int wide = nverts > 65535;
+   m->itype = wide ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
+   m->ib = host_buffer((size_t)6 * quads * (wide ? 4 : 2),
+                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &map);
+   for (uint32_t q = 0; q < quads; q++) {
+      const uint32_t base = (q / cols) * 2 * line + q % cols;
+      const uint32_t idx[6] = { base, base + 1, base + line,
+                                base + line, base + 1, base + line + 1 };
+      for (uint32_t k = 0; k < 6; k++) {
+         if (wide)
+            ((uint32_t *)map)[6 * q + k] = idx[k];
+         else
+            ((uint16_t *)map)[6 * q + k] = (uint16_t)idx[k];
+      }
+   }
+   m->count = 6 * quads;
+}
+
+static int
+run_geom(uint32_t n, const char *name, int frames)
+{
+   struct geom m;
+   memset(&m, 0, sizeof(m));
+   m.kind = -1;
+   for (int i = 0; i < GM_COUNT; i++)
+      if (strcmp(name, geom_names[i]) == 0)
+         m.kind = i;
+   if (m.kind < 0)
+      return 2;
+   gfx_init(&m.g, 256, 256, n, 1);
+   const float pc[8] = { 1, 1, 0, 0, 1, 1, 1, 1 };
+   memcpy(m.pc, pc, sizeof(pc));
+   m.count = 3 * n;
+   VkShaderModule vsm = module(vs_spv, sizeof(vs_spv));
+   VkShaderModule flat = module(fs_flat_spv, sizeof(fs_flat_spv));
+   switch (m.kind) {
+   case GM_UBO:
+      m.pipe = m.g.flat;
+      break;
+   case GM_PC:
+      m.pipe = make_pipeline(&m.g, module(vs_gpc_spv, sizeof(vs_gpc_spv)), flat,
+                             0);
+      break;
+   case GM_VAR8X1:
+   case GM_VAR8X8: {
+      VkShaderModule g8 = module(vs_g8_spv, sizeof(vs_g8_spv));
+      m.pipe = m.kind == GM_VAR8X1 ?
+         make_pipeline(&m.g, g8, module(fs_g8x1_spv, sizeof(fs_g8x1_spv)), 0) :
+         make_pipeline(&m.g, g8, module(fs_g8x8_spv, sizeof(fs_g8x8_spv)), 0);
+      break;
+   }
+   case GM_LIST:
+   case GM_INDEXED:
+      m.pipe = make_pipeline(&m.g, vsm, flat, 0);
+      geom_grid(&m, n);
+      break;
+   case GM_OFFSCREEN:
+      /* Every triangle right of the viewport (x + 4 in clip space): the
+       * VS and the clip test run, nothing is set up or rasterised.
+       */
+      m.pipe = m.g.flat;
+      m.pc[2] = 4.0f;
+      break;
+   }
+   char label[96];
+   snprintf(label, sizeof(label), "geom %s n=%u", name, n);
+   run_frames(label, frames, record_geom, &m, n, "tri");
+   checksum(&m.g);
+   return 0;
+}
+
 static void
 finish(void)
 {
@@ -3242,6 +3427,7 @@ main(int argc, char **argv)
                     strcmp(argv[1], "uboedge") != 0)) {
       fprintf(stderr, "usage: g4bench draws N variant [frames]\n"
                       "       g4bench fill W H layers flat|tex|tex4 [frames] [uvscale]\n"
+                      "       g4bench geom N ubo|pc|var8x1|var8x8|list|indexed|offscreen [frames]\n"
                       "       g4bench compute N ssbo|img|imgrw [frames] [size]\n"
                       "       g4bench toggle class|all|progs [frames]\n"
                       "       g4bench uboedge N\n");
@@ -3294,6 +3480,11 @@ main(int argc, char **argv)
       run_frames(label, frames, record_fill, &g, (double)g.n * w * h / 1e6,
                  "Mpixel");
       checksum(&g);
+   } else if (strcmp(argv[1], "geom") == 0) {
+      const int rc = run_geom((uint32_t)atoi(argv[2]), argv[3],
+                              argc > 4 ? atoi(argv[4]) : 100);
+      if (rc != 0)
+         return rc;
    } else if (strcmp(argv[1], "compute") == 0) {
       const int rc = run_compute((uint32_t)atoi(argv[2]), argv[3],
                                  argc > 4 ? atoi(argv[4]) : 50,

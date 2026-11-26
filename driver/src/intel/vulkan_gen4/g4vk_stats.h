@@ -61,6 +61,16 @@
  *   nodynskip     every graphics pipeline bind copies the pipeline's dynamic
  *                 state with the runtime's full compare, as before
  *                 (g4vk_shader.c g4vk_cmd_set_dynamic_graphics_state).
+ *   nourbopt      the URB partition as before the geometry round (crocus's
+ *                 table: VS/GS/CLIP/SF/CS 64/8/10/8/4 entries, recomputed
+ *                 from the entry sizes of every draw, no hysteresis;
+ *                 genX_draw.c compute_urb_layout).
+ *   novarylink    no VS/FS varying linking: every VS variant writes every
+ *                 output and the FS interpolates every input as declared
+ *                 (g4vk_nir_lower.c "Varying linking").  Implies novaryflat.
+ *   novaryflat    linking removes unread outputs only; draw-uniform outputs
+ *                 stay interpolated (removing an unread output changes no
+ *                 value: the images are expected to equal novarylink's).
  *
  * Experiment switches for the per-frame fixed cost, off by default; each
  * leaves out one flush that the kernel's flushes around every batch
@@ -243,6 +253,10 @@ extern uint32_t g4vk_debug;
 #define G4VK_DEBUG_XSPLITFLUSH  (1u << 25)
 #define G4VK_DEBUG_XTAILFLUSH   (1u << 26)
 #define G4VK_DEBUG_XSBATEXINV   (1u << 27)
+/* The geometry round's A/B switches (see above). */
+#define G4VK_DEBUG_NOURBOPT     (1u << 28)
+#define G4VK_DEBUG_NOVARYLINK   (1u << 29)
+#define G4VK_DEBUG_NOVARYFLAT   (1u << 30)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 

@@ -41,7 +41,11 @@ static const struct debug_control debug_control[] = {
    { "xfbflush", G4VK_DEBUG_XFBFLUSH },
    { "xsplitflush", G4VK_DEBUG_XSPLITFLUSH },
    { "xtailflush", G4VK_DEBUG_XTAILFLUSH },
-   { "xsbatexinv", G4VK_DEBUG_XSBATEXINV },   { NULL, 0 },
+   { "xsbatexinv", G4VK_DEBUG_XSBATEXINV },
+   { "nourbopt", G4VK_DEBUG_NOURBOPT },
+   { "novarylink", G4VK_DEBUG_NOVARYLINK },
+   { "novaryflat", G4VK_DEBUG_NOVARYFLAT },
+   { NULL, 0 },
 };
 
 static uint32_t

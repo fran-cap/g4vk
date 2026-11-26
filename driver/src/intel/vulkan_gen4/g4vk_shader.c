@@ -427,6 +427,8 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
             break;
          }
       }
+      /* Varying linking: the outputs the FS of the draw does not read. */
+      g4vk_nir_drop_vs_outputs(nir, g4_vs_key->drop_outputs);
       apply_unnormalized(nir, &vs_key->base.tex);
       apply_int_border(nir, &vs_key->base.tex, &g4_vs_key->tex);
       apply_view_swizzles(nir, &vs_key->base.tex);
@@ -485,6 +487,9 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
       apply_unnormalized(nir, &fs_key->base.tex);
       apply_int_border(nir, &fs_key->base.tex, &g4_key->tex);
       apply_view_swizzles(nir, &fs_key->base.tex);
+      /* Varying linking: inputs with one value for the whole draw. */
+      g4vk_nir_flat_fs_inputs(nir, (uint64_t)g4_key->flat_inputs <<
+                                   VARYING_SLOT_VAR0);
       g4vk_nir_lower_fs_msaa(nir, g4_key);
       g4vk_nir_zero_unwritten_inputs(nir, fs_key->input_slots_valid);
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
@@ -889,6 +894,8 @@ shader_create(struct g4vk_device *device, nir_shader *nir,
    ralloc_steal(NULL, nir);
    shader->nir = nir;
    shader->bind = *bind;
+   /* Varying linking (g4vk_nir_lower.c): the outputs an FS may read flat. */
+   shader->vs_convergent = g4vk_nir_vs_convergent_outputs(nir);
    *out = shader;
    return VK_SUCCESS;
 }
@@ -1030,8 +1037,30 @@ g4vk_compile_shaders(struct vk_device *vk_device, uint32_t shader_count,
          ralloc_free(infos[j].nir);
          shaders_out[j] = NULL;
       }
+      return result;
    }
-   return result;
+
+   /* Varying linking: a VS compiled with an FS gets the variant the draws
+    * of the pair use (default key otherwise, as compile_one) at creation
+    * rather than at the first draw.
+    */
+   struct g4vk_shader *vs = NULL, *fs = NULL;
+   for (i = 0; i < shader_count; i++) {
+      if (infos[i].stage == MESA_SHADER_VERTEX)
+         vs = container_of(shaders_out[i], struct g4vk_shader, vk);
+      else if (infos[i].stage == MESA_SHADER_FRAGMENT)
+         fs = container_of(shaders_out[i], struct g4vk_shader, vk);
+   }
+   if (vs != NULL && fs != NULL && !(g4vk_debug & G4VK_DEBUG_NOVARYLINK)) {
+      const uint64_t generic = ~BITFIELD64_MASK(VARYING_SLOT_VAR0);
+      struct g4vk_vs_key key;
+      default_vs_key(&key);
+      key.drop_outputs = vs->nir->info.outputs_written & generic &
+                         ~fs->nir->info.inputs_read;
+      if (key.drop_outputs != 0)
+         (void)g4vk_shader_get_vs(device, vs, &key);
+   }
+   return VK_SUCCESS;
 }
 
 static VkResult

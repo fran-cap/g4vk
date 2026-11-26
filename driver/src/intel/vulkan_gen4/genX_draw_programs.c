@@ -123,6 +123,18 @@ get_programs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    const bool unfilled = ds->reduced == MESA_PRIM_TRIANGLES &&
                          ds->polygon_mode != VK_POLYGON_MODE_FILL;
    vs_key.elk.copy_edgeflag = unfilled;
+   /* Varying linking (g4vk_nir_lower.c): generic VS outputs this FS does
+    * not read are left out of the VS variant, and the FS reads the ones the
+    * VS writes with one value for the whole draw flat.  Both are functions
+    * of the (vs, fs) pair, which the program signature holds.
+    */
+   const uint64_t generic = ~BITFIELD64_MASK(VARYING_SLOT_VAR0);
+   const uint64_t fs_reads = ds->fs->nir->info.inputs_read & generic;
+   const bool link = !(g4vk_debug & G4VK_DEBUG_NOVARYLINK);
+   if (link) {
+      vs_key.drop_outputs = ds->vs->nir->info.outputs_written & generic &
+                            ~fs_reads;
+   }
    p->vs = g4vk_shader_get_vs(device, ds->vs, &vs_key);
    if (p->vs == NULL) {
       refuse(cmd, "the vertex shader does not compile");
@@ -193,6 +205,11 @@ get_programs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
        (fs_nir->info.outputs_written &
         BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
       fs_key.iz_lookup |= ELK_WM_IZ_PS_KILL_ALPHATEST_BIT;
+   if (link && !(g4vk_debug & G4VK_DEBUG_NOVARYFLAT)) {
+      g4_key.flat_inputs = (uint32_t)((fs_reads & ds->vs->vs_convergent &
+                                       vue_map->slots_valid) >>
+                                      VARYING_SLOT_VAR0);
+   }
    g4_key.elk = fs_key;
    p->fs = g4vk_shader_get_fs(device, ds->fs, &g4_key, vue_map);
    if (p->fs == NULL) {

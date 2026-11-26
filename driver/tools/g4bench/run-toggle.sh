@@ -31,7 +31,7 @@ for c in viewport scissor blendconst bias pc vb ib desc pipe stencil cull \
          clear indirect descalt descupd redund stencilmask pcpart placed pipedyn all \
          stenciltest depthtest biasline polymode cullfb cullline flipline \
          samplemask stats prim fsswap vsswap subpass blitswz \
-         statskill rtunused msmask progs sampswap sampborder sampcount \
+         statskill rtunused msmask fslink progs sampswap sampborder sampcount \
          sampimm sampsep samplers; do
   G4VK_PERF=${G4VK_PERF:-1} G4B_DUMP="$OUT/cache/toggle-$c.ppm" \
     "$HERE/g4bench" toggle "$c" "$FRAMES" > "$OUT/cache/toggle-$c.txt" 2>&1
