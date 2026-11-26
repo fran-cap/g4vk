@@ -2,9 +2,10 @@
 
 The 1.0.0 criterion "a real application runs on the driver: a basic 3D
 renderer or an emulation engine that has Vulkan" is checked with the
-applications below. This page records the choice, the build recipe and the
-first run on the host. Nothing here has run on the X200s yet; the hardware
-session is listed in `docs/release-1.0.md`.
+applications below. This page records the choice, the build recipe, the
+first run on the host and the first run on the X200s (2026-11-26: Quake3e
+with OpenArena ran correctly and 24-33 % faster than the same engine on
+crocus; full results in `driver/STATUS.md`, "Applications").
 
 ## Choice
 
@@ -139,6 +140,23 @@ DRI3, sound, input, the `pow`-heavy and compute paths of the vkQuake
 fallback, and mpv beyond device creation.
 
 ## On the laptop
+
+Done on 2026-11-26 as described below; the scripts used are in
+`scripts/apps/` (copy the directory to the laptop):
+
+| Script | Does |
+|---|---|
+| `q3-build-gl.sh` | builds the OpenGL comparison binary `~/x200-apps/bin/quake3e-gl` on the laptop: same commit and flags, OpenGL renderer (needs `libsdl2-dev`) |
+| `q3-run.sh <tag> vk/gl/glx <plan> [args]` | one run on `:0` driven by a plan file; log, exit status, in-game and X screenshots, error state and GPU HANG count |
+| `plans/record.plan` | `oa_dm1` with three bots, spectator following one, records `demos/bench1` (copy it to `baseoa/demos` of the data tree) |
+| `q3-timedemo.sh <name> <runs> [args]` | timedemo of `bench1`, Vulkan and OpenGL interleaved |
+| `q3-maps.sh <tag> <map...> [-- args]` | the same view on both renderers per map (`viewpos` / `setviewpos`) |
+
+Learned on the laptop: the client reads console commands only from a tty,
+so `q3-run.sh` runs it on a pty; `in_nograb 1` forbids fullscreen (use
+`in_nograb 0` with `r_fullscreen 1`); the panel is 1440x900, which
+`r_mode -2` selects; the jammy `ioquake3` was not needed, the OpenGL
+build of the same Quake3e commit is the closer comparison.
 
 ```sh
 tar -C ~/x200-apps -xf x200-apps-<date>-core2.tar.zst

@@ -2610,3 +2610,100 @@ g4vk-10953065dd2c and its full sweep of the independent verification.
   506. No slowdown above noise. 07e5fd6 adds one MI_FLUSH per state-BO
   switch (all with 16 sets: 453 against 318 per run of 10 frames at 150
   switches) with an unchanged GPU wait (10.88 ms).
+
+## Applications
+
+### Quake3e with OpenArena 0.8.8 (first run on the X200s, 2026-11-26)
+
+Build g4vk-e4ad3d0fc82d (the deployed `current`, debugoptimized, asserts
+on; not changed for this run). Application: Quake3e dec793d with the
+Vulkan renderer (`x200-apps-20261126-core2`, `docs/release-apps.md`),
+OpenArena 0.8.8 from the upstream archive (SHA-256 of
+`toolchain/versions.env`). Comparison: the same Quake3e commit built with
+the OpenGL renderer and the same flags (`scripts/apps/q3-build-gl.sh`) on
+the distribution's crocus (Mesa 23.2.1, OpenGL 2.1). Runs on `:0` with
+`scripts/apps/q3-run.sh` (console driven from a plan file, watchdog sysctls
+of `hw-group.sh`, screen kept unblanked), timedemos with
+`q3-timedemo.sh`, picture pairs with `q3-maps.sh`.
+
+The log names the device: `VK_RENDERER: Integrated Mobile Intel GM45
+Express Chipset (CTG), 0x2a42`, API 1.1, IMMEDIATE present mode with 3
+images, B8G8R8A8_UNORM presentation, D24_UNORM_S8_UINT depth (with
+`r_hdr 1`: R16G16B16A16_UNORM colour). In about 55 Vulkan runs: exit
+status 0 every time, no g4vk message, assert, refusal or validation
+message, error state clear and the GPU HANG count unchanged (10, all
+older) after every run.
+
+| What ran | Settings | Picture (in-game and X screenshots, against crocus) |
+|---|---|---|
+| Menu | 640x480 windowed | correct: logo, menu text, background |
+| `oa_dm1`, 3 bots, 96 s, spectator following a bot (demo recorded) | 640x480 windowed, defaults | correct: textures, lightmaps, HUD digits and icons, chat text, weapon models, lava |
+| same | 1440x900 (panel resolution, `r_mode -2`) windowed and fullscreen | correct; fullscreen (X-tiled scanout) identical in content to crocus at the same demo time |
+| `oa_ctf2`, `hydronex`, `oa_rpg3dm2`, `oa_shine`, `oa_dm2`, `oa_bases7`, 20 s each; same view on crocus by `setviewpos` | 640x480 windowed | equivalent to crocus: sky (star field), dark areas, metal, stone and floor textures, light panels; the remaining differences are a small camera offset (HUD pixel-identical, floor pattern shifted), PSNR 27-35 dB |
+| `oa_dm1`, `oa_ctf2` | `r_fbo 1`, `r_ext_multisample 4`, `r_bloom 1`, `r_hdr 1`, 16x anisotropy | matches crocus including bloom on the lights; edges antialiased on g4vk (4x ordered-grid supersampling), aliased on crocus, which prints "using 4x MSAA" but renders one sample (Gen4 has no MSAA) |
+
+Frame rate: `timedemo` of the recorded demo (1053 frames, spectator view
+of a bot on `oa_dm1`), runs interleaved g4vk / crocus, mean (spread below
+0.6 %):
+
+| Configuration | g4vk fps | crocus fps | g4vk against crocus |
+|---|---|---|---|
+| 640x480 windowed, defaults (3 runs each) | 251.0 | 201.3 | +25 % |
+| 1440x900 windowed (3) | 69.6 | 55.9 | +25 % |
+| 1440x900 fullscreen (3) | 67.9 | 54.8 | +24 % |
+| 640x480, `r_fbo 1`, bloom, HDR, 16x anisotropy, no multisampling (2) | 101.2 | 75.9 | +33 % |
+| 640x480, the same with `r_ext_multisample 4` (2) | 30.8 | 76.1 | not the same work: g4vk renders 4 samples, crocus 1 |
+
+At the same view in game (`cg_drawFPS`, 640x480): `oa_ctf2` 160 / 121,
+`oa_shine` 148 / 117, `oa_bases7` 181 / 148. CPU time of the game process over the timedemo
+(demo load included): 640x480 g4vk 3.1 s for 4.2 s of demo, crocus 3.3 s
+for 5.2 s, so the small window is close to CPU-bound on g4vk; 1440x900
+fullscreen g4vk 3.8 s for 15.5 s, crocus 4.0 s for 19.2 s, both GPU-bound.
+
+Problems found: none in the driver. Outside it: crocus silently renders
+one sample when Quake3e asks for 4x; ImageMagick turns Quake3e's TGA
+screenshots upside down on both renderers (converted with `-flip`);
+fullscreen needs `in_nograb 0`.
+
+### Profile of the vkmark shading gap (same session)
+
+vkmark `shading` on g4vk against glmark2-es2 `shading` on the distribution
+crocus, 800x600, IMMEDIATE / `vblank_mode=0`, frame time in ms:
+
+| Scene | g4vk | crocus | difference |
+|---|---|---|---|
+| clear only | 2.132 | 2.500 | g4vk 0.37 faster |
+| shading=gouraud | 4.525 | 3.788 | +0.74 |
+| shading=phong | 5.88-5.95 | 5.08-5.18 | +0.80 |
+| gouraud minus clear | 2.39 | 1.29 | +1.10 |
+| phong minus clear | 3.75 | 2.58 | +1.17 |
+
+Split of a phong frame: one application draw and two internal draws (the
+load-op clears), two execbufs; the execbuf ioctl takes 0.07 ms per frame.
+A system-wide `perf record` shows the CPUs 87 % idle for vkmark (vkmark
+5.6 %, Xorg 2.4 % of the samples) and 88 % idle for glmark2 (glmark2 6.6
+%, Xorg 3.4 %): both are GPU-bound, and neither recording, submission nor
+the present path is where the time goes.
+
+Shaders (`INTEL_DEBUG=vs,fs` on both, crocus with the shader cache off;
+draw captures of the phong draw in `artifacts/hw-app1/prof/cap/`,
+git-ignored):
+
+| | g4vk | crocus |
+|---|---|---|
+| VS (vec4) | 51 instructions, 15 sends: 12 OWord Dual Block Read UBO pulls, rsq, inv, URB write; scheduler estimate 9312 cycles | 33 instructions, 3 sends (rsq, inv, URB write), uniforms pushed in CURBE; estimate 388 cycles |
+| FS phong (SIMD16) | 99 instructions, 9 sends: one OWord Block Read of the UBO per thread, pow lowered to log + exp; estimate 1522 cycles | 88 instructions, 8 sends (two SIMD8 pow); estimate 1516 cycles |
+
+What the data says: the gap is GPU time inside the model draw, about
+1.1 ms per frame, the same in gouraud (trivial FS) and phong, so it sits in
+the vertex stage: the VS reads its matrices with 12 dependent UBO pull
+loads per thread where crocus has them in push constants. The FS costs
+the same on both to within one send; g4vk's clear and present are already
+faster than crocus's. Next item: push the VS UBO range into the CURBE (the
+same work as the one-draw gap of the geometry round).
+
+Counter caveat found on the way: with `G4VK_PERF=2` and command buffers
+recorded once and submitted many times (vkmark), `draw_ns` is folded in at
+every submission and includes the first-draw variant compiles (vkmark
+phong: 3.8 ms "per draw", the 11 ms of compiles over three command
+buffers), so it does not measure per-frame work there.

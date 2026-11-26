@@ -184,12 +184,22 @@ configuration and exits cleanly, with no driver message and no validator
 finding over 3668 execbufs. Details and the candidate table:
 `docs/release-apps.md`.
 
+Criterion (2) met on 2026-11-26 (hw-app1, build g4vk-e4ad3d0fc82d):
+Quake3e with OpenArena 0.8.8 ran on the X200s in the menu, on seven maps,
+windowed and fullscreen up to 1440x900, and with `r_fbo 1`, 4x, bloom,
+HDR and 16x anisotropy; pictures equivalent to crocus, no driver message,
+no GPU hang. Timedemo against the same engine on crocus: +25 % at
+640x480, +24 % at 1440x900 fullscreen, +33 % with FBO, bloom and HDR
+(STATUS "Applications"). Still open for applications: mpv (timeline
+semaphores); the vkQuake fallback and PPSSPP are not built.
+
 ## 5. Remaining hardware sessions
 
-1. Applications: Quake3e/OpenArena on `:0` (picture, error state, `dmesg`,
-   frame rate at 1280x800 and lower; then `r_fbo 1` with 4x, bloom);
-   record a demo for the timedemo; the same demo on ioquake3 with crocus.
-   mpv after the timeline-semaphore change.
+1. Applications: Quake3e/OpenArena done 2026-11-26 (hw-app1: picture,
+   error state, `dmesg`, timedemo against crocus, `r_fbo 1` with 4x,
+   bloom, HDR). Left: mpv after the timeline-semaphore change; the
+   Quake3e timedemo once more on the release build
+   (`scripts/apps/q3-timedemo.sh`).
 2. NPOT probe for rows A and G (cube 63 against 64, 2D 31x55 REPEAT), and
    `texture.mipmap.cubemap.max_level.linear_nearest` alone (row F).
 3. `api.get_device_proc_addr.non_enabled` with `X200_BUNDLED_LOADER=1`.
