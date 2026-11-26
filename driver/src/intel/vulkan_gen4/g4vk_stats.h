@@ -58,6 +58,9 @@
  *   nosamplershare  no sharing of sampler arrays by contents: every binding
  *                 cache miss writes its own SAMPLER_STATE array and border
  *                 colours, as before (genX_draw_bindings.c emit_samplers).
+ *   nodynskip     every graphics pipeline bind copies the pipeline's dynamic
+ *                 state with the runtime's full compare, as before
+ *                 (g4vk_shader.c g4vk_cmd_set_dynamic_graphics_state).
  *
  * noidivlower and nofpowlower change the compiled code, so they are taken
  * from the first parse in the process (the first physical device, before
@@ -116,6 +119,10 @@
  *   get_programs, signature_hits     program lookups per draw, and those
  *                       answered by the signature cache
  *   draw_ns             inside emit_draw (G4VK_PERF=2 only)
+ *   dyn_full, dyn_delta, dyn_skip   graphics pipeline binds that copied
+ *                       the pipeline's dynamic state in full (the runtime's
+ *                       copy), only the bits that changed at the same bind
+ *                       before, or nothing (already in force; g4vk_shader.c)
  *   dirty_fast, dirty_partial   application draws that took the all-clean
  *                       early-out, and those that re-derived only some
  *                       groups (genX_draw.c "Dirty tracking"); the others
@@ -138,6 +145,7 @@
    X(bt_emitted) X(bt_reused) X(ss_packed) X(ss_copied) X(ss_reused)        \
    X(samp_emitted) X(samp_reused) X(samp_shared)                            \
    X(get_programs) X(signature_hits)                                        \
+   X(dyn_full) X(dyn_delta) X(dyn_skip)                                     \
    X(draw_ns)
 
 /* Per device:
@@ -213,6 +221,7 @@ extern uint32_t g4vk_debug;
 #define G4VK_DEBUG_NODIRTY      (1u << 19)
 #define G4VK_DEBUG_CHECKDIRTY   (1u << 20)
 #define G4VK_DEBUG_NOSAMPLERSHARE (1u << 21)
+#define G4VK_DEBUG_NODYNSKIP    (1u << 22)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 

@@ -1864,6 +1864,25 @@ after the dirty tracking (hw-int5: `ubo`, `tex`).
   toggle classes `sampswap`, `sampborder` (border colour alone differing),
   `sampcount`, `sampimm`, `sampsep` and the group `samplers`;
   `run-toggle.sh` also compares with `nosamplershare`.
+* Graphics pipeline binds copy less dynamic state. The runtime's copy of
+  a pipeline's static state compares every field the pipeline sets
+  (`vk_dynamic_graphics_state_copy`, about 12 % of the CPU time of `pipe`
+  and `all` on the X200s). The driver keeps the last two pipeline states
+  applied with the dirty bits seen since each: a bind of a pipeline whose
+  state is in force (no bit of what it sets changed) does nothing, and a
+  bind seen before from the same pipeline in force applies a copy of the
+  new pipeline's state whose set mask holds only the bits that changed
+  then (4 transitions, LRU), which gives what the full copy gives. To see
+  a change after a bind whose bit was already set, a bind moves the dirty
+  bits aside and the draw path merges them back before reading them
+  (`g4vk_cmd_dyn_fold`). Unknown bits keep their meaning: the draw path
+  still sees every bit the full copy would have set. `G4VK_DEBUG=nodynskip`
+  turns it off (counters `dyn_full`, `dyn_delta`, `dyn_skip`); with
+  checkdirty every skipped or narrowed bind is compared with the runtime's
+  full copy into a shadow of the state before it (abort on a difference).
+  g4bench toggle class `pipedyn` (a static compare mask restored by a bind
+  after a dynamic one changed it, without a draw in between);
+  `run-toggle.sh` compares with `nosamplershare,nodynskip`.
 
 ## g4sim (host EU simulator), tier 1
 

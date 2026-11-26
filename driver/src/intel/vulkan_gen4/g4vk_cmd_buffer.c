@@ -165,6 +165,8 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    memset(cmd->state.push, 0, sizeof(cmd->state.push));
    memset(&cmd->stats, 0, sizeof(cmd->stats));
    memset(cmd->state.desc_set_serial, 0, sizeof(cmd->state.desc_set_serial));
+   /* The runtime resets the dynamic state with the recording. */
+   memset(&cmd->state.dyn, 0, sizeof(cmd->state.dyn));
    /* Nothing derived: the first draw runs every group (genX_draw.c). */
    cmd->state.dirty = G4VK_DIRTY_ALL;
    cmd->state.dirty_check = false;

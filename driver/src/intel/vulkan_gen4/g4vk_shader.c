@@ -1326,11 +1326,227 @@ g4vk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
    }
 }
 
+/* ------------------------------------------------------------------------
+ * Pipeline binds: the pipeline's static state into the command buffer's
+ * dynamic state (struct g4vk_dyn_track in g4vk_private.h).
+ *
+ * vk_dynamic_graphics_state_copy() compares every field the pipeline sets
+ * and copies those that differ, setting their dirty bits; the draw path
+ * consumes the bits.  Here the same result is reached with less work in
+ * two cases, both judged by the dirty bits the runtime sets for every
+ * change (the draw path relies on the same):
+ * - the pipeline's state is in force: it was applied, and no dirty bit of
+ *   what it sets was seen since (applied[].touched): nothing to do;
+ * - a pipeline @from is in force and the bind of this pipeline after it was
+ *   seen before (delta): the copy of a state that sets only the bits that
+ *   changed then, with this pipeline's values.  Valid because the result
+ *   of the full copy depends only on the values in force for what this
+ *   pipeline sets (a subset of what @from sets), which are @from's.
+ * Every other bind is the runtime's copy.  To see a change made after a
+ * bind even when its bit was already set, a bind moves the dirty bits out
+ * of the runtime's set into state.dyn.pending; g4vk_cmd_dyn_fold() merges
+ * them back before the draw path reads them.  G4VK_DEBUG=nodynskip: the
+ * runtime's copy at every bind; checkdirty: the runtime's copy into a
+ * shadow of the state before every skipped or narrowed bind, compared with
+ * the result (abort on a difference).
+ * ------------------------------------------------------------------------ */
+
+#define DYN_WORDS BITSET_WORDS(MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX)
+
+static bool
+dyn_bits_meet(const BITSET_WORD *a, const BITSET_WORD *b)
+{
+   for (uint32_t w = 0; w < DYN_WORDS; w++) {
+      if (a[w] & b[w])
+         return true;
+   }
+   return false;
+}
+
+/* @a is a subset of @b. */
+static bool
+dyn_bits_within(const BITSET_WORD *a, const BITSET_WORD *b)
+{
+   for (uint32_t w = 0; w < DYN_WORDS; w++) {
+      if (a[w] & ~b[w])
+         return false;
+   }
+   return true;
+}
+
+/* checkdirty: a copy of a dynamic state with the storage it points at. */
+struct dyn_shadow {
+   struct vk_dynamic_graphics_state s;
+   struct vk_vertex_input_state vi;
+   struct vk_sample_locations_state sl;
+};
+
+static void
+dyn_shadow_take(struct dyn_shadow *o, const struct vk_dynamic_graphics_state *d)
+{
+   memcpy(&o->s, d, sizeof(o->s));
+   memcpy(&o->vi, d->vi, sizeof(o->vi));
+   memcpy(&o->sl, d->ms.sample_locations, sizeof(o->sl));
+   o->s.vi = &o->vi;
+   o->s.ms.sample_locations = &o->sl;
+}
+
+static bool
+dyn_shadow_equal(const struct dyn_shadow *a, const struct dyn_shadow *b)
+{
+   return memcmp(&a->s, &b->s, sizeof(a->s)) == 0 &&
+          memcmp(&a->vi, &b->vi, sizeof(a->vi)) == 0 &&
+          memcmp(&a->sl, &b->sl, sizeof(a->sl)) == 0;
+}
+
+/* checkdirty, after a skipped or narrowed bind of @src: the runtime's copy
+ * of @src over @before (the state before the bind, no dirty bits) gives
+ * the state in force now, dirty bits included.
+ */
+static void ATTRIBUTE_NOINLINE
+dyn_check(struct g4vk_cmd_buffer *cmd, const struct dyn_shadow *before,
+          const struct vk_dynamic_graphics_state *src, const char *what)
+{
+   struct dyn_shadow *full = malloc(2 * sizeof(*full));
+   if (full == NULL)
+      return;
+   struct dyn_shadow *now = full + 1;
+   memcpy(full, before, sizeof(*full));
+   full->s.vi = &full->vi;
+   full->s.ms.sample_locations = &full->sl;
+   vk_dynamic_graphics_state_copy(&full->s, src);
+   dyn_shadow_take(now, &cmd->vk.dynamic_graphics_state);
+   /* Compare with the storage pointers of one side. */
+   now->s.vi = full->s.vi;
+   now->s.ms.sample_locations = full->s.ms.sample_locations;
+   const bool ok = dyn_shadow_equal(full, now);
+   free(full);
+   if (!ok) {
+      mesa_loge("g4vk: checkdirty: a %s pipeline bind leaves other dynamic "
+                "state than the runtime's copy (g4vk_shader.c)", what);
+      abort();
+   }
+}
+
 static void
 g4vk_cmd_set_dynamic_graphics_state(struct vk_command_buffer *vk_cmd,
-                                    const struct vk_dynamic_graphics_state *state)
+                                    const struct vk_dynamic_graphics_state *src)
 {
-   vk_cmd_set_dynamic_graphics_state(vk_cmd, state);
+   struct g4vk_cmd_buffer *cmd =
+      container_of(vk_cmd, struct g4vk_cmd_buffer, vk);
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct g4vk_dyn_track *t = &cmd->state.dyn;
+   STATIC_ASSERT(ARRAY_SIZE(dyn->dirty) == DYN_WORDS);
+
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NODYNSKIP)) {
+      vk_cmd_set_dynamic_graphics_state(vk_cmd, src);
+      g4vk_stat_cmd(cmd, dyn_full, 1);
+      return;
+   }
+
+   /* The changes since the last bind or draw touch the states in force;
+    * then dyn->dirty is empty, and after the copy it holds what this bind
+    * changed.
+    */
+   for (uint32_t w = 0; w < DYN_WORDS; w++) {
+      const BITSET_WORD d = dyn->dirty[w];
+      for (uint32_t a = 0; a < G4VK_DYN_APPLIED; a++)
+         t->applied[a].touched[w] |= d;
+      t->pending[w] |= d;
+      dyn->dirty[w] = 0;
+   }
+
+   const bool check = MESA_DEBUG ||
+                      unlikely(g4vk_debug & G4VK_DEBUG_CHECKDIRTY);
+   const struct vk_dynamic_graphics_state *from = NULL;
+   for (uint32_t a = 0; a < G4VK_DYN_APPLIED; a++) {
+      const struct g4vk_dyn_applied *e = &t->applied[a];
+      if (e->src == NULL || dyn_bits_meet(e->touched, e->src->set))
+         continue;
+      if (e->src == src) {
+         if (unlikely(check)) {
+            struct dyn_shadow *before = malloc(sizeof(*before));
+            if (before != NULL) {
+               dyn_shadow_take(before, dyn);
+               dyn_check(cmd, before, src, "skipped");
+               free(before);
+            }
+         }
+         g4vk_stat_cmd(cmd, dyn_skip, 1);
+         return;
+      }
+      if (from == NULL)
+         from = e->src;
+   }
+
+   struct g4vk_dyn_delta *delta = NULL, *victim = &t->delta[0];
+   if (from != NULL) {
+      for (uint32_t i = 0; i < G4VK_DYN_DELTAS; i++) {
+         struct g4vk_dyn_delta *d = &t->delta[i];
+         if (d->from == from && d->to == src) {
+            delta = d;
+            break;
+         }
+         if (victim->from != NULL && (d->from == NULL || d->lru < victim->lru))
+            victim = d;
+      }
+   }
+
+   if (delta != NULL) {
+      struct dyn_shadow *before = NULL;
+      if (unlikely(check)) {
+         before = malloc(sizeof(*before));
+         if (before != NULL)
+            dyn_shadow_take(before, dyn);
+      }
+      vk_dynamic_graphics_state_copy(dyn, &delta->d);
+      delta->lru = ++t->clock;
+      g4vk_stat_cmd(cmd, dyn_delta, 1);
+      if (before != NULL) {
+         dyn_check(cmd, before, src, "narrowed");
+         free(before);
+      }
+   } else {
+      vk_dynamic_graphics_state_copy(dyn, src);
+      g4vk_stat_cmd(cmd, dyn_full, 1);
+      /* Remember the change from @from to @src. */
+      if (from != NULL && dyn_bits_within(src->set, from->set)) {
+         victim->from = from;
+         victim->to = src;
+         victim->lru = ++t->clock;
+         memcpy(&victim->d, src, sizeof(victim->d));
+         memcpy(victim->d.set, dyn->dirty, sizeof(victim->d.set));
+         BITSET_ZERO(victim->d.dirty);
+         /* The copy reads these with their counts (it asserts that they
+          * come together); a count copied again is unchanged.
+          */
+         static const struct {
+            uint16_t bit, needs;
+         } deps[] = {
+            { MESA_VK_DYNAMIC_VI_BINDING_STRIDES,
+              MESA_VK_DYNAMIC_VI_BINDINGS_VALID },
+            { MESA_VK_DYNAMIC_VP_VIEWPORTS, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT },
+            { MESA_VK_DYNAMIC_VP_SCISSORS, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT },
+         };
+         for (uint32_t i = 0; i < ARRAY_SIZE(deps); i++) {
+            if (BITSET_TEST(victim->d.set, deps[i].bit))
+               BITSET_SET(victim->d.set, deps[i].needs);
+         }
+      }
+   }
+
+   /* What this bind changed touches the other state in force; @src is in
+    * force, the most recent.
+    */
+   if (t->applied[0].src != src)
+      t->applied[1] = t->applied[0];
+   t->applied[0].src = src;
+   BITSET_ZERO(t->applied[0].touched);
+   for (uint32_t w = 0; w < DYN_WORDS; w++) {
+      t->applied[1].touched[w] |= dyn->dirty[w];
+      t->pending[w] |= dyn->dirty[w];
+      dyn->dirty[w] = 0;
+   }
 }
 
 const struct vk_device_shader_ops g4vk_device_shader_ops = {

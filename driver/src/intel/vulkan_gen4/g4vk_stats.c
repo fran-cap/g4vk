@@ -36,6 +36,7 @@ static const struct debug_control debug_control[] = {
    { "nodirty", G4VK_DEBUG_NODIRTY },
    { "checkdirty", G4VK_DEBUG_CHECKDIRTY },
    { "nosamplershare", G4VK_DEBUG_NOSAMPLERSHARE },
+   { "nodynskip", G4VK_DEBUG_NODYNSKIP },
    { NULL, 0 },
 };
 

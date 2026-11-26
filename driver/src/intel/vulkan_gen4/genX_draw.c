@@ -2984,6 +2984,7 @@ prepare_app_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
+   g4vk_cmd_dyn_fold(cmd);
    BITSET_WORD dyn_dirty = 0;
    for (uint32_t w = 0; w < ARRAY_SIZE(dyn->dirty); w++)
       dyn_dirty |= dyn->dirty[w];

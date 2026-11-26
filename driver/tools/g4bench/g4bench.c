@@ -37,7 +37,7 @@
  *        each class one row (each row starts from the same base state).
  *        Classes: viewport scissor blendconst bias pc vb ib desc pipe
  *        stencil cull clear indirect descalt descupd redund stencilmask
- *        pcpart placed.  Run with G4B_DUMP, again with G4VK_DEBUG=nodirty and
+ *        pcpart placed pipedyn.  Run with G4B_DUMP, again with G4VK_DEBUG=nodirty and
  *        nostatecache (run-toggle.sh) or nobindcache (run-bindcache.sh),
  *        and compare the images: any difference is a missed invalidation,
  *        a missed dirty bit (or a stale compare) in the driver.  redund
@@ -882,8 +882,8 @@ checksum(struct gfx *g)
 /* ------------------------------------------------------------------ */
 /* Toggle: one state class changed between draws                       */
 
-/* T_VIEWPORT .. T_PLACED: the draw state classes ("all"; rows from TG_GRID
- * on draw over row 0 again).  T_REDUND .. T_PLACED test the dirty tracking
+/* T_VIEWPORT .. T_PIPEDYN: the draw state classes ("all"; rows from TG_GRID
+ * on draw over row 0 again).  T_REDUND .. T_PIPEDYN test the dirty tracking
  * of g4vk (genX_draw.c "Dirty tracking"): state set again to the value in
  * force, inputs no other class changes between draws, and objects the
  * recording refers to placed by another submission.  T_STENCILTEST
@@ -900,7 +900,7 @@ checksum(struct gfx *g)
 enum {
    T_VIEWPORT, T_SCISSOR, T_BLENDCONST, T_BIAS, T_PC, T_VB, T_IB, T_DESC,
    T_PIPE, T_STENCIL, T_CULL, T_CLEAR, T_INDIRECT, T_DESCALT, T_DESCUPD,
-   T_REDUND, T_STENCILMASK, T_PCPART, T_PLACED,
+   T_REDUND, T_STENCILMASK, T_PCPART, T_PLACED, T_PIPEDYN,
    T_STENCILTEST, T_DEPTHTEST, T_BIASLINE, T_POLYMODE, T_CULLFB, T_CULLLINE,
    T_FLIPLINE, T_SAMPLEMASK, T_STATS, T_PRIM, T_FSSWAP, T_VSSWAP,
    T_SUBPASS, T_BLITSWZ, T_STATSKILL, T_RTUNUSED, T_MSMASK,
@@ -912,7 +912,7 @@ enum {
 static const char *const toggle_names[T_COUNT] = {
    "viewport", "scissor", "blendconst", "bias", "pc", "vb", "ib", "desc",
    "pipe", "stencil", "cull", "clear", "indirect", "descalt", "descupd",
-   "redund", "stencilmask", "pcpart", "placed",
+   "redund", "stencilmask", "pcpart", "placed", "pipedyn",
    "stenciltest", "depthtest", "biasline", "polymode", "cullfb", "cullline",
    "flipline", "samplemask", "stats", "prim", "fsswap", "vsswap",
    "subpass", "blitswz", "statskill", "rtunused", "msmask",
@@ -2380,6 +2380,27 @@ toggle_draw(struct toggle *t, VkCommandBuffer cmd, int cls, uint32_t k,
          vkCmdEndRenderPass(side);
          cmd_run(side);
       }
+      break;
+
+   case T_PIPEDYN:
+      /* Pipeline binds against dynamic state set in between (g4vk skips
+       * or narrows the copy of a pipeline's static state when it is in
+       * force).  Stencil cleared to 5, reference 6, test EQUAL.  Even
+       * draws: the pipeline with a dynamic compare mask, mask 0x04
+       * (passes, drawn).  Odd draws: the same, then the pipeline with the
+       * static mask 0xff bound again without a draw in between (fails:
+       * its static mask is in force again).
+       */
+      if (t->stencil_mask == VK_NULL_HANDLE)
+         break;
+      if (k == 0)
+         vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 6);
+      if (k & 1)
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->stencil);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->stencil_mask);
+      vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, 0x04);
+      if (k & 1)
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->stencil);
       break;
 
    /* Program classes. */

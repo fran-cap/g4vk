@@ -1297,6 +1297,44 @@ struct g4vk_bind_cache {
  */
 #define G4VK_DRAW_CTX_QWORDS 512
 
+/* The pipeline dynamic state in force (g4vk_shader.c
+ * g4vk_cmd_set_dynamic_graphics_state).  A pipeline bind copies the
+ * pipeline's static state into the command buffer's dynamic state; the
+ * runtime's copy compares every field the pipeline sets.  Kept here:
+ * - applied: the last two pipelines' states applied, each with the dirty
+ *   bits seen since (touched).  While no bit of what it sets is touched,
+ *   its values are in force and binding it again changes nothing.
+ * - delta: for a bind of @to while @from is in force (and @to sets
+ *   nothing @from does not), a copy of @to's state whose set mask holds
+ *   only the bits that bind changed; applying it gives what the full copy
+ *   gives.
+ * - pending: dirty bits moved out of the runtime's dirty set at a bind, so
+ *   that a change after it is seen even when its bit was already set; the
+ *   draw path merges them back (g4vk_cmd_dyn_fold).
+ * Pipelines are told apart by address: a pipeline bound in a recording
+ * stays alive while the recording is valid.  Reset with the recording.
+ */
+#define G4VK_DYN_APPLIED 2
+#define G4VK_DYN_DELTAS  4
+
+struct g4vk_dyn_applied {
+   const struct vk_dynamic_graphics_state *src;   /* NULL: none */
+   BITSET_DECLARE(touched, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+};
+
+struct g4vk_dyn_delta {
+   const struct vk_dynamic_graphics_state *from, *to;   /* NULL: free */
+   uint32_t lru;
+   struct vk_dynamic_graphics_state d;
+};
+
+struct g4vk_dyn_track {
+   BITSET_DECLARE(pending, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+   struct g4vk_dyn_applied applied[G4VK_DYN_APPLIED];
+   struct g4vk_dyn_delta delta[G4VK_DYN_DELTAS];
+   uint32_t clock;
+};
+
 /* ---- End of the dirty tracking ------------------------------------------ */
 
 /* Pack scratch (g4vk_cmd_buffer_state_commit): state is packed here first,
@@ -1394,6 +1432,8 @@ struct g4vk_cmd_buffer {
       uint64_t desc_set_serial[G4VK_MAX_SETS];
       /* What the last application draw derived (genX_draw.c). */
       uint64_t draw_ctx[G4VK_DRAW_CTX_QWORDS];
+      /* Pipeline dynamic state in force (struct g4vk_dyn_track). */
+      struct g4vk_dyn_track dyn;
    } state;
 
    struct {
@@ -1485,6 +1525,24 @@ g4vk_cmd_buffer_invalidate_gfx(struct g4vk_cmd_buffer *cmd)
    cmd->state.bind_cache.epoch++;
    /* The next draw re-derives every emitted group. */
    cmd->state.dirty |= G4VK_DIRTY_BATCH;
+}
+
+/* Before the draw path reads the runtime's dynamic dirty bits: the changes
+ * since the last pipeline bind or draw touch the pipelines in force, and
+ * the bits moved aside at pipeline binds come back (struct g4vk_dyn_track).
+ */
+static inline void
+g4vk_cmd_dyn_fold(struct g4vk_cmd_buffer *cmd)
+{
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct g4vk_dyn_track *t = &cmd->state.dyn;
+   for (uint32_t w = 0; w < ARRAY_SIZE(dyn->dirty); w++) {
+      const BITSET_WORD d = dyn->dirty[w];
+      for (uint32_t a = 0; a < G4VK_DYN_APPLIED; a++)
+         t->applied[a].touched[w] |= d;
+      dyn->dirty[w] = d | t->pending[w];
+      t->pending[w] = 0;
+   }
 }
 
 /* Forgets the programs of earlier draws (struct g4vk_prog_cache).  Called
