@@ -34,8 +34,9 @@ U-16 case:dEQP-VK.glsl.texture_functions.*shadow* internal ds_write upload of de
 # the application's filters and compares in the shader.  The result is 0 or
 # 1 whatever the filter returns, and Vulkan leaves the filtering of a
 # compare to the implementation for formats without
-# SAMPLED_IMAGE_FILTER_LINEAR (not claimed for 24/32-bit depth).  What the
-# G45 sampler returns for such a filter is not measured: STATUS missing
-# item 9.  Removed when the compare is done per texel.
-M-06 case:dEQP-VK.texture.shadow.2d_array.* emulated array depth compare filters R32_FLOAT/R24_UNORM_X8 in the sampler; M7 and perf sweeps: 128 linear 2d_array cases Pass, no GPU hang; sampler output unmeasured (STATUS missing item 9)
-M-06 case:dEQP-VK.texture.shadow.cube.* emulated cube depth compare filters R32_FLOAT/R24_UNORM_X8 in the sampler; M7 and perf sweeps: 180 Pass and the 12 linear_mipmap_linear baseline failures, no GPU hang; sampler output unmeasured (STATUS missing item 9)
+# SAMPLED_IMAGE_FILTER_LINEAR (not claimed for 24/32-bit depth).  Measured
+# on the X200s (perfvfy depthfilter, STATUS missing item 9): R24_UNORM_X8
+# is filtered bilinearly, R32_FLOAT returns one texel of the bilinear
+# footprint.  Removed when the compare is done per texel.
+M-06 case:dEQP-VK.texture.shadow.2d_array.* emulated array depth compare filters R32_FLOAT/R24_UNORM_X8 in the sampler; M7 and perf sweeps: 128 linear 2d_array cases Pass, no GPU hang; sampler output measured: R24 filtered, R32 one footprint texel (STATUS missing item 9)
+M-06 case:dEQP-VK.texture.shadow.cube.* emulated cube depth compare filters R32_FLOAT/R24_UNORM_X8 in the sampler; M7 and perf sweeps: 180 Pass and the 12 linear_mipmap_linear baseline failures, no GPU hang; sampler output measured: R24 filtered, R32 one footprint texel (STATUS missing item 9)

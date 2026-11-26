@@ -545,10 +545,18 @@ requirements), with the planned route. Closed items keep their number.
    Filtering" (PRM Vol. 4: only NEAREST "unless using the sample_c message
    type"; ISL: filtering from Ironlake on). The compare result stays 0 or 1
    (or a blend of two such), which Vulkan allows for formats without
-   `SAMPLED_IMAGE_FILTER_LINEAR`, and the cases pass without a hang, but
-   what the sampler returns for such a filter has not been measured (the
-   validator reports it as M-06, waived in `driver/ci/g4val-waivers.txt`).
-   The per-texel route above removes the dependency.
+   `SAMPLED_IMAGE_FILTER_LINEAR`, and the cases pass without a hang. The
+   validator reports the filter as M-06, waived in
+   `driver/ci/g4val-waivers.txt`. Measured on the X200s (`perfvfy
+   depthfilter`, an 8x8 0/1 column pattern in a 2D-array layer and in
+   every cube face, plain lookups at a texel boundary, at a 1-texel and a
+   0-texel centre and a quarter texel off): R24_UNORM_X8 with LINEAR is
+   filtered exactly (0.5, 1, 0, 0.75), so a D24 compare sees the bilinear
+   depth; R32_FLOAT with LINEAR is not filtered and not NEAREST either: it
+   returns the upper texel of the bilinear pair (0, 1, 0, 0 where NEAREST
+   gives 0, 1, 0, 1), so a D32 compare uses one texel of the footprint,
+   up to half a texel from the nearest one. Both 2D array and cube alike,
+   no hang. The per-texel route above removes the dependency.
 10. `textureGather` on cube maps (emulated for every other type since M5b
     part 2): a gather on a cube needs the four texels across face edges,
     which the face-coordinate emulation does not fetch. Refused at
