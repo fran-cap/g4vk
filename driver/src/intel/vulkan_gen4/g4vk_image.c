@@ -605,13 +605,19 @@ g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
       }
    }
 
+   /* For SURFTYPE_3D isl writes array_len - 1 into Render Target View
+    * Extent, a 9-bit field the sampler does not use (it takes the depth
+    * from the surface's Depth field): a sampled 3D image deeper than 512
+    * (maxImageDimension3D is 2048) would not pack.  Unchanged below that.
+    */
    const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
    struct isl_view iview = {
       .format = format,
       .base_level = view->vk.base_mip_level,
       .levels = view->vk.level_count,
       .base_array_layer = is_3d ? 0 : view->vk.base_array_layer,
-      .array_len = is_3d ? image->vk.extent.depth : view->vk.layer_count,
+      .array_len = is_3d ? MIN2(image->vk.extent.depth, 512) :
+                           view->vk.layer_count,
       .swizzle = ISL_SWIZZLE_IDENTITY,
       .usage = usage,
    };
