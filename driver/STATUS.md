@@ -1774,6 +1774,62 @@ the before-D run of the D session, on the S build.
   texture cache after STATE_BASE_ADDRESS`), vkcube 300 frames, error
   state clear.
 
+### Dirty tracking of application draws (host-verified only)
+
+Not run on the X200s yet. The recording entry points compare and set
+(`vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer`, graphics
+`vkCmdBindDescriptorSets` by set, set serial and dynamic offsets,
+`vkCmdPushConstants`, the shader bind of pipelines and shader objects,
+occlusion queries crossing 0/1, rendering begin/end), and the runtime's
+dynamic state dirty bitset is consumed per draw. A draw with nothing dirty
+emits the draw parameters, their vertex buffer and 3DPRIMITIVE only;
+otherwise only the groups the changed inputs reach run, and a group that
+comes out different adds its readers. The draw state cache stays
+underneath every group that runs. The input-to-group map is the comment
+table "Dirty tracking" in `genX_draw.c`. Switches: `G4VK_DEBUG=nodirty`
+(every group of every draw, as before); `G4VK_DEBUG=checkdirty` (always
+in buildtype=debug) rebuilds the whole state after every draw that
+skipped a group and aborts with the name of the first group that differs.
+Counters `dirty_fast`, `dirty_partial`.
+
+* Host record time, noop drm-shim, g4bench `draws 1000`, 300 frames,
+  median of five, ms per 1000 draws (before / after / `nodirty`): `same`
+  0.303 / 0.020 / 0.361; `pc` 0.337 / 0.049 / 0.395; `ubo` 0.338 / 0.200 /
+  0.393; `vb` 0.321 / 0.039 / 0.395; `pipe` 0.548 / 0.515 / 0.603; `tex`
+  0.433 / 0.296 / 0.458; `all` 0.613 / 0.585 / 0.657; `rebind` 0.338 /
+  0.027 / 0.393; `texsame` 0.319 / 0.019 / 0.375. `nodirty` costs about
+  55 ns per draw more than the build before (the persistent draw context
+  and the group bookkeeping); it is a debug switch.
+* callgrind, instructions per draw: `same` about 410 in `vkCmdDraw`
+  (emit_draw_body 174 self, 3DPRIMITIVE packing 46); `pc` about 1250
+  (CURBE upload, CONSTANT_BUFFER with its relocation, 60 in
+  `g4vk_cmd_buffer_reloc`).
+* g4val quick tier (285 workloads, 101648 draws) with the new mode N
+  (`nodirty`): CLEAN, A/B EQUAL 279 DATA 6, A/N EQUAL 280 DATA 5 (DATA:
+  object contents the shim never wrote, the command streams agree). The
+  same tier with `checkdirty` in mode A: CLEAN, no abort. simtest PASS.
+  checkdirty over every g4bench draws variant (2 and 16 sets) and toggle
+  class: no abort. New toggle classes `redund`, `stencilmask`, `pcpart`;
+  `run-toggle.sh` also compares with `nodirty`.
+* Left conservative: `emit_framebuffer` still invalidates the draw state
+  cache. Every application draw after a rendering change already runs every
+  group (rendering begin/end mark everything dirty), so narrowing it would
+  only save compares in a draw that runs every group anyway, and it would
+  touch the ordering that 427acdc and 07e5fd6 rely on. Hot/cold code
+  layout (the B regression of 0.2 ms per 1000 draws on the Core 2), per-draw
+  3DPRIMITIVE and vertex-buffer work, and relocation bookkeeping under
+  NO_RELOC were not changed: no host measurement isolates a gain, and the
+  layout effect can only be measured on the X200s.
+* Hardware to run: g4bench `run-perf.sh`, `run-toggle.sh` (now with
+  `nodirty`), `run-bindcache.sh` with image compare; perfvfy all modes;
+  dEQP `draw.*`, a `pipeline.*` fraction, `dynamic_state.*`,
+  `binding_model.*`, `renderpass*.*`, `api.command_buffers.*`, a `glsl.*`
+  fraction; vkcube and vkmark. A missed dirty bit shows as a draw that uses
+  the state of an earlier draw: a cell of a toggle image that equals its
+  neighbour, an image that differs from the `nodirty` run, a dEQP failure
+  that passes with `G4VK_DEBUG=nodirty`, or a checkdirty abort naming the
+  group.
+
 ## g4sim (host EU simulator), tier 1
 
 `g4sim` (`src/intel/vulkan_gen4/sim/`, design `docs/design/eu-simulator.md`)
