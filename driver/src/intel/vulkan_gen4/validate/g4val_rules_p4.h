@@ -109,4 +109,31 @@ void p4_format(uint32_t format, struct p4_format *out);
  */
 uint32_t p4_format_cpp(uint32_t format);
 
+/* The tile rows an X-tiled single-image surface covers (S-10, B-06): its
+ * base tile, the tile columns and the pixel rows from that tile, X/Y
+ * Offset included.  Two surfaces of one object whose byte ranges overlap
+ * can still be apart: slices of a mip chain or of a Gen4 cube layout
+ * addressed at their tile plus X/Y Offset share tiles, not rows.  A row of
+ * an X tile is 512 contiguous bytes (PRM-G45 V1a, FENCE registers, PDF
+ * p.384: "Tile height is 8 rows for X major tiles ... Tile Pitch is 512Bs"),
+ * so surfaces that share no row of a tile share no 64-byte line either.
+ * valid: SURFTYPE_2D, X-tiled, one level (MIP Count / LOD 0) and one
+ * element, an element size of 1 to 16 bytes, a tile-aligned base and a
+ * pitch of whole tiles; everything else is compared by byte range.
+ */
+struct p4_xtile_rows {
+   bool valid;
+   uint32_t tiles_per_row;  /* pitch / 512 */
+   uint64_t tile;           /* base offset / 4096 */
+   uint32_t c0, c1;         /* tile columns from the base tile, inclusive */
+   uint32_t y0, y1;         /* pixel rows from the base tile, [y0, y1) */
+};
+void p4_xtile_rows(const struct g4val_ctx *ctx,
+                   const struct g4val_surface_use *su,
+                   struct p4_xtile_rows *out);
+
+/* True when both are valid, of one pitch, and share no row of any tile. */
+bool p4_xtile_rows_apart(const struct p4_xtile_rows *a,
+                         const struct p4_xtile_rows *b);
+
 #endif /* G4VAL_RULES_P4_H */

@@ -644,6 +644,62 @@ g4val_check_S_09(struct g4val_ctx *ctx, const struct g4val_event *ev)
    }
 }
 
+void
+p4_xtile_rows(const struct g4val_ctx *ctx, const struct g4val_surface_use *su,
+              struct p4_xtile_rows *out)
+{
+   memset(out, 0, sizeof(*out));
+   if (su == NULL || su->null || su->ss.dw == NULL ||
+       su->base.bo == G4VAL_NONE)
+      return;
+   struct surf s;
+   get_surf(ctx, su->ss.dw, &s);
+   const uint32_t cpp = p4_format_cpp(s.format);
+   if (s.type != SURFTYPE_2D || !s.tiled || s.ymajor || s.depth != 1 ||
+       s.lod != 0 || s.min_array != 0 || cpp == 0 || s.pitch % 512 != 0 ||
+       su->base.offset % 4096 != 0)
+      return;
+   out->valid = true;
+   out->tiles_per_row = s.pitch / 512;
+   out->tile = su->base.offset / 4096;
+   out->c0 = s.x_offset * cpp / 512;
+   out->c1 = ((s.x_offset + s.width) * cpp - 1) / 512;
+   out->y0 = s.y_offset;
+   out->y1 = s.y_offset + s.height;
+}
+
+bool
+p4_xtile_rows_apart(const struct p4_xtile_rows *a,
+                    const struct p4_xtile_rows *b)
+{
+   if (!a->valid || !b->valid || a->tiles_per_row != b->tiles_per_row)
+      return false;
+   const uint64_t t = a->tiles_per_row;
+   const uint32_t ka0 = a->y0 / 8, ka1 = (a->y1 - 1) / 8;
+   const uint32_t kb0 = b->y0 / 8, kb1 = (b->y1 - 1) / 8;
+   /* Tile rows of both, pairwise; larger surfaces count as overlapping. */
+   if ((uint64_t)(ka1 - ka0 + 1) * (kb1 - kb0 + 1) > 65536)
+      return false;
+   for (uint32_t ka = ka0; ka <= ka1; ka++) {
+      const uint64_t at0 = a->tile + ka * t + a->c0;
+      const uint64_t at1 = a->tile + ka * t + a->c1;
+      /* Rows inside the tile row, [0, 8). */
+      const uint32_t ar0 = MAX2(a->y0, ka * 8) - ka * 8;
+      const uint32_t ar1 = MIN2(a->y1, ka * 8 + 8) - ka * 8;
+      for (uint32_t kb = kb0; kb <= kb1; kb++) {
+         const uint64_t bt0 = b->tile + kb * t + b->c0;
+         const uint64_t bt1 = b->tile + kb * t + b->c1;
+         if (at1 < bt0 || bt1 < at0)
+            continue;
+         const uint32_t br0 = MAX2(b->y0, kb * 8) - kb * 8;
+         const uint32_t br1 = MIN2(b->y1, kb * 8 + 8) - kb * 8;
+         if (ar0 < br1 && br0 < ar1)
+            return false;
+      }
+   }
+   return true;
+}
+
 /* Byte range of a resolved surface in its object. */
 static bool
 overlaps(const struct g4val_ref *a, const struct g4val_ref *b)
@@ -653,7 +709,8 @@ overlaps(const struct g4val_ref *a, const struct g4val_ref *b)
 }
 
 /* S-10 (WARN): a surface the draw samples is not also one of its render
- * targets or its depth buffer (same object, overlapping bytes).
+ * targets or its depth buffer (same object, overlapping bytes; X-tiled
+ * single-image surfaces: a shared row of a tile, p4_xtile_rows).
  */
 void
 g4val_check_S_10(struct g4val_ctx *ctx, const struct g4val_event *ev)
@@ -676,7 +733,12 @@ g4val_check_S_10(struct g4val_ctx *ctx, const struct g4val_event *ev)
          const struct g4val_surface_use *rt = p4_surface(draw, G4VAL_BT_PS, i);
          if (rt == NULL || !p4_is_rt(f, i) || rt->null || rt == src)
             continue;
-         if (overlaps(&src->base, &rt->base))
+         if (!overlaps(&src->base, &rt->base))
+            continue;
+         struct p4_xtile_rows a, b;
+         p4_xtile_rows(ctx, src, &a);
+         p4_xtile_rows(ctx, rt, &b);
+         if (!p4_xtile_rows_apart(&a, &b))
             g4val_finding(ctx, G4VAL_RULE_S_10, ev->pkt, ctx->state.btp.seq,
                           "%s surface %u is read while render target %u writes "
                           "the same bytes of object %u", bt_name(pr->bt),
