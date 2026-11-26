@@ -1833,6 +1833,19 @@ Counters `dirty_fast`, `dirty_partial`.
   that passes with `G4VK_DEBUG=nodirty`, or a checkdirty abort naming the
   group.
 
+### Second perf round: textured draws and pipeline binds (host-verified only)
+
+Not run on the X200s yet. Aimed at the cases where crocus was still ahead
+after the dirty tracking (hw-int5: `ubo`, `tex`).
+
+* Binding changes no longer rerun the unit states when only binding-table
+  offsets move: the unit-state group (VS/GS/CLIP/SF/WM/CC state) is added
+  to a draw whose binding group ran only when a binding-table entry count
+  or a sampler array offset moved. Binding-table offsets are read only by
+  3DSTATE_BINDING_TABLE_POINTERS, in the pointer group, which runs with
+  every binding change. The command stream is the same as before (those
+  unit states were packed equal and not emitted).
+
 ## g4sim (host EU simulator), tier 1
 
 `g4sim` (`src/intel/vulkan_gen4/sim/`, design `docs/design/eu-simulator.md`)

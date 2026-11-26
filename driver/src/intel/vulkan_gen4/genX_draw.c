@@ -2167,26 +2167,27 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    }
 
    if (g & G_BIND) {
-      /* Table and sampler offsets and entry counts are unit-state fields;
-       * the buffer sizes are CURBE parameters (not compared when G_CURBE
-       * runs anyway).
+      /* Entry counts and sampler offsets are unit-state fields (VS_STATE,
+       * WM_STATE); the binding-table offsets are not: only
+       * BINDING_TABLE_POINTERS reads them, and the pointer group runs with
+       * G_BIND.  The buffer sizes are CURBE parameters (not compared when
+       * G_CURBE runs anyway).
        */
       const uint32_t vs_n = ds->vs->bind.surface_count;
       const uint32_t fs_n = ds->fs->bind.surface_count;
       const bool sizes = !(g & G_CURBE);
       uint32_t vs_sizes[G4VK_MAX_STAGE_SURFACES];
       uint32_t fs_sizes[G4VK_MAX_STAGE_SURFACES];
-      const uint32_t old[6] = { c->b.vs_bt, c->b.fs_bt, c->b.vs_bt_count,
-                                c->b.fs_bt_count, c->b.vs_samp, c->b.fs_samp };
+      const uint32_t old[4] = { c->b.vs_bt_count, c->b.fs_bt_count,
+                                c->b.vs_samp, c->b.fs_samp };
       if (sizes) {
          memcpy(vs_sizes, c->b.vs_sizes, vs_n * 4);
          memcpy(fs_sizes, c->b.fs_sizes, fs_n * 4);
       }
       if (!genX(draw_emit_bindings)(cmd, ds, &c->p, &c->b))
          return;
-      if (c->b.vs_bt != old[0] || c->b.fs_bt != old[1] ||
-          c->b.vs_bt_count != old[2] || c->b.fs_bt_count != old[3] ||
-          c->b.vs_samp != old[4] || c->b.fs_samp != old[5])
+      if (c->b.vs_bt_count != old[0] || c->b.fs_bt_count != old[1] ||
+          c->b.vs_samp != old[2] || c->b.fs_samp != old[3])
          g |= G_UNITS;
       if (sizes && (memcmp(c->b.vs_sizes, vs_sizes, vs_n * 4) != 0 ||
                     memcmp(c->b.fs_sizes, fs_sizes, fs_n * 4) != 0))
@@ -2421,8 +2422,10 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
  *
  * Derived inputs (emit_draw_body): G_PROG coming out different adds
  * G_BIND, G_UNITS, G_CURBE, G_CLAMP, G_VE, G_VB; viewport offsets that
- * moved add G_UNITS; binding-table or sampler offsets or counts that moved
- * add G_UNITS, buffer sizes that changed add G_CURBE; vertex elements that
+ * moved add G_UNITS; binding-table entry counts or sampler offsets that
+ * moved add G_UNITS (binding-table offsets are read only by
+ * BINDING_TABLE_POINTERS, in the pointer group that G_BIND runs), buffer
+ * sizes that changed add G_CURBE; vertex elements that
  * read other bindings add G_VB.  The pointer group runs with any of G_PROG,
  * G_BIND, G_UNITS, G_CURBE.
  *
