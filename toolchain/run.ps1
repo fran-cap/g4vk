@@ -26,6 +26,11 @@
     validate      g4val command-stream validation under the modelling
                   drm-shim: rules, differential and movement modes over
                   dEQP-VK case lists and g4bench (toolchain/validate.sh)
+    apps          build the release applications (toolchain/build-apps.sh:
+                  Quake3e, optionally vkQuake 1.13.1); docs/release-apps.md
+    apps-shim     first run of the release applications on g4vk under a
+                  drm-shim with Xvfb (toolchain/apps-shim.sh): driver
+                  messages, crashes and validator findings per application
     shell         interactive shell in the container; with -ScriptArgs, runs
                   them as one non-interactive bash -c command instead
 
@@ -65,7 +70,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('check', 'image', 'mesa', 'cts', 'vulkan-tools', 'all', 'simtest', 'shim-gate', 'validate', 'shell')]
+    [ValidateSet('check', 'image', 'mesa', 'cts', 'vulkan-tools', 'all', 'simtest', 'shim-gate', 'validate', 'apps', 'apps-shim', 'shell')]
     [string]$Action = 'check',
     [string]$March = 'core2',
     [int]$Jobs = 0,
@@ -251,11 +256,12 @@ switch ($Action) {
     'mesa'         { Invoke-BuildScript 'build-mesa.sh' }
     'cts'          { Invoke-BuildScript 'build-cts.sh' }
     'vulkan-tools' { Invoke-BuildScript 'build-vulkan-tools.sh' }
-    { $_ -in 'simtest', 'shim-gate', 'validate' } {
-        # Test actions: pass the script's exit status through (simtest and
-        # shim-gate: 0 pass, 1 fail, 2 setup error; validate: 0 clean, sum
-        # of 1 findings, 2 diff, 4 crash, 8 setup error) instead of a
-        # terminating error.
+    'apps'         { Invoke-BuildScript 'build-apps.sh' }
+    { $_ -in 'simtest', 'shim-gate', 'validate', 'apps-shim' } {
+        # Test actions: pass the script's exit status through (simtest,
+        # shim-gate and apps-shim: 0 pass, 1 fail, 2 setup error; validate:
+        # 0 clean, sum of 1 findings, 2 diff, 4 crash, 8 setup error)
+        # instead of a terminating error.
         try {
             Invoke-BuildScript "$Action.sh"
         } catch {
