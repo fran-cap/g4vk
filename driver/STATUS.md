@@ -1680,9 +1680,13 @@ g4bench, counters off, 100 frames, median of three runs, ms per frame
 | + B | a729f43b76da | 3.85 (3.17 / 0.07 / 0.61) | 0.241 | 13.33 (10.37 / 0.31 / 2.65) | 0 | 197 | 335 / 101 |
 | + S | 77671316af99 | 3.76 (3.08 / 0.07 / 0.61) | - | 13.49 (10.51 / 0.33 / 2.65) | 0 | 261 | 430 / 138 |
 | + D, final | 10953065dd2c | 2.47 (2.18 / 0.03 / 0.26) | 0.231 | 9.70 (7.05 / 0.25 / 2.40) | 0 | 260 | 429 / 137 |
+| + dirty tracking | 6fd3c4d69776 | 0.444 (0.161 / 0.029 / 0.255) | 0.214 | 9.40 (6.75 / 0.25 / 2.40) | 0 | 260 | - / 138 |
 
 vkcube from S on: wall fps of 2300 frames (3000 before). The S row is
-the before-D run of the D session, on the S build.
+the before-D run of the D session, on the S build. The dirty-tracking
+row: median of five runs interleaved with 158a1d148871 (the D row's
+code), vkmark IMMEDIATE median of three; see "Dirty tracking of
+application draws".
 
 * 1000 identical draws: 14.4 to 3.85 ms per frame (3.7x). The GPU time
   falls with the CPU time (wait 4.07 to 0.61 ms) because the GPU no longer
@@ -1777,9 +1781,11 @@ the before-D run of the D session, on the S build.
   texture cache after STATE_BASE_ADDRESS`), vkcube 300 frames, error
   state clear.
 
-### Dirty tracking of application draws (host-verified only)
+### Dirty tracking of application draws
 
-Not run on the X200s yet. The recording entry points compare and set
+Verified on the X200s (build g4vk-6fd3c4d69776, then 8c37136a0d81 with
+the checkdirty fix below); results at the end of this section. The
+recording entry points compare and set
 (`vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer`, graphics
 `vkCmdBindDescriptorSets` by set, set serial and dynamic offsets,
 `vkCmdPushConstants`, the shader bind of pipelines and shader objects,
@@ -1823,15 +1829,94 @@ Counters `dirty_fast`, `dirty_partial`.
   3DPRIMITIVE and vertex-buffer work, and relocation bookkeeping under
   NO_RELOC were not changed: no host measurement isolates a gain, and the
   layout effect can only be measured on the X200s.
-* Hardware to run: g4bench `run-perf.sh`, `run-toggle.sh` (now with
-  `nodirty`), `run-bindcache.sh` with image compare; perfvfy all modes;
-  dEQP `draw.*`, a `pipeline.*` fraction, `dynamic_state.*`,
-  `binding_model.*`, `renderpass*.*`, `api.command_buffers.*`, a `glsl.*`
-  fraction; vkcube and vkmark. A missed dirty bit shows as a draw that uses
-  the state of an earlier draw: a cell of a toggle image that equals its
-  neighbour, an image that differs from the `nodirty` run, a dEQP failure
-  that passes with `G4VK_DEBUG=nodirty`, or a checkdirty abort naming the
-  group.
+* A missed dirty bit shows as a draw that uses the state of an earlier
+  draw: a cell of a toggle image that equals its neighbour, an image that
+  differs from the `nodirty` run, a dEQP failure that passes with
+  `G4VK_DEBUG=nodirty`, or a checkdirty abort naming the group.
+* checkdirty fix (found on hardware): perfvfy `threads 4 150` with
+  checkdirty aborted with "VS_STATE differs" while the same run without
+  it passed. The check compared the address dwords of a kept unit state
+  with those packed again, and another thread's submission had given a
+  shared kernel BO its first placement in between, so the presumed offset
+  in the dword differed. The kept copy is right: its relocation records
+  the address the dword holds, so that execbuf is submitted without
+  NO_RELOC and the kernel rewrites it. checkdirty now compares address
+  dwords relative to the presumed offset each was packed with
+  (`packed_equal_placed`; the draw state cache's own compare is
+  unchanged). g4bench toggle class `placed` reproduces it on the host in
+  one thread: a separate command buffer with the same pipeline is
+  submitted between two draws that change nothing (g4val quick tier with
+  `--debug-a checkdirty`: abort before, CLEAN after).
+* X200s, against `driver/ci/g4vk-gm45-fails.txt` (fraction 1 unless
+  given), no unexpected result, build 6fd3c4d69776: `draw.*` 948 Pass;
+  `dynamic_state.*` 64; `api.command_buffers.*` 51; `query_pool.*` 400;
+  `multiview.*` 214, 128 expected; `wsi.xcb.*` 49, 3980 Skip;
+  `renderpasses.*` 23301, 8 expected; `binding_model.*` 14085, 124
+  expected; `texture.*` (1/4) 1252, 48 expected; `image.*` (1/4) 3281, 37
+  expected; `glsl.*` (1/4) 3950, 44 expected; `synchronization.*` (1/4)
+  489; `pipeline.*` (1/4) 14367, 13 expected. With
+  `G4VK_DEBUG=checkdirty` (checked to reach deqp-vk through
+  hw-group.sh) on 8c37136a0d81, every group above at 1/8: no abort, no
+  unexpected result (`draw.*` 125, `dynamic_state.*` 4,
+  `api.command_buffers.*` 7, `query_pool.*` 53, `multiview.*` 23 and 16
+  expected, `wsi.xcb.*` 6, `renderpasses.*` 2919 and 1, `binding_model.*`
+  1663 and 11, `texture.*` 623 and 21, `image.*` 1635 and 19, `glsl.*`
+  1981 and 18, `synchronization.*` 234, `pipeline.*` 7223 and 7;
+  multiview draws are not checked). Error state clear after every
+  group; dmesg GPU HANG count 10 throughout (all older). Baseline
+  unchanged.
+* g4bench on the X200s: `run-toggle.sh` 37 classes same (with caches,
+  `nodirty`, caches off), `run-bindcache.sh` 16 cases same; every `draws`
+  variant of `run-perf.sh` with `G4B_SETS` 2 and 16, `draws 4096` all/pc
+  with 4 and 16 sets, `draws 10`, `fill` flat/tex/tex4: 28 images
+  identical with the defaults, `nodirty`, `nodirty` with every cache off,
+  and `checkdirty`; `uboedge 8` PASS in each. checkdirty over every
+  toggle class and bindcache case: no abort. perfvfy ksweep 400, threads
+  4 x 150, multidev, heapfull, pingpong, wsi 512 frames with X GetImage,
+  views: 0 failed, also with checkdirty after the fix (before it: the
+  threads abort above). All of this again on 8c37136a0d81 with the new
+  class `placed`: 38 toggle classes, 16 bindcache cases, the same 28
+  images in each mode, perfvfy every mode with and without checkdirty: no
+  difference, no abort, 0 failed. vkcube (IMMEDIATE, MAILBOX) and vkmark
+  (cube, texture, phong; IMMEDIATE, MAILBOX) screenshots correct.
+* Deployed as current: g4vk-8c37136a0d81 (the driver of `g4vk:
+  checkdirty compares addresses relative to their presumed offset`);
+  158a1d148871 and 10953065dd2c kept on the laptop for A/B.
+* Performance against 158a1d148871 (the code of the D row) in the same
+  session, five runs interleaved, counters off, median ms per frame (new /
+  old): `draws 1000` same 0.444 / 2.495, pc 1.324 / 3.673, ubo 2.071 /
+  3.404, vb 0.843 / 3.024, pipe 7.654 / 8.067, tex 5.080 / 6.197, texsame
+  0.465 / 2.618, all 9.404 / 9.729, rebind 0.530 / 2.840, one 0.341 /
+  0.339; `draws 10 same` 0.214 / 0.235; `draws 4096` same 1.166 / 9.739,
+  pc 4.953 / 13.826, all 37.51 / 38.15, all with 16 sets 46.07 / 46.94.
+  vkcube IMMEDIATE 1280x800 138.4 / 138.5 fps (median of three); vkmark
+  IMMEDIATE 260 / 261, MAILBOX 507 / 507 (median of three). Counters
+  (`G4VK_PERF=2`): `same` 104895 of 105000 draws `dirty_fast`, 24.5 batch
+  bytes per draw (3DPRIMITIVE only); `pc` one CURBE and CONSTANT_BUFFER
+  per draw; `ubo` one BINDING_TABLE_POINTERS per draw, every unit state
+  skipped; `tex` WM_STATE and PIPELINED_POINTERS per draw.
+* crocus on the same machine the same day (gldraws, median of three, ms;
+  distro 23.2.1 / the deployed build's crocus): same 0.456 / 0.498,
+  uniform per draw 1.859 / 1.728, texture per draw 2.278 / 2.801, one draw
+  of 1000 triangles 0.276 / 0.295, 10 draws 0.183 / 0.184. g4vk is now
+  equal or ahead on `same` and ahead on push constants per draw; crocus
+  is ahead on texture per draw (by 2.3 to 2.8 ms), on 10 draws (0.03 ms)
+  and on `one` (0.05 to 0.07 ms).
+* Where the time goes now (perf record and perf stat on the X200s): `same`
+  is GPU-bound (wait 0.255 ms, as for `one` 0.254: the geometry, not the
+  3DPRIMITIVE count); record 0.16 us per draw, about 55 % draw path, 20 %
+  3DPRIMITIVE. `ubo` spends about two thirds of 1.5 us per draw packing
+  and comparing unit states that are all skipped: a moved binding table
+  adds G_UNITS, but only BINDING_TABLE_POINTERS reads its offset. `tex`
+  moves WM_STATE's sampler pointer every draw (one sampler table per
+  binding-cache entry, although both sets hold the same sampler), so
+  WM_STATE and PIPELINED_POINTERS follow every draw and the GPU reloads
+  the units (wait 2.34 ms against 0.49 for `ubo`, about 1.8 us per draw),
+  with 9 relocations per draw. `pipe` and `all`: 12 % of the CPU in the
+  runtime's `vk_dynamic_graphics_state_copy` at the pipeline bind, 195
+  and 290 L1 instruction-cache misses per draw (`same` 5, `ubo` 7), about
+  1.0 instructions per cycle. Not changed here; the ranked list of next
+  items is in the hw-int5 report (`artifacts/SESSION-STATE.md`).
 
 ## g4sim (host EU simulator), tier 1
 
