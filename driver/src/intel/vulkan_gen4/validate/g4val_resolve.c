@@ -30,7 +30,9 @@
  *    surface / depth memory: LOD 0 rows from the base (tiled: whole tile
  *       rows; linear: pitch x (rows - 1) + min(width, pitch); BUFFER:
  *       entries x pitch, entries - 1 = Width[6:0] | Height << 7 |
- *       Depth[6:0] << 20), EXTENT_UNKNOWN: a lower bound.  A row of a
+ *       Depth[6:0] << 20; read by a sampler message of the stage's kernel
+ *       at least (entries - 1) x pitch + element size, by an OWord block
+ *       or dual block read entries x 16), EXTENT_UNKNOWN: a lower bound.  A row of a
  *       block-compressed format (DXT1-5, FXT1) is a row of blocks:
  *       rows = height / block height, rounded up.
  *    vertex buffer: Max Index x pitch + the largest Source Element Offset
@@ -216,9 +218,47 @@ tiled_extent(uint64_t pitch, uint64_t rows, bool ymajor)
    return (tile_rows - 1) * pitch * th + 4096;
 }
 
-/* Lower bound of the LOD-0 extent of a surface from its base. */
+/* Message kinds by which a kernel reads a binding-table entry
+ * (kernel_surface_reads).
+ */
+#define READ_SAMPLER  (1u << 0)   /* any sampler message */
+#define READ_DP_OWORD (1u << 1)   /* data port OWord block / dual block read */
+
+/* For every binding-table index, the kinds of message the kernel at @k
+ * sends to it.  Gen4 SEND (opcode 0x31, no compaction): the message
+ * descriptor is dword 3, SFID in bits 27:24 (elk_inst.h, "msg_target"),
+ * binding-table index 7:0; data port read message type 13:11 on G45 (0
+ * OWord block read, 2 OWord dual block read).
+ */
+static void
+kernel_surface_reads(const struct g4val_ref *k, uint8_t reads[256])
+{
+   memset(reads, 0, 256);
+   if (k->dw == NULL)
+      return;
+   for (uint64_t p = 0; p + 16 <= k->size; p += 16) {
+      const uint32_t *insn = k->dw + p / 4;
+      if ((insn[0] & 0x7f) != 0x31)
+         continue;
+      const uint32_t desc = insn[3];
+      const uint32_t sfid = (desc >> 24) & 0xf;
+      const uint32_t bti = desc & 0xff;
+      if (sfid == 2 /* ELK_SFID_SAMPLER */) {
+         reads[bti] |= READ_SAMPLER;
+      } else if (sfid == 4 /* ELK_SFID_DATAPORT_READ */) {
+         const uint32_t type = (desc >> 11) & 7;
+         if (type == 0 || type == 2)
+            reads[bti] |= READ_DP_OWORD;
+      }
+   }
+}
+
+/* Lower bound of the LOD-0 extent of a surface from its base.  @reads:
+ * the message kinds the stage's kernel reads it with (a buffer is reached
+ * further than entries x pitch by them, see below).
+ */
 static uint64_t
-surface_extent(const struct g4val_ctx *ctx, const uint32_t *ss)
+surface_extent(const struct g4val_ctx *ctx, const uint32_t *ss, uint32_t reads)
 {
    const uint32_t type = (uint32_t)g4val_get(ss, F(RENDER_SURFACE_STATE, SURFACE_TYPE));
    const uint64_t pitch = g4val_get(ss, F(RENDER_SURFACE_STATE, PITCH)) + 1;
@@ -233,7 +273,29 @@ surface_extent(const struct g4val_ctx *ctx, const uint32_t *ss)
        * entries per unit of Height.
        */
       const uint64_t d = g4val_get(ss, F(RENDER_SURFACE_STATE, DEPTH));
-      return (((w & 0x7f) | (h & 0x1fff) << 7 | (d & 0x7f) << 20) + 1) * pitch;
+      const uint64_t n = ((w & 0x7f) | (h & 0x1fff) << 7 | (d & 0x7f) << 20) + 1;
+      uint64_t ext = n * pitch;
+      /* The sampler checks bounds per entry and fetches a whole element
+       * from the last one (PRM-G45 V4 4.8.1.5, ld: "Input of any value
+       * outside of the range returns zero"): with a pitch below the
+       * element size it reads past entries x pitch.
+       */
+      const uint32_t format =
+         (uint32_t)g4val_get(ss, F(RENDER_SURFACE_STATE, FORMAT));
+      if ((reads & READ_SAMPLER) && format < ISL_NUM_FORMATS &&
+          isl_format_is_valid((enum isl_format)format)) {
+         const uint64_t bpp =
+            isl_format_get_layout((enum isl_format)format)->bpb / 8;
+         ext = MAX2(ext, (n - 1) * pitch + bpp);
+      }
+      /* OWord block and dual block reads ignore the pitch and check bounds
+       * with 16-byte elements (PRM-G45 V4 5.10.2, 5.10.3: "An element size
+       * (pitch) of 16 bytes is used to determine the size of the buffer
+       * for out-of-bounds checking").
+       */
+      if (reads & READ_DP_OWORD)
+         ext = MAX2(ext, n * 16);
+      return ext;
    }
    /* Rows of blocks: a 4x4 block of a compressed format is one row of the
     * pitch (an unknown format counts as one pixel high).
@@ -438,6 +500,8 @@ resolve_binding_table(struct g4val_ctx *ctx, struct g4val_draw *draw,
    const uint32_t ss_size =
       4 * ctx->spec->struct_length[G4VAL_STRUCT_RENDER_SURFACE_STATE];
    const struct g4val_field *basef = F(RENDER_SURFACE_STATE, BASE);
+   uint8_t reads[256];
+   kernel_surface_reads(&draw->kernel[u], reads);
    for (uint32_t i = 0; i < count; i++) {
       struct g4val_surface_use *su = &uses[i];
       su->bt = bt;
@@ -463,7 +527,8 @@ resolve_binding_table(struct g4val_ctx *ctx, struct g4val_draw *draw,
       }
       follow(ctx, G4VAL_DEREF_SURFACE,
              G4VAL_DEREF_F_EXTENT_UNKNOWN | (su->is_rt ? G4VAL_DEREF_F_WRITE : 0),
-             g4val_get_addr(su->ss.dw, basef), surface_extent(ctx, su->ss.dw), 1,
+             g4val_get_addr(su->ss.dw, basef),
+             surface_extent(ctx, su->ss.dw, i < 256 ? reads[i] : 0), 1,
              in_ref(&su->ss, basef), s->btp.seq, u, &su->base);
    }
    draw->surfaces[bt] = uses;
