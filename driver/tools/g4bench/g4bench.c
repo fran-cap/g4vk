@@ -37,12 +37,16 @@
  *        indexed  the same quads indexed, rows sharing vertices
  *        offscreen  ubo with every triangle outside the viewport (VS and
  *                 clip test only)
- *        Compare with G4VK_DEBUG=nourbopt, novarylink, novaryflat.
+ *        phong    the vkmark shading=phong shaders (shaders/phong.*): a VS
+ *                 with twelve constant-offset UBO vec4 loads, an FS with
+ *                 one and a pow
+ *        Compare with G4VK_DEBUG=nourbopt, novarylink, novaryflat,
+ *        noubopush.
  *   g4bench compute <N> ssbo|img|imgrw [frames] [size]
  *        N dispatches per submit.  ssbo: <size> uints (default 4096) updated
  *        in place; img: imageStore to a <size>x<size> rgba8 image (default
  *        256); imgrw: imageLoad + imageStore.
- *   g4bench toggle <class>|all|progs [frames]
+ *   g4bench toggle <class>|all|progs|samplers|ubos [frames]
  *        The draw state cache test: 256 draws in one command buffer and
  *        render pass, one per 16x16 cell of a 256x256 target (the cell is
  *        selected by firstVertex / vertexOffset, so nothing else changes),
@@ -105,6 +109,20 @@
  *        a draw-uniform input read flat or not).  "progs" has more rows than the
  *        target: the last draws over row 0.  Compare with
  *        G4VK_DEBUG=nostatecache,noprogcache.
+ *        UBO classes ("ubos" gives each one row), for the ordering of the
+ *        UBO range push of g4vk (genX_draw.c "UBO range push"): b.vert
+ *        reads its colour from a dynamic uniform buffer written in another
+ *        way before (and, black, after) the draws.  uboupd
+ *        (vkCmdUpdateBuffer between every two draws), ubocopy
+ *        (vkCmdCopyBuffer before the pass, a black copy after it), ubomap
+ *        (the colours written through the map after the draws are
+ *        recorded, before the submission), ubodyn (one buffer at several
+ *        dynamic offsets), ubocomp (a dispatch writes the slots through a
+ *        storage buffer over the same memory before the draws), ubolate
+ *        (that storage buffer bound to the memory in the middle of the
+ *        recording), ubosec (draws in secondary command buffers, written
+ *        through the map after they are recorded).  Compare with
+ *        G4VK_DEBUG=noubopush and with another driver.
  *
  *   g4bench uboedge <N>
  *        Not a benchmark: N (1-8) page-sized buffers whose UBO/SSBO ranges
@@ -153,6 +171,9 @@
 #include "cs_ssbo.h"
 #include "cs_img.h"
 #include "cs_imgrw.h"
+#include "cs_ubow.h"
+#include "vs_phong.h"
+#include "fs_phong.h"
 #include "vs_edge.h"
 #include "fs_edge.h"
 #include "vs_gpc.h"
@@ -926,10 +947,12 @@ enum {
    T_FLIPLINE, T_SAMPLEMASK, T_STATS, T_PRIM, T_FSSWAP, T_VSSWAP,
    T_SUBPASS, T_BLITSWZ, T_STATSKILL, T_RTUNUSED, T_MSMASK, T_FSLINK,
    T_SAMPSWAP, T_SAMPBORDER, T_SAMPCOUNT, T_SAMPIMM, T_SAMPSEP,
+   T_UBOUPD, T_UBOCOPY, T_UBOMAP, T_UBODYN, T_UBOCOMP, T_UBOLATE, T_UBOSEC,
    T_COUNT
 };
 #define T_FIRST_PROG T_STENCILTEST
 #define T_FIRST_SAMP T_SAMPSWAP
+#define T_FIRST_UBO  T_UBOUPD
 static const char *const toggle_names[T_COUNT] = {
    "viewport", "scissor", "blendconst", "bias", "pc", "vb", "ib", "desc",
    "pipe", "stencil", "cull", "clear", "indirect", "descalt", "descupd",
@@ -937,7 +960,8 @@ static const char *const toggle_names[T_COUNT] = {
    "stenciltest", "depthtest", "biasline", "polymode", "cullfb", "cullline",
    "flipline", "samplemask", "stats", "prim", "fsswap", "vsswap",
    "subpass", "blitswz", "statskill", "rtunused", "msmask", "fslink",
-   "sampswap", "sampborder", "sampcount", "sampimm", "sampsep" };
+   "sampswap", "sampborder", "sampcount", "sampimm", "sampsep",
+   "uboupd", "ubocopy", "ubomap", "ubodyn", "ubocomp", "ubolate", "ubosec" };
 
 #define TG_GRID  16                       /* cells per row and column */
 #define TG_CELLS (TG_GRID * TG_GRID)
@@ -1014,7 +1038,36 @@ struct toggle {
    VkDescriptorSet ss_swap[4], ss_border[4], ss_count[2], ss_imm[3], ss_sep[3];
    VkPipeline tex4, imm[3], sep;
    VkPipelineLayout imm_layout[3], sep_layout;
+   /* UBO classes (toggle_init_ubo): b.vert + flat.frag over a set layout
+    * with a dynamic uniform buffer, one buffer of TU_SLOTS slots per class
+    * and the compute pipeline that writes slots through a storage buffer.
+    */
+   VkDescriptorSetLayout dyn_dsl, cs_dsl;
+   VkPipelineLayout dyn_layout, cs_layout;
+   VkPipeline dyn_pipe, cs_pipe;
+   VkDescriptorPool ubo_pool;
+   VkBuffer upd_buf, copy_buf, copy_src, copy_wipe, map_buf, dyn_buf, comp_u,
+            comp_s, sec_buf;
+   float *map_ptr, *sec_ptr;
+   VkDescriptorSet upd_set, copy_set, map_set, dyn_set, comp_set, comp_cset,
+                   sec_set;
+   /* ubolate: per row, memory with a uniform-only buffer, and a storage
+    * buffer bound to the same memory in the middle of the row; replaced at
+    * every recording.
+    */
+   uint32_t ubo_mem_type;
+   VkDeviceMemory late_mem[TG_GRID];
+   VkBuffer late_u[TG_GRID], late_s[TG_GRID];
+   VkDescriptorSet late_set[TG_GRID], late_cset[TG_GRID];
+   /* ubosec: the secondaries of the last recording. */
+   VkCommandBuffer sec[2 * TG_GRID];
+   uint32_t sec_count;
 };
+
+/* UBO classes: slots of b.vert's block U, TU_STRIDE bytes apart. */
+#define TU_SLOTS  TG_GRID
+#define TU_STRIDE 256u
+#define TU_SIZE   ((VkDeviceSize)TU_SLOTS * TU_STRIDE)
 
 struct tpipe_opts {
    VkShaderModule fs;
@@ -1910,6 +1963,198 @@ toggle_init_blit(struct toggle *t)
    t->blit_ok = 1;
 }
 
+/* UBO classes: slot @k of a TU_SLOTS buffer, as block U of b.vert: a
+ * colour of its own (@alt: another one, @black: black), no offset.
+ */
+static void
+ubo_slot(float *base, uint32_t k, int alt, int black)
+{
+   float *d = base + k * (TU_STRIDE / 4);
+   const float r = 0.2f + 0.05f * k, b = (k & 2) ? 0.85f : 0.25f;
+   d[0] = black ? 0.0f : alt ? b : r;
+   d[1] = black ? 0.0f : (k & 1) ? 0.9f : 0.3f;
+   d[2] = black ? 0.0f : alt ? r : b;
+   d[3] = 1.0f;
+   d[4] = 0.0f;
+   d[5] = 0.0f;
+   d[6] = 1.0f;
+   d[7] = 1.0f;
+}
+
+static void
+ubo_fill(float *base, int alt, int black)
+{
+   for (uint32_t k = 0; k < TU_SLOTS; k++)
+      ubo_slot(base, k, alt, black);
+}
+
+/* A TU_SIZE buffer with @usage in host-visible coherent memory of its own,
+ * mapped, filled with ubo_fill(@alt, @black).
+ */
+static VkBuffer
+ubo_buffer(VkBufferUsageFlags usage, int alt, int black, float **map_out)
+{
+   void *map;
+   VkBuffer b = host_buffer(TU_SIZE, usage, &map);
+   ubo_fill(map, alt, black);
+   if (map_out != NULL)
+      *map_out = map;
+   return b;
+}
+
+/* Points binding 0 of @set at @buf (a dynamic uniform buffer of one slot,
+ * or a storage buffer of all of them).
+ */
+static void
+ubo_write_set(VkDescriptorSet set, VkBuffer buf, int storage)
+{
+   const VkDescriptorBufferInfo bi = { buf, 0, storage ? TU_SIZE : 32 };
+   VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+   wr.dstSet = set;
+   wr.dstBinding = 0;
+   wr.descriptorCount = 1;
+   wr.descriptorType = storage ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
+                                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+   wr.pBufferInfo = &bi;
+   vkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
+}
+
+static VkDescriptorSet
+ubo_alloc_set(struct toggle *t, VkDescriptorSetLayout dsl)
+{
+   VkDescriptorSetAllocateInfo dai = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, t->ubo_pool, 1,
+      &dsl };
+   VkDescriptorSet set;
+   CHECK(vkAllocateDescriptorSets(dev, &dai, &set));
+   return set;
+}
+
+/* The UBO classes' objects (see the header: uboupd .. ubosec). */
+static void
+toggle_init_ubo(struct toggle *t, VkShaderModule vsm, VkShaderModule flat)
+{
+   VkPhysicalDeviceProperties props;
+   vkGetPhysicalDeviceProperties(pdev, &props);
+   if (props.limits.minUniformBufferOffsetAlignment > TU_STRIDE ||
+       props.limits.minStorageBufferOffsetAlignment > TU_STRIDE) {
+      fprintf(stderr, "ubo classes: offset alignment above %u\n", TU_STRIDE);
+      exit(2);
+   }
+   const VkDescriptorSetLayoutBinding ub = {
+      0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1,
+      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT };
+   VkDescriptorSetLayoutCreateInfo li = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+   li.bindingCount = 1;
+   li.pBindings = &ub;
+   CHECK(vkCreateDescriptorSetLayout(dev, &li, NULL, &t->dyn_dsl));
+   const VkDescriptorSetLayoutBinding sb = {
+      0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT };
+   li.pBindings = &sb;
+   CHECK(vkCreateDescriptorSetLayout(dev, &li, NULL, &t->cs_dsl));
+
+   /* The push constant range of the gfx layout: compatible for push
+    * constants, so toggle_base_state's stay valid.
+    */
+   const VkPushConstantRange pcr = { VK_SHADER_STAGE_VERTEX_BIT, 0, 32 };
+   VkPipelineLayoutCreateInfo pli = {
+      VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+   pli.setLayoutCount = 1;
+   pli.pSetLayouts = &t->dyn_dsl;
+   pli.pushConstantRangeCount = 1;
+   pli.pPushConstantRanges = &pcr;
+   CHECK(vkCreatePipelineLayout(dev, &pli, NULL, &t->dyn_layout));
+   const VkPushConstantRange cpcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 32 };
+   pli.pSetLayouts = &t->cs_dsl;
+   pli.pPushConstantRanges = &cpcr;
+   CHECK(vkCreatePipelineLayout(dev, &pli, NULL, &t->cs_layout));
+
+   t->dyn_pipe = make_toggle_pipeline(t, vsm, &(struct tpipe_opts) {
+      .fs = flat, .front = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+      .layout = t->dyn_layout });
+   VkComputePipelineCreateInfo cpi = {
+      VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+   cpi.stage = (VkPipelineShaderStageCreateInfo) {
+      VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
+   cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+   cpi.stage.module = module(cs_ubow_spv, sizeof(cs_ubow_spv));
+   cpi.stage.pName = "main";
+   cpi.layout = t->cs_layout;
+   CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL,
+                                  &t->cs_pipe));
+
+   const VkDescriptorPoolSize sizes[2] = {
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 8 + TG_GRID },
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 + TG_GRID },
+   };
+   VkDescriptorPoolCreateInfo dpi = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+   dpi.maxSets = 10 + 2 * TG_GRID;
+   dpi.poolSizeCount = 2;
+   dpi.pPoolSizes = sizes;
+   CHECK(vkCreateDescriptorPool(dev, &dpi, NULL, &t->ubo_pool));
+
+   const VkBufferUsageFlags u = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+   const VkBufferUsageFlags dst = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+   /* uboupd: every slot black until vkCmdUpdateBuffer writes slot 0. */
+   t->upd_buf = ubo_buffer(u | dst, 0, 1, NULL);
+   /* ubocopy: black until the copy from copy_src; copy_wipe (black) is
+    * copied over it after the row's draws.
+    */
+   t->copy_buf = ubo_buffer(u | dst, 0, 1, NULL);
+   t->copy_src = ubo_buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, 0, NULL);
+   t->copy_wipe = ubo_buffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, 1, NULL);
+   t->map_buf = ubo_buffer(u, 0, 1, &t->map_ptr);
+   t->dyn_buf = ubo_buffer(u, 0, 0, NULL);
+   t->sec_buf = ubo_buffer(u, 1, 1, &t->sec_ptr);
+   t->upd_set = ubo_alloc_set(t, t->dyn_dsl);
+   t->copy_set = ubo_alloc_set(t, t->dyn_dsl);
+   t->map_set = ubo_alloc_set(t, t->dyn_dsl);
+   t->dyn_set = ubo_alloc_set(t, t->dyn_dsl);
+   t->sec_set = ubo_alloc_set(t, t->dyn_dsl);
+   ubo_write_set(t->upd_set, t->upd_buf, 0);
+   ubo_write_set(t->copy_set, t->copy_buf, 0);
+   ubo_write_set(t->map_set, t->map_buf, 0);
+   ubo_write_set(t->dyn_set, t->dyn_buf, 0);
+   ubo_write_set(t->sec_set, t->sec_buf, 0);
+
+   /* ubocomp: a uniform-only buffer and a storage buffer over the same
+    * memory, both bound before any recording; black.
+    */
+   VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+   bi.size = TU_SIZE;
+   bi.usage = u;
+   CHECK(vkCreateBuffer(dev, &bi, NULL, &t->comp_u));
+   bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+   CHECK(vkCreateBuffer(dev, &bi, NULL, &t->comp_s));
+   VkMemoryRequirements ru, rs;
+   vkGetBufferMemoryRequirements(dev, t->comp_u, &ru);
+   vkGetBufferMemoryRequirements(dev, t->comp_s, &rs);
+   t->ubo_mem_type = mem_type(ru.memoryTypeBits & rs.memoryTypeBits,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+   VkMemoryAllocateInfo ai = {
+      VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL,
+      ru.size > rs.size ? ru.size : rs.size, t->ubo_mem_type };
+   VkDeviceMemory m;
+   CHECK(vkAllocateMemory(dev, &ai, NULL, &m));
+   CHECK(vkBindBufferMemory(dev, t->comp_u, m, 0));
+   CHECK(vkBindBufferMemory(dev, t->comp_s, m, 0));
+   void *map;
+   CHECK(vkMapMemory(dev, m, 0, VK_WHOLE_SIZE, 0, &map));
+   ubo_fill(map, 0, 1);
+   t->comp_set = ubo_alloc_set(t, t->dyn_dsl);
+   t->comp_cset = ubo_alloc_set(t, t->cs_dsl);
+   ubo_write_set(t->comp_set, t->comp_u, 0);
+   ubo_write_set(t->comp_cset, t->comp_s, 1);
+
+   for (uint32_t r = 0; r < TG_GRID; r++) {
+      t->late_set[r] = ubo_alloc_set(t, t->dyn_dsl);
+      t->late_cset[r] = ubo_alloc_set(t, t->cs_dsl);
+   }
+}
+
 static void
 toggle_init(struct toggle *t)
 {
@@ -2149,6 +2394,7 @@ toggle_init(struct toggle *t)
       ic[c] = (VkDrawIndirectCommand) { 6, 1, c * 6, 0 };
    toggle_init_sets(t);
    toggle_init_samplers(t, vsm, tex);
+   toggle_init_ubo(t, vsm, flat);
 }
 
 static void
@@ -2735,6 +2981,243 @@ toggle_blit_row(struct toggle *t, VkCommandBuffer cmd, uint32_t row)
    }
 }
 
+/* UBO classes: every earlier access before every later one (outside a
+ * render pass).
+ */
+static void
+ubo_barrier(VkCommandBuffer cmd)
+{
+   VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+   mb.srcAccessMask = 0x1ffff;
+   mb.dstAccessMask = 0x1ffff;
+   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL,
+                        0, NULL);
+}
+
+/* The compute pipeline writes @count slots from @slot: colour @rgb (green
+ * scaled by the slot), or black.
+ */
+static void
+ubo_compute(struct toggle *t, VkCommandBuffer cmd, VkDescriptorSet cset,
+            uint32_t slot, uint32_t count, float r, float g, float b)
+{
+   const struct { float color[4]; uint32_t slot, pad[3]; } pc = {
+      { r, g, b, 1.0f }, slot, { 0, 0, 0 } };
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, t->cs_pipe);
+   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, t->cs_layout, 0,
+                           1, &cset, 0, NULL);
+   vkCmdPushConstants(cmd, t->cs_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      sizeof(pc), &pc);
+   vkCmdDispatch(cmd, count, 1, 1);
+}
+
+/* Draw @k of a UBO row: b.vert's block U at slot @slot of @set. */
+static void
+ubo_draw(struct toggle *t, VkCommandBuffer cmd, VkDescriptorSet set,
+         uint32_t slot, uint32_t cell)
+{
+   const uint32_t off = slot * TU_STRIDE;
+   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->dyn_layout,
+                           0, 1, &set, 1, &off);
+   vkCmdDraw(cmd, 6, 1, cell * 6, 0);
+}
+
+/* A row of a UBO class (the toggle pass is active on entry and exit).
+ * Each class reads b.vert's block U from a dynamic uniform buffer of
+ * TU_SLOTS slots whose contents are written in another way, ordered
+ * before or after the draws by the class; a draw reading the bytes before
+ * a write it follows, or after one it precedes, shows black (or the
+ * other colour) in its cell.  The pass is ended where a transfer or a
+ * dispatch has to run.
+ */
+static void
+toggle_ubo_row(struct toggle *t, VkCommandBuffer cmd, int cls, uint32_t row)
+{
+   toggle_base_state(t, cmd);
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->dyn_pipe);
+   switch (cls) {
+   case T_UBOUPD: {
+      /* vkCmdUpdateBuffer of slot 0 between every two draws (each draw
+       * reads the value written just before it).
+       */
+      for (uint32_t k = 0; k < TG_GRID; k++) {
+         float d[TU_STRIDE / 4];
+         ubo_slot(d, 0, k & 1, 0);
+         d[0] = 0.2f + 0.05f * k;
+         vkCmdEndRenderPass(cmd);
+         ubo_barrier(cmd);
+         vkCmdUpdateBuffer(cmd, t->upd_buf, 0, 32, d);
+         ubo_barrier(cmd);
+         toggle_begin_pass(t, cmd, 1);
+         ubo_draw(t, cmd, t->upd_set, 0, TG_CELL(row, k));
+      }
+      break;
+   }
+   case T_UBOCOPY:
+      /* vkCmdCopyBuffer of every slot before the pass, a black copy over
+       * them after the row.
+       */
+      vkCmdEndRenderPass(cmd);
+      ubo_barrier(cmd);
+      {
+         const VkBufferCopy c = { 0, 0, TU_SIZE };
+         vkCmdCopyBuffer(cmd, t->copy_src, t->copy_buf, 1, &c);
+      }
+      ubo_barrier(cmd);
+      toggle_begin_pass(t, cmd, 1);
+      for (uint32_t k = 0; k < TG_GRID; k++)
+         ubo_draw(t, cmd, t->copy_set, k, TG_CELL(row, k));
+      vkCmdEndRenderPass(cmd);
+      ubo_barrier(cmd);
+      {
+         const VkBufferCopy c = { 0, 0, TU_SIZE };
+         vkCmdCopyBuffer(cmd, t->copy_wipe, t->copy_buf, 1, &c);
+      }
+      ubo_barrier(cmd);
+      toggle_begin_pass(t, cmd, 1);
+      break;
+   case T_UBOMAP:
+      /* Black when the draws are recorded, the colours written through the
+       * map after them, before the submission.
+       */
+      ubo_fill(t->map_ptr, 0, 1);
+      for (uint32_t k = 0; k < TG_GRID; k++)
+         ubo_draw(t, cmd, t->map_set, k, TG_CELL(row, k));
+      ubo_fill(t->map_ptr, 0, 0);
+      break;
+   case T_UBODYN:
+      /* One buffer at dynamic offsets 0, 1, 0, 2, ... slots: equal
+       * contents never, the same slot again every other draw.
+       */
+      for (uint32_t k = 0; k < TG_GRID; k++)
+         ubo_draw(t, cmd, t->dyn_set, (k & 1) ? 1 + (k / 2) % 3 : 0,
+                  TG_CELL(row, k));
+      break;
+   case T_UBOCOMP:
+      /* A dispatch writes every slot through the storage buffer over the
+       * uniform buffer's memory before the draws, another one black after
+       * them.
+       */
+      vkCmdEndRenderPass(cmd);
+      ubo_barrier(cmd);
+      ubo_compute(t, cmd, t->comp_cset, 0, TU_SLOTS, 0.9f, 0.8f, 0.3f);
+      ubo_barrier(cmd);
+      toggle_begin_pass(t, cmd, 1);
+      /* The graphics state again: some drivers keep one push constant
+       * block for every bind point.
+       */
+      toggle_base_state(t, cmd);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->dyn_pipe);
+      for (uint32_t k = 0; k < TG_GRID; k++)
+         ubo_draw(t, cmd, t->comp_set, k, TG_CELL(row, k));
+      vkCmdEndRenderPass(cmd);
+      ubo_barrier(cmd);
+      ubo_compute(t, cmd, t->comp_cset, 0, TU_SLOTS, 0.0f, 0.0f, 0.0f);
+      ubo_barrier(cmd);
+      toggle_begin_pass(t, cmd, 1);
+      break;
+   case T_UBOLATE: {
+      /* Memory of its own with a uniform-only buffer (filled by the host
+       * now); after draw 7 a storage buffer is created and bound over the
+       * same memory, and a dispatch writes slots 0-7 black and 8-15 in
+       * other colours: draws 0-7 show the host's colours, 8-15 the
+       * dispatch's.
+       */
+      if (t->late_mem[row] != VK_NULL_HANDLE) {
+         vkDestroyBuffer(dev, t->late_u[row], NULL);
+         vkDestroyBuffer(dev, t->late_s[row], NULL);
+         vkFreeMemory(dev, t->late_mem[row], NULL);
+      }
+      VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+      bi.size = TU_SIZE;
+      bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+      CHECK(vkCreateBuffer(dev, &bi, NULL, &t->late_u[row]));
+      bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+      CHECK(vkCreateBuffer(dev, &bi, NULL, &t->late_s[row]));
+      VkMemoryRequirements ru, rs;
+      vkGetBufferMemoryRequirements(dev, t->late_u[row], &ru);
+      vkGetBufferMemoryRequirements(dev, t->late_s[row], &rs);
+      VkMemoryAllocateInfo ai = {
+         VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL,
+         ru.size > rs.size ? ru.size : rs.size, t->ubo_mem_type };
+      CHECK(vkAllocateMemory(dev, &ai, NULL, &t->late_mem[row]));
+      CHECK(vkBindBufferMemory(dev, t->late_u[row], t->late_mem[row], 0));
+      void *map;
+      CHECK(vkMapMemory(dev, t->late_mem[row], 0, VK_WHOLE_SIZE, 0, &map));
+      ubo_fill(map, 0, 0);
+      vkUnmapMemory(dev, t->late_mem[row]);
+      ubo_write_set(t->late_set[row], t->late_u[row], 0);
+      for (uint32_t k = 0; k < TG_GRID / 2; k++)
+         ubo_draw(t, cmd, t->late_set[row], k, TG_CELL(row, k));
+      CHECK(vkBindBufferMemory(dev, t->late_s[row], t->late_mem[row], 0));
+      ubo_write_set(t->late_cset[row], t->late_s[row], 1);
+      vkCmdEndRenderPass(cmd);
+      ubo_barrier(cmd);
+      ubo_compute(t, cmd, t->late_cset[row], 0, TU_SLOTS / 2, 0, 0, 0);
+      ubo_compute(t, cmd, t->late_cset[row], TU_SLOTS / 2, TU_SLOTS / 2,
+                  0.3f, 0.9f, 0.9f);
+      ubo_barrier(cmd);
+      toggle_begin_pass(t, cmd, 1);
+      /* The graphics state again: some drivers keep one push constant
+       * block for every bind point.
+       */
+      toggle_base_state(t, cmd);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->dyn_pipe);
+      for (uint32_t k = TG_GRID / 2; k < TG_GRID; k++)
+         ubo_draw(t, cmd, t->late_set[row], k, TG_CELL(row, k));
+      break;
+   }
+   case T_UBOSEC: {
+      /* Two secondary command buffers of eight draws each (their own
+       * state), executed in a pass with secondary contents; the colours
+       * written through the map after they are recorded.
+       */
+      ubo_fill(t->sec_ptr, 1, 1);
+      VkCommandBufferAllocateInfo cai = {
+         VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool,
+         VK_COMMAND_BUFFER_LEVEL_SECONDARY, 2 };
+      VkCommandBuffer *sec = &t->sec[t->sec_count];
+      CHECK(vkAllocateCommandBuffers(dev, &cai, sec));
+      t->sec_count += 2;
+      VkCommandBufferInheritanceInfo inh = {
+         VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO };
+      inh.renderPass = t->rp_load;
+      inh.subpass = 0;
+      inh.framebuffer = t->fb;
+      VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+      bi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+      bi.pInheritanceInfo = &inh;
+      for (uint32_t s = 0; s < 2; s++) {
+         CHECK(vkBeginCommandBuffer(sec[s], &bi));
+         toggle_base_state(t, sec[s]);
+         vkCmdBindPipeline(sec[s], VK_PIPELINE_BIND_POINT_GRAPHICS, t->dyn_pipe);
+         for (uint32_t k = s * TG_GRID / 2; k < (s + 1) * TG_GRID / 2; k++)
+            ubo_draw(t, sec[s], t->sec_set, k, TG_CELL(row, k));
+         CHECK(vkEndCommandBuffer(sec[s]));
+      }
+      vkCmdEndRenderPass(cmd);
+      VkClearValue cv[2];
+      memset(cv, 0, sizeof(cv));
+      VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+      rbi.renderPass = t->rp_load;
+      rbi.framebuffer = t->fb;
+      rbi.renderArea = (VkRect2D) { { 0, 0 }, { TG_SIZE, TG_SIZE } };
+      rbi.clearValueCount = 2;
+      rbi.pClearValues = cv;
+      vkCmdBeginRenderPass(cmd, &rbi,
+                           VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+      vkCmdExecuteCommands(cmd, 2, sec);
+      vkCmdEndRenderPass(cmd);
+      toggle_begin_pass(t, cmd, 1);
+      ubo_fill(t->sec_ptr, 1, 0);
+      break;
+   }
+   default:
+      break;
+   }
+}
+
 /* The class of @row, or -1: no row. */
 static int
 toggle_row_class(const struct toggle *t, uint32_t row)
@@ -2742,25 +3225,37 @@ toggle_row_class(const struct toggle *t, uint32_t row)
    if (t->cls >= 0)
       return row < TG_GRID ? t->cls : -1;
    const int first = t->cls == -1 ? 0 :
-                     t->cls == -3 ? T_FIRST_PROG : T_FIRST_SAMP;
+                     t->cls == -3 ? T_FIRST_PROG :
+                     t->cls == -4 ? T_FIRST_SAMP : T_FIRST_UBO;
    const int end = t->cls == -1 ? T_FIRST_PROG :
-                   t->cls == -3 ? T_FIRST_SAMP : T_COUNT;
+                   t->cls == -3 ? T_FIRST_SAMP :
+                   t->cls == -4 ? T_FIRST_UBO : T_COUNT;
    return first + (int)row < end ? first + (int)row : -1;
 }
 
-/* Rows of the run: TG_GRID for one class, one per class for all / progs. */
+/* Rows of the run: TG_GRID for one class, one per class for all / progs /
+ * samplers / ubos.
+ */
 static uint32_t
 toggle_rows(const struct toggle *t)
 {
    return t->cls == -1 ? T_FIRST_PROG :
           t->cls == -3 ? T_FIRST_SAMP - T_FIRST_PROG :
-          t->cls == -4 ? T_COUNT - T_FIRST_SAMP : TG_GRID;
+          t->cls == -4 ? T_FIRST_UBO - T_FIRST_SAMP :
+          t->cls == -5 ? T_COUNT - T_FIRST_UBO : TG_GRID;
 }
 
 static void
 record_toggle(VkCommandBuffer cmd, void *ctx)
 {
    struct toggle *t = ctx;
+   /* ubosec: the previous recording's secondaries (it has completed, or
+    * this is the only recording).
+    */
+   if (t->sec_count > 0) {
+      vkFreeCommandBuffers(dev, pool, t->sec_count, t->sec);
+      t->sec_count = 0;
+   }
    if (t->cls == T_STATS || t->cls == T_STATSKILL || t->cls == -3)
       vkCmdResetQueryPool(cmd, t->queries, 0, TG_CELLS);
    toggle_begin_pass(t, cmd, 0);
@@ -2768,6 +3263,10 @@ record_toggle(VkCommandBuffer cmd, void *ctx)
       const int cls = toggle_row_class(t, row);
       if (cls < 0)
          break;
+      if (cls >= T_FIRST_UBO) {
+         toggle_ubo_row(t, cmd, cls, row);
+         continue;
+      }
       if (cls == T_SUBPASS || cls == T_BLITSWZ || cls == T_RTUNUSED ||
           cls == T_MSMASK) {
          const struct altpass *a = cls == T_RTUNUSED ? &t->rtunused :
@@ -2804,6 +3303,8 @@ run_toggle(const char *cls, int frames)
       t.cls = -3;
    if (strcmp(cls, "samplers") == 0)
       t.cls = -4;
+   if (strcmp(cls, "ubos") == 0)
+      t.cls = -5;
    for (int i = 0; i < T_COUNT; i++)
       if (strcmp(cls, toggle_names[i]) == 0)
          t.cls = i;
@@ -3261,14 +3762,15 @@ run_uboedge(uint32_t nedge)
 /* Geometry: one draw of N small triangles per frame                   */
 
 enum { GM_UBO, GM_PC, GM_VAR8X1, GM_VAR8X8, GM_LIST, GM_INDEXED, GM_OFFSCREEN,
-       GM_COUNT };
+       GM_PHONG, GM_COUNT };
 static const char *const geom_names[GM_COUNT] = {
-   "ubo", "pc", "var8x1", "var8x8", "list", "indexed", "offscreen" };
+   "ubo", "pc", "var8x1", "var8x8", "list", "indexed", "offscreen", "phong" };
 
 struct geom {
    struct gfx g;
    int kind;
    VkPipeline pipe;
+   VkDescriptorSet set;          /* VK_NULL_HANDLE: g.sets[0] */
    VkBuffer vb, ib;              /* vb VK_NULL_HANDLE: g.vb[0] */
    VkIndexType itype;
    uint32_t count;               /* vertices or indices per frame */
@@ -3283,7 +3785,7 @@ record_geom(VkCommandBuffer cmd, void *ctx)
    begin_pass(&m->g, cmd);
    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m->pipe);
    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m->g.layout, 0,
-                           1, &m->g.sets[0], 0, NULL);
+                           1, m->set ? &m->set : &m->g.sets[0], 0, NULL);
    vkCmdPushConstants(cmd, m->g.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32,
                       m->pc);
    vkCmdBindVertexBuffers(cmd, 0, 1, m->vb ? &m->vb : &m->g.vb[0], &zero);
@@ -3403,6 +3905,51 @@ run_geom(uint32_t n, const char *name, int frames)
       m.pipe = m.g.flat;
       m.pc[2] = 4.0f;
       break;
+   case GM_PHONG: {
+      /* The vkmark phong shaders over a 208-byte block: identity
+       * matrices, a diffuse colour.
+       */
+      m.pipe = make_pipeline(&m.g, module(vs_phong_spv, sizeof(vs_phong_spv)),
+                             module(fs_phong_spv, sizeof(fs_phong_spv)), 0);
+      void *map;
+      VkBuffer ub = host_buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &map);
+      float *u = map;
+      memset(u, 0, 256);
+      for (uint32_t mat = 0; mat < 3; mat++) {
+         float *d = u + (mat < 2 ? 16 * mat : 36);
+         for (uint32_t i = 0; i < 4; i++)
+            d[5 * i] = 1.0f;
+      }
+      const float diffuse[4] = { 0.4f, 0.6f, 1.0f, 1.0f };
+      memcpy(u + 32, diffuse, sizeof(diffuse));
+      /* The gfx set layout: the UBO and four combined image samplers
+       * (left unwritten: the phong shaders read none).
+       */
+      const VkDescriptorPoolSize ps[2] = {
+         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
+         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 },
+      };
+      VkDescriptorPoolCreateInfo dpi = {
+         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+      dpi.maxSets = 1;
+      dpi.poolSizeCount = 2;
+      dpi.pPoolSizes = ps;
+      VkDescriptorPool dp;
+      CHECK(vkCreateDescriptorPool(dev, &dpi, NULL, &dp));
+      VkDescriptorSetAllocateInfo dai = {
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, dp, 1,
+         &m.g.dsl };
+      CHECK(vkAllocateDescriptorSets(dev, &dai, &m.set));
+      const VkDescriptorBufferInfo bi = { ub, 0, 208 };
+      VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+      wr.dstSet = m.set;
+      wr.dstBinding = 0;
+      wr.descriptorCount = 1;
+      wr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+      wr.pBufferInfo = &bi;
+      vkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
+      break;
+   }
    }
    char label[96];
    snprintf(label, sizeof(label), "geom %s n=%u", name, n);

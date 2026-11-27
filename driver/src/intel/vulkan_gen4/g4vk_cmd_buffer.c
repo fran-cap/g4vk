@@ -115,6 +115,7 @@ cmd_buffer_free_batches(struct g4vk_cmd_buffer *cmd)
          op->job.destroy(cmd_device(cmd), op->job.data);
    }
    util_dynarray_clear(&cmd->host_ops);
+   util_dynarray_clear(&cmd->ubo_pushes);
    cmd->split_batch = NULL;
    cmd->split_used = 0;
 }
@@ -172,6 +173,7 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    /* Nothing derived: the first draw runs every group (genX_draw.c). */
    cmd->state.dirty = G4VK_DIRTY_ALL;
    cmd->state.dirty_check = false;
+   cmd->state.ubo_push_in_force = false;
    g4vk_cmd_buffer_invalidate_gfx(cmd);
    g4vk_cmd_buffer_invalidate_programs(cmd);
    g4vk_cmd_buffer_pack_reset(cmd);
@@ -428,7 +430,7 @@ g4vk_cmd_buffer_split(struct g4vk_cmd_buffer *cmd)
    const uint32_t op_count =
       util_dynarray_num_elements(&cmd->host_ops, struct g4vk_host_op);
    if (util_dynarray_num_elements(&cmd->segments, struct g4vk_segment) == 0) {
-      const struct g4vk_segment first = { 0, 0, 0 };
+      const struct g4vk_segment first = { 0, 0, 0, 0 };
       if (!g4vk_dynarray_push(&cmd->segments, struct g4vk_segment, first)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          return false;
@@ -462,6 +464,9 @@ g4vk_cmd_buffer_split(struct g4vk_cmd_buffer *cmd)
       .first_op = op_count,
       /* cmd->state_bo, the last of state_bos, continues in this segment. */
       .first_state = state_count > 0 ? state_count - 1 : 0,
+      /* UBO range copies of draws recorded from here on. */
+      .first_push = util_dynarray_num_elements(&cmd->ubo_pushes,
+                                               struct g4vk_ubo_push),
    };
    if (!g4vk_dynarray_push(&cmd->segments, struct g4vk_segment, seg)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -564,6 +569,7 @@ g4vk_cmd_buffer_create(struct vk_command_pool *pool,
    util_dynarray_init(&cmd->temp_bos, NULL);
    util_dynarray_init(&cmd->segments, NULL);
    util_dynarray_init(&cmd->host_ops, NULL);
+   util_dynarray_init(&cmd->ubo_pushes, NULL);
 
    /* Storage for the dynamic state the runtime keeps by pointer;
     * vk_dynamic_graphics_state_clear() preserves these pointers.
@@ -607,6 +613,7 @@ g4vk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
    util_dynarray_fini(&cmd->temp_bos);
    util_dynarray_fini(&cmd->segments);
    util_dynarray_fini(&cmd->host_ops);
+   util_dynarray_fini(&cmd->ubo_pushes);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&cmd->vk.pool->alloc, cmd);
 }
@@ -630,6 +637,8 @@ g4vk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    /* Resets the command buffer (and its batch BOs) if it was used before. */
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
    cmd_buffer_reset_state(cmd);
+   cmd->simultaneous_use =
+      (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0;
 
    /* Secondaries record into the runtime's vk_cmd_queue instead (see
     * g4vk_CreateDevice): every vkCmd* entrypoint enqueues for them, so no

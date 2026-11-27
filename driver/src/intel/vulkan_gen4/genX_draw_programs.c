@@ -101,6 +101,54 @@ texture_key(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    return true;
 }
 
+/* The descriptor a bind-map entry refers to, or NULL, without refusing
+ * (lookup_descriptor() refuses; get_programs() then does).
+ */
+static inline const struct g4vk_descriptor *
+peek_descriptor(const struct g4vk_descriptor_state *desc,
+                const struct g4vk_bind_entry *e)
+{
+   const struct g4vk_descriptor_set *set =
+      e->set < G4VK_MAX_SETS ? desc->sets[e->set] : NULL;
+   if (set == NULL || e->binding >= set->layout->binding_count)
+      return NULL;
+   const struct g4vk_descriptor_set_binding_layout *bl =
+      &set->layout->bindings[e->binding];
+   if (e->element >= bl->descriptor_count)
+      return NULL;
+   return &set->descriptors[bl->descriptor_index + e->element];
+}
+
+/* UBO range push (genX_draw.c "UBO range push"): the candidates of
+ * @shader whose bound buffer no device command can write
+ * (g4vk_buffer_ubo_pushable), as g4vk_vs_key::ubo_push.  Application
+ * draws only; 0 with G4VK_DEBUG=noubopush.
+ */
+static uint8_t
+ubo_push_mask(const struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+              const struct g4vk_shader *shader)
+{
+   if (shader->ubo_cand_count == 0 || ds->desc != &cmd->state.desc ||
+       (g4vk_debug & G4VK_DEBUG_NOUBOPUSH))
+      return 0;
+   const struct g4vk_bind_map *map = &shader->bind;
+   uint8_t mask = 0;
+   for (uint32_t i = 0; i < shader->ubo_cand_count; i++) {
+      const uint32_t slot = shader->ubo_cand[i].block - map->surface_start;
+      assert(slot < map->surface_count &&
+             map->surfaces[slot].kind == G4VK_BIND_UBO);
+      const struct g4vk_descriptor *d =
+         peek_descriptor(ds->desc, &map->surfaces[slot]);
+      if (d == NULL || d->buffer.buffer == NULL ||
+          d->buffer.buffer->bo == NULL)
+         continue;
+      uint32_t gen;
+      if (g4vk_buffer_ubo_pushable(d->buffer.buffer, &gen))
+         mask |= 1u << i;
+   }
+   return mask;
+}
+
 static bool
 get_programs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
              struct draw_programs *p)
@@ -135,6 +183,7 @@ get_programs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       vs_key.drop_outputs = ds->vs->nir->info.outputs_written & generic &
                             ~fs_reads;
    }
+   vs_key.ubo_push = ubo_push_mask(cmd, ds, ds->vs);
    p->vs = g4vk_shader_get_vs(device, ds->vs, &vs_key);
    if (p->vs == NULL) {
       refuse(cmd, "the vertex shader does not compile");
@@ -211,6 +260,7 @@ get_programs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                                       VARYING_SLOT_VAR0);
    }
    g4_key.elk = fs_key;
+   g4_key.ubo_push = ubo_push_mask(cmd, ds, ds->fs);
    p->fs = g4vk_shader_get_fs(device, ds->fs, &g4_key, vue_map);
    if (p->fs == NULL) {
       refuse(cmd, "the fragment shader does not compile");
@@ -413,12 +463,21 @@ program_signature(const struct g4vk_cmd_buffer *cmd,
    }
 }
 
-/* texture_key() reads descriptors of @shader (when the draw has no
- * internal texture).
+/* UBO range push: ubo_push_mask() reads descriptors of @shader. */
+static inline bool
+shader_push_reads_descriptors(const struct g4vk_shader *shader)
+{
+   return shader->ubo_cand_count > 0 && !(g4vk_debug & G4VK_DEBUG_NOUBOPUSH);
+}
+
+/* texture_key() or ubo_push_mask() reads descriptors of @shader (when the
+ * draw has no internal texture).
  */
 static bool
 shader_reads_descriptors(const struct g4vk_shader *shader)
 {
+   if (shader_push_reads_descriptors(shader))
+      return true;
    const struct g4vk_bind_map *map = &shader->bind;
    for (uint32_t i = 0; i < map->surface_count; i++) {
       if (map->surfaces[i].kind == G4VK_BIND_TEXTURE ||
@@ -439,36 +498,20 @@ genX(draw_programs_read_descriptors)(const struct draw_state *ds)
           (shader_reads_descriptors(ds->vs) || shader_reads_descriptors(ds->fs));
 }
 
-/* The descriptor a bind-map entry refers to, or NULL, without refusing
- * (lookup_descriptor() refuses; get_programs() then does).
- */
-static inline const struct g4vk_descriptor *
-peek_descriptor(const struct g4vk_descriptor_state *desc,
-                const struct g4vk_bind_entry *e)
-{
-   const struct g4vk_descriptor_set *set =
-      e->set < G4VK_MAX_SETS ? desc->sets[e->set] : NULL;
-   if (set == NULL || e->binding >= set->layout->binding_count)
-      return NULL;
-   const struct g4vk_descriptor_set_binding_layout *bl =
-      &set->layout->bindings[e->binding];
-   if (e->element >= bl->descriptor_count)
-      return NULL;
-   return &set->descriptors[bl->descriptor_index + e->element];
-}
-
 /* What texture_key() reads from descriptors for both stages, as @n words
  * in @w, in the order texture_key() reads them: per texture or input
  * attachment slot the view's contribution by value (struct g4vk_view_key
  * as texture_key() uses it, 0 if it adds nothing), so that views of the
  * same format and swizzle compare equal; per sampler slot the sampler
- * object (immutable, and its key bits with it).  Equal words and equal
- * shaders give equal variant keys.  False: not cacheable (a descriptor is
- * missing, which get_programs() refuses, or there are more than
- * G4VK_PROG_DESC_WORDS).
+ * object (immutable, and its key bits with it); last, if a stage has UBO
+ * push candidates, one word with both stages' ubo_push_mask().  Equal
+ * words and equal shaders give equal variant keys.  False: not cacheable
+ * (a descriptor is missing, which get_programs() refuses, or there are
+ * more than G4VK_PROG_DESC_WORDS).
  */
 static bool
-desc_words(const struct draw_state *ds, uint64_t *w, uint32_t *n)
+desc_words(const struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+           uint64_t *w, uint32_t *n)
 {
    const struct g4vk_shader *stages[2] = { ds->vs, ds->fs };
    *n = 0;
@@ -502,6 +545,13 @@ desc_words(const struct draw_state *ds, uint64_t *w, uint32_t *n)
          w[(*n)++] = (uint64_t)(uintptr_t)d->image.sampler;
       }
    }
+   if (shader_push_reads_descriptors(ds->vs) ||
+       shader_push_reads_descriptors(ds->fs)) {
+      if (*n >= G4VK_PROG_DESC_WORDS)
+         return false;
+      w[(*n)++] = 1ull << 62 | ubo_push_mask(cmd, ds, ds->vs) |
+                  (uint64_t)ubo_push_mask(cmd, ds, ds->fs) << 8;
+   }
    return true;
 }
 
@@ -524,7 +574,14 @@ get_programs_serial(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    struct g4vk_prog_cache_entry *e = app_desc ? &cmd->state.prog_cache.app[0] :
                                                 &cmd->state.prog_cache.internal;
 
-   if (e->valid && memcmp(&e->sig, sig, sizeof(*sig)) == 0 &&
+   /* (A UBO push decision can change without a descriptor bind: a
+    * device-writable alias bound since, g4vk_buffer_ubo_pushable.  Such
+    * entries are not reused here.)
+    */
+   const bool push = !sig->internal_tex &&
+                     (shader_push_reads_descriptors(ds->vs) ||
+                      shader_push_reads_descriptors(ds->fs));
+   if (e->valid && !push && memcmp(&e->sig, sig, sizeof(*sig)) == 0 &&
        (!e->reads_desc ||
         (app_desc && e->desc_serial == cmd->state.desc_serial))) {
       memcpy(p, e->programs, sizeof(*p));
@@ -570,6 +627,14 @@ bool
 genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
                         const struct draw_state *ds, struct draw_programs *p)
 {
+   /* UBO range push: the alias generation the push decisions below hold
+    * for, read before them (genX_draw.c "UBO range push").
+    */
+   if (ds->desc == &cmd->state.desc) {
+      cmd->state.ubo_alias_gen =
+         p_atomic_read(&g4vk_cmd_buffer_device(cmd)->ubo_alias_gen);
+   }
+
    /* G4VK_DEBUG=noprogcache: every draw builds its keys. */
    if (unlikely(g4vk_debug & G4VK_DEBUG_NOPROGCACHE))
       return get_programs(cmd, ds, p);
@@ -585,7 +650,7 @@ genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
    /* texture_key() reads no descriptors with an internal texture. */
    uint64_t words[G4VK_PROG_DESC_WORDS];
    uint32_t n = 0;
-   const bool keyed = sig.internal_tex || desc_words(ds, words, &n);
+   const bool keyed = sig.internal_tex || desc_words(cmd, ds, words, &n);
 
    /* Found, or replace an empty entry, else the least recently used. */
    struct g4vk_prog_cache_entry *victim = NULL;

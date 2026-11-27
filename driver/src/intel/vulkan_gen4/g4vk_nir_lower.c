@@ -9,8 +9,10 @@
  *  - UBOs: vulkan_resource_index / reindex / load_vulkan_descriptor become
  *    (binding-table index, 0) pairs, so nir_lower_explicit_io produces
  *    load_ubo with a binding-table index, which elk turns into pull-constant
- *    reads through a buffer SURFACE_STATE (sampler or data-port messages).
- *    Nothing is pushed from UBOs (elk ubo_ranges stay empty).
+ *    reads through a buffer SURFACE_STATE (sampler or data-port messages),
+ *    except the constant-offset ranges a variant pushes into CURBE
+ *    (g4vk_nir_ubo_push_candidates at the end of this file, genX_draw.c
+ *    "UBO range push").
  *  - Sampled images and samplers: texture_index is the binding-table index
  *    of the image, sampler_index the index in the stage's SAMPLER_STATE
  *    array; the deref sources are removed.
@@ -1491,4 +1493,141 @@ g4vk_nir_flat_fs_inputs(nir_shader *nir, uint64_t flat)
       progress = true;
    }
    return progress;
+}
+
+/* ------------------------------------------------------------------------
+ * UBO range push candidates (genX_draw.c "UBO range push")
+ *
+ * elk pushes a load_ubo with a constant binding-table index and a constant
+ * offset from CURBE when prog_data->ubo_ranges covers it, on Gen4 as on
+ * later generations (vec4: elk_vec4_nir.cpp load_ubo and
+ * setup_push_ranges, at most 32 registers with the uniforms; FS:
+ * elk_fs_nir.cpp load_ubo and assign_constant_locations, at most 16), and
+ * pulls everything else.  elk_nir_analyze_ubo_ranges picks the ranges for
+ * 3DSTATE_CONSTANT_*'s buffer slots (three or four, one fewer with
+ * uniforms); Gen4's CURBE is one buffer the driver fills, so this is the
+ * same analysis without that slot rule: 32-byte chunks of each UBO read at
+ * constant offsets, contiguous chunks are a range, ranked by elk's score
+ * 2 * loads - length, the best four within @budget registers (the last one
+ * shortened to fit; the loads past it stay pulls).  Only G4VK_BIND_UBO
+ * surfaces (storage buffers read as UBOs can be written by the device) and
+ * blocks read with 32-bit loads only (the push path is written for them;
+ * nothing else is claimed).
+ * ------------------------------------------------------------------------ */
+
+struct ubo_cand_entry {
+   struct elk_ubo_range range;
+   int benefit;
+};
+
+static int
+ubo_cand_score(const struct ubo_cand_entry *e)
+{
+   return 2 * e->benefit - e->range.length;
+}
+
+/* Descending score, then ascending block and start (deterministic). */
+static int
+ubo_cand_cmp(const void *va, const void *vb)
+{
+   const struct ubo_cand_entry *a = va, *b = vb;
+   int d = ubo_cand_score(b) - ubo_cand_score(a);
+   if (d == 0)
+      d = (int)a->range.block - (int)b->range.block;
+   if (d == 0)
+      d = (int)a->range.start - (int)b->range.start;
+   return d;
+}
+
+uint32_t
+g4vk_nir_ubo_push_candidates(const nir_shader *nir,
+                             const struct g4vk_bind_map *bind,
+                             uint32_t budget, struct elk_ubo_range out[4])
+{
+   memset(out, 0, 4 * sizeof(out[0]));
+   if (nir->info.stage != MESA_SHADER_VERTEX &&
+       nir->info.stage != MESA_SHADER_FRAGMENT)
+      return 0;
+
+   struct ubo_block_use {
+      uint64_t chunks;     /* 32-byte chunks read at constant offsets */
+      uint8_t uses[64];
+      bool refused;        /* read with other than 32-bit loads */
+   } *blocks = calloc(G4VK_MAX_STAGE_SURFACES, sizeof(*blocks));
+   if (blocks == NULL)
+      return 0;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ubo ||
+                !nir_src_is_const(intr->src[0]))
+               continue;
+            const uint32_t bt = nir_src_as_uint(intr->src[0]);
+            if (bt < bind->surface_start ||
+                bt - bind->surface_start >= bind->surface_count ||
+                bt >= G4VK_MAX_STAGE_SURFACES ||
+                bind->surfaces[bt - bind->surface_start].kind != G4VK_BIND_UBO)
+               continue;
+            struct ubo_block_use *u = &blocks[bt];
+            if (intr->def.bit_size != 32) {
+               u->refused = true;
+               continue;
+            }
+            if (!nir_src_is_const(intr->src[1]))
+               continue;
+            const uint32_t offset = nir_src_as_uint(intr->src[1]);
+            const uint32_t first = offset / 32;
+            if (first >= 64)
+               continue;
+            const uint32_t end =
+               MIN2(DIV_ROUND_UP(offset + 4 * intr->def.num_components, 32),
+                    64);
+            for (uint32_t c = first; c < end; c++)
+               u->chunks |= BITFIELD64_BIT(c);
+            if (u->uses[first] < UINT8_MAX)
+               u->uses[first]++;
+         }
+      }
+   }
+
+   struct ubo_cand_entry entries[64];
+   uint32_t n = 0;
+   for (uint32_t bt = 0; bt < G4VK_MAX_STAGE_SURFACES; bt++) {
+      const struct ubo_block_use *u = &blocks[bt];
+      if (u->refused)
+         continue;
+      uint64_t chunks = u->chunks;
+      while (chunks != 0 && n < ARRAY_SIZE(entries)) {
+         const int first = ffsll(chunks) - 1;
+         int hole = ffsll(~chunks & ~BITFIELD64_MASK(first)) - 1;
+         if (hole < 0)
+            hole = 64;
+         chunks &= hole < 64 ? ~BITFIELD64_MASK(hole) : 0;
+         struct ubo_cand_entry *e = &entries[n++];
+         e->range.block = bt;
+         e->range.start = first;
+         e->range.length = hole - first;
+         e->benefit = 0;
+         for (int c = first; c < hole; c++)
+            e->benefit += u->uses[c];
+      }
+   }
+   free(blocks);
+
+   if (n > 1)
+      qsort(entries, n, sizeof(entries[0]), ubo_cand_cmp);
+   uint32_t count = 0, regs = 0;
+   for (uint32_t i = 0; i < n && count < 4 && regs < budget; i++) {
+      if (entries[i].benefit == 0)
+         continue;
+      out[count] = entries[i].range;
+      out[count].length = MIN2(out[count].length, budget - regs);
+      regs += out[count].length;
+      count++;
+   }
+   return count;
 }

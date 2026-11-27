@@ -71,6 +71,9 @@
  *   novaryflat    linking removes unread outputs only; draw-uniform outputs
  *                 stay interpolated (removing an unread output changes no
  *                 value: the images are expected to equal novarylink's).
+ *   noubopush     no UBO range push: every UBO read of the VS and FS is a
+ *                 pull through the buffer's SURFACE_STATE, as before
+ *                 (genX_draw.c "UBO range push").
  *
  * Experiment switches for the per-frame fixed cost, off by default; each
  * leaves out one flush that the kernel's flushes around every batch
@@ -152,6 +155,8 @@
  *                       early-out, and those that re-derived only some
  *                       groups (genX_draw.c "Dirty tracking"); the others
  *                       ran every group
+ *   ubo_pushes          UBO ranges recorded for a copy into CURBE at submit
+ *                       time (genX_draw.c "UBO range push")
  */
 #define G4VK_CMD_STATS(X)                                                   \
    X(draws) X(internal_draws) X(state_bytes) X(batch_bytes) X(relocs)       \
@@ -171,6 +176,7 @@
    X(samp_emitted) X(samp_reused) X(samp_shared)                            \
    X(get_programs) X(signature_hits)                                        \
    X(dyn_full) X(dyn_delta) X(dyn_skip)                                     \
+   X(ubo_pushes)                                                            \
    X(draw_ns)
 
 /* Per device:
@@ -203,6 +209,10 @@
  *   execbuf_ns          inside the execbuf ioctl
  *   gem_waits, gem_wait_ns
  *   cpu_job_ns          host operations run at submit time
+ *   ubo_push_bytes, ubo_push_waits, ubo_push_ns   UBO range copies into
+ *                       CURBE at submit time: bytes copied, waits for the
+ *                       memory to go idle (a device-writable alias bound
+ *                       after the draw was recorded), time
  */
 #define G4VK_DEV_STATS(X)                                                   \
    X(cmd_submits) X(cmd_resubmits)                                          \
@@ -212,7 +222,8 @@
    X(execbufs) X(exec_objects) X(exec_objects_max) X(exec_relocs)           \
    X(exec_presumed_mismatch) X(exec_no_reloc) X(exec_no_reloc_refused)      \
    X(exec_moved) X(exec_no_reloc_moved)                                     \
-   X(execbuf_ns) X(gem_waits) X(gem_wait_ns) X(cpu_job_ns)
+   X(execbuf_ns) X(gem_waits) X(gem_wait_ns) X(cpu_job_ns)                 \
+   X(ubo_push_bytes) X(ubo_push_waits) X(ubo_push_ns)
 
 /* One index space: the command-buffer counters first, at the same index in
  * the device totals.
@@ -257,6 +268,8 @@ extern uint32_t g4vk_debug;
 #define G4VK_DEBUG_NOURBOPT     (1u << 28)
 #define G4VK_DEBUG_NOVARYLINK   (1u << 29)
 #define G4VK_DEBUG_NOVARYFLAT   (1u << 30)
+/* UBO range push A/B (see above). */
+#define G4VK_DEBUG_NOUBOPUSH    (1u << 31)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 

@@ -105,6 +105,13 @@ g4vk_AllocateMemory(VkDevice _device,
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
 
+   /* UBO range push: memory another process or device can reach (the
+    * dma-buf of WSI images, any exportable allocation) is never pushed.
+    */
+   simple_mtx_init(&mem->alias.lock, mtx_plain);
+   mem->alias.push_lo = UINT64_MAX;
+   mem->alias.all = mem->vk.export_handle_types != 0;
+
    *pMem = g4vk_device_memory_to_handle(mem);
    return VK_SUCCESS;
 }
@@ -148,6 +155,7 @@ g4vk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
       pdevice->memory.types[mem->vk.memory_type_index].heap_index;
    p_atomic_add(&pdevice->memory.heap_used[heap_index], -mem->bo->size);
 
+   simple_mtx_destroy(&mem->alias.lock);
    g4vk_bo_unref(device, mem->bo);
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
 }
@@ -291,16 +299,142 @@ g4vk_GetBufferMemoryRequirements2(VkDevice _device,
    }
 }
 
+/* ------------------------------------------------------------------------
+ * UBO range push: which buffer memory no device command can write
+ * (genX_draw.c "UBO range push" has the argument).  A buffer can be
+ * written by the device only through a usage that says so: transfers
+ * (vkCmdCopyBuffer, vkCmdCopyImageToBuffer, vkCmdUpdateBuffer,
+ * vkCmdFillBuffer, vkCmdCopyQueryPoolResults all require TRANSFER_DST),
+ * storage buffers and storage texel buffers (the CPU compute path; the VS
+ * and FS write no storage).  Memory bound to an image can be written by
+ * render passes, clears, copies, blits and resolves; through a linear
+ * image the bytes alias a buffer legally.  Ranges bound to either are
+ * recorded here and never forgotten, so the answer can only go from
+ * "pushable" to "not pushable".
+ * ------------------------------------------------------------------------ */
+
+#define G4VK_BUFFER_DEVICE_WRITE_USAGE                                      \
+   (VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |  \
+    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)
+
+/* Under the lock. */
+static bool
+alias_overlaps(const struct g4vk_mem_alias *a, uint64_t start, uint64_t end)
+{
+   if (a->all)
+      return true;
+   for (uint32_t i = 0; i < a->count; i++) {
+      if (start < a->end[i] && a->start[i] < end)
+         return true;
+   }
+   return false;
+}
+
+bool
+g4vk_mem_range_device_writable(struct g4vk_device_memory *mem,
+                               uint64_t start, uint64_t end)
+{
+   simple_mtx_lock(&mem->alias.lock);
+   const bool overlap = alias_overlaps(&mem->alias, start, end);
+   simple_mtx_unlock(&mem->alias.lock);
+   return overlap;
+}
+
+void
+g4vk_mem_mark_device_writable(struct g4vk_device *device,
+                              struct g4vk_device_memory *mem,
+                              uint64_t start, uint64_t end)
+{
+   struct g4vk_mem_alias *a = &mem->alias;
+   simple_mtx_lock(&a->lock);
+   if (a->count < G4VK_MEM_DW_RANGES) {
+      a->start[a->count] = start;
+      a->end[a->count] = end;
+      a->count++;
+   } else {
+      /* Full: everything into one range (a superset). */
+      for (uint32_t i = 0; i < a->count; i++) {
+         start = MIN2(start, a->start[i]);
+         end = MAX2(end, a->end[i]);
+      }
+      a->start[0] = start;
+      a->end[0] = end;
+      a->count = 1;
+   }
+   /* Over memory a pushable buffer was bound to: recorded draws that
+    * push from it choose again, copies at submit time check again.
+    */
+   if (start < a->push_hi && a->push_lo < end) {
+      p_atomic_inc(&a->gen);
+      p_atomic_inc(&device->ubo_alias_gen);
+   }
+   simple_mtx_unlock(&a->lock);
+}
+
+bool
+g4vk_buffer_ubo_pushable(struct g4vk_buffer *buffer, uint32_t *gen)
+{
+   if (!buffer->ubo_push_ok)
+      return false;
+   struct g4vk_mem_alias *a = &buffer->mem->alias;
+   const uint32_t g = p_atomic_read(&a->gen);
+   if (likely(g == p_atomic_read(&buffer->alias_gen))) {
+      *gen = g;
+      return true;
+   }
+   /* A device-writable binding over the push hull since the last check. */
+   simple_mtx_lock(&a->lock);
+   const uint32_t now = a->gen;
+   const bool overlap =
+      alias_overlaps(a, buffer->offset,
+                     buffer->offset + align64(buffer->vk.size, 16));
+   if (overlap)
+      buffer->ubo_push_ok = false;
+   else
+      p_atomic_set(&buffer->alias_gen, now);
+   simple_mtx_unlock(&a->lock);
+   *gen = now;
+   return !overlap;
+}
+
+static void
+bind_buffer_alias(struct g4vk_device *device, struct g4vk_buffer *buffer,
+                  struct g4vk_device_memory *mem)
+{
+   const uint64_t start = buffer->offset;
+   const uint64_t end = buffer->offset + align64(buffer->vk.size, 16);
+   buffer->ubo_push_ok = false;
+   if (buffer->vk.usage & G4VK_BUFFER_DEVICE_WRITE_USAGE) {
+      g4vk_mem_mark_device_writable(device, mem, start, end);
+      return;
+   }
+   if (!(buffer->vk.usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT))
+      return;
+   struct g4vk_mem_alias *a = &mem->alias;
+   simple_mtx_lock(&a->lock);
+   if (!alias_overlaps(a, start, end)) {
+      buffer->ubo_push_ok = true;
+      buffer->alias_gen = a->gen;
+      a->push_lo = MIN2(a->push_lo, start);
+      a->push_hi = MAX2(a->push_hi, end);
+   }
+   simple_mtx_unlock(&a->lock);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 g4vk_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
                        const VkBindBufferMemoryInfo *pBindInfos)
 {
+   VK_FROM_HANDLE(g4vk_device, device, _device);
+
    for (uint32_t i = 0; i < bindInfoCount; i++) {
       VK_FROM_HANDLE(g4vk_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(g4vk_buffer, buffer, pBindInfos[i].buffer);
 
       buffer->bo = mem->bo;
       buffer->offset = pBindInfos[i].memoryOffset;
+      buffer->mem = mem;
+      bind_buffer_alias(device, buffer, mem);
 
       const VkBindMemoryStatusKHR *status =
          vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
