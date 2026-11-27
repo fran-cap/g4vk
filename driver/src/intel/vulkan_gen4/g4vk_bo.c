@@ -223,7 +223,7 @@ g4vk_bo_map_wb(struct g4vk_device *device, struct g4vk_bo *bo)
       VkResult result = g4vk_bo_map(device, bo);
       if (result != VK_SUCCESS)
          return result;
-      p_atomic_cmpxchg_ptr(&bo->map_wb, NULL, bo->map);
+      (void)p_atomic_cmpxchg_ptr(&bo->map_wb, NULL, bo->map);
       return VK_SUCCESS;
    }
    g4vk_stat_dev(device, mmaps, 1);
