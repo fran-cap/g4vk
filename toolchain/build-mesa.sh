@@ -270,7 +270,10 @@ fi
 
 log "install to staging"
 STAGE="$X200_STAGE_ROOT/mesa-$MARCH$EXPERIMENT"
-rm -rf "$STAGE"
+# Emptied, not removed: in a slot (run.ps1 -Slot) the stage tree is a mount
+# point, which rm -rf cannot remove.
+mkdir -p "$STAGE"
+find "$STAGE" -mindepth 1 -delete
 DESTDIR="$STAGE" meson install -C "$BUILD" --no-rebuild >"$BUILD/meson-logs/x200-install.log"
 ROOT="$STAGE$PREFIX"
 [ -d "$ROOT/lib" ] || die "expected $ROOT/lib after install"
