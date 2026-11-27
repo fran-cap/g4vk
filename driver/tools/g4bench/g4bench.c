@@ -37,7 +37,11 @@
  *        indexed  the same quads indexed, rows sharing vertices
  *        offscreen  ubo with every triangle outside the viewport (VS and
  *                 clip test only)
- *        Compare with G4VK_DEBUG=nourbopt, novarylink, novaryflat.
+ *        phong    the vkmark shading=phong shaders (shaders/phong.*): a VS
+ *                 with twelve constant-offset UBO vec4 loads, an FS with
+ *                 one and a pow
+ *        Compare with G4VK_DEBUG=nourbopt, novarylink, novaryflat,
+ *        noubopush.
  *   g4bench compute <N> ssbo|img|imgrw [frames] [size]
  *        N dispatches per submit.  ssbo: <size> uints (default 4096) updated
  *        in place; img: imageStore to a <size>x<size> rgba8 image (default
@@ -168,6 +172,8 @@
 #include "cs_img.h"
 #include "cs_imgrw.h"
 #include "cs_ubow.h"
+#include "vs_phong.h"
+#include "fs_phong.h"
 #include "vs_edge.h"
 #include "fs_edge.h"
 #include "vs_gpc.h"
@@ -3748,14 +3754,15 @@ run_uboedge(uint32_t nedge)
 /* Geometry: one draw of N small triangles per frame                   */
 
 enum { GM_UBO, GM_PC, GM_VAR8X1, GM_VAR8X8, GM_LIST, GM_INDEXED, GM_OFFSCREEN,
-       GM_COUNT };
+       GM_PHONG, GM_COUNT };
 static const char *const geom_names[GM_COUNT] = {
-   "ubo", "pc", "var8x1", "var8x8", "list", "indexed", "offscreen" };
+   "ubo", "pc", "var8x1", "var8x8", "list", "indexed", "offscreen", "phong" };
 
 struct geom {
    struct gfx g;
    int kind;
    VkPipeline pipe;
+   VkDescriptorSet set;          /* VK_NULL_HANDLE: g.sets[0] */
    VkBuffer vb, ib;              /* vb VK_NULL_HANDLE: g.vb[0] */
    VkIndexType itype;
    uint32_t count;               /* vertices or indices per frame */
@@ -3770,7 +3777,7 @@ record_geom(VkCommandBuffer cmd, void *ctx)
    begin_pass(&m->g, cmd);
    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m->pipe);
    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m->g.layout, 0,
-                           1, &m->g.sets[0], 0, NULL);
+                           1, m->set ? &m->set : &m->g.sets[0], 0, NULL);
    vkCmdPushConstants(cmd, m->g.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32,
                       m->pc);
    vkCmdBindVertexBuffers(cmd, 0, 1, m->vb ? &m->vb : &m->g.vb[0], &zero);
@@ -3890,6 +3897,45 @@ run_geom(uint32_t n, const char *name, int frames)
       m.pipe = m.g.flat;
       m.pc[2] = 4.0f;
       break;
+   case GM_PHONG: {
+      /* The vkmark phong shaders over a 208-byte block: identity
+       * matrices, a diffuse colour.
+       */
+      m.pipe = make_pipeline(&m.g, module(vs_phong_spv, sizeof(vs_phong_spv)),
+                             module(fs_phong_spv, sizeof(fs_phong_spv)), 0);
+      void *map;
+      VkBuffer ub = host_buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &map);
+      float *u = map;
+      memset(u, 0, 256);
+      for (uint32_t mat = 0; mat < 3; mat++) {
+         float *d = u + (mat < 2 ? 16 * mat : 36);
+         for (uint32_t i = 0; i < 4; i++)
+            d[5 * i] = 1.0f;
+      }
+      const float diffuse[4] = { 0.4f, 0.6f, 1.0f, 1.0f };
+      memcpy(u + 32, diffuse, sizeof(diffuse));
+      const VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 };
+      VkDescriptorPoolCreateInfo dpi = {
+         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+      dpi.maxSets = 1;
+      dpi.poolSizeCount = 1;
+      dpi.pPoolSizes = &ps;
+      VkDescriptorPool dp;
+      CHECK(vkCreateDescriptorPool(dev, &dpi, NULL, &dp));
+      VkDescriptorSetAllocateInfo dai = {
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, dp, 1,
+         &m.g.dsl };
+      CHECK(vkAllocateDescriptorSets(dev, &dai, &m.set));
+      const VkDescriptorBufferInfo bi = { ub, 0, 208 };
+      VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+      wr.dstSet = m.set;
+      wr.dstBinding = 0;
+      wr.descriptorCount = 1;
+      wr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+      wr.pBufferInfo = &bi;
+      vkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
+      break;
+   }
    }
    char label[96];
    snprintf(label, sizeof(label), "geom %s n=%u", name, n);
