@@ -287,7 +287,7 @@ extern uint64_t g4vk_debug;
 #define G4VK_DEBUG_NOVARYFLAT   (1ull << 30)
 /* UBO range push A/B (see above). */
 #define G4VK_DEBUG_NOUBOPUSH    (1ull << 31)
-#define G4VK_DEBUG_NOUBOPUSHADAPT (1ull << 32)
+#define G4VK_DEBUG_NOUBOPUSHADAPT (1ull << 36)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 
