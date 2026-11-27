@@ -2224,6 +2224,153 @@ one` 10.74 against 8.22-9.11 ms). Same simple draw on the no-op shim
   (the PRM does not tie threads to entries explicitly; 24 threads with
   64 entries were never run), and a CS fence at the end of the URB.
 
+### gap-rest round: release 1.0 gaps (host-verified only)
+
+Not run on the X200s yet. Every item below is host-verified only.
+
+* Derivatives at the logical pixel (`g4vk_nir_msaa.c`). Vulkan 1.1
+  s.15.5 and s.15.6.2 define dFdx/dFdy over the 2x2 neighbourhood of
+  fragments, i.e. logical pixels, also under sample shading (s.24.4: each
+  invocation still belongs to a pixel's quad), and s.15.6.2 lets coarse
+  derivatives be the fine ones. Under the 4x emulation the physical 2x2
+  subspan is the four samples of one logical pixel, so a physical
+  derivative times two is right only for values linear across the pixel.
+  The pass classifies every derivative operand: smooth (non-flat inputs
+  through `fadd`/`fmul`/`ffma`/`fdiv`/transcendentals and the like) keeps
+  the doubling; constant gives 0; rough (`gl_FragCoord` without sample
+  shading, `gl_SampleID`/`SamplePosition`/`SampleMaskIn`, texture results,
+  `floor`/comparisons/integer arithmetic and other non-whitelisted ALU)
+  is re-evaluated at the neighbouring logical pixel: the operand's
+  expression is cloned with inputs replaced by `v + dir * dPdx_physical *
+  2`, `gl_FragCoord.xy` by `+ dir`, sample values unchanged, and the
+  derivative is `(shifted - v) * dir`, where `dir` is +1 for the left
+  (top) logical pixel of a quad and -1 for the right (bottom) one (from
+  the payload's pixel corner). Implicit-LOD lookups with a rough
+  coordinate become `textureGrad` with those gradients (bias as a gradient
+  scale of 2^bias); elk's Gen4 `sample_d` is SIMD8-only and cannot take
+  shadow/array/cube/min-LOD forms, which `nir_lower_tex` lowers to an
+  explicit LOD. Phis, memory loads and nested derivatives are not
+  classified (the doubling stays); the clone budget is 8192 instructions
+  per shader. simtest cases `shaders/deriv-msaa4-{pixel-const,mixed,
+  smooth,sample-shading}` (SIMD16 and SIMD8, against lavapipe at 4
+  samples; the replay averages the 2x2 samples of the physical surface),
+  and `g4sim_vkrun` takes `samples: 4`. Expected on hardware: the 66
+  `glsl.derivate.*.msaa4.*` baseline entries pass.
+* Timestamps (`g4vk_query.c`, `genX_cmd_buffer.c`). PIPE_CONTROL with
+  post-sync Write Timestamp (G45 PRM Vol 2 s.2.8.3.1: written when the
+  preceding primitives are completely rendered; preceded by MI_FLUSH
+  unless the stage is TOP_OF_PIPE) into the query slot, then the
+  availability word. The G4X TIMESTAMP register counts in bits 63:20 at
+  4 GHz (one count per 0.25 ns; PRM Vol 1a 8.16.11; i915
+  `g4x_read_clock_frequency`): results are `raw >> 20`,
+  `timestampValidBits` 44, `timestampPeriod` 0.25,
+  `timestampComputeAndGraphics` true (compute jobs run on the CPU between
+  GPU segments, which are ordered with the timestamp writes). Multiview:
+  the first view's query gets the timestamp, the others 0, available
+  (s.17.5). Expected on hardware: the 96 `multiview.*queries*` entries
+  pass; `pipeline.monolithic.timestamp.*` (278 cases) runs instead of
+  being skipped. Hang risk: low (PIPE_CONTROL timestamp is crocus's
+  path on Gen4).
+* Multiview 4x standard sample locations (32 entries) and the VS/FS store
+  tests (350 entries): waivers W-J and W-H1..W-H7 in
+  `driver/ci/g4vk-gm45-waivers.txt`. The rotated grid is impossible: the
+  standard 4-sample positions are on a 4x4 sub-grid of the pixel, which
+  needs 4x4 supersampling (16 physical pixels per logical pixel, 2048
+  for 4-sample images, below the required `maxImageDimension2D` 4096),
+  and `standardSampleLocations` is a limit, not a requirement. Storage
+  writes from the VS/FS through the CPU are infeasible: the FS runs on
+  the EU, and per-fragment stores would need the whole draw rasterised
+  and shaded on the CPU in primitive order, merged with the
+  GPU-rendered pixels of the same pass (depth, blending, attachments);
+  elk has no Gen4 write message for typed surfaces, and the read-only
+  sampler path cannot write. `vertexPipelineStoresAndAtomics` and
+  `fragmentStoresAndAtomics` stay false (optional in Vulkan 1.1).
+* Compile-time timeouts (7 `graphicsfuzz` entries): profiled, not fixed.
+  Under the no-op shim on the host each of the seven runs longer than
+  100 s, so on the X200s, about eight times slower, it would take 15 min
+  or more. gdb stack samples at 15, 40 and 75 s of `spv-copy-object` and
+  `cov-global-loop-counter-accumulate-integer-condition-large-array-elements`
+  all fall in elk's FS register allocator, rebuilding the interference
+  graph for spilling (`elk_fs_reg_alloc::build_interference_graph` ->
+  `setup_live_interference`, an all-pairs scan over the VGRFs). The
+  shaders are very large after unrolling (about 21k instructions for
+  `spv-copy-object`, measured at M6). The likely cause, inferred from
+  elk's Gen4 path and not measured, is that elk turns dynamically
+  indexed local arrays into if-else trees and force-unrolls the loops
+  that index them. Batched spilling (elk `spilling_rate` 11, anv's
+  default) was tried and did not bring either case under 100 s, so it is
+  not kept. Routes, all elk changes: scratch for indirect temporaries in
+  the FS instead of if-else trees (elk only does that for small arrays),
+  an interval-based interference build, or a size cap that compiles SIMD8
+  only. Baseline entries unchanged.
+* Timeline semaphores: tried and withdrawn (crash under the shim with
+  compute work in deferred submit mode); see the "Object" table.
+* Hidden gaps:
+  * (a) More than 16 (sampler, class) pairs in one stage: still refused.
+    Lookups without a sampler (`texelFetch`, `textureSize`) take one
+    internal SAMPLER_STATE, which the PRM does not need (Vol 4 s.4.8.1.1:
+    Sampler Index is ignored for `ld` and `resinfo`); reusing entry 0
+    instead would free that slot, but the key-driven texture passes look
+    up sampler state by `sampler_index` and would apply an application
+    sampler's state to the fetch, so it is not done without hardware
+    runs. More than 16 distinct states would need the message header's
+    Sampler State Pointer (an elk patch for the FS and vec4 generators).
+    Valid usage reaches it only with 16 samplers plus a fetch, or one
+    sampler used for cube, 1D and other lookups beyond 16 pairs.
+  * (b) URB and CURBE bound: the CURBE part is unreachable within the
+    claimed limits. Per stage at most 32 push-constant dwords
+    (`maxPushConstantsSize` 128), 4 for the view index and one buffer
+    size per surface slot (64 slots): 100 dwords, 13 registers, 7 units
+    for the FS and the VS; the CLIP kernel reads 6 + 8 user planes
+    (`maxClipDistances` 8) + 1 halved: 5 units. 19 of 32. The VUE limit
+    was reachable: 16 generic outputs plus `gl_ClipDistance` (2 slots)
+    plus the edge flag of polygon modes LINE/POINT and the 3-slot Gen4
+    header are 22 slots, 6 URB units, and the VS/CLIP maximum was 5
+    (i965's table); the VS_STATE/CLIP_STATE field allows [1,32]
+    (PRM Vol 2 p.119, p.168), so the maximum is now 32. With 6-unit VUEs
+    the minimum partition (16 VS, 5 CLIP, an SF entry of at most 32 and
+    a CURBE of at most 19 units) takes 177 of 384 rows. No CTS case is known to
+    need it; hang risk if the PRM range is wrong: VS/CLIP with VUEs of 6
+    units (`clipping.user_defined.*` with many varyings).
+  * (c) Block-texel views: Vulkan 1.1 restricts them to one level and one
+    layer, so only the input-attachment use (accepted now) and 3D views
+    remained. 3D sampled block-texel views in the VS/FS stay refused:
+    every CTS case that creates them (`texel_view_compatible.graphic.
+    *3d_image*`) also stores from the FS and is waived (W-H1); the compute
+    variants pass on the CPU path.
+  * (d) `dualSrcBlend` with several attachments: `maxFragmentDualSrcAttachments`
+    is 1 (the minimum), so more is invalid usage. HOST_CACHED: no type
+    offers it; it is optional (at least one HOST_VISIBLE | HOST_COHERENT
+    type is required) and stays a performance item (artifacts design 2
+    s.2, option A).
+  * (e) The linear cube/3D refusals (`genX_draw.c` "reading a face of a
+    linear cube image", "blitting from a slice of a linear 3D image",
+    `genX_draw_bindings.c` "rendering to a face of a linear cube image")
+    are unreachable in valid usage: `vkGetPhysicalDeviceImageFormatProperties`
+    reports linear images as 2D, one level, one layer only. "Too many
+    dynamic buffers in one set" (16) is unreachable:
+    `maxDescriptorSetUniformBuffersDynamic` 8 plus
+    `maxDescriptorSetStorageBuffersDynamic` 4 is 12, and the pipeline
+    layout VUs bound the dynamic descriptors of all its sets by them.
+* Waivers W-P (`api.driver_properties.conformance_version`) and W-Q
+  (`api.get_device_proc_addr.non_enabled`, a loader issue).
+* Host checks: zero warnings in vulkan_gen4 (g4vk-eba184cf55d9 and every
+  later build of the round); simtest PASS, 876 tests, 918 of 918 results
+  (g4vk-eba184cf55d9, including the four `deriv-msaa4-*` cases); g4val
+  quick tier CLEAN in modes A/B/E/N (g4vk-181b19dbab71: A/B EQUAL 283
+  DATA 6, A/N EQUAL 284 DATA 5, object contents only; new workloads
+  `tstamp`, `mvquery`, `deriv4x`). No-op shim, dEQP (g4vk-eba184cf55d9;
+  without GPU execution only crashes and refusals mean something):
+  `glsl.derivate.*` 1674 cases, none crash (the 160 `msaa4` cases: 144
+  Fail for lack of pixels, 16 Skip); `pipeline.monolithic.timestamp.*`
+  278 cases now run instead of being skipped: 11 Pass, 56 Skip, and
+  211 "Crash", each the 10 s query wait ending in device lost because
+  the shim executes nothing (`vkGetQueryPoolResults`, as for occlusion
+  queries); `multiview.*queries*` 796 cases, 17 Pass and 55 of the same
+  waits, the rest Fail or Skip; `api.{info,feature_info,device_init}.*`
+  6175 Pass, 4564 Skip, no Fail (g4vk-181b19dbab71, so the new limits and
+  properties are consistent).
+
 ## g4sim (host EU simulator), tier 1
 
 `g4sim` (`src/intel/vulkan_gen4/sim/`, design `docs/design/eu-simulator.md`)

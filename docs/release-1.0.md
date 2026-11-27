@@ -156,23 +156,42 @@ Not audited: the refusals for linear-tiling cube and 3D images against what
 the format queries report for linear tiling, and "too many dynamic buffers
 in one set" against the claimed dynamic-descriptor limits.
 
+gap-rest round (host-verified only; STATUS "gap-rest round"):
+
+- 4: unchanged, route documented (internal sampler of `texelFetch` /
+  `textureSize` not needed by the PRM; more than 16 states need the header
+  Sampler State Pointer, an elk patch).
+- 5: the CURBE bound is at most 19 of 32 units within the claimed limits
+  (unreachable). The VUE bound was reachable (16 varyings, clip distances
+  and the edge flag: 6 URB units against a maximum of 5); the maximum is
+  now the PRM's 32.
+- 6: Vulkan 1.1 allows block-texel views of one level and layer only;
+  input attachments of such views are accepted now; 3D views stay refused
+  (every graphics CTS case that makes one is in waiver W-H1).
+- 7: `maxFragmentDualSrcAttachments` is 1, so several attachments with
+  dual-source blending are invalid usage. HOST_CACHED is optional.
+- Not audited items: both unreachable in valid usage (linear images are
+  2D, one level, one layer in the format queries; 8 + 4 dynamic buffers
+  per pipeline layout against 16 per set).
+
 ## 3. Gaps and owners
 
 | Item | Closes | Kind | Owner |
 |---|---|---|---|
 | W1: cube lookups with texel fetches across face edges in the shader (NPOT faces, gather, integer LOD in the VS, per-texel shadow compare; then base level) | rows A-E, 351 entries; STATUS 3, 9, 10, 11, 13 | driver | texture work (gap-tex) |
-| W2: timestamp queries | row I, 96 entries | driver (optional feature) | to assign |
-| W3: derivatives under the 4x emulation, or a ruling | row K, 66 | driver / ruling | to assign |
-| W4: compile-time bound | row N, 7 | driver | to assign |
+| W2: timestamp queries | row I, 96 entries | driver (optional feature) | gap-rest: implemented, host-verified only |
+| W3: derivatives under the 4x emulation, or a ruling | row K, 66 | driver / ruling | gap-rest: implemented (logical-pixel derivatives), host-verified only |
+| W4: compile-time bound | row N, 7 | driver | gap-rest: profiled (elk FS register allocation, interference rebuild on a fully unrolled shader; over 100 s on the host), not fixed; routes need elk changes (STATUS "gap-rest round"); open |
 | STATUS 16 (computed depth into layer/level > 0) | row L | driver | open |
 | STATUS 17 (mask-stack depth) | row M, 7 | driver | open |
 | STATUS 7 and row O (cube-layout views, block-texel cube faces) | 2 entries plus hidden gap 2, 6 | driver | texture work |
 | STATUS 12 (stride 2048) | hidden gap 1 | driver, or a ruling | open |
-| Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | to assign |
-| Rows H, J | 382 | waiver with the source evidence above; CTS reports are the owner's to file | owner |
+| Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | gap-rest: 5 proved and the VUE maximum lifted, 4 documented (section 2) |
+| Rows H, J | 382 | waiver with the source evidence above; CTS reports are the owner's to file | gap-rest: `driver/ci/g4vk-gm45-waivers.txt` (W-H1..W-H7, W-J); CTS reports owner |
+| Rows P, Q | 2 | waiver | gap-rest: W-P, W-Q (Q to be confirmed with the bundled loader) |
 | Row Q | 1 | CTS run with the bundled loader | hardware session |
 | Rows F, G | 11 | probe on hardware | hardware session |
-| `VK_KHR_timeline_semaphore` | mpv (secondary application) | driver: emulated timeline over the binary syncobj type | to assign |
+| `VK_KHR_timeline_semaphore` | mpv (secondary application) | driver: emulated timeline over the binary syncobj type | gap-rest: tried and withdrawn (SIGSEGV under the shim in `timeline_semaphore.device_host.*` with compute work, deferred submit mode; STATUS "Timeline semaphores"); open |
 
 ## 4. Application plan
 
@@ -197,3 +216,23 @@ finding over 3668 execbufs. Details and the candidate table:
    also settles the four baseline entries kept from M5b part 2.
 5. After each of W1-W4: the groups it reaches, then the full sweep that
    regenerates the baseline for the release.
+6. gap-rest round (W2, W3, URB, block-texel), well under an hour, with
+   `BASELINE=` the current fails file; error state and `dmesg` after each:
+   - `name=dEQP-VK\.multiview\..*queries.*`: the 96 `queries` /
+     `non_precise_queries*` baseline entries expected to pass, the 32
+     `multisample*.no_queries` (W-J) still failing. Hang risk: low
+     (PIPE_CONTROL timestamp as crocus).
+   - `name=dEQP-VK\.pipeline\.monolithic\.timestamp\..*`: 278 cases, none
+     ran before; expected Pass apart from NotSupported. A failure here is
+     new, not a regression.
+   - `name=dEQP-VK\.glsl\.derivate\..*msaa4.*`: the 66 baseline entries
+     expected to pass, the other msaa4 cases unchanged. Hang risk:
+     low (txd lowered to explicit LOD where sample_d cannot take it).
+   - `name=dEQP-VK\.glsl\.derivate\..*@1/4` and
+     `name=dEQP-VK\.pipeline\.monolithic\.multisample\..*@1/8`: no new
+     failures (the derivative lowering also runs for every 4x FS).
+   - `name=dEQP-VK\.clipping\..*` and
+     `name=dEQP-VK\.pipeline\.monolithic\.max_varyings\..*`: the VS/CLIP
+     URB entry limit was raised from 5 to 32 units. Hang risk: medium if
+     the PRM range is wrong for VUEs larger than 5 units; no known case
+     produces one.
