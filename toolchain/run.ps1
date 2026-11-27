@@ -77,6 +77,11 @@ param(
     [string]$Memory = '6g',
     [string]$Image = 'x200-toolchain:jammy',
     [string]$Volume = 'x200-work',
+    # Name of a private slot in the volume (see docs/toolchain.md, "Slots").
+    # With a slot the Mesa source tree, the Mesa stage tree and the two
+    # shared Mesa build trees are the slot's own copies, mounted at the usual
+    # paths, so containers of different slots can run at the same time.
+    [string]$Slot = '',
     [switch]$NoCache,
     [string[]]$ScriptArgs = @()
 )
@@ -212,9 +217,22 @@ function Get-RunArguments([switch]$Interactive) {
         '-v', "${ToolchainDir}:/toolchain:ro",
         '-v', "${DriverDir}:/driver:ro",
         '-v', "${ArtifactDir}:/out",
-        '-e', "X200_MARCH=$March",
-        $Image
+        '-e', "X200_MARCH=$March"
     )
+    if ($Slot) {
+        if ($Slot -notmatch '^[A-Za-z0-9_-]+$') { throw "invalid -Slot name '$Slot'" }
+        $pairs = @(
+            @('src-mesa', '/work/src/mesa'),
+            @('stage-mesa', "/work/stage/mesa-$March"),
+            @('build-mesa', "/work/build/mesa-$March"),
+            @('build-mesa-g4val', "/work/build/mesa-$March-g4val")
+        )
+        foreach ($p in $pairs) {
+            $a += @('--mount', "type=volume,src=$Volume,dst=$($p[1]),volume-subpath=slots/$Slot/$($p[0])")
+        }
+        $a += @('-e', "X200_SLOT=$Slot")
+    }
+    $a += $Image
     return $a
 }
 

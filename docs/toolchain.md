@@ -713,3 +713,26 @@ for the open findings listed in its `summary.txt`.
   `debug=false`, Mesa's `b_ndebug=if-release` turns assertions off), the
   deployed `debugoptimized` with `-O2 -g` and assertions on; both
   `-DMESA_DEBUG=0 -march=core2`.
+
+## Slots: several containers at once
+
+The trees in the work volume that every build writes (the Mesa source tree
+with the driver overlay, `stage/mesa-<march>`, `build/mesa-<march>` and
+`build/mesa-<march>-g4val`) exist once, so by default only one container may
+run. A slot is a private copy of those four trees, mounted over the usual
+paths:
+
+```powershell
+# once, while no toolchain container runs
+docker run --rm -v x200-work:/work -v <repo>	oolchain:/toolchain:ro x200-toolchain:jammy bash /toolchain/slot-init.sh <slot>...
+# then
+.	oolchainun.ps1 -Action mesa -Slot <slot> -Memory 4g
+```
+
+Containers of different slots can run at the same time; one slot never runs
+two. Other build directories (`--build DIR`) are not private: give them a
+name of their own. Before starting a container, check that fewer than three
+toolchain containers are running and that the host has 6 GiB of free memory
+(each container is capped at 4 GiB and the WSL VM is limited to half of the
+host's memory). The lock directory `artifacts/build.lock` is only needed for
+runs without a slot.
