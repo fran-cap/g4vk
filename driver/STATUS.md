@@ -210,7 +210,7 @@ Advertised: the extension, and the features `vulkanMemoryModel`,
 | Shader built-ins | implemented | `gl_FragCoord` (pixel centre: elk's Gen4 payload is the pixel corner, so `nir_lower_wpos_center` runs after `elk_preprocess_nir`, which creates the `load_frag_coord` it rewrites; before M5a's fix it ran earlier, found nothing, and `gl_FragCoord.xy` read x.0, measured), `gl_FrontFacing`, `gl_PointCoord` (computed by the SF kernel: points are sprites with an upper-left origin and no texture-coordinate replacement; before M6 the SF key had no point sprite, the FS read an URB slot nobody set up, and `glsl.builtin_var.simple.pointcoord` failed), `gl_PointSize` (size 1 only: `largePoints` is not claimed), discard, derivatives, `gl_FragDepth`, flat/noperspective interpolation, `VertexIndex`/`InstanceIndex`/`BaseVertex`/`BaseInstance`/`DrawIndex`, `ViewIndex` (CURBE parameter `G4VK_PARAM_VIEW_INDEX`); `gl_SampleID`, `gl_SamplePosition`, `gl_SampleMaskIn`, `gl_SampleMask` and the interpolation functions (see "Multisampling") |
 | Clip distances | implemented | `gl_ClipDistance[8]` from the VS (`shaderClipDistance`, `maxClipDistances` 8): the CLIP kernel gets one user plane per element (`nr_userclip`), reads the distances from the VUE (`elk_clip_tri.c` load_clip_distance) and `UserClipDistanceClipTestEnableBitmask` selects them. elk's pre-Gen6 VS takes the outcodes from the register of the component-0 store only, so the compact array is rewritten as two whole vec4 outputs (`lower_clip_distance_vec4`). FS reads of `gl_ClipDistance` work. Cull distances: not claimed |
 | Push constants | implemented | 128 bytes; every uniform dword of a variant is a CURBE parameter `G4VK_PARAM_PUSH(offset)`. Dynamically indexed push constants in the VS are selected per component from all dword offsets (elk's vec4 `MOV_INDIRECT` is Gen6+) |
-| Uniform buffers | implemented | pulled, not pushed: `load_ubo` through an `R32G32B32A32_FLOAT` buffer SURFACE_STATE of 16-byte entries covering the descriptor range rounded up to 16 bytes, so reads past it return zero (robustBufferAccess; until open item 19 the pitch was 1, as crocus `emit_ubo_buffer`, and the data port's bound was 16 times the range). Dynamic offsets applied when the surface is built. 12 per stage. In the VS, elk's vec4 `load_ubo` at a non-constant offset reads the aligned vec4 and ignores the component within it (measured: a dword at offset 4k+1 read dword 4k); in the FS, elk's would fetch 16 bytes from the unaligned offset, past the range at its end (open item 18). In both stages the driver loads the aligned vec4s the access can reach and selects the components (`align_ubo_load`) |
+| Uniform buffers | implemented | constant-offset ranges read in the VS and FS are pushed into CURBE when no device command can write the buffer ("UBO range push" under the performance rounds; `G4VK_DEBUG=noubopush` pulls everything); everything else is pulled: `load_ubo` through an `R32G32B32A32_FLOAT` buffer SURFACE_STATE of 16-byte entries covering the descriptor range rounded up to 16 bytes, so reads past it return zero (robustBufferAccess; until open item 19 the pitch was 1, as crocus `emit_ubo_buffer`, and the data port's bound was 16 times the range). Dynamic offsets applied when the surface is built. 12 per stage. In the VS, elk's vec4 `load_ubo` at a non-constant offset reads the aligned vec4 and ignores the component within it (measured: a dword at offset 4k+1 read dword 4k); in the FS, elk's would fetch 16 bytes from the unaligned offset, past the range at its end (open item 18). In both stages the driver loads the aligned vec4s the access can reach and selects the components (`align_ubo_load`) |
 | Storage buffers and storage images in VS/FS | implemented (read-only) | lowered in NIR before elk, which has no SSBO or image messages below Gen7: `load_ssbo` becomes `load_ubo` on an `R32G32B32A32_FLOAT` buffer surface of the descriptor range (`G4VK_BIND_SSBO`, bounds-checked like UBOs); `imageLoad` becomes `txf` and `imageSize` `txs` on a sampled-view surface with an internal sampler; storage texel buffers are `txf` on a buffer surface. `OpArrayLength` and texel-buffer sizes are CURBE parameters (`G4VK_PARAM_BUFFER_SIZE`): resinfo on a Gen4 `SURFTYPE_BUFFER` returns 1 in the VS (measured, 64 elements). Memory barriers are removed (nothing in VS/FS writes). Hand test: every 32-bit pattern (NaNs, denormals, infinities, sign bits) reads back bit-exact through the FLOAT surfaces, in the FS sampler path and the VS data-port path, so no UINT surface is needed. At most 4 per stage of each; with them a stage has up to 64 surfaces (`G4VK_MAX_STAGE_SURFACES`, was 31) |
 | Occlusion queries | implemented | as crocus on Gen4/5 (`crocus_query.c`): `PIPE_CONTROL` with the PS_DEPTH_COUNT post-sync write and a depth stall at begin and at end, the result the difference; a `PIPE_CONTROL` immediate write marks availability. GGTT destinations (Gen4 PIPE_CONTROL). While a query is active the application's draws (not the driver's clear and copy draws) set `WM_STATE` and `CC_STATE` Statistics Enable and the FS key's `stats_wm` (docs/research/07 B3). Precise (`occlusionQueryPrecise`: the count is exact). Multiview: the views after the first are written as available with 0. `vkGetQueryPoolResults` reads the mapped pool on the CPU (WAIT: GEM_WAIT on the pool BO, then a poll; a query still unavailable 10 s after the GPU stopped using the pool returns `VK_ERROR_DEVICE_LOST`, which the spec allows for a wait that cannot end); `vkCmdCopyQueryPoolResults` is a CPU job |
 | Input attachments | implemented | `nir_lower_input_attachments` (txf at the fragment coordinate) on a one-layer sampled view of the attachment (`G4VK_BIND_INPUT_ATTACHMENT`); `subpassInputMS` as a 2D fetch on the 2W x 2H surface |
@@ -2201,7 +2201,7 @@ one` 10.74 against 8.22-9.11 ms). Same simple draw on the no-op shim
   OWord block reads per vertex pair (about 1590 estimated cycles against
   152 for crocus's CURBE uniforms; `geom pc` without the UBO: 92), the
   largest remaining difference in that VS. Pushing small UBO ranges into
-  CURBE (crocus's ubo_ranges) is the next item.
+  CURBE (crocus's ubo_ranges) is the next item (done host-side: "UBO range push" below).
 * Hardware to run (integrator): g4bench `geom 10000` and `geom 100000`
   every case, default against `nourbopt`, `novarylink`, `novaryflat` and
   `nourbopt,novarylink`, and `draws 10000 one` / `draws 100000 one`
@@ -2343,6 +2343,168 @@ count 10 (all older) and the error state clear after every step.
   build has two `-Wmaybe-uninitialized` warnings in vulkan_gen4 at -O3
   (`g4vk_cmd_buffer.c` cmd_buffer_add_batch_bo `batch`,
   g4vk_cmd_buffer_state_reserve `state`, through batch_bo_create).
+
+### UBO range push (perf-ubopush, host-verified only)
+
+What changed: the VS and FS variants of application draws read the
+constant-offset UBO ranges they load from CURBE instead of pulling them
+(elk `ubo_ranges`, the Gen4 paths crocus uses), when the buffer bound
+there is pushable; every other UBO read stays a pull.
+`G4VK_DEBUG=noubopush` (bit 31) restores the pull-only driver.
+
+* Ranges: `g4vk_nir_ubo_push_candidates` (g4vk_nir_lower.c), elk's
+  analysis without its slot rule: 32-byte chunks of each `G4VK_BIND_UBO`
+  surface read by 32-bit loads at constant offsets (a block also read
+  otherwise is left out; storage buffers never), contiguous chunks ranked
+  by 2 x loads - length, at most four, within 16 registers for the VS and
+  8 for the FS (each FS thread receives them in its payload). The CURBE
+  budget (FS + clip planes + VS, 32 units) is unchanged and so is the
+  refusal above it in `compute_layouts`: 16 + 8 registers are 12 units,
+  and elk shrinks ranges to its own limits (VS 32 registers with the
+  uniforms, FS 16 before Gen6).
+* Variant key: `ubo_push` mask in `g4vk_vs_key` / `g4vk_fs_key`, one bit
+  per candidate whose bound buffer is pushable; the descriptor words of the
+  program signature carry both masks, and a shader with candidates counts
+  as reading descriptors (G4VK_DIRTY_DESC runs G_PROG). The full-mask VS
+  variant is precompiled with the pipeline.
+* Pushable (`g4vk_buffer_ubo_pushable`, g4vk_memory.c): the buffer has
+  UNIFORM_BUFFER usage and none of TRANSFER_DST, STORAGE_BUFFER,
+  STORAGE_TEXEL_BUFFER; its memory is not exportable; no image and no
+  buffer with such a usage is bound over its bytes (each memory keeps the
+  device-writable ranges bound to it, sticky; an image bind marks its
+  offset to the end of the memory). A writable bind that overlaps a
+  pushed buffer moves the memory's and the device's alias generation.
+* Copy: at record time the CURBE allocation holds a tag of the source
+  (magic, BO, offset, sizes) in each pushed range, so that the draw state
+  cache shares an allocation only between draws pushing the same bytes,
+  and one `struct g4vk_ubo_push` per new allocation. At submit, the copies
+  of a segment run in `g4vk_queue_submit` after that segment's host
+  operations and right before its execbuf; a split forgets the CURBE
+  cache, so a segment's allocations are its own.
+* Bounds: the copy takes [start, min(start + length, `align(R, 16)`)) of
+  the bound range (dynamic offset applied) and zeroes the rest: the reach
+  of the pull paths in "Buffer reads at the end of a range".
+
+Why the copy holds what the draw would read (Vulkan 1.1):
+
+1. No device command writes the pushed bytes unless the copy waited for
+   it. Device writes to buffer memory are vkCmdUpdateBuffer, FillBuffer,
+   CopyBuffer, CopyImageToBuffer, CopyQueryPoolResults (all require
+   TRANSFER_DST on the destination buffer), shader stores (storage buffer
+   or storage texel buffer usage; the VS and FS cannot store:
+   vertexPipelineStoresAndAtomics and fragmentStoresAndAtomics are not
+   claimed), and image writes (clears, copies, attachments), which reach
+   buffer bytes only through an image bound over the same memory. A
+   pushable buffer has none of those usages and no such alias. An alias
+   bound after a draw was recorded either (a) precedes later recording:
+   every draw checks the device generation while programs in force push
+   and then chooses again with G4VK_DIRTY_DESC (the buffer is pulled from
+   there on), or (b) is seen by the copy: a moved memory generation with an
+   overlap makes it GEM_WAIT the memory's BO first, which waits for every
+   earlier execbuf that references it (the render ring runs in order; the
+   CPU compute jobs of earlier segments and submissions ran on the
+   submitting thread before). Commands recorded before the alias existed
+   cannot write through it.
+2. Every host write ordered before the draw is visible at the copy, and
+   none ordered after it can be. Host writes are ordered before device
+   reads only by vkQueueSubmit (writes before the call) and by vkSetEvent
+   waited for with vkCmdWaitEvents and HOST in the source stage mask
+   (Vulkan 1.1 has no host-signalled semaphores; g4vk has binary syncobjs
+   only). The copy runs inside vkQueueSubmit; a vkCmdWaitEvents outside a
+   render pass is a CPU job at a segment split, and the copies of the
+   segment after it run after that job; inside a render pass HOST is not
+   allowed in the source mask. A host write to the bytes while the command
+   buffer is pending and not so ordered is a data race with the draw's read
+   (undefined).
+3. Resubmission. A command buffer without SIMULTANEOUS_USE is not pending
+   when submitted again (valid usage); with it, the copies first wait for
+   its previous execution (GEM_WAIT on the first batch BO of its last
+   segment). Secondary command buffers are replayed through the primary's
+   entry points and record their copies into the primary.
+
+Dirty tracking (table in genX_draw.c): descriptor binds, buffer rebinds
+and dynamic offsets are G4VK_DIRTY_DESC, which now also runs G_CURBE when
+the programs in force push; the alias generation is a new input checked
+by every draw while a push is in force. checkdirty compares the CURBE
+tags, so a skipped G_CURBE whose source moved aborts.
+
+Fallback and costs: a buffer that is not pushable gets the pull variant.
+The copy reads the source through its write-combined map, once per CURBE
+allocation and submission: many draws with a different UBO each cost CPU
+time per submit that the pulls did not (counters `ubo_pushes`,
+`ubo_push_bytes`, `ubo_push_waits`, `ubo_push_ns` with G4VK_PERF).
+
+Host evidence (2026-11-27, private build dir, every test in the same
+container invocation as its build, the staged driver hash checked against
+the worktree):
+
+* Build: zero warnings in vulkan_gen4 (g4vk-702b175ba75f).
+* Shader counts (`INTEL_DEBUG=vs,fs`, no-op shim, `g4bench geom 64 phong`:
+  the vkmark phong pair reconstructed from the capture's NIR; without the
+  push it compiles to exactly the vkmark VS, 51 / 15):
+
+  | | noubopush (as before) | UBO push | crocus (vkmark capture) |
+  |---|---|---|---|
+  | VS | 51 instructions, 15 sends, estimate 9312 cycles | 33 instructions, 3 sends, 392 cycles | 33, 3 sends, 388 |
+  | FS SIMD16 | 100 instructions, 9 sends, 1520 cycles | 97 instructions, 8 sends, 1520 cycles | 88, 8 sends, 1516 |
+
+  `geom ubo` (b.vert) VS: 16 instructions / 4 sends to 12-13 / 2.
+* simtest: PASS, 910 results (872 tests, the VS cases among them); the
+  corpus reads push constants, not UBOs, so the push path itself is not
+  exercised by it.
+* g4bench UBO classes (no-op shim): uboupd, ubocopy, ubomap, ubodyn,
+  ubocomp, ubolate, ubosec and ubos, default / noubopush / checkdirty,
+  two frames: no refusal, no abort; `ubos` with G4B_RESUBMIT=1 and 2
+  (SIMULTANEOUS_USE) likewise; `geom phong` with checkdirty clean.
+  Counters: ubomap, ubodyn and ubosec push every draw (1792 copies of 32
+  bytes, about 5 us in all), uboupd, ubocopy and ubocomp none (the pull
+  variant), ubolate pushes the first half of each row and every one of
+  those copies waits once (the alias bound after them).
+* Images: lavapipe runs the classes as the reference (every cell drawn in
+  its expected colour). The shim executes nothing, so the g4vk draw
+  captures were replayed in g4sim: the 56 pushed draws of `toggle ubos`
+  and the `geom phong` draw give the lavapipe colour at each draw's
+  centroid (57 of 57); g4sim does not model the UBO pulls (data port and
+  sampler messages), so the pulled draws and every noubopush draw are not
+  replayable and are not compared on the host.
+* Host CPU per draw (no-op shim, `draws 1000`, 50 frames, three runs,
+  noubopush / push): same 0.02 / 0.02 us, pc 0.06-0.07 / 0.08, ubo 0.12 /
+  0.18, one and `geom 1000 ubo|phong` 0.01 / 0.01 per triangle. `ubo`
+  (two sets alternating) now allocates a CURBE per draw and copies it at
+  submit; `pc` adds one copy record per draw.
+* g4val quick tier (with the new `toggle-ubos`, `toggle-ubolate`,
+  `toggle-ubosec` workloads): modes A, B, E, N CLEAN (0 findings above
+  WARN, A/B and A/N: DATA 5 / 4, EQUAL 283 / 284, 0 DIFF, no crash). One
+  workload, glsl-2, is UNSTABLE (A against a second A run, not counted):
+  its UBO bytes differ between runs (uninitialised bytes holding host
+  pointers; the pull surfaces differ the same way, DATA, under
+  noubopush), and pushed, those bytes are now part of the CURBE the
+  differential compares. checkdirty in modes A and E: CLEAN.
+* Differential against noubopush (A with `G4VK_DEBUG=noubopush`, B the
+  default driver with the caches off): EQUAL 210, DIFF 73, 0 STRUCTURE, no
+  crash; every DIFF is in a workload whose shaders read UBOs at constant
+  offsets, and the differing components are exactly the kernels, the
+  CURBE, VS_STATE / WM_STATE / CLIP_STATE (CURBE read lengths) and
+  URB_FENCE / CS_URB_STATE (the CURBE size): the same draws, events and
+  packets otherwise.
+* dEQP-VK under the no-op shim (deqp-runner, stderr of every process
+  kept): `ubo.*` 13240 cases (2141 Fail, 11099 Skip: the shim executes
+  nothing, the hardware baseline is 2141 Pass); `binding_model.*dynamic*`,
+  `robustness.*`, `api.buffer*`, `api.copy_and_blit.*buffer*`,
+  `memory.*mapping*` 128233 cases (3899 Pass, 2215 Fail, 122119 Skip);
+  `glsl.*` every 20th, 1352 cases. No crash, no timeout, no draw refusal,
+  no assertion.
+
+Unproven without hardware: that the GPU reads the copied CURBE as the
+simulator does (the FS payload with pushed registers, the VS CURBE read
+length with ranges), the timing gain, the CPU cost of the copies on the
+Core 2 (many draws with a UBO each), the pulled draws of the ordering
+classes (not replayable in g4sim). Hardware to run: g4bench A/B against
+`noubopush` (`draws 1000` same/pc/ubo/one, `geom 10000 ubo|phong`);
+`run-toggle.sh` (the UBO classes compare every mode with noubopush);
+vkmark shading and `scripts/apps/q3-timedemo.sh` against crocus; dEQP
+`ubo.*`, a `binding_model.*` fraction, `robustness.*`, a `glsl.*`
+fraction; perfvfy.
 
 ## g4sim (host EU simulator), tier 1
 
@@ -2490,7 +2652,7 @@ possible after the fixes (open items 18 and 19; R = range in bytes, base
 | FS, dynamic offset | sampler `ld`, 16 bytes | from any 4-byte offset below R: up to 12 bytes past R, past the BO at its end | aligned 16-byte entries below `align(R, 16)` (`align_ubo_load`, entry index by patch 0003); none past the BO |
 | FS, constant offset | OWord block read, 64 bytes at 64-byte aligned offsets | bound at 16 R: an out-of-range constant index read up to 15 R past the range, into the next GTT objects, and the data reached the shader | bound at `align(R, 16)`, OWords beyond return zero |
 | VS, any offset | OWord dual block read, 16 bytes | bound at 16 R (as above); every unaligned dynamic load also fetched the block after the value, past the BO when the range ended there | bound at `align(R, 16)`; the second block only when the alignment lets the vector straddle |
-| Push/pull split | nothing is pushed from UBOs (elk `ubo_ranges` empty) | as the pull paths above | as the pull paths above |
+| Push/pull split | constant-offset ranges of pushable UBOs are pushed into CURBE ("UBO range push"); the rest is pulled | as the pull paths above (nothing pushed) | pushed registers copied at submit from [start, min(start + length, `align(R, 16)`)) of the bound range, the rest of the registers zero: the pull bound, so an out-of-range constant read gives zero |
 | Storage buffers in VS/FS | the UBO paths (`load_ssbo` becomes `load_ubo`); stores and atomics are refused (`lower_ssbo`) | as UBOs | as UBOs |
 | Texel buffers | sampler `ld` of one element, pitch = element size, entries = elements | inside the view | unchanged |
 | Range not a multiple of 16 | last partial entry | read up to the end of the 16-byte block (FS dynamic) or past it | the block's tail is read: memory bound to the buffer (memory requirements are rounded to 16 bytes) and no other resource starts there (64-byte buffer, 4 KiB image alignment); out-of-range lanes are selected only by accesses outside the range |
@@ -2700,7 +2862,7 @@ the vertex stage: the VS reads its matrices with 12 dependent UBO pull
 loads per thread where crocus has them in push constants. The FS costs
 the same on both to within one send; g4vk's clear and present are already
 faster than crocus's. Next item: push the VS UBO range into the CURBE (the
-same work as the one-draw gap of the geometry round).
+same work as the one-draw gap of the geometry round; done host-side, "UBO range push": VS 33 instructions / 3 sends, unmeasured on hardware).
 
 Counter caveat found on the way: with `G4VK_PERF=2` and command buffers
 recorded once and submitted many times (vkmark), `draw_ns` is folded in at
