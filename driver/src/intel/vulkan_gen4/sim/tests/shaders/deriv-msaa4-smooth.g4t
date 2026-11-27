@@ -1,0 +1,33 @@
+# Derivatives of a smooth (linear) function of the inputs at 4 samples:
+# the doubled physical derivative of the 4x emulation (STATUS
+# "Multisampling"), which the logical-derivative lowering leaves in place
+# for such operands.  Regression check for that path next to the
+# pixel-constant cases.
+name: deriv-msaa4-smooth
+kind: shader
+origin: driver/STATUS.md "Multisampling", derivatives doubled for smooth operands
+target: 16x16 r32g32b32a32_sfloat
+samples: 4
+vs: |
+  #version 450
+  layout(location = 0) in vec4 g4_position;
+  layout(location = 0) out vec2 v_uv;
+  void main()
+  {
+     v_uv = g4_position.xy * 0.5 + 0.5;
+     gl_Position = g4_position;
+  }
+fs: |
+  #version 450
+  layout(location = 0) in vec2 v_uv;
+  layout(location = 0) out vec4 o;
+  void main()
+  {
+     float f = v_uv.x * 12.0 - v_uv.y * 20.0 + 3.0;
+     o = vec4(dFdx(f), dFdy(f), fwidth(f), dFdxFine(v_uv.y));
+  }
+tolerance: abs 0.00001
+probe: 0,0 = 0.75,-1.25,2.0,0.0
+probe: 9,4 = 0.75,-1.25,2.0,0.0
+expect: pass
+expect-with: INTEL_SIMD_DEBUG=fs8 -> pass

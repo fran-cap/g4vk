@@ -1,0 +1,27 @@
+# Derivatives under sample shading at 4 samples (the shader reads
+# gl_SampleID).  The invocations of one sample still belong to their
+# fragments, so a derivative differences the same sample of neighbouring
+# fragments: gl_SampleID contributes 0, floor(gl_FragCoord) (at the sample
+# position) one step per pixel.  On the emulation's physical subspan the
+# sample index changes between the differenced pixels and gl_FragCoord.x
+# steps by half a pixel.
+name: deriv-msaa4-sample-shading
+kind: shader
+origin: driver/STATUS.md "Multisampling", derivatives at the logical pixel; vkspec 1.1 15.5 and 24.4 Sample Shading
+target: 16x16 r32g32b32a32_sfloat
+samples: 4
+vs: fullscreen
+fs: |
+  #version 450
+  layout(location = 0) out vec4 o;
+  void main()
+  {
+     float f = float(gl_SampleID) * 3.0 + floor(gl_FragCoord.x) * 0.5 +
+               floor(gl_FragCoord.y) * 0.25;
+     o = vec4(dFdx(f), dFdy(f), float(gl_SampleID) * 0.25, 1.0);
+  }
+tolerance: abs 0.00001
+probe: 0,0 = 0.5,0.25,0.375,1.0
+probe: 11,6 = 0.5,0.25,0.375,1.0
+expect: pass
+expect-with: INTEL_SIMD_DEBUG=fs8 -> pass

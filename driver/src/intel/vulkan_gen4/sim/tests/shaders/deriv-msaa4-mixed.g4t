@@ -1,0 +1,36 @@
+# A derivative operand with a pixel-constant part (floor of an interpolated
+# coordinate) and a smooth part, at 4 samples.  The re-evaluation at the
+# neighbouring fragment (g4vk_nir_msaa.c) advances the input by its logical
+# gradient: floor() then steps by one texel and the smooth part by its
+# gradient.  Both parts are linear in the pixel, so the quad differences of
+# lavapipe and of the driver agree exactly.
+name: deriv-msaa4-mixed
+kind: shader
+origin: driver/STATUS.md "Multisampling", derivatives at the logical pixel; vkspec 1.1 15.5 Derivative Operations
+target: 16x16 r32g32b32a32_sfloat
+samples: 4
+vs: |
+  #version 450
+  layout(location = 0) in vec4 g4_position;
+  layout(location = 0) out vec2 v_uv;
+  void main()
+  {
+     v_uv = g4_position.xy * 0.5 + 0.5;
+     gl_Position = g4_position;
+  }
+fs: |
+  #version 450
+  layout(location = 0) in vec2 v_uv;
+  layout(location = 0) out vec4 o;
+  void main()
+  {
+     float f = floor(v_uv.x * 16.0) * 0.25 + v_uv.y * 8.0;
+     float g = floor(v_uv.y * 16.0) * 2.0;
+     o = vec4(dFdx(f), dFdy(f), fwidth(f), dFdy(g));
+  }
+tolerance: abs 0.00001
+probe: 0,0 = 0.25,0.5,0.75,2.0
+probe: 7,9 = 0.25,0.5,0.75,2.0
+probe: 15,15 = 0.25,0.5,0.75,2.0
+expect: pass
+expect-with: INTEL_SIMD_DEBUG=fs8 -> pass
