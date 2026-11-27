@@ -1,0 +1,12 @@
+#version 450
+// ubos toggle classes: writes uniform-buffer slots of 256 bytes (colour,
+// then offset/scale as in b.vert's block U) through a storage buffer.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) buffer B { vec4 v[]; } b;
+layout(push_constant) uniform PC { vec4 color; uint slot; } pc;
+void main()
+{
+   uint s = pc.slot + gl_WorkGroupID.x;
+   b.v[s * 16u] = vec4(pc.color.r, pc.color.g * float(s) / 15.0, pc.color.b, 1.0);
+   b.v[s * 16u + 1u] = vec4(0.0, 0.0, 1.0, 1.0);
+}
