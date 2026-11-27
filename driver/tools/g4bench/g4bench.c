@@ -3104,6 +3104,10 @@ toggle_ubo_row(struct toggle *t, VkCommandBuffer cmd, int cls, uint32_t row)
       ubo_compute(t, cmd, t->comp_cset, 0, TU_SLOTS, 0.9f, 0.8f, 0.3f);
       ubo_barrier(cmd);
       toggle_begin_pass(t, cmd, 1);
+      /* The graphics state again: some drivers keep one push constant
+       * block for every bind point.
+       */
+      toggle_base_state(t, cmd);
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->dyn_pipe);
       for (uint32_t k = 0; k < TG_GRID; k++)
          ubo_draw(t, cmd, t->comp_set, k, TG_CELL(row, k));
@@ -3155,6 +3159,10 @@ toggle_ubo_row(struct toggle *t, VkCommandBuffer cmd, int cls, uint32_t row)
                   0.3f, 0.9f, 0.9f);
       ubo_barrier(cmd);
       toggle_begin_pass(t, cmd, 1);
+      /* The graphics state again: some drivers keep one push constant
+       * block for every bind point.
+       */
+      toggle_base_state(t, cmd);
       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t->dyn_pipe);
       for (uint32_t k = TG_GRID / 2; k < TG_GRID; k++)
          ubo_draw(t, cmd, t->late_set[row], k, TG_CELL(row, k));
