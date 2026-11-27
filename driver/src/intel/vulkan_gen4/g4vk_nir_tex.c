@@ -1248,9 +1248,14 @@ lower_gather(nir_builder *b, struct tex_emu *st, nir_tex_instr *tex)
       nir_def *oob = nir_imm_false(b);
       nir_def *ic[3];
       for (uint32_t a = 0; a < 2; a++) {
-         nir_def *i = nir_iadd_imm(b, base[a], d[k][a]);
-         if (nir_tex_instr_has_explicit_tg4_offsets(tex))
-            i = nir_iadd_imm(b, i, tex->tg4_offsets[k][a]);
+         /* textureGatherOffsets: component k is the (i0, j0) texel of the
+          * footprint moved by offset k (nir_lower_tex lower_tg4_offsets).
+          * elk lowers explicit offsets before this pass, so in the driver
+          * only the harness reaches this.
+          */
+         nir_def *i = nir_tex_instr_has_explicit_tg4_offsets(tex) ?
+            nir_iadd_imm(b, base[a], tex->tg4_offsets[k][a]) :
+            nir_iadd_imm(b, base[a], d[k][a]);
          const uint32_t mode = (samp >> (G4VK_TS_WRAP_SHIFT + 3 * a)) & 7;
          ic[a] = wrap(b, i, nir_channel(b, size, a), mode, &oob);
       }
