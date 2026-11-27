@@ -47,17 +47,22 @@ gem_close(int fd, uint32_t handle)
    intel_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close_arg);
 }
 
-/* Returns MAP_FAILED and sets *err to a negative errno on failure. */
+/* Returns MAP_FAILED and sets *err to a negative errno on failure.
+ * @flags: I915_MMAP_OFFSET_WC, or I915_MMAP_OFFSET_WB for the read-only
+ * cached mapping of g4vk_bo_map_wb().
+ */
 static void *
-gem_mmap_wc(int fd, uint32_t handle, uint64_t size, int *err,
-            const char **step)
+gem_mmap_offset(int fd, uint32_t handle, uint64_t size, uint64_t flags,
+                int *err, const char **step)
 {
    struct drm_i915_gem_mmap_offset mmap_arg = {
       .handle = handle,
-      .flags = I915_MMAP_OFFSET_WC,
+      .flags = flags,
    };
 
-   *step = "DRM_IOCTL_I915_GEM_MMAP_OFFSET(WC)";
+   const bool wc = flags == I915_MMAP_OFFSET_WC;
+   *step = wc ? "DRM_IOCTL_I915_GEM_MMAP_OFFSET(WC)" :
+                "DRM_IOCTL_I915_GEM_MMAP_OFFSET(WB)";
    if (intel_ioctl(fd, DRM_IOCTL_I915_GEM_MMAP_OFFSET, &mmap_arg)) {
       *err = -errno;
       return MAP_FAILED;
@@ -67,12 +72,19 @@ gem_mmap_wc(int fd, uint32_t handle, uint64_t size, int *err,
     * the mapping itself with -ENODEV (docs/research/04 section 1.6), so the
     * mmap result is checked separately.
     */
-   *step = "mmap() of the WC offset";
-   void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
-                    mmap_arg.offset);
+   *step = wc ? "mmap() of the WC offset" : "mmap() of the WB offset";
+   void *map = mmap(NULL, size, wc ? PROT_READ | PROT_WRITE : PROT_READ,
+                    MAP_SHARED, fd, mmap_arg.offset);
    if (map == MAP_FAILED)
       *err = -errno;
    return map;
+}
+
+static void *
+gem_mmap_wc(int fd, uint32_t handle, uint64_t size, int *err,
+            const char **step)
+{
+   return gem_mmap_offset(fd, handle, size, I915_MMAP_OFFSET_WC, err, step);
 }
 
 /* A new BO of @size bytes (page-aligned), mapped write-combined if @map.
@@ -155,6 +167,8 @@ g4vk_bo_unref(struct g4vk_device *device, struct g4vk_bo *bo)
       VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
       munmap(bo->map, bo->size);
    }
+   if (bo->map_wb != NULL && bo->map_wb != bo->map)
+      munmap(bo->map_wb, bo->size);
 
    /* The kernel keeps the object alive while a request still uses it. */
    gem_close(device->fd, bo->gem_handle);
@@ -188,6 +202,35 @@ g4vk_bo_map(struct g4vk_device *device, struct g4vk_bo *bo)
    }
 
    VG(VALGRIND_MALLOCLIKE_BLOCK(map, bo->size, 0, 1));
+   return VK_SUCCESS;
+}
+
+/* As g4vk_bo_map(), for the CPU-cached read mapping (see g4vk_bo.h).  If
+ * the kernel refuses a WB mapping, map_wb is the WC map instead (reads are
+ * then uncached, and correct without flushes).
+ */
+VkResult
+g4vk_bo_map_wb(struct g4vk_device *device, struct g4vk_bo *bo)
+{
+   if (p_atomic_read(&bo->map_wb) != NULL)
+      return VK_SUCCESS;
+
+   int err = 0;
+   const char *step;
+   void *map = gem_mmap_offset(device->fd, bo->gem_handle, bo->size,
+                               I915_MMAP_OFFSET_WB, &err, &step);
+   if (map == MAP_FAILED) {
+      VkResult result = g4vk_bo_map(device, bo);
+      if (result != VK_SUCCESS)
+         return result;
+      (void)p_atomic_cmpxchg_ptr(&bo->map_wb, NULL, bo->map);
+      return VK_SUCCESS;
+   }
+   g4vk_stat_dev(device, mmaps, 1);
+
+   void *prev = p_atomic_cmpxchg_ptr(&bo->map_wb, NULL, map);
+   if (prev != NULL)
+      munmap(map, bo->size);
    return VK_SUCCESS;
 }
 

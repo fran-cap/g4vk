@@ -50,14 +50,14 @@ static const struct debug_control debug_control[] = {
    { "xdepthlayer", G4VK_DEBUG_XDEPTHLAYER },
    { "checkrepack", G4VK_DEBUG_CHECKREPACK },
    { "cfnote", G4VK_DEBUG_CFNOTE },
+   { "noubopushadapt", G4VK_DEBUG_NOUBOPUSHADAPT },
    { NULL, 0 },
 };
 
 static uint64_t
 parse_debug(void)
 {
-   return parse_debug_string(os_get_option("G4VK_DEBUG"),
-                                       debug_control);
+   return parse_debug_string(os_get_option("G4VK_DEBUG"), debug_control);
 }
 
 /* The lowering switches of the first parse (g4vk_stats.h). */

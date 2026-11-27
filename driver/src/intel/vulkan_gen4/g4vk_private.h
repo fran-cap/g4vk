@@ -160,6 +160,19 @@ struct g4vk_queue {
     */
    struct g4vk_execbuf exec;
    struct util_dynarray units;     /* one per execbuf, g4vk_queue.c */
+
+   /* UBO range push (g4vk_queue.c run_ubo_pushes): the source ranges whose
+    * cache lines the copies of the current segment have flushed already,
+    * by a hash of (BO, offset, size); an entry counts only while its stamp
+    * is ubo_flush_stamp, which every segment's copies advance.
+    */
+   struct {
+      const struct g4vk_bo *bo;
+      uint64_t offset;
+      uint32_t copy;
+      uint32_t stamp;
+   } ubo_flushed[64];
+   uint32_t ubo_flush_stamp;
 };
 
 /* ------------------------------------------------------------------------
@@ -1125,6 +1138,36 @@ struct g4vk_ubo_push {
    uint32_t alias_gen;
 };
 
+/* Adaptive UBO push (genX_draw.c "Adaptive UBO push"), per command buffer,
+ * reset at every recording.  Costs in ns.
+ */
+struct g4vk_ubo_adapt {
+   /* The shaders bound have UBO push candidates and the choice is on. */
+   bool active;
+   /* Mode for small draws: pull.  Big draws always push. */
+   bool pull;
+   /* The draw being prepared uses the pull variants by this choice (read by
+    * ubo_push_mask; changing it sets G4VK_DIRTY_DESC).
+    */
+   bool cur_pull;
+   /* The previous candidate draw was big (class changes cost a switch). */
+   bool last_big;
+   /* sig holds a source of this recording (the first one costs nothing:
+    * a recording's first draw writes a CURBE in either variant).
+    */
+   bool have_sig;
+   /* Source signature of the last small draw after a descriptor change,
+    * and the last few distinct ones (a source seen again costs a CURBE
+    * reload, not a new CURBE: emit_curbe's MRU).
+    */
+   uint64_t sig;
+   uint64_t recent[4];
+   uint32_t recent_next;
+   uint32_t switches;          /* class changes since the last fold */
+   uint64_t pend_verts;        /* small-draw vertices since the last fold */
+   uint64_t push_ns, pull_ns, switch_ns;   /* decayed estimates */
+};
+
 /* The 3D state the last draw left in the batch, for the draw state cache
  * (genX_draw.c): the offsets in the current state BO of the last emitted
  * copy of each group and, for the compare, the packed bytes and relocation
@@ -1137,6 +1180,8 @@ struct g4vk_ubo_push {
 #define G4VK_EMIT_VP          (1u << 2)
 #define G4VK_EMIT_UNITS       (1u << 3)
 #define G4VK_EMIT_CURBE       (1u << 4)
+/* Earlier CURBE contents kept for reuse (g4vk_gfx_emitted::curbe_mru). */
+#define G4VK_CURBE_MRU        4
 #define G4VK_EMIT_CC_COLOR    (1u << 5)
 #define G4VK_EMIT_BIAS_CLAMP  (1u << 6)
 #define G4VK_EMIT_VE          (1u << 7)
@@ -1188,6 +1233,18 @@ struct g4vk_gfx_emitted {
    /* Last CURBE contents, curbe_len units of 16 dwords (G4VK_EMIT_CURBE). */
    uint32_t curbe, curbe_len;
    uint32_t curbe_data[32 * 16];
+   /* Earlier CURBE contents of this epoch (genX_draw.c emit_curbe): a
+    * draw whose contents equal one of them points CONSTANT_BUFFER at it
+    * instead of writing a new copy.  Valid while epoch equals
+    * bind_cache.epoch (g4vk_cmd_buffer_invalidate_gfx: one state BO, one
+    * execbuf); round-robin replacement.
+    */
+   struct {
+      uint64_t epoch;                 /* 0: never filled */
+      uint32_t offset, len;
+      uint32_t data[32 * 16];
+   } curbe_mru[G4VK_CURBE_MRU];
+   uint32_t curbe_mru_next;
    float blend_constants[4];        /* G4VK_EMIT_CC_COLOR */
    float bias_clamp;                /* G4VK_EMIT_BIAS_CLAMP */
    /* Packed 3DSTATE_VERTEX_ELEMENTS: header + 2 dwords per element, up to
@@ -1410,11 +1467,13 @@ struct g4vk_bind_cache {
 #define G4VK_DIRTY_STATS     (1u << 5)   /* state.occlusion_active != 0 */
 #define G4VK_DIRTY_BATCH     (1u << 6)
 #define G4VK_DIRTY_ALL       (1u << 7)
+/* The adaptive UBO push choice changed (genX_draw.c \"Adaptive UBO push\"). */
+#define G4VK_DIRTY_UBO_CHOICE (1u << 8)
 
 /* Storage of the application draw context (genX_draw.c struct app_draw;
  * the size is checked there).
  */
-#define G4VK_DRAW_CTX_QWORDS 512
+#define G4VK_DRAW_CTX_QWORDS 640
 
 /* The pipeline dynamic state in force (g4vk_shader.c
  * g4vk_cmd_set_dynamic_graphics_state).  A pipeline bind copies the
@@ -1557,6 +1616,10 @@ struct g4vk_cmd_buffer {
        */
       bool ubo_push_in_force;
       uint32_t ubo_alias_gen;
+      /* The adaptive choice between the push and the pull variants of
+       * application draws (genX_draw.c "Adaptive UBO push").
+       */
+      struct g4vk_ubo_adapt ubo_adapt;
       /* G4VK_DEBUG=checkdirty: the draw-state groups compare against what
        * is in force instead of emitting (genX_draw.c check_draw).
        */

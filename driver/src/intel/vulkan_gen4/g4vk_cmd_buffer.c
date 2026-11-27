@@ -177,6 +177,18 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    cmd->state.dirty = G4VK_DIRTY_ALL;
    cmd->state.dirty_check = false;
    cmd->state.ubo_push_in_force = false;
+   /* Adaptive UBO push: the mode and its estimates carry over to the next
+    * recording (an application records similar frames into one command
+    * buffer); the rest describes this recording.
+    */
+   cmd->state.ubo_adapt.active = false;
+   cmd->state.ubo_adapt.cur_pull = cmd->state.ubo_adapt.pull;
+   cmd->state.ubo_adapt.last_big = false;
+   cmd->state.ubo_adapt.have_sig = false;
+   cmd->state.ubo_adapt.sig = 0;
+   memset(cmd->state.ubo_adapt.recent, 0, sizeof(cmd->state.ubo_adapt.recent));
+   cmd->state.ubo_adapt.switches = 0;
+   cmd->state.ubo_adapt.pend_verts = 0;
    g4vk_cmd_buffer_invalidate_gfx(cmd);
    g4vk_cmd_buffer_invalidate_programs(cmd);
    g4vk_cmd_buffer_pack_reset(cmd);

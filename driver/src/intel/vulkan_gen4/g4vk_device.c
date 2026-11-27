@@ -666,7 +666,8 @@ g4vk_physical_device_init_uuids(struct g4vk_physical_device *pdevice)
    _mesa_blake3_update(&ctx, build_id_data(note), build_id_len);
    _mesa_blake3_update(&ctx, &pdevice->info.pci_device_id,
                        sizeof(pdevice->info.pci_device_id));
-   const uint32_t lowering = g4vk_debug & G4VK_DEBUG_LOWERING_BITS;
+   /* 32 bits, as before the debug word was widened: the same UUIDs. */
+   const uint32_t lowering = (uint32_t)(g4vk_debug & G4VK_DEBUG_LOWERING_BITS);
    if (lowering != 0)
       _mesa_blake3_update(&ctx, &lowering, sizeof(lowering));
    _mesa_blake3_final(&ctx, blake3);

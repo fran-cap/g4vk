@@ -197,10 +197,17 @@ bool genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
                              struct draw_programs *p);
 
 /* Whether the programs genX(draw_get_programs) picks for @ds depend on
- * the bound descriptors (the texture and sampler key bits): the dirty
- * tracking re-derives the programs at a descriptor bind only then.
+ * the bound descriptors (the texture and sampler key bits, and with @push
+ * the UBO push masks): the dirty tracking re-derives the programs at a
+ * descriptor bind only then.
  */
-bool genX(draw_programs_read_descriptors)(const struct draw_state *ds);
+bool genX(draw_programs_read_descriptors)(const struct draw_state *ds,
+                                          bool push);
+
+/* Adaptive UBO push (genX_draw.c): a signature of the source buffers and
+ * offsets of the bound shaders' UBO push candidates.
+ */
+uint64_t genX(draw_ubo_push_sources)(const struct g4vk_cmd_buffer *cmd);
 
 /* The binding tables and sampler arrays of a draw, by offset in the state
  * BO, with each stage's buffer sizes by surface slot (CURBE parameters

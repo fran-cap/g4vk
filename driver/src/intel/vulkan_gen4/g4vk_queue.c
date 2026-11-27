@@ -56,6 +56,7 @@
 #include "decoder/intel_decoder.h"
 #include "dev/intel_debug.h"
 #include "drm-uapi/i915_drm.h"
+#include "util/cache_ops.h"
 #include "util/os_time.h"
 #include "util/u_math.h"
 #include "vk_drm_syncobj.h"
@@ -624,9 +625,21 @@ run_host_ops(struct g4vk_queue *queue, struct g4vk_cmd_buffer *cmd,
  * after its host operations.  A copy whose allocation has had a
  * device-writable alias bound over the copied bytes since the draw was
  * recorded first waits for the memory to be idle (every earlier execbuf
- * on this queue that references it, in ring order).  Reads go through the
- * write-combined map of the memory; the writes reach the state BO through
- * its map like the record-time writes (drained before the execbuf).
+ * on this queue that references it, in ring order).
+ *
+ * Reads go through the CPU-cached map of the memory (g4vk_bo_map_wb), not
+ * the write-combined one (an uncached read per access, about 0.23-0.41 us
+ * per 32-byte range on the X200s): first every source range's cache lines
+ * are flushed and invalidated, each distinct (BO, offset, size) once per
+ * segment (struct g4vk_queue::ubo_flushed; a range read after a wait is
+ * flushed after that wait), then one MFENCE (CLFLUSH is ordered only by
+ * MFENCE, which also drains this thread's WC buffers), then all copies,
+ * which read memory as it is at that point: every host write ordered
+ * before the segment's draws is in memory (WC writes of other threads are
+ * drained by the synchronisation that orders them before vkQueueSubmit or
+ * vkSetEvent), and the lines refetched are those bytes.  The writes reach
+ * the state BO through its WC map like the record-time writes (drained
+ * before the execbuf).
  */
 static VkResult
 run_ubo_pushes(struct g4vk_queue *queue, struct g4vk_cmd_buffer *cmd,
@@ -646,10 +659,20 @@ run_ubo_pushes(struct g4vk_queue *queue, struct g4vk_cmd_buffer *cmd,
       return VK_SUCCESS;
 
    const int64_t start = unlikely(g4vk_perf) ? os_time_get_nano() : 0;
-   uint64_t bytes = 0;
+   if (++queue->ubo_flush_stamp == 0) {
+      memset(queue->ubo_flushed, 0, sizeof(queue->ubo_flushed));
+      queue->ubo_flush_stamp = 1;
+   }
+   const uint32_t stamp = queue->ubo_flush_stamp;
+   const struct g4vk_ubo_push *ops =
+      util_dynarray_element(&cmd->ubo_pushes, struct g4vk_ubo_push, 0);
+
+   /* Pass 1: waits, then the cache lines of each distinct source range. */
+   uint64_t flushed = 0;
+   bool cached = false;
    for (uint32_t i = first; i < end; i++) {
-      const struct g4vk_ubo_push *op =
-         util_dynarray_element(&cmd->ubo_pushes, struct g4vk_ubo_push, i);
+      const struct g4vk_ubo_push *op = &ops[i];
+      bool waited = false;
       if (p_atomic_read(&op->mem->alias.gen) != op->alias_gen &&
           g4vk_mem_range_device_writable(op->mem, op->src_offset,
                                          op->src_offset + op->copy)) {
@@ -657,17 +680,44 @@ run_ubo_pushes(struct g4vk_queue *queue, struct g4vk_cmd_buffer *cmd,
          if (result != VK_SUCCESS)
             return result;
          g4vk_stat_dev(device, ubo_push_waits, 1);
+         waited = true;
       }
+      if (op->src->map_wb == op->src->map)
+         continue;   /* WC fallback: uncached reads, nothing to flush */
+      const uint32_t h =
+         (uint32_t)(((uintptr_t)op->src >> 6) ^ (op->src_offset >> 4) ^
+                    op->copy) % ARRAY_SIZE(queue->ubo_flushed);
+      if (!waited && queue->ubo_flushed[h].stamp == stamp &&
+          queue->ubo_flushed[h].bo == op->src &&
+          queue->ubo_flushed[h].offset == op->src_offset &&
+          queue->ubo_flushed[h].copy == op->copy)
+         continue;
+      util_flush_inval_range_no_fence((char *)op->src->map_wb +
+                                      op->src_offset, op->copy);
+      queue->ubo_flushed[h].bo = op->src;
+      queue->ubo_flushed[h].offset = op->src_offset;
+      queue->ubo_flushed[h].copy = op->copy;
+      queue->ubo_flushed[h].stamp = stamp;
+      flushed++;
+      cached = true;
+   }
+   if (cached)
+      util_post_flush_inval_fence();
+
+   /* Pass 2: the copies. */
+   uint64_t bytes = 0;
+   for (uint32_t i = first; i < end; i++) {
+      const struct g4vk_ubo_push *op = &ops[i];
       char *dst = (char *)op->state->bo->map + op->dst_offset;
-      memcpy(dst, (const char *)op->src->map + op->src_offset, op->copy);
+      memcpy(dst, (const char *)op->src->map_wb + op->src_offset, op->copy);
       memset(dst + op->copy, 0, op->zero);
       bytes += op->copy;
    }
    g4vk_stat_dev(device, ubo_push_bytes, bytes);
+   g4vk_stat_dev(device, ubo_push_flushes, flushed);
    g4vk_stat_dev(device, ubo_push_ns, os_time_get_nano() - start);
    return VK_SUCCESS;
 }
-
 /* One execbuf: a segment of a command buffer, or the trivial batch. */
 struct exec_unit {
    struct g4vk_cmd_buffer *cmd;   /* NULL: trivial batch */
