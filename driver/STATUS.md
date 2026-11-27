@@ -650,20 +650,26 @@ requirements), with the planned route. Closed items keep their number.
     addresses entries (`driver/patches/0003`, `gfx4_pull_offset_in_vec4s`):
     every message stops at the range rounded up to 16 bytes, inside the
     BO and the memory bound to the buffer.
-20. A VS that writes `gl_ClipDistance` together with more than 13
-    generic outputs (14 to 16, all within `maxVertexOutputComponents` 64
-    and `maxClipDistances` 8) is refused at draw time ("the VUE or the
-    constants do not fit in the URB"). Its VUE is 21 or 22 slots, 6 URB
-    units; i965's VS/CLIP limit is 5. The gap-rest round raised the limit
-    to the PRM field range (32); on the X200s (hw-int9, g4bench `geom
-    vue6`/`vue6line`) the draw then reached CLIP/SF state with a GRF
-    Register Count of 12 and 13 for a 3-bit field (at most 7, i.e. 128
-    GRFs): elk's Gen4 CLIP or SF kernel for such a VUE does not fit the
-    register file. With asserts the packer aborts; without them the
-    field would wrap and the kernel would run with too few registers. The
-    limit is back at 5 units (`genX_draw.c` `urb_limits`). Route: a CLIP
-    kernel that carries only the attributes it interpolates per vertex
-    (elk change), or fewer vertices in flight per thread.
+20. A VS that writes `gl_ClipDistance` together with many generic
+    outputs (all within `maxVertexOutputComponents` 64 and
+    `maxClipDistances` 8) is refused at draw time. elk's Gen4 CLIP kernel
+    keeps every VUE slot of each vertex it clips in registers, and the
+    3-bit GRF Register Count of CLIP_STATE (and VS_STATE, SF_STATE) takes
+    at most 128 GRFs. Measured on the X200s (hw-int9, g4bench `geom
+    vue5`): 15 vec4 outputs and 8 clip distances (a 20-slot VUE, 5 URB
+    units) give a CLIP kernel of 190 GRFs. Before hw-int9 the field
+    wrapped silently in builds without asserts (and aborted with them):
+    `compute_layouts` now refuses such a draw ("a CLIP or SF kernel needs
+    more than 128 registers"). Larger VUEs (16 outputs and clip
+    distances: 21 or 22 slots, 6 units) are refused by the URB layout as
+    before the gap-rest round: that round raised the VS/CLIP entry limit
+    to the PRM field range (32), and on the X200s the 6-unit draw then
+    reached the same GRF overflow (`geom vue6`/`vue6line`), so the limit
+    is back at i965's 5 units (`genX_draw.c` `urb_limits`). The exact
+    number of outputs that still fits with 8 clip distances is not
+    measured (the CTS `clipping.*` cases, with few outputs, pass). Route:
+    a CLIP kernel that keeps fewer vertices or only the clipped
+    attributes in registers (elk change).
 
 ## Verification at M1
 
