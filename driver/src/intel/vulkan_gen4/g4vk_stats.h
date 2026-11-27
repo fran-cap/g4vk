@@ -203,10 +203,12 @@
  *   execbuf_ns          inside the execbuf ioctl
  *   gem_waits, gem_wait_ns
  *   cpu_job_ns          host operations run at submit time
+ *   cf_flattened        VS/FS variants compiled again with flattened
+ *                       control flow (the mask stacks, g4vk_nir_flatten.c)
  */
 #define G4VK_DEV_STATS(X)                                                   \
    X(cmd_submits) X(cmd_resubmits)                                          \
-   X(variant_lookups) X(variant_compiles) X(compile_ns)                     \
+   X(variant_lookups) X(variant_compiles) X(compile_ns) X(cf_flattened)     \
    X(gem_creates) X(gem_create_bytes) X(mmaps)                              \
    X(bo_cache_hits) X(bo_cache_misses) X(bo_cached_bytes)                   \
    X(execbufs) X(exec_objects) X(exec_objects_max) X(exec_relocs)           \
@@ -232,7 +234,7 @@ enum g4vk_stat {
  * creation.
  */
 extern int g4vk_perf;
-extern uint32_t g4vk_debug;
+extern uint64_t g4vk_debug;
 
 #define G4VK_DEBUG_NOSTATECACHE (1u << 0)
 #define G4VK_DEBUG_NOPROGCACHE  (1u << 1)
@@ -257,6 +259,14 @@ extern uint32_t g4vk_debug;
 #define G4VK_DEBUG_NOURBOPT     (1u << 28)
 #define G4VK_DEBUG_NOVARYLINK   (1u << 29)
 #define G4VK_DEBUG_NOVARYFLAT   (1u << 30)
+/* (31 is free.)  Bits from 32 on: g4vk_debug is 64 bits wide; a capture
+ * header records the low 32 (g4sim_capture_format.h).
+ */
+/* Every VS/FS variant compiled with flattened control flow at level
+ * G4VK_FLATTEN (1-3, default 3), whether it fits the mask stacks or not:
+ * a test switch for g4vk_nir_flatten.c (simulator corpus, dEQP).
+ */
+#define G4VK_DEBUG_FLATTENCF    (1ull << 32)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 

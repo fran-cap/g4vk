@@ -15,7 +15,7 @@
 #include "util/u_debug.h"
 
 int g4vk_perf;
-uint32_t g4vk_debug;
+uint64_t g4vk_debug;
 
 static const char *const stat_names[G4VK_STAT_COUNT] = {
 #define G4VK_STAT_NAME(name) #name,
@@ -45,18 +45,19 @@ static const struct debug_control debug_control[] = {
    { "nourbopt", G4VK_DEBUG_NOURBOPT },
    { "novarylink", G4VK_DEBUG_NOVARYLINK },
    { "novaryflat", G4VK_DEBUG_NOVARYFLAT },
+   { "flattencf", G4VK_DEBUG_FLATTENCF },
    { NULL, 0 },
 };
 
-static uint32_t
+static uint64_t
 parse_debug(void)
 {
-   return (uint32_t)parse_debug_string(os_get_option("G4VK_DEBUG"),
+   return parse_debug_string(os_get_option("G4VK_DEBUG"),
                                        debug_control);
 }
 
 /* The lowering switches of the first parse (g4vk_stats.h). */
-static uint32_t lowering_bits;
+static uint64_t lowering_bits;
 
 static void
 latch_lowering(void)
@@ -74,7 +75,7 @@ g4vk_stats_parse_env(void)
    static util_once_flag once = UTIL_ONCE_FLAG_INIT;
    util_call_once(&once, latch_lowering);
    g4vk_perf = (int)CLAMP(debug_get_num_option("G4VK_PERF", 0), 0, 2);
-   g4vk_debug = (parse_debug() & ~G4VK_DEBUG_LOWERING_BITS) | lowering_bits;
+   g4vk_debug = (parse_debug() & ~(uint64_t)G4VK_DEBUG_LOWERING_BITS) | lowering_bits;
 }
 
 void

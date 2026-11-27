@@ -1,13 +1,13 @@
 # First-acceptance item 3 of the design (P6): 36 nested loops with
-# uniform trip counts.  The normal build refuses the shader (loops nested
-# deeper than the 8 loop levels of the EU mask stack, g4vk_shader.c
-# mask_stack_overflow; on the X200 the unrefused kernel hung the GPU,
-# dEQP-VK.graphicsfuzz.cov-dfdx-dfdy-after-nested-loops).  The stored
-# kernel is from a build with the refusal disabled; the tier-0 scan
+# uniform trip counts.  On the X200 the unrefused kernel hung the GPU
+# (dEQP-VK.graphicsfuzz.cov-dfdx-dfdy-after-nested-loops); the driver now
+# flattens the control flow until it fits the 8 loop levels of the EU mask
+# stack (g4vk_nir_flatten.c; live case: tests/shaders/cf-loop36).  The
+# stored kernel is from a build with the refusal disabled; the tier-0 scan
 # reports MASKSTACK_WRAP at the ninth loop level.
 name: nested-loops-36
 kind: capture
-origin: driver/STATUS.md "Verification at M6", GPU hangs: 36 nested loops overflowed the EU mask stack (now refused); missing item 17
+origin: driver/STATUS.md "Verification at M6", GPU hangs: 36 nested loops overflowed the EU mask stack (now flattened, g4vk_nir_flatten.c); item 17
 capture: nested-loops-36.g4c
 lint-only: yes
 built-from: Mesa bb986060e010, x200-mesa-27.0.0-devel-bb986060e010-g4vk-10a6b31a7929-EXPERIMENT-nopatches-core2 (as discard-in-loop-hang: mask-stack refusal and FS terminate/demote block of g4vk_shader.c disabled); G4VK_DEBUG=capture; the shader below through g4sim_vkrun under libintel_noop_drm_shim (g4x), 2026-11-25

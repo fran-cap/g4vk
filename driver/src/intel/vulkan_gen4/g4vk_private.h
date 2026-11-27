@@ -1692,6 +1692,16 @@ bool g4vk_nir_drop_vs_outputs(struct nir_shader *nir, uint64_t drop);
 bool g4vk_nir_flat_fs_inputs(struct nir_shader *nir, uint64_t flat);
 bool g4vk_nir_defer_loop_demotes(struct nir_shader *nir);
 
+/* g4vk_nir_flatten.c: control flow that fits the EU mask stacks (open item
+ * 17).  @level 1: if-conversion; 2: also state machines for the nodes that
+ * are too deep; 3: the whole entry point as one state machine.  Returns the
+ * number of state machines built.
+ */
+#define G4VK_FLATTEN_LEVELS 3
+unsigned g4vk_nir_flatten_cf(struct nir_shader *nir, unsigned level);
+void g4vk_nir_cf_depth(struct nir_shader *nir, unsigned *if_depth,
+                       unsigned *loop_depth);
+
 /* g4vk_nir_lower.c: returns NULL, or what the shader uses that is refused. */
 const char *g4vk_nir_lower_descriptors(struct nir_shader *nir,
                                        const struct vk_shader_compile_info *info,
