@@ -161,6 +161,7 @@ are written with zeros and marked defined.
 | `vs-spvasm`, `fs-spvasm` | - | instead of GLSL: SPIR-V assembly for `spirv-as` |
 | `push` | none | repeats: `<f32\|i32\|u32> v1 v2 ...`, appended in order from push-constant offset 0, 4 bytes per value |
 | `simd` | `both` | `8`, `16` or `both` (`both` adds the SIMD_MISMATCH differential) |
+| `samples` | `1` | `1` or `4`: a 4-sample colour attachment resolved into the target (float or normalized formats). The replay draws the driver's 2W x 2H surface and writes its 2x2 average, so both images are the resolved target |
 | `tolerance` | `exact` for integer targets, `unorm 1` for UNORM, `rel 2^-18` for float | `exact`, `unorm N` (LSBs), `abs X`, `rel X`, `ulp N` |
 | `probe` | none | repeats: `x,y = r,g,b,a`; absolute expectation for one pixel, checked against lavapipe and the simulator |
 | `expect` | - | `pass`, `fail` (image differs from lavapipe), `check <ID>`, `status <S>` |

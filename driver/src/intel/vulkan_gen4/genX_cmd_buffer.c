@@ -146,3 +146,26 @@ genX(cmd_buffer_query_write)(struct g4vk_cmd_buffer *cmd, struct g4vk_bo *bo,
       pc.ImmediateData = imm;
    }
 }
+
+void
+genX(cmd_buffer_query_timestamp)(struct g4vk_cmd_buffer *cmd,
+                                 struct g4vk_bo *bo, uint32_t offset,
+                                 bool flush)
+{
+   genX(cmd_buffer_ensure_render_context)(cmd);
+   /* The post-sync value is captured "at the moment all primitives parsed
+    * prior to the synchronization commands have been completely rendered"
+    * (PRM G45 Vol. 2, 2.8.3.1); MI_FLUSH also waits for the BLT commands
+    * of the ring (docs/research/07 D10), which are not primitives.
+    */
+   if (flush)
+      g4vk_emit_mi_flush(cmd, false);
+   /* Write Cache Flush and Depth Stall off for TIMESTAMP (PIPE_CONTROL
+    * programming notes); GGTT destination as crocus on Gen4/5.
+    */
+   g4vk_emit(cmd, GENX(PIPE_CONTROL), pc) {
+      pc.PostSyncOperation = WriteTimestamp;
+      pc.DestinationAddressType = DAT_GGTT;
+      pc.Address = g4vk_rw(bo, offset);
+   }
+}

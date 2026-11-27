@@ -507,11 +507,13 @@ get_properties(const struct g4vk_physical_device *pdevice,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxSampleMaskWords = 1,
 
-      /* Timestamps are not offered yet (timestampValidBits = 0); the period
-       * is still the real one from devinfo.
+      /* Timestamp queries (g4vk_query.c): the G4X TIMESTAMP register
+       * shifted right by 20 counts quarter nanoseconds (PRM G45 Vol. 1a
+       * 8.16.11; devinfo's 12.5 MHz is the Gen5+ rate).  The one queue
+       * family is graphics and compute, with 44 valid bits (>= 36).
        */
-      .timestampComputeAndGraphics = false,
-      .timestampPeriod = 1000000000.0f / devinfo->timestamp_frequency,
+      .timestampComputeAndGraphics = true,
+      .timestampPeriod = 0.25f,
 
       /* VS gl_ClipDistance through the Gen4 CLIP kernel (genX_draw.c). */
       .maxClipDistances = 8,
@@ -889,7 +891,7 @@ g4vk_GetPhysicalDeviceQueueFamilyProperties2(
                           pQueueFamilyProperties, pQueueFamilyPropertyCount);
 
    /* One render ring.  Vulkan requires a graphics+compute family; compute
-    * is planned on the CPU.  Timestamps are not offered yet.
+    * runs on the CPU.  Timestamps: bits 63:20 of the TIMESTAMP register.
     */
    vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
       p->queueFamilyProperties = (VkQueueFamilyProperties) {
@@ -897,7 +899,7 @@ g4vk_GetPhysicalDeviceQueueFamilyProperties2(
                        VK_QUEUE_COMPUTE_BIT |
                        VK_QUEUE_TRANSFER_BIT,
          .queueCount = 1,
-         .timestampValidBits = 0,
+         .timestampValidBits = 44,
          .minImageTransferGranularity = { 1, 1, 1 },
       };
 

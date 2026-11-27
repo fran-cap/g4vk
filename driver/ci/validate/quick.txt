@@ -36,6 +36,11 @@ deqp query      dEQP-VK\.query_pool\.occlusion_query\..*              4
 deqp sync       dEQP-VK\.synchronization\.op\.single_queue\..*        40
 deqp ubo        dEQP-VK\.ubo\..*                                      40
 deqp binding    dEQP-VK\.binding_model\.shader_access\..*             40
+# gap-rest: timestamp writes (PIPE_CONTROL post-sync) and the derivative
+# lowering under 4x (txd from logical gradients).
+deqp tstamp     dEQP-VK\.pipeline\.monolithic\.timestamp\..*          20
+deqp mvquery    dEQP-VK\.multiview\.queries\..*                       4
+deqp deriv4x    dEQP-VK\.glsl\.derivate\..*msaa4.*                    2
 # Dynamic offsets: an input of the dirty tracking no g4bench class changes.
 deqp dynoff     dEQP-VK\.pipeline\.monolithic\.dynamic_offset\..*     20
 

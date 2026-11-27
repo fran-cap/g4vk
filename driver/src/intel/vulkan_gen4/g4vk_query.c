@@ -11,10 +11,17 @@
  * workaround of docs/research/07 B3).  Each query is a 32-byte slot
  * { u64 begin, u64 end, u64 available, u64 pad } of the pool's BO.
  *
+ * Timestamp queries: vkCmdWriteTimestamp is a PIPE_CONTROL with the
+ * TIMESTAMP post-sync write into the slot's second word, then the
+ * availability write.  On the G4X (DevCTG) bits 63:20 of the register
+ * count quarter nanoseconds and bits 19:0 are zero (PRM G45 Vol. 1a
+ * 8.16.11; i915 g4x_read_clock_frequency), so the result is the register
+ * shifted right by 20: timestampValidBits 44, timestampPeriod 0.25.
+ *
  * vkCmdCopyQueryPoolResults is a CPU job: it runs once everything recorded
- * before it has executed.  Pipeline statistics and timestamp queries are
- * not offered (pipelineStatisticsQuery off, timestampValidBits 0): their
- * pools are objects only and their commands are refused.
+ * before it has executed.  Pipeline statistics queries are not offered
+ * (pipelineStatisticsQuery off): their pools are objects only and their
+ * commands are refused.
  */
 
 #include "g4vk_private.h"
@@ -58,7 +65,8 @@ g4vk_CreateQueryPool(VkDevice _device,
    if (pool == NULL)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   if (pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION) {
+   if (pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION ||
+       pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP) {
       VkResult result =
          g4vk_bo_create(device, (uint64_t)pCreateInfo->queryCount *
                                 QUERY_SLOT_SIZE, &pool->bo);
@@ -96,7 +104,7 @@ cmd_check_pool(struct g4vk_cmd_buffer *cmd, const struct g4vk_query_pool *pool)
 {
    if (pool->bo != NULL)
       return true;
-   mesa_loge("g4vk: queries other than occlusion are not implemented");
+   mesa_loge("g4vk: pipeline statistics queries are not implemented");
    vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
    return false;
 }
@@ -180,8 +188,26 @@ g4vk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
                         uint32_t query)
 {
    VK_FROM_HANDLE(g4vk_cmd_buffer, cmd, commandBuffer);
-   mesa_loge("g4vk: timestamps are not implemented (timestampValidBits 0)");
-   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+   VK_FROM_HANDLE(g4vk_query_pool, pool, queryPool);
+   if (!cmd_check_pool(cmd, pool))
+      return;
+   /* TOP_OF_PIPE may latch at once; every later stage waits for the work
+    * recorded before it, BLT copies included.
+    */
+   const bool flush = (stage & ~VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) != 0;
+   const uint32_t base = query * QUERY_SLOT_SIZE;
+   gfx45_cmd_buffer_query_timestamp(cmd, pool->bo, base + 8, flush);
+   gfx45_cmd_buffer_query_write(cmd, pool->bo, base + 16, false, 1);
+   /* Multiview: one query per view of the subpass; the first holds the
+    * timestamp and the others zero (the first of the two behaviours the
+    * spec allows for vkCmdWriteTimestamp in a multiview render pass).
+    */
+   const uint32_t views = util_bitcount(cmd->state.rendering.view_mask);
+   for (uint32_t v = 1; v < views && query + v < pool->vk.query_count; v++) {
+      const uint32_t b = (query + v) * QUERY_SLOT_SIZE;
+      gfx45_cmd_buffer_query_write(cmd, pool->bo, b + 8, false, 0);
+      gfx45_cmd_buffer_query_write(cmd, pool->bo, b + 16, false, 1);
+   }
 }
 
 /* Writes query @q's result (and availability) at @dst per @flags.
@@ -193,7 +219,8 @@ write_result(const struct g4vk_query_pool *pool, uint32_t q, void *dst,
 {
    const uint64_t *slot = query_slot(pool, q);
    const bool available = slot[2] != 0;
-   const uint64_t value = slot[1] - slot[0];
+   const uint64_t value = pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP ?
+                          slot[1] >> 20 : slot[1] - slot[0];
    const bool write = available || (flags & VK_QUERY_RESULT_PARTIAL_BIT);
    if (flags & VK_QUERY_RESULT_64_BIT) {
       uint64_t *d = dst;

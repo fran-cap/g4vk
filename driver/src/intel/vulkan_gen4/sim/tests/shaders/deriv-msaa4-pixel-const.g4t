@@ -1,0 +1,33 @@
+# Derivatives of a function that is constant over each logical pixel, at
+# 4 samples.  The 4x emulation runs the FS per sample on a surface of twice
+# the size, so the subspan the EU differences is the four samples of one
+# pixel: before the logical-derivative lowering (g4vk_nir_msaa.c) this gave
+# 0, the defect behind dEQP-VK.glsl.derivate.*.texture.msaa4.* (NEAREST
+# texels).  Vulkan differences neighbouring fragments (vkspec 1.1 15.5).
+# f(x, y) = g(x) + h(y) is separable, so the fine and coarse quad values
+# agree and lavapipe's coarse derivatives are an exact reference.
+# g = 0, 0.5, 2, 0.5, 0, 0.5, 2, 0.5, ...; h = 0, 0.25, 1, 0.25, 1, 1.25, 0, 1.25.
+name: deriv-msaa4-pixel-const
+kind: shader
+origin: driver/STATUS.md "Multisampling", derivatives at the logical pixel; vkspec 1.1 15.5 Derivative Operations
+target: 16x16 r32g32b32a32_sfloat
+samples: 4
+vs: fullscreen
+fs: |
+  #version 450
+  layout(location = 0) out vec4 o;
+  void main()
+  {
+     int ix = int(gl_FragCoord.x);
+     int iy = int(gl_FragCoord.y);
+     float f = float((ix * ix) & 7) * 0.5 + float((iy * 3) & 5) * 0.25;
+     o = vec4(dFdx(f), dFdy(f), fwidth(f), dFdxFine(f) + dFdyCoarse(f));
+  }
+tolerance: exact
+probe: 0,0 = 0.5,0.25,0.75,0.75
+probe: 1,1 = 0.5,0.25,0.75,0.75
+probe: 3,2 = -1.5,-0.75,2.25,-2.25
+probe: 5,7 = 0.5,1.25,1.75,1.75
+probe: 14,13 = -1.5,0.25,1.75,-1.25
+expect: pass
+expect-with: INTEL_SIMD_DEBUG=fs8 -> pass
