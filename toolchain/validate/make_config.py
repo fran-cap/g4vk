@@ -11,6 +11,11 @@ line, '#' starts a comment:
     g4bench NAME  [VAR=VALUE ...] ARGS...
         one g4bench run with ARGS (environment VAR=VALUE; G4B_WARMUP=0
         unless given)
+    perfvfy NAME  [VAR=VALUE ...] ARGS...
+    depthlayer NAME [VAR=VALUE ...] ARGS...
+        one driver/tools/perfvfy or driver/tools/depthlayer run with ARGS
+        (VFY_IGNORE_IMAGE=1: the shim renders nothing, so their image
+        checks only report)
 
 Writes the JSON configuration on stdout; exit 1 on a malformed line or a
 deqp line that matches no case.
@@ -31,7 +36,7 @@ def main():
     ap = argparse.ArgumentParser()
     for a in ("cases", "mustpass", "only", "modes", "out", "work", "check",
               "waivers", "crashes", "shim", "icd", "lib", "deqp", "deqp-dir",
-              "g4bench", "debug-a"):
+              "g4bench", "perfvfy", "depthlayer", "debug-a"):
         ap.add_argument("--" + a, default="")
     ap.add_argument("--chunk", type=int, default=150)
     ap.add_argument("--jobs", type=int, default=2)
@@ -68,16 +73,21 @@ def main():
                         continue
                     workloads.append({"name": name, "argv": deqp_argv, "cwd": a.deqp_dir,
                                       "cases": cases[i:i + a.chunk]})
-            elif s[0] == "g4bench" and len(s) >= 3:
-                name = "g4bench-" + s[1]
+            elif s[0] in ("g4bench", "perfvfy", "depthlayer") and len(s) >= 3:
+                name = s[0] + "-" + s[1]
                 if only and not only.search(name):
                     continue
-                env = {"G4B_WARMUP": "0"}
+                prog = getattr(a, s[0])
+                if not prog:
+                    print("%s:%d: no %s binary" % (a.cases, n, s[0]), file=sys.stderr)
+                    bad = True
+                    continue
+                env = {"G4B_WARMUP": "0"} if s[0] == "g4bench" else {"VFY_IGNORE_IMAGE": "1"}
                 rest = s[2:]
                 while rest and re.fullmatch(r"[A-Z0-9_]+=\S*", rest[0]):
                     k, v = rest.pop(0).split("=", 1)
                     env[k] = v
-                workloads.append({"name": name, "argv": [a.g4bench] + rest,
+                workloads.append({"name": name, "argv": [prog] + rest,
                                   "env": env, "min_draws": 1})
             else:
                 print("%s:%d: malformed line" % (a.cases, n), file=sys.stderr)

@@ -91,6 +91,7 @@ g4vk_files = files(
   'g4vk_genX.h',
   'g4vk_image.c',
   'g4vk_memory.c',
+  'g4vk_nir_flatten.c',
   'g4vk_nir_lower.c',
   'g4vk_nir_msaa.c',
   'g4vk_nir_tex.c',

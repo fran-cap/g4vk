@@ -382,9 +382,11 @@ emit_samplers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    if (map->sampler_count == 0)
       return true;
 
-   /* Cube views sampled as 2D arrays (cube_view_as_array) need CLAMP, not
-    * the CUBE address mode; a shader with one uses CLAMP for all its cube
-    * samplers (the sampler and texture of a lookup are not paired here).
+   /* Cube views sampled as 2D arrays (cube_view_as_array) need CLAMP, the
+    * native cube layout CUBE (seamless); a shader with one of the former
+    * bound uses CLAMP for all its cube samplers (the sampler and texture of
+    * a lookup are not paired here), and its native cubes then filter
+    * without crossing face edges.
     */
    bool cube_as_array = false;
    if ((map->flags & G4VK_SHADER_TEX_EMU) && ds->internal_tex_ss == 0) {
@@ -563,12 +565,17 @@ pack_sampler(struct g4vk_cmd_buffer *cmd, uint32_t *dw,
          samp.SamplerDisable = true;
          continue;
       }
-      const bool min_linear = s->min_filter == VK_FILTER_LINEAR;
-      const bool mag_linear = s->mag_filter == VK_FILTER_LINEAR;
+      /* Lookups the emulation reads with ld only (G4VK_SAMPLER_USED_FETCH):
+       * the filters are not used, NEAREST keeps the state within what the
+       * G45 can filter (24/32-bit depth formats).
+       */
+      const bool fetch = used & G4VK_SAMPLER_USED_FETCH;
+      const bool min_linear = !fetch && s->min_filter == VK_FILTER_LINEAR;
+      const bool mag_linear = !fetch && s->mag_filter == VK_FILTER_LINEAR;
       samp.MinModeFilter = min_linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST;
       samp.MagModeFilter = mag_linear ? MAPFILTER_LINEAR : MAPFILTER_NEAREST;
       samp.MaximumAnisotropy = RATIO21;
-      if (s->anisotropy_enable && s->max_anisotropy >= 2.0f) {
+      if (!fetch && s->anisotropy_enable && s->max_anisotropy >= 2.0f) {
          /* crocus_upload_sampler_state(). */
          if (min_linear)
             samp.MinModeFilter = MAPFILTER_ANISOTROPIC;
@@ -578,22 +585,23 @@ pack_sampler(struct g4vk_cmd_buffer *cmd, uint32_t *dw,
             MIN2(((uint32_t)s->max_anisotropy - 2) / 2, RATIO161);
       }
       samp.MipModeFilter =
-         s->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? MIPFILTER_LINEAR
+         !fetch && s->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR ? MIPFILTER_LINEAR
                                                          : MIPFILTER_NEAREST;
       samp.TCXAddressControlMode = translate_wrap(s->vk.address_mode_u);
       samp.TCYAddressControlMode = translate_wrap(s->vk.address_mode_v);
       samp.TCZAddressControlMode = translate_wrap(s->vk.address_mode_w);
       if (used & G4VK_SAMPLER_USED_CUBE) {
-         /* Vulkan cube sampling is seamless and ignores the address
-          * modes; before Haswell only CUBE and CLAMP are valid for cube
-          * maps, the same on all three coordinates (crocus
-          * SAMP_CUBE_CUBE / SAMP_CUBE_CLAMP).  Measured on G45: REPEAT
-          * on a cube hangs, and so does CUBE with a shadow compare
-          * (artifacts/m5a/hangs/shadow-cube-d24s8), so compare samplers
-          * use CLAMP: no filtering across faces for those.
+         /* Vulkan cube sampling is seamless and ignores the address modes;
+          * before Haswell only CUBE and CLAMP are valid for cube maps, the
+          * same on all three coordinates (crocus SAMP_CUBE_CUBE /
+          * SAMP_CUBE_CLAMP).  Measured on G45: REPEAT on a cube hangs, and
+          * so does CUBE with a shadow compare.  Native cube-layout views
+          * use CUBE.  CLAMP: cube views sampled as 2D arrays (inside a
+          * face; the edges are filtered in the shader, g4vk_nir_tex.c) and
+          * the fetch class (texels read by direction on the native layout,
+          * always inside the face the direction selects).
           */
-         const uint32_t mode = s->compare_enable || cube_as_array ?
-                               TCM_CLAMP : TCM_CUBE;
+         const uint32_t mode = fetch || cube_as_array ? TCM_CLAMP : TCM_CUBE;
          samp.TCXAddressControlMode = mode;
          samp.TCYAddressControlMode = mode;
          samp.TCZAddressControlMode = mode;
@@ -627,12 +635,16 @@ pack_sampler(struct g4vk_cmd_buffer *cmd, uint32_t *dw,
          samp.VAddressMagFilterRoundingEnable = true;
          samp.RAddressMagFilterRoundingEnable = true;
       }
-      if (s->compare_enable)
+      if (s->compare_enable && !fetch)
          samp.ShadowFunction = translate_shadow_func(s->compare_op);
       samp.LODPreClampEnable = true;
-      samp.MinLOD = CLAMP(s->min_lod, 0.0f, 13.0f);
-      samp.MaxLOD = CLAMP(s->max_lod, 0.0f, 13.0f);
-      samp.TextureLODBias = CLAMP(s->mip_lod_bias, -16.0f, 15.0f);
+      /* The fetch class reads texels at the LOD the shader computed
+       * (sample_l of the native cube layout, g4vk_nir_tex.c native_fetch;
+       * ld ignores the sampler): no bias, no clamp.
+       */
+      samp.MinLOD = fetch ? 0.0f : CLAMP(s->min_lod, 0.0f, 13.0f);
+      samp.MaxLOD = fetch ? 13.0f : CLAMP(s->max_lod, 0.0f, 13.0f);
+      samp.TextureLODBias = fetch ? 0.0f : CLAMP(s->mip_lod_bias, -16.0f, 15.0f);
    }
 }
 
@@ -685,12 +697,25 @@ emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
           * G45 in a depth-only draw (measured; artifacts/m5a/hangs).
           */
          const struct g4vk_image *dsi = r->ds.image;
+         uint32_t ds_level = r->ds.level;
+         uint32_t ds_layer = r->ds.layer + r->layer_offset;
+         /* A depth layer redirected to its layer-0 temporary
+          * (ds_redirect_begin): the depth buffer is the temporary at level
+          * 0, element 0 (emit_framebuffer), and so is the null surface.
+          */
+         for (uint32_t d = 0; dsi != NULL && d < r->ds_redirect_count; d++) {
+            if (r->ds_redirect[d].layer == ds_layer) {
+               dsi = r->ds_redirect[d].temp;
+               ds_level = 0;
+               ds_layer = 0;
+               break;
+            }
+         }
          struct isl_surf face;
          uint64_t face_off;
          uint32_t fx, fy;
          if (dsi != NULL &&
-             face_image_surf(isl_dev, dsi, r->ds.level,
-                             r->ds.layer + r->layer_offset, &face,
+             face_image_surf(isl_dev, dsi, ds_level, ds_layer, &face,
                              &face_off, &fx, &fy)) {
             /* Depth on a cube face: a single-image 2D depth buffer at
              * the tile of the face, grown by the position of the face in
@@ -717,9 +742,8 @@ emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                                                 g4vk_rendering_scale(r),
                                                 MAX2(r->height, 1) *
                                                 g4vk_rendering_scale(r), 1),
-                                .levels = dsi ? r->ds.level : 0,
-                                .minimum_array_element = dsi ?
-                                   r->ds.layer + r->layer_offset : 0);
+                                .levels = dsi ? ds_level : 0,
+                                .minimum_array_element = dsi ? ds_layer : 0);
          }
          null_ss = ss_off[i];
          continue;

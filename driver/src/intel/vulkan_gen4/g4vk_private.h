@@ -48,6 +48,7 @@
 #include "compiler/elk/elk_compiler.h"
 
 #include "g4vk_bo.h"
+#include "g4vk_nir_tex.h"
 #include "g4vk_stats.h"
 
 struct pipe_context;
@@ -162,6 +163,19 @@ struct g4vk_queue {
     */
    struct g4vk_execbuf exec;
    struct util_dynarray units;     /* one per execbuf, g4vk_queue.c */
+
+   /* UBO range push (g4vk_queue.c run_ubo_pushes): the source ranges whose
+    * cache lines the copies of the current segment have flushed already,
+    * by a hash of (BO, offset, size); an entry counts only while its stamp
+    * is ubo_flush_stamp, which every segment's copies advance.
+    */
+   struct {
+      const struct g4vk_bo *bo;
+      uint64_t offset;
+      uint32_t copy;
+      uint32_t stamp;
+   } ubo_flushed[64];
+   uint32_t ubo_flush_stamp;
 };
 
 /* ------------------------------------------------------------------------
@@ -228,13 +242,15 @@ struct g4vk_variant {
  * first and must stay below 32.
  */
 #define G4VK_MAX_STAGE_SURFACES  64
-/* SAMPLER_STATE entries of a stage: one per (sampler, dimensionality class)
- * plus the internal one, at most 16 * 3 + 1 within the claimed
+/* SAMPLER_STATE entries of a stage: one per (sampler, lookup class) plus
+ * the internal one.  The classes are cube, 1D, other, and the fetch
+ * classes of the texture emulation (fetch, fetch cube; g4vk_nir_lower.c
+ * lower_tex): at most 16 * 5 + 1 = 81 within the claimed
  * maxPerStageDescriptorSamplers of 16.  The message's Sampler Index has 4
  * bits; entries from 16 on are reached through the header's Sampler State
  * Pointer (driver/patches/0005).
  */
-#define G4VK_MAX_STAGE_SAMPLERS  64
+#define G4VK_MAX_STAGE_SAMPLERS  96
 /* Samplers of the application in one stage (maxPerStageDescriptorSamplers):
  * the slots of the per-sampler variant key (g4vk_tex_key samp/lod and the
  * unnormalized mask), shared by the entries of one sampler.
@@ -272,10 +288,15 @@ enum g4vk_bind_kind {
 #define G4VK_SAMPLER_USED_CUBE   (1u << 0)
 #define G4VK_SAMPLER_USED_1D     (1u << 1)
 #define G4VK_SAMPLER_USED_OTHER  (1u << 2)
-#define G4VK_SAMPLER_USED_MASK   0x7u
+/* Read with ld only by the emulation (gathers, depth compares of cube and
+ * array textures): NEAREST filters (pack_sampler).
+ */
+#define G4VK_SAMPLER_USED_FETCH  (1u << 3)
+#define G4VK_SAMPLER_USED_MASK   0xfu
 /* Bits 15:8 of a sampler entry's flags: its key slot (first-use order of
  * the application's samplers, < G4VK_MAX_SAMPLER_SLOTS), or
- * G4VK_SAMPLER_SLOT_NONE for the internal sampler.
+ * G4VK_SAMPLER_SLOT_NONE for the internal sampler.  The fetch-class entry
+ * of a sampler shares its slot.
  */
 #define G4VK_SAMPLER_SLOT_SHIFT  8
 #define G4VK_SAMPLER_SLOT_NONE   0xffu
@@ -326,17 +347,14 @@ g4vk_sampler_key_slot(const struct g4vk_bind_map *map, uint32_t entry)
  */
 #define G4VK_SHADER_TEX_EMU        (1u << 1)
 
-/* Driver texture state of a variant key: G4VK_IB_SAMPLER_* and G4VK_TS_*
- * by sampler key slot (g4vk_sampler_key_slot), G4VK_IB_TEX_* and G4VK_TX_*
- * by binding-table index.  (Not in elk's gfx6_gather_wa: that is a PACKED
- * enum, one byte.)
+/* struct g4vk_tex_key and its G4VK_IB_* / G4VK_TS_* / G4VK_TX_* bits are in
+ * g4vk_nir_tex.h (shared with the lowering-equivalence harness).
  */
-struct g4vk_tex_key {
-   uint32_t samp[G4VK_MAX_SAMPLER_SLOTS];
-   uint32_t tex[ELK_MAX_SAMPLERS];
-   /* G4VK_SHADER_TEX_EMU: mipLodBias, minLod, maxLod by sampler key slot. */
-   float lod[G4VK_MAX_SAMPLER_SLOTS][3];
-};
+static_assert(G4VK_TEX_KEY_SLOTS == ELK_MAX_SAMPLERS, "texture key slots");
+static_assert(G4VK_TEX_KEY_LOD_SLOTS == G4VK_MAX_SAMPLER_SLOTS,
+              "texture key sampler slots");
+static_assert(G4VK_TEX_KEY_ENTRIES == G4VK_MAX_STAGE_SAMPLERS,
+              "texture key sampler entries");
 
 /* The draw-time VS variant key.  Hashed as bytes: memset it. */
 struct g4vk_vs_key {
@@ -378,12 +396,6 @@ struct g4vk_fs_key {
  * image on its 2W x 2H surface.
  */
 const char *g4vk_nir_lower_ms_tex(nir_tex_instr *tex, bool *removed);
-
-/* g4vk_nir_tex.c: NULL, or what the sampler state does not allow. */
-const char *g4vk_nir_lower_tex_emu(nir_shader *nir,
-                                   const struct elk_sampler_prog_key_data *key,
-                                   const struct g4vk_tex_key *gk,
-                                   const struct g4vk_bind_map *map);
 
 /* g4vk_nir_msaa.c */
 bool g4vk_nir_lower_fs_msaa(nir_shader *nir, const struct g4vk_fs_key *key);
@@ -728,13 +740,14 @@ struct g4vk_image_view {
 VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_image_view, vk.base, VkImageView,
                                VK_OBJECT_TYPE_IMAGE_VIEW)
 
-/* Gen4 cube-compatible images have the 3D-like layout (isl GFX4_3D; G45
- * PRM Vol. 1a 6.17.4.1: "stored in the same way as 3D surfaces ... the
- * depth is ... not reduced for each MIP"), so Minimum Array Element of a 2D
- * render target or depth buffer does not address their faces.  A face is
- * rendered through a single-image surface at its tile plus intra-tile X/Y
- * offsets, as crocus does for Gen4 cube render targets (crocus_state.c
- * emit_surface_state, adjust_surf).  Returns false for other images.
+/* The Gen4 cube layout (isl GFX4_3D for a 2D image with
+ * ISL_SURF_USAGE_CUBE_BIT; G45 PRM Vol. 1a 6.17.4.1: "stored in the same
+ * way as 3D surfaces ... the depth is ... not reduced for each MIP") cannot
+ * be addressed by Minimum Array Element: a face is rendered through a
+ * single-image surface at its tile plus intra-tile X/Y offsets, as crocus
+ * does for Gen4 cube render targets (crocus_state.c emit_surface_state,
+ * adjust_surf).  Only images that g4vk_image_native_cube() names have
+ * that layout.
  */
 static inline bool
 face_image_surf(const struct isl_device *isl_dev,
@@ -750,9 +763,19 @@ face_image_surf(const struct isl_device *isl_dev,
    return true;
 }
 
-/* A cube view of an image with the 2D-array layout (not a 6-layer
- * cube-compatible one): sampled as a 2D array with the face selected in
- * the shader (g4vk_nir_tex.c, G4VK_TX_CUBE_ARRAY).
+/* Whether @image has the native Gen4 cube layout: cube-compatible, six
+ * layers of square power-of-two faces, a colour format neither integer
+ * nor compressed (g4vk_CreateImage).
+ */
+static inline bool
+g4vk_image_native_cube(const struct g4vk_image *image)
+{
+   return image->surf.usage & ISL_SURF_USAGE_CUBE_BIT;
+}
+
+/* A cube view of an image with the 2D-array layout (every cube-compatible
+ * image but the native ones): sampled as a 2D array with the face selected
+ * in the shader (g4vk_nir_tex.c, G4VK_TX_CUBE_ARRAY).
  */
 static inline bool
 cube_view_as_array(const struct g4vk_image_view *view)
@@ -761,7 +784,7 @@ cube_view_as_array(const struct g4vk_image_view *view)
       container_of(view->vk.image, struct g4vk_image, vk);
    return (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
            view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) &&
-          !(image->surf.usage & ISL_SURF_USAGE_CUBE_BIT);
+          !g4vk_image_native_cube(image);
 }
 
 /* g4vk_image.c: the SURFACE_STATE of @view sampled or, @input_attachment,
@@ -993,6 +1016,9 @@ struct g4vk_attachment {
    VkResolveModeFlagBits resolve_mode;
 };
 
+/* maxMultiviewViewCount: a redirected depth layer per view. */
+#define G4VK_MAX_DS_REDIRECTS 6
+
 struct g4vk_rendering {
    bool active;
    VkRect2D area;
@@ -1023,6 +1049,17 @@ struct g4vk_rendering {
     * LOD / Minimum Array Element (computed depth refused: genX_draw.c).
     */
    bool ds_native_select;
+   /* Depth layers (ds.layer + layer offset) that application draws with a
+    * pixel shader computing depth render through a single-level,
+    * single-layer temporary instead (STATUS open item 16; genX_draw.c
+    * ds_redirect_begin): copied in before the first such draw, copied back
+    * when the rendering ends or suspends.  One per view at most.
+    */
+   uint32_t ds_redirect_count;
+   struct {
+      uint32_t layer;
+      struct g4vk_image *temp;
+   } ds_redirect[G4VK_MAX_DS_REDIRECTS];
    /* Sample count of the attachments (1 or 4).  A 4-sample rendering is
     * done at twice the width and height on the 2W x 2H surfaces of its
     * images (g4vk_image.c); width, height, area and every rectangle stay
@@ -1150,6 +1187,36 @@ struct g4vk_ubo_push {
    uint32_t alias_gen;
 };
 
+/* Adaptive UBO push (genX_draw.c "Adaptive UBO push"), per command buffer,
+ * reset at every recording.  Costs in ns.
+ */
+struct g4vk_ubo_adapt {
+   /* The shaders bound have UBO push candidates and the choice is on. */
+   bool active;
+   /* Mode for small draws: pull.  Big draws always push. */
+   bool pull;
+   /* The draw being prepared uses the pull variants by this choice (read by
+    * ubo_push_mask; changing it sets G4VK_DIRTY_DESC).
+    */
+   bool cur_pull;
+   /* The previous candidate draw was big (class changes cost a switch). */
+   bool last_big;
+   /* sig holds a source of this recording (the first one costs nothing:
+    * a recording's first draw writes a CURBE in either variant).
+    */
+   bool have_sig;
+   /* Source signature of the last small draw after a descriptor change,
+    * and the last few distinct ones (a source seen again costs a CURBE
+    * reload, not a new CURBE: emit_curbe's MRU).
+    */
+   uint64_t sig;
+   uint64_t recent[4];
+   uint32_t recent_next;
+   uint32_t switches;          /* class changes since the last fold */
+   uint64_t pend_verts;        /* small-draw vertices since the last fold */
+   uint64_t push_ns, pull_ns, switch_ns;   /* decayed estimates */
+};
+
 /* The 3D state the last draw left in the batch, for the draw state cache
  * (genX_draw.c): the offsets in the current state BO of the last emitted
  * copy of each group and, for the compare, the packed bytes and relocation
@@ -1162,6 +1229,8 @@ struct g4vk_ubo_push {
 #define G4VK_EMIT_VP          (1u << 2)
 #define G4VK_EMIT_UNITS       (1u << 3)
 #define G4VK_EMIT_CURBE       (1u << 4)
+/* Earlier CURBE contents kept for reuse (g4vk_gfx_emitted::curbe_mru). */
+#define G4VK_CURBE_MRU        4
 #define G4VK_EMIT_CC_COLOR    (1u << 5)
 #define G4VK_EMIT_BIAS_CLAMP  (1u << 6)
 #define G4VK_EMIT_VE          (1u << 7)
@@ -1213,6 +1282,18 @@ struct g4vk_gfx_emitted {
    /* Last CURBE contents, curbe_len units of 16 dwords (G4VK_EMIT_CURBE). */
    uint32_t curbe, curbe_len;
    uint32_t curbe_data[32 * 16];
+   /* Earlier CURBE contents of this epoch (genX_draw.c emit_curbe): a
+    * draw whose contents equal one of them points CONSTANT_BUFFER at it
+    * instead of writing a new copy.  Valid while epoch equals
+    * bind_cache.epoch (g4vk_cmd_buffer_invalidate_gfx: one state BO, one
+    * execbuf); round-robin replacement.
+    */
+   struct {
+      uint64_t epoch;                 /* 0: never filled */
+      uint32_t offset, len;
+      uint32_t data[32 * 16];
+   } curbe_mru[G4VK_CURBE_MRU];
+   uint32_t curbe_mru_next;
    float blend_constants[4];        /* G4VK_EMIT_CC_COLOR */
    float bias_clamp;                /* G4VK_EMIT_BIAS_CLAMP */
    /* Packed 3DSTATE_VERTEX_ELEMENTS: header + 2 dwords per element, up to
@@ -1435,11 +1516,13 @@ struct g4vk_bind_cache {
 #define G4VK_DIRTY_STATS     (1u << 5)   /* state.occlusion_active != 0 */
 #define G4VK_DIRTY_BATCH     (1u << 6)
 #define G4VK_DIRTY_ALL       (1u << 7)
+/* The adaptive UBO push choice changed (genX_draw.c \"Adaptive UBO push\"). */
+#define G4VK_DIRTY_UBO_CHOICE (1u << 8)
 
 /* Storage of the application draw context (genX_draw.c struct app_draw;
  * the size is checked there).
  */
-#define G4VK_DRAW_CTX_QWORDS 512
+#define G4VK_DRAW_CTX_QWORDS 640
 
 /* The pipeline dynamic state in force (g4vk_shader.c
  * g4vk_cmd_set_dynamic_graphics_state).  A pipeline bind copies the
@@ -1507,6 +1590,10 @@ struct g4vk_cmd_buffer {
     * copies), struct g4vk_bo *, released at reset.
     */
    struct util_dynarray temp_bos;
+   /* Internal images on temporaries (the layer-0 depth temporaries of
+    * genX_draw.c ds_redirect_begin), struct g4vk_image *, freed at reset.
+    */
+   struct util_dynarray temp_images;
 
    /* struct g4vk_segment: empty when the command buffer was never split
     * (one execbuf), else every segment including the first.
@@ -1578,6 +1665,10 @@ struct g4vk_cmd_buffer {
        */
       bool ubo_push_in_force;
       uint32_t ubo_alias_gen;
+      /* The adaptive choice between the push and the pull variants of
+       * application draws (genX_draw.c "Adaptive UBO push").
+       */
+      struct g4vk_ubo_adapt ubo_adapt;
       /* G4VK_DEBUG=checkdirty: the draw-state groups compare against what
        * is in force instead of emitting (genX_draw.c check_draw).
        */
@@ -1839,6 +1930,16 @@ bool g4vk_nir_flat_fs_inputs(struct nir_shader *nir, uint64_t flat);
 bool g4vk_nir_lower_fs_clip_discard(struct nir_shader *nir, uint8_t mask);
 bool g4vk_nir_defer_loop_demotes(struct nir_shader *nir);
 
+/* g4vk_nir_flatten.c: control flow that fits the EU mask stacks (open item
+ * 17).  @level 1: if-conversion; 2: also state machines for the nodes that
+ * are too deep; 3: the whole entry point as one state machine.  Returns the
+ * number of state machines built.
+ */
+#define G4VK_FLATTEN_LEVELS 3
+unsigned g4vk_nir_flatten_cf(struct nir_shader *nir, unsigned level);
+void g4vk_nir_cf_depth(struct nir_shader *nir, unsigned *if_depth,
+                       unsigned *loop_depth);
+
 /* g4vk_nir_lower.c: returns NULL, or what the shader uses that is refused. */
 const char *g4vk_nir_lower_descriptors(struct nir_shader *nir,
                                        const struct vk_shader_compile_info *info,
@@ -1856,34 +1957,6 @@ enum isl_format g4vk_get_bc_emulated_format(VkFormat format);
 void g4vk_cmd_buffer_decode_bc(struct g4vk_cmd_buffer *cmd,
                                struct g4vk_image *image, uint32_t level,
                                uint32_t layer, uint32_t count);
-/* Integer border colours in the shader (genX_draw.c texture_key,
- * g4vk_shader.c apply_int_border), carried in struct g4vk_tex_key (until
- * M5b part 2 in elk's gfx6_gather_wa[], a one-byte PACKED enum that
- * dropped the texture bits, so the substitution never ran).  Per sampler
- * index: the
- * CLAMP_TO_BORDER axes and the border colour; per texture (binding-table)
- * index: integer format and channel count.
- */
-#define G4VK_IB_SAMPLER_AXES      0x7       /* bit c: axis c clamps to border */
-#define G4VK_IB_SAMPLER_KIND_SHIFT 3        /* 0 transparent black, 1 opaque
-                                             * black, 2 opaque white */
-#define G4VK_IB_SAMPLER_VALID     (1u << 5)
-#define G4VK_IB_TEX_CHANNELS_SHIFT 16       /* 1-4 */
-#define G4VK_IB_TEX_INT           (1u << 20)
-/* For shaders with G4VK_SHADER_TEX_EMU (g4vk_nir_tex.c), per sampler index:
- * compare op, address modes (3 bits per axis); per texture index: a
- * UNORM depth format (Dref clamped), and the channel count above for
- * every format.
- */
-#define G4VK_TS_CMP_OP_SHIFT      6         /* VkCompareOp */
-#define G4VK_TS_MAG_LINEAR        (1u << 10)  /* magFilter LINEAR */
-#define G4VK_TS_MIP_LINEAR        (1u << 12)  /* mipmapMode LINEAR */
-#define G4VK_TS_VALID             (1u << 13)
-#define G4VK_TX_DEPTH_UNORM       (1u << 19)
-#define G4VK_TS_WRAP_SHIFT        21        /* VkSamplerAddressMode u, v, w */
-#define G4VK_TX_CUBE_ARRAY        (1u << 30)  /* cube view sampled as 2D array */
-#define G4VK_TX_DEPTH             (1u << 31)  /* depth/stencil view: (D, 0, 0, 1) */
-
 /* The sampling swizzle of a format (see g4vk_formats.c), NULL if none. */
 const uint8_t *g4vk_format_swizzle(VkFormat vk_format);
 /* The format sampling/rendering uses for one aspect of @format. */

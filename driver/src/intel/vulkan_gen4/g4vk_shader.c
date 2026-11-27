@@ -45,6 +45,7 @@
 #include "util/u_math.h"
 #include "dev/intel_debug.h"
 #include "util/blob.h"
+#include "util/u_debug.h"
 #include "util/hash_table.h"
 #include "util/os_time.h"
 #include "util/ralloc.h"
@@ -439,10 +440,45 @@ set_ubo_ranges(struct elk_stage_prog_data *pd, const struct g4vk_shader *shader,
    }
 }
 
+/* @flatten: the control-flow flattening level for VS/FS (0: none;
+ * g4vk_nir_flatten.c), raised by variant_get while the generated code does
+ * not fit the mask stacks.
+ */
+/* g4vk_nir_lower_tex_emu() flags from G4VK_DEBUG (wrap() and the cube-array
+ * layer count create imod and udiv after g4vk_preprocess_nir ran
+ * nir_lower_idiv, so they are lowered the same way, and skipped the same
+ * way with G4VK_DEBUG=noidivlower).
+ */
+static uint32_t
+tex_emu_flags(void)
+{
+   return (likely(!(g4vk_debug & G4VK_DEBUG_NOIDIVLOWER)) ?
+           G4VK_TEX_EMU_LOWER_IDIV : 0) |
+          (unlikely(g4vk_debug & G4VK_DEBUG_CUBESOFT) ?
+           G4VK_TEX_EMU_CUBE_SOFT : 0);
+}
+
+/* g4vk_nir_lower_tex_emu() on a copy of the variant's texture key with the
+ * key slot of every SAMPLER_STATE entry of @map (g4vk_tex_key::entry_slot).
+ */
+static const char *
+lower_tex_emu(nir_shader *nir, const uint16_t *swizzles,
+              const struct g4vk_tex_key *key, const struct g4vk_bind_map *map)
+{
+   struct g4vk_tex_key gk = *key;
+   memset(gk.entry_slot, 0xff, sizeof(gk.entry_slot));
+   for (uint32_t i = 0; i < map->sampler_count; i++) {
+      const int slot = g4vk_sampler_key_slot(map, i);
+      if (slot >= 0)
+         gk.entry_slot[i] = slot + 1;
+   }
+   return g4vk_nir_lower_tex_emu(nir, swizzles, &gk, tex_emu_flags());
+}
+
 static const unsigned *
 variant_compile(struct g4vk_device *device, const struct variant_job *job,
                 void *mem_ctx, void **prog_data_out, size_t *prog_data_size,
-                uint32_t *program_size)
+                uint32_t *program_size, unsigned flatten)
 {
    const struct elk_compiler *compiler = device->physical->compiler;
    const struct intel_device_info *devinfo = &device->physical->info;
@@ -457,9 +493,8 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
       const struct g4vk_vs_key *g4_vs_key = job->key;
       const struct elk_vs_prog_key *vs_key = &g4_vs_key->elk;
       if (job->shader->bind.flags & G4VK_SHADER_TEX_EMU) {
-         const char *emu = g4vk_nir_lower_tex_emu(nir, &vs_key->base.tex,
-                                                  &g4_vs_key->tex,
-                                                  &job->shader->bind);
+         const char *emu = lower_tex_emu(nir, vs_key->base.tex.swizzles,
+                                         &g4_vs_key->tex, &job->shader->bind);
          if (emu != NULL) {
             mesa_loge("g4vk: vertex shader variant uses %s", emu);
             break;
@@ -484,6 +519,7 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
          var->data.location = VARYING_SLOT_EDGE;
          nir_store_var(&b, var, nir_imm_float(&b, 1.0f), 0x1);
       }
+      g4vk_nir_flatten_cf(nir, flatten);
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
       struct elk_vs_prog_data *pd = rzalloc(mem_ctx, struct elk_vs_prog_data);
@@ -517,9 +553,8 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
       const struct g4vk_fs_key *g4_key = job->key;
       const struct elk_fs_prog_key *fs_key = &g4_key->elk;
       if (job->shader->bind.flags & G4VK_SHADER_TEX_EMU) {
-         const char *emu = g4vk_nir_lower_tex_emu(nir, &fs_key->base.tex,
-                                                  &g4_key->tex,
-                                                  &job->shader->bind);
+         const char *emu = lower_tex_emu(nir, fs_key->base.tex.swizzles,
+                                         &g4_key->tex, &job->shader->bind);
          if (emu != NULL) {
             mesa_loge("g4vk: fragment shader variant uses %s", emu);
             break;
@@ -538,6 +573,7 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
       }
       g4vk_nir_lower_fs_msaa(nir, g4_key);
       g4vk_nir_zero_unwritten_inputs(nir, fs_key->input_slots_valid);
+      g4vk_nir_flatten_cf(nir, flatten);
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
       struct elk_fs_prog_data *pd = rzalloc(mem_ctx, struct elk_fs_prog_data);
@@ -603,8 +639,11 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
  * none (STATE_SIP 0).  `do` pushes LMask and CMask onto the loop stack,
  * `if`/`iff` push onto the if stack.  Measured: 36 nested loops in a
  * fragment shader hang the GPU (dEQP-VK.graphicsfuzz.
- * cov-dfdx-dfdy-after-nested-loops, three times).  Scans the generated
+ * cov-dfdx-dfdy-after-nested-loops, three times); IF depth 17 gives wrong
+ * results without a hang (hand kernel hw-k-iff17).  Scans the generated
  * Gen4 code for the deepest nesting; NULL if it fits, else a description.
+ * A variant that does not fit is compiled again with flattened control
+ * flow (variant_get, g4vk_nir_flatten.c).
  * elk compacts G4X code: an instruction with CmptCtrl (bit 29) set is 8
  * bytes, else 16; the hardware opcode is bits 6:0 in both forms.
  */
@@ -669,31 +708,74 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
    void *prog_data = NULL;
    size_t prog_data_size = 0;
    uint32_t program_size = 0;
-   const int64_t compile_start = unlikely(g4vk_perf) ? os_time_get_nano() : 0;
-   const unsigned *program =
-      variant_compile(device, job, mem_ctx, &prog_data, &prog_data_size,
-                      &program_size);
-   g4vk_stat_dev(device, variant_compiles, 1);
-   g4vk_stat_dev(device, compile_ns, os_time_get_nano() - compile_start);
-   if (program == NULL)
-      goto out;
+   const unsigned *program = NULL;
+   const bool shader = job->kind == VARIANT_VS || job->kind == VARIANT_FS;
+   /* G4VK_DEBUG=flattencf: every variant flattened (a test switch). */
+   unsigned flatten = 0;
+   if (shader && unlikely(g4vk_debug & G4VK_DEBUG_FLATTENCF)) {
+      flatten = debug_get_num_option("G4VK_FLATTEN", G4VK_FLATTEN_LEVELS);
+      flatten = CLAMP(flatten, 1, G4VK_FLATTEN_LEVELS);
+   }
+   int first_depths[2] = { -1, -1 };
+   for (;;) {
+      void *attempt_ctx = ralloc_context(mem_ctx);
+      const int64_t compile_start =
+         unlikely(g4vk_perf) ? os_time_get_nano() : 0;
+      program = variant_compile(device, job, attempt_ctx, &prog_data,
+                                &prog_data_size, &program_size, flatten);
+      g4vk_stat_dev(device, variant_compiles, 1);
+      g4vk_stat_dev(device, compile_ns, os_time_get_nano() - compile_start);
+      if (program == NULL)
+         goto out;
+      if (!shader)
+         break;
 
-   if (job->kind == VARIANT_VS || job->kind == VARIANT_FS) {
       const struct elk_stage_prog_data *spd = prog_data;
       if (spd->num_relocs != 0) {
          mesa_loge("g4vk: shader needs constant data relocations, "
                    "not implemented");
          goto out;
       }
+      /* The EU mask stacks (open item 17): measured on the generated code,
+       * because elk adds and removes levels (unrolled loops, if-else trees
+       * of indexed temporaries, predicated breaks).  Compiled again with
+       * the next flattening level until it fits; level 3 is the whole
+       * entry point as one state machine (a correct, slow last resort).
+       */
       int depths[2];
       const char *deep = mask_stack_overflow(program, program_size, depths);
-      if (deep != NULL) {
-         mesa_loge("g4vk: %s shader has %s (if depth %d, loop depth %d), "
-                   "not implemented",
+      if (first_depths[0] < 0) {
+         first_depths[0] = depths[0];
+         first_depths[1] = depths[1];
+      }
+      if (deep == NULL) {
+         if (flatten > 0) {
+            g4vk_stat_dev(device, cf_flattened, 1);
+            if (first_depths[0] > G4VK_MASK_STACK_ENTRIES ||
+                2 * first_depths[1] > G4VK_MASK_STACK_ENTRIES) {
+               /* G4VK_DEBUG=cfnote: one warning-level line per such
+                * variant (observable without debug logging).
+                */
+               mesa_log(unlikely(g4vk_debug & G4VK_DEBUG_CFNOTE) ?
+                           MESA_LOG_WARN : MESA_LOG_DEBUG, MESA_LOG_TAG,
+                        "g4vk: cfnote: %s shader nests if %d, loops %d: "
+                        "control flow flattened (level %u: if %d, loops %d)",
+                        job->kind == VARIANT_VS ? "vertex" : "fragment",
+                        first_depths[0], first_depths[1], flatten,
+                        depths[0], depths[1]);
+            }
+         }
+         break;
+      }
+      if (flatten >= G4VK_FLATTEN_LEVELS) {
+         mesa_loge("g4vk: %s shader has %s (if depth %d, loop depth %d) "
+                   "after flattening its control flow",
                    job->kind == VARIANT_VS ? "vertex" : "fragment", deep,
                    depths[0], depths[1]);
          goto out;
       }
+      flatten++;
+      ralloc_free(attempt_ctx);
    }
 
    struct g4vk_bo *bo;
@@ -716,7 +798,7 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
    v->bo = bo;
    v->program_size = program_size;
 
-   if (job->kind == VARIANT_VS || job->kind == VARIANT_FS) {
+   if (shader) {
       const struct elk_stage_prog_data *spd = prog_data;
       if (spd->total_scratch > 0) {
          /* PerThreadScratchSpace is log2(bytes) - 10 (1 KiB .. 2 MiB); the

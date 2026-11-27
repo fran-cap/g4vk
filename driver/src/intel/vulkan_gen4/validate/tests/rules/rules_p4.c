@@ -249,6 +249,21 @@ g4t_mutate_u16_computed_depth_layer1(struct g4t_mutation *m)
    st_set(m, G4T_ST_WM, F(WM_STATE, COMPUTED_DEPTH), 1);
 }
 
+/* Clean: the driver's fallback for STATUS item 16.  An application draw
+ * computing depth into a layer or level other than 0 renders into a
+ * single-layer, single-level temporary instead (genX_draw.c
+ * ds_redirect_begin), so the stream shows computed depth at Minimum Array
+ * Element 0, LOD 0 of a one-layer depth buffer, and the copies in and out
+ * are internal depth writes (draw:internal).  No U-16.
+ */
+void
+g4t_mutate_u16_redirected_layer0(struct g4t_mutation *m)
+{
+   pkt_set(m, G4T_PKT_DEPTH_BUFFER, F(3DSTATE_DEPTH_BUFFER, MIN_ARRAY_ELEMENT), 0);
+   pkt_set(m, G4T_PKT_DEPTH_BUFFER, F(3DSTATE_DEPTH_BUFFER, LOD), 0);
+   st_set(m, G4T_ST_WM, F(WM_STATE, COMPUTED_DEPTH), 1);
+}
+
 /* --- S ------------------------------------------------------------------ */
 
 /* S-01: binding-table entry 1 is a copy of the texture's SURFACE_STATE at

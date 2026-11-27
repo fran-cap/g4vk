@@ -506,6 +506,8 @@ class TestJob:
             cmd += ["--quirk", quirks]
         for _, v in t.all("allow"):
             cmd += ["--allow", v]
+        if t.get("step-limit"):
+            cmd += ["--step-limit", t.get("step-limit")]
         code, out = self.timed("replay", self.ctx.runner.run, cmd, self.log)
         r = g4sim_outcome(name, "replay", code, out)
         if r:

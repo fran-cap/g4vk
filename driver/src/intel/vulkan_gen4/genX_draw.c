@@ -51,6 +51,8 @@
 
 /* Uses GFX_VER: after gen_macros.h. */
 #include "common/intel_guardband.h"
+#include "util/log.h"
+#include "vk_command_pool.h"
 
 
 /* Upper bound of the indirect state one draw allocates (emit_draw), not
@@ -590,6 +592,19 @@ emit_urb_fence(struct g4vk_cmd_buffer *cmd, const struct urb_layout *l)
    }
 }
 
+/* The layer-0 temporary that @layer (attachment layer plus layer offset) of
+ * the depth attachment is redirected to, or NULL.
+ */
+static struct g4vk_image *
+ds_redirect_temp(const struct g4vk_rendering *r, uint32_t layer)
+{
+   for (uint32_t i = 0; i < r->ds_redirect_count; i++) {
+      if (r->ds_redirect[i].layer == layer)
+         return r->ds_redirect[i].temp;
+   }
+   return NULL;
+}
+
 /* 3DSTATE_DEPTH_BUFFER (through isl, which uses the 6-dword gfx5 layout
  * G4X shares, isl_priv.h) and 3DSTATE_DRAWING_RECTANGLE, once per render
  * pass.  Both are non-pipelined; the render cache is flushed first so a
@@ -611,14 +626,24 @@ emit_framebuffer(struct g4vk_cmd_buffer *cmd, bool after_context)
 
    if (r->ds.image != NULL) {
       struct g4vk_image *image = r->ds.image;
+      uint32_t level = r->ds.level, layer = r->ds.layer + r->layer_offset;
+      /* A layer redirected to its layer-0 temporary (computed depth into a
+       * layer or level other than 0, ds_redirect_begin).
+       */
+      struct g4vk_image *temp = ds_redirect_temp(r, layer);
+      if (temp != NULL) {
+         image = temp;
+         level = 0;
+         layer = 0;
+      }
       uint32_t *dw = g4vk_cmd_buffer_emit_dwords(cmd, isl_dev->ds.size / 4);
       if (dw == NULL)
          return;
       struct isl_view view = {
          .format = image->surf.format,
-         .base_level = r->ds.level,
+         .base_level = level,
          .levels = 1,
-         .base_array_layer = r->ds.layer + r->layer_offset,
+         .base_array_layer = layer,
          .array_len = 1,
          .swizzle = ISL_SWIZZLE_IDENTITY,
          .usage = ISL_SURF_USAGE_DEPTH_BIT,
@@ -1327,13 +1352,18 @@ emit_wm_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
     * through Depth Coordinate Offset instead hung the internal depth upload
     * (dEQP-VK.api.image_clearing.dedicated_allocation.
     * clear_depth_stencil_image.2d.multiple_layers.
-    * d24_unorm_s8_uint_separate_layouts_depth_64x11).  So computed depth
-    * is refused there; the internal depth upload (ds_write) keeps Minimum
-    * Array Element, as the copy tests have run it.  Root cause unknown.
+    * d24_unorm_s8_uint_separate_layouts_depth_64x11).  Root cause unknown
+    * (driver/tools/depthlayer separates the differences).  Application
+    * draws of such shaders render into a layer-0 temporary of the layer
+    * instead (ds_redirect_begin); the internal depth write (ds_write)
+    * keeps Minimum Array Element, as the copy tests have run it.  This
+    * refusal is the safety net for a draw that was not redirected;
+    * G4VK_DEBUG=xdepthlayer (the experiment) draws directly.
     */
    if (d->writes_depth && cmd->state.rendering.ds_native_select &&
        cmd->state.rendering.has_depth &&
-       ds->fs != g4vk_cmd_buffer_device(cmd)->copy.depth_fs) {
+       ds->fs != g4vk_cmd_buffer_device(cmd)->copy.depth_fs &&
+       likely(!(g4vk_debug & G4VK_DEBUG_XDEPTHLAYER))) {
       refuse(cmd, "a pixel shader computing depth into a depth array "
                   "layer or mip level other than 0 (hangs the G45)");
       return false;
@@ -1608,6 +1638,36 @@ struct ubo_push_src {
    uint32_t gen;
 };
 
+/* The pushed ranges of the programs and bindings in force (struct
+ * draw_ctx): valid from the G_CURBE that filled them until G_PROG or G_BIND
+ * runs again.  Descriptor binds, dynamic offsets and a moved alias
+ * generation all reach G_BIND (G4VK_DIRTY_DESC, "Dirty tracking"), so a draw
+ * that changes only push constants does not walk the descriptors again.
+ */
+struct ubo_push_cache {
+   bool valid;
+   uint32_t n;
+   struct ubo_push_src src[8];
+};
+
+/* The tag of @s at its place in @curbe_map: what makes two CURBEs with a
+ * pushed range equal for the draw state cache (the copy is the same bytes
+ * when the source and sizes are, "UBO range push").
+ */
+static inline void
+write_ubo_tag(uint32_t *curbe_map, const struct ubo_push_src *s)
+{
+   uint32_t *tag = curbe_map + s->dw;
+   tag[0] = UBO_PUSH_TAG;
+   tag[1] = (uint32_t)(uintptr_t)s->bo;
+   tag[2] = (uint32_t)((uint64_t)(uintptr_t)s->bo >> 32);
+   tag[3] = (uint32_t)s->offset;
+   tag[4] = (uint32_t)(s->offset >> 32);
+   tag[5] = s->copy;
+   tag[6] = s->len;
+   tag[7] = UBO_PUSH_TAG;
+}
+
 /* The pushed ranges of @pd (stage area at CURBE dword @stage_dw): the tag
  * of each copied range in @curbe_map, its source in @src[*@n].  The
  * descriptor is the one the variant was chosen for (G4VK_DIRTY_DESC runs
@@ -1673,16 +1733,7 @@ fill_ubo_push(const struct draw_state *ds, const struct g4vk_shader *shader,
       uint32_t gen;
       if (!g4vk_buffer_ubo_pushable(buffer, &gen))
          gen = ~gen;   /* an alias since the variant was chosen: re-check */
-      uint32_t *tag = curbe_map + dw;
-      tag[0] = UBO_PUSH_TAG;
-      tag[1] = (uint32_t)(uintptr_t)buffer->bo;
-      tag[2] = (uint32_t)((uint64_t)(uintptr_t)buffer->bo >> 32);
-      tag[3] = (uint32_t)src_off;
-      tag[4] = (uint32_t)(src_off >> 32);
-      tag[5] = (uint32_t)copy;
-      tag[6] = len;
-      tag[7] = UBO_PUSH_TAG;
-      src[(*n)++] = (struct ubo_push_src) {
+      src[*n] = (struct ubo_push_src) {
          .dw = dw,
          .len = len,
          .copy = (uint32_t)copy,
@@ -1691,6 +1742,7 @@ fill_ubo_push(const struct draw_state *ds, const struct g4vk_shader *shader,
          .mem = buffer->mem,
          .gen = gen,
       };
+      write_ubo_tag(curbe_map, &src[(*n)++]);
    }
 }
 
@@ -1701,8 +1753,8 @@ record_ubo_push(struct g4vk_cmd_buffer *cmd, uint32_t curbe_off,
 {
    struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
    for (uint32_t i = 0; i < n; i++) {
-      /* Read at submit time through the CPU map (as indirect draws). */
-      VkResult result = g4vk_bo_map(device, src[i].bo);
+      /* Read at submit time through the CPU-cached map (g4vk_queue.c). */
+      VkResult result = g4vk_bo_map_wb(device, src[i].bo);
       const struct g4vk_ubo_push op = {
          .state = cmd->state_bo,
          .dst_offset = curbe_off + 4 * src[i].dw,
@@ -1727,12 +1779,14 @@ record_ubo_push(struct g4vk_cmd_buffer *cmd, uint32_t curbe_off,
 /* CURBE: FS parameters, clip planes, VS parameters.  Filled on the stack
  * and compared with the last committed contents; equal, the same offset
  * is used again (u->curbe_changed false).  No relocations: plain data.
- * Pushed UBO ranges are tags here, copied at submit ("UBO range push").
+ * Pushed UBO ranges are tags here, copied at submit ("UBO range push"),
+ * their sources from @pcache when it is valid (NULL: always looked up).
  */
 static bool
 emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
            const struct draw_programs *p, const struct curbe_layout *curbe,
-           const struct draw_bindings *b, struct draw_units *u)
+           const struct draw_bindings *b, struct draw_units *u,
+           struct ubo_push_cache *pcache)
 {
    const struct g4vk_rendering *r = &cmd->state.rendering;
    struct g4vk_gfx_emitted *e = &cmd->state.emitted;
@@ -1757,10 +1811,23 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    struct ubo_push_src push[8];
    uint32_t npush = 0;
    if (unlikely(p->fs->ubo_push_count | p->vs->ubo_push_count)) {
-      fill_ubo_push(ds, ds->fs, &p->fs_pd->base, curbe_map,
-                    curbe->wm_start * 16, curbe->clip_start * 16, push, &npush);
-      fill_ubo_push(ds, ds->vs, &p->vs_pd->base.base, curbe_map,
-                    curbe->vs_start * 16, ndw, push, &npush);
+      if (pcache != NULL && pcache->valid) {
+         npush = pcache->n;
+         memcpy(push, pcache->src, npush * sizeof(push[0]));
+         for (uint32_t i = 0; i < npush; i++)
+            write_ubo_tag(curbe_map, &push[i]);
+      } else {
+         fill_ubo_push(ds, ds->fs, &p->fs_pd->base, curbe_map,
+                       curbe->wm_start * 16, curbe->clip_start * 16, push,
+                       &npush);
+         fill_ubo_push(ds, ds->vs, &p->vs_pd->base.base, curbe_map,
+                       curbe->vs_start * 16, ndw, push, &npush);
+         if (pcache != NULL) {
+            pcache->n = npush;
+            memcpy(pcache->src, push, npush * sizeof(push[0]));
+            pcache->valid = true;
+         }
+      }
    }
 
    if ((e->valid & G4VK_EMIT_CURBE) && e->curbe_len == curbe->total &&
@@ -1772,6 +1839,28 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    }
    if (unlikely(cmd->state.dirty_check))
       dirty_check_failed("CURBE");
+
+   /* An earlier copy of this epoch with the same contents: the parameters
+    * and clip planes are its bytes, and pushed ranges are equal tags, i.e.
+    * the same source bytes copied once at this segment's submit (the epoch
+    * is one segment and one state BO, so that copy precedes this draw's
+    * execution as the first draw's own did; "UBO range push").
+    */
+   const uint64_t epoch = cmd->state.bind_cache.epoch;
+   for (uint32_t i = 0; ndw > 0 && i < G4VK_CURBE_MRU; i++) {
+      if (e->curbe_mru[i].epoch == epoch &&
+          e->curbe_mru[i].len == curbe->total &&
+          memcmp(e->curbe_mru[i].data, curbe_map, ndw * 4) == 0) {
+         u->curbe = e->curbe_mru[i].offset;
+         memcpy(e->curbe_data, curbe_map, ndw * 4);
+         e->curbe_len = curbe->total;
+         e->curbe = u->curbe;
+         e->valid |= G4VK_EMIT_CURBE;
+         u->curbe_changed = true;
+         g4vk_stat_cmd(cmd, curbe_mru_hits, 1);
+         return true;
+      }
+   }
 
    uint32_t *dst = g4vk_cmd_buffer_state_alloc(cmd, ndw * 4, 64, &u->curbe);
    if (dst == NULL)
@@ -1785,6 +1874,12 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    e->valid |= G4VK_EMIT_CURBE;
    u->curbe_changed = true;
    g4vk_stat_cmd(cmd, emit_curbe, 1);
+   /* The allocation may have switched the state BO (a new epoch). */
+   const uint32_t slot = e->curbe_mru_next++ % G4VK_CURBE_MRU;
+   e->curbe_mru[slot].epoch = cmd->state.bind_cache.epoch;
+   e->curbe_mru[slot].offset = u->curbe;
+   e->curbe_mru[slot].len = curbe->total;
+   memcpy(e->curbe_mru[slot].data, curbe_map, ndw * 4);
    return true;
 }
 
@@ -2445,6 +2540,7 @@ struct draw_ctx {
    struct draw_bindings b;
    struct draw_derived d;
    struct draw_units u;
+   struct ubo_push_cache push;   /* emit_curbe */
    uint32_t used_bindings;   /* emit_vertex_elements */
    /* The index buffer in the batch is the bound one with this draw's
     * primitive restart (G_IB ran for an indexed draw since it last
@@ -2557,9 +2653,13 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
 
    if (g & (G_UNITS | G_CLAMP))
       compute_derived(ds, &c->p, &c->d);
+   /* The pushed ranges' sources follow the programs and the bindings. */
+   if (g & (G_PROG | G_BIND))
+      c->push.valid = false;
    if (((g & G_UNITS) &&
         !emit_units(cmd, ds, &c->p, &c->urb, &c->curbe, &c->b, &c->d, u)) ||
-       ((g & G_CURBE) && !emit_curbe(cmd, ds, &c->p, &c->curbe, &c->b, u)) ||
+       ((g & G_CURBE) &&
+        !emit_curbe(cmd, ds, &c->p, &c->curbe, &c->b, u, &c->push)) ||
        !alloc_draw_params(cmd, draw, &c->p, u))
       return;
 
@@ -2696,6 +2796,499 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
 }
 
 /* ------------------------------------------------------------------------
+ * Vertex strides above the pitch field (STATUS open item 12)
+ *
+ * VERTEX_BUFFER_STATE.BufferPitch is U11 (PRM V2), maxVertexInputBindingStride
+ * is 2048 (the Vulkan 1.1 minimum).  A binding of stride 2048 is repacked
+ * for each draw: a CPU job (it runs at submit time, after every GPU command
+ * recorded before the draw) copies the attributes of the binding that the
+ * draw fetches into a temporary buffer of a legal stride (the attributes
+ * packed at 4-byte aligned offsets, at most 16 x 16 bytes), and the draw
+ * reads that buffer with the attribute offsets rebased.  Row r of the
+ * temporary is vertex (or instance) index r of the source, so the draw's
+ * indices and parameters stay as they are.  The rows copied: the vertex
+ * range of a non-indexed draw, the instance range of a per-instance
+ * binding, the index range found by scanning the index buffer of an indexed
+ * draw, every row of the bound range for indirect draws.  The temporary has
+ * a row for every index whose attributes lie inside the bound range, so
+ * MaxIndex, and with it robustBufferAccess, is as before; at least two rows,
+ * the extra ones zero.  Cost: a batch split per such draw and the copy on
+ * the CPU through the write-combined maps.
+ * ------------------------------------------------------------------------ */
+
+#define VB_PITCH_MAX 2047
+
+static void set_layer_offset(struct g4vk_cmd_buffer *cmd, uint32_t offset);
+
+enum vb_repack_rows {
+   VB_ROWS_RANGE,      /* [first, first + count) */
+   VB_ROWS_INDICES,    /* the indices of the index buffer range */
+   VB_ROWS_ALL,        /* every row of the bound range */
+};
+
+struct vb_repack {
+   struct g4vk_bo *src, *dst;
+   uint64_t src_offset;
+   uint32_t src_stride, dst_stride;
+   uint32_t rows, alloc_rows;
+   uint32_t attr_count;
+   struct {
+      uint32_t src, dst, size;
+   } attr[MESA_VK_MAX_VERTEX_ATTRIBUTES];
+   enum vb_repack_rows mode;
+   uint32_t first, count;
+   struct g4vk_bo *ib;
+   uint64_t ib_offset, ib_size;
+   uint32_t index_size;
+   int32_t vertex_offset;
+   bool restart;
+   bool check;
+};
+
+static uint32_t
+vb_read_index(const struct vb_repack *j, const uint8_t *p, uint64_t i)
+{
+   switch (j->index_size) {
+   case 1: return p[i];
+   case 2: { uint16_t v; memcpy(&v, p + 2 * i, 2); return v; }
+   default: { uint32_t v; memcpy(&v, p + 4 * i, 4); return v; }
+   }
+}
+
+/* The indices of an indexed draw that fetch row @row of the binding, as an
+ * int64 (an index plus the vertex offset), or -1 for a restart index.
+ */
+static int64_t
+vb_index_row(const struct vb_repack *j, const uint8_t *p, uint64_t i)
+{
+   const uint32_t v = vb_read_index(j, p, i);
+   const uint32_t restart = j->index_size == 1 ? 0xff :
+                            j->index_size == 2 ? 0xffff : 0xffffffffu;
+   if (j->restart && v == restart)
+      return -1;
+   return (int64_t)v + j->vertex_offset;
+}
+
+/* The index buffer range of the draw: its first index, and the number of
+ * indices that lie inside the bound index buffer.
+ */
+static uint64_t
+vb_index_count(const struct vb_repack *j, const uint8_t **p)
+{
+   const uint64_t start = (uint64_t)j->first * j->index_size;
+   *p = (const uint8_t *)j->ib->map + j->ib_offset + start;
+   if (start >= j->ib_size)
+      return 0;
+   return MIN2((uint64_t)j->count, (j->ib_size - start) / j->index_size);
+}
+
+static void
+vb_rows(const struct vb_repack *j, uint64_t *lo, uint64_t *hi)
+{
+   *lo = 0;
+   *hi = j->rows;
+   if (j->mode == VB_ROWS_RANGE) {
+      *lo = j->first;
+      *hi = (uint64_t)j->first + j->count;
+   } else if (j->mode == VB_ROWS_INDICES) {
+      const uint8_t *p;
+      const uint64_t n = vb_index_count(j, &p);
+      int64_t min = INT64_MAX, max = -1;
+      for (uint64_t i = 0; i < n; i++) {
+         const int64_t r = vb_index_row(j, p, i);
+         if (r < 0)
+            continue;
+         min = MIN2(min, r);
+         max = MAX2(max, r);
+      }
+      *lo = max < 0 ? 0 : (uint64_t)min;
+      *hi = max < 0 ? 0 : (uint64_t)max + 1;
+   }
+   *hi = MIN2(*hi, (uint64_t)j->rows);
+   *lo = MIN2(*lo, *hi);
+}
+
+static void
+vb_copy_row(const struct vb_repack *j, uint64_t r)
+{
+   const uint8_t *src = (const uint8_t *)j->src->map + j->src_offset +
+                        r * j->src_stride;
+   uint8_t *dst = (uint8_t *)j->dst->map + r * j->dst_stride;
+   for (uint32_t a = 0; a < j->attr_count; a++)
+      memcpy(dst + j->attr[a].dst, src + j->attr[a].src, j->attr[a].size);
+}
+
+/* G4VK_DEBUG=checkrepack: every row the draw fetches (each index of an
+ * indexed draw, found again from the index buffer) compared with the
+ * source attribute it stands for.
+ */
+static void
+vb_check(const struct vb_repack *j)
+{
+   uint64_t fetched = 0, bad = 0;
+   const uint8_t *p = NULL;
+   const uint64_t n = j->mode == VB_ROWS_INDICES ? vb_index_count(j, &p) :
+                      j->mode == VB_ROWS_RANGE ? j->count : j->rows;
+   for (uint64_t i = 0; i < n; i++) {
+      const int64_t r = j->mode == VB_ROWS_INDICES ? vb_index_row(j, p, i) :
+                        j->mode == VB_ROWS_RANGE ? (int64_t)j->first + (int64_t)i :
+                        (int64_t)i;
+      if (r < 0 || r >= j->rows)
+         continue;
+      fetched++;
+      const uint8_t *src = (const uint8_t *)j->src->map + j->src_offset +
+                           (uint64_t)r * j->src_stride;
+      const uint8_t *dst = (const uint8_t *)j->dst->map +
+                           (uint64_t)r * j->dst_stride;
+      for (uint32_t a = 0; a < j->attr_count; a++) {
+         if (memcmp(dst + j->attr[a].dst, src + j->attr[a].src,
+                    j->attr[a].size) != 0)
+            bad++;
+      }
+   }
+   /* The rows past the source's are zero. */
+   uint64_t tail_bad = 0;
+   for (uint64_t b = (uint64_t)j->rows * j->dst_stride;
+        b < (uint64_t)j->alloc_rows * j->dst_stride; b++)
+      tail_bad += ((const uint8_t *)j->dst->map)[b] != 0;
+   mesa_log(bad || tail_bad ? MESA_LOG_ERROR : MESA_LOG_INFO, MESA_LOG_TAG,
+      "g4vk: checkrepack: stride %u -> %u, %u attributes, %u rows, "
+      "%" PRIu64 " fetches checked, %" PRIu64 " attribute mismatches, "
+      "%" PRIu64 " nonzero tail bytes", j->src_stride, j->dst_stride,
+      j->attr_count, j->rows, fetched, bad, tail_bad);
+}
+
+static VkResult
+vb_repack_execute(struct g4vk_device *device, void *data)
+{
+   const struct vb_repack *j = data;
+   if (j->alloc_rows > j->rows) {
+      memset((uint8_t *)j->dst->map + (uint64_t)j->rows * j->dst_stride, 0,
+             (uint64_t)(j->alloc_rows - j->rows) * j->dst_stride);
+   }
+   uint64_t lo, hi;
+   vb_rows(j, &lo, &hi);
+   for (uint64_t r = lo; r < hi; r++)
+      vb_copy_row(j, r);
+   if (unlikely(j->check))
+      vb_check(j);
+   return VK_SUCCESS;
+}
+
+static void
+vb_repack_destroy(struct g4vk_device *device, void *data)
+{
+   vk_free(&device->vk.alloc, data);
+}
+
+/* @ds with every binding of a stride above the pitch field that an
+ * attribute reads repacked for @draw (NULL: an indirect draw), in @out; @ds
+ * itself if there is none.  NULL on failure (recorded on @cmd).
+ */
+static const struct draw_state *
+vb_repack(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+          const struct g4vk_draw *draw, struct draw_state *out)
+{
+   uint32_t todo = 0;
+   u_foreach_bit(a, ds->attribs_valid) {
+      const uint32_t b = ds->ve[a].binding;
+      if (ds->vb[b].stride > VB_PITCH_MAX && ds->vb[b].bo != NULL)
+         todo |= BITFIELD_BIT(b);
+   }
+   if (likely(todo == 0))
+      return ds;
+
+   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
+   *out = *ds;
+   u_foreach_bit(b, todo) {
+      const struct draw_vb *vb = &ds->vb[b];
+      struct vb_repack *j = vk_zalloc(&device->vk.alloc, sizeof(*j), 8,
+                                      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (j == NULL) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return NULL;
+      }
+      uint32_t packed = 0, src_end = 0;
+      u_foreach_bit(a, ds->attribs_valid) {
+         if (ds->ve[a].binding != b)
+            continue;
+         const uint32_t size = isl_format_get_layout(ds->ve[a].format)->bpb / 8;
+         j->attr[j->attr_count].src = ds->ve[a].offset;
+         j->attr[j->attr_count].dst = packed;
+         j->attr[j->attr_count].size = size;
+         j->attr_count++;
+         out->ve[a].offset = packed;
+         packed += align(size, 4);
+         src_end = MAX2(src_end, ds->ve[a].offset + size);
+      }
+      j->src = vb->bo;
+      j->src_offset = vb->offset;
+      j->src_stride = vb->stride;
+      j->dst_stride = MAX2(packed, 4);
+      const uint64_t rows = vb->size >= src_end ?
+         (vb->size - src_end) / vb->stride + 1 : 0;
+      j->rows = (uint32_t)MIN2(rows, UINT32_MAX / j->dst_stride);
+      j->alloc_rows = MAX2(j->rows, 2);
+      j->check = (g4vk_debug & G4VK_DEBUG_CHECKREPACK) != 0;
+      if (draw == NULL) {
+         j->mode = VB_ROWS_ALL;
+      } else if (vb->per_instance) {
+         j->mode = VB_ROWS_RANGE;
+         j->first = draw->first_instance;
+         j->count = draw->instance_count;
+      } else if (draw->indexed) {
+         const struct g4vk_ib_binding *ib = &cmd->state.ib;
+         j->mode = VB_ROWS_INDICES;
+         j->first = draw->first;
+         j->count = draw->vertex_count;
+         j->ib = ib->bo;
+         j->ib_offset = ib->offset;
+         j->ib_size = ib->size;
+         j->index_size = ib->type == VK_INDEX_TYPE_UINT8_KHR ? 1 :
+                         ib->type == VK_INDEX_TYPE_UINT16 ? 2 : 4;
+         j->vertex_offset = draw->vertex_offset;
+         j->restart = ds->primitive_restart;
+      } else {
+         j->mode = VB_ROWS_RANGE;
+         j->first = draw->first;
+         j->count = draw->vertex_count;
+      }
+
+      VkResult result = g4vk_bo_map(device, j->src);
+      if (result == VK_SUCCESS && j->mode == VB_ROWS_INDICES) {
+         result = j->ib == NULL ? VK_ERROR_UNKNOWN : g4vk_bo_map(device, j->ib);
+      }
+      j->dst = result == VK_SUCCESS ?
+         g4vk_cmd_buffer_temp_bo(cmd, (uint64_t)j->alloc_rows * j->dst_stride) :
+         NULL;
+      if (j->dst != NULL)
+         result = g4vk_bo_map(device, j->dst);
+      if (result != VK_SUCCESS || j->dst == NULL) {
+         if (j->mode == VB_ROWS_INDICES && j->ib == NULL)
+            refuse(cmd, "an indexed draw without an index buffer");
+         else if (result != VK_SUCCESS)
+            vk_command_buffer_set_error(&cmd->vk, result);
+         vk_free(&device->vk.alloc, j);
+         return NULL;
+      }
+
+      out->vb[b] = (struct draw_vb) {
+         .bo = j->dst,
+         .offset = 0,
+         .size = (uint64_t)j->alloc_rows * j->dst_stride,
+         .stride = j->dst_stride,
+         .per_instance = vb->per_instance,
+      };
+      const struct g4vk_cpu_job job = {
+         .execute = vb_repack_execute,
+         .destroy = vb_repack_destroy,
+         .data = j,
+      };
+      if (!g4vk_cmd_buffer_add_cpu_job(cmd, &job))
+         return NULL;
+      g4vk_stat_cmd(cmd, vb_repacks, 1);
+   }
+   /* What the batch holds now is the repacked state: the next draw runs
+    * every group (it repacks again, or reads the bindings as bound).
+    */
+   cmd->state.dirty |= G4VK_DIRTY_ALL;
+   return out;
+}
+
+/* ------------------------------------------------------------------------
+ * Computed depth into a layer or level other than 0 (STATUS open item 16)
+ *
+ * An application pixel shader computing depth into a depth surface at
+ * Minimum Array Element or LOD other than 0 hung the G45 (measured, see
+ * emit_wm_unit); at layer 0 of level 0 it does not, and neither does the
+ * driver's internal depth write (ds_write) at layers 1-15 and LODs 1-6.  So
+ * before the first such draw of a rendering, the attachment's layer (per
+ * view in multiview) is copied into a single-level, single-layer
+ * temporary of the level's size (render area only; depth, and stencil when
+ * the rendering has a stencil attachment) through the depth/stencil copy
+ * path (ds_read + ds_write and the stencil passes, genX_blt.c), and every
+ * later draw and clear of that layer in the rendering goes to the
+ * temporary (emit_framebuffer).  The rendering's end or suspension copies
+ * it back the same way (genX(cmd_buffer_ds_redirect_end)); a resumed
+ * rendering redirects again at its first such draw.  Cost: two copies per
+ * rendering and layer that has such draws.  Load-op clears happened in the
+ * real layer before the copy in; vkCmdClearAttachments after it clear the
+ * temporary.  4-sample attachments: the temporary is a 4-sample image
+ * (its 2W x 2H surface).  Input attachments read the real layer, which
+ * equals the temporary while depth writes are off (the only way a pass may
+ * read the depth attachment it renders to).
+ * ------------------------------------------------------------------------ */
+
+/* A single-level, single-layer depth/stencil image like level @level of
+ * @real, on a temporary BO of @cmd.
+ */
+static struct g4vk_image *
+ds_temp_create(struct g4vk_cmd_buffer *cmd, const struct g4vk_image *real,
+               uint32_t level)
+{
+   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
+   struct g4vk_image *t = vk_zalloc(&cmd->vk.pool->alloc, sizeof(*t), 8,
+                                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (t == NULL ||
+       !g4vk_dynarray_push(&cmd->temp_images, struct g4vk_image *, t)) {
+      if (t != NULL)
+         vk_free(&cmd->vk.pool->alloc, t);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return NULL;
+   }
+   const struct isl_surf_init_info info = {
+      .dim = ISL_SURF_DIM_2D,
+      .format = real->surf.format,
+      .width = u_minify(real->surf.logical_level0_px.width, level),
+      .height = u_minify(real->surf.logical_level0_px.height, level),
+      .depth = 1,
+      .levels = 1,
+      .array_len = 1,
+      .samples = 1,
+      .usage = real->surf.usage,
+      .tiling_flags = 1u << real->surf.tiling,
+   };
+   if (!isl_surf_init_s(&device->physical->isl_dev, &t->surf, &info)) {
+      refuse(cmd, "a depth/stencil temporary ISL cannot lay out");
+      return NULL;
+   }
+   t->bo = g4vk_cmd_buffer_temp_bo(cmd, t->surf.size_B);
+   if (t->bo == NULL)
+      return NULL;
+   t->offset = 0;
+   t->vk.image_type = VK_IMAGE_TYPE_2D;
+   t->vk.format = real->vk.format;
+   t->vk.aspects = real->vk.aspects;
+   t->vk.usage = real->vk.usage;
+   t->vk.samples = real->vk.samples;
+   t->vk.extent = vk_image_mip_level_extent(&real->vk, level);
+   t->vk.extent.depth = 1;
+   t->vk.mip_levels = 1;
+   t->vk.array_layers = 1;
+   return t;
+}
+
+/* Copies the render area of depth layer @layer of @r between the
+ * attachment and @temp (@in: into the temporary).
+ */
+static void
+ds_redirect_copy(struct g4vk_cmd_buffer *cmd, const struct g4vk_rendering *r,
+                 struct g4vk_image *temp, uint32_t layer, bool in)
+{
+   struct g4vk_image *real = r->ds.image;
+   VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+   if (r->has_stencil && vk_format_has_stencil(real->vk.format))
+      aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+   const VkExtent3D ext = vk_image_mip_level_extent(&real->vk, r->ds.level);
+   const int32_t x0 = MAX2(r->area.offset.x, 0);
+   const int32_t y0 = MAX2(r->area.offset.y, 0);
+   const int64_t x1 = MIN2((int64_t)r->area.offset.x + r->area.extent.width,
+                           (int64_t)ext.width);
+   const int64_t y1 = MIN2((int64_t)r->area.offset.y + r->area.extent.height,
+                           (int64_t)ext.height);
+   if (x1 <= x0 || y1 <= y0)
+      return;
+   const VkImageCopy2 region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {
+         .aspectMask = aspects,
+         .mipLevel = in ? r->ds.level : 0,
+         .baseArrayLayer = in ? layer : 0,
+         .layerCount = 1,
+      },
+      .srcOffset = { x0, y0, 0 },
+      .dstSubresource = {
+         .aspectMask = aspects,
+         .mipLevel = in ? 0 : r->ds.level,
+         .baseArrayLayer = in ? 0 : layer,
+         .layerCount = 1,
+      },
+      .dstOffset = { x0, y0, 0 },
+      .extent = { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0), 1 },
+   };
+   /* The rendering so far reaches memory and the sampler sees it. */
+   genX(cmd_buffer_emit_barrier)(cmd);
+   genX(cmd_buffer_copy_image)(cmd, in ? real : temp, in ? temp : real,
+                               &region);
+   genX(cmd_buffer_emit_barrier)(cmd);
+}
+
+/* The depth layer the next application draw renders to (attachment layer
+ * plus layer offset) is redirected if the bound pixel shader computes
+ * depth and the layer or level is not 0 (and not a face of a cube-layout
+ * image, which is reached through tile offsets).  False on failure.
+ */
+static bool
+ds_redirect_begin(struct g4vk_cmd_buffer *cmd)
+{
+   struct g4vk_rendering *r = &cmd->state.rendering;
+   const struct g4vk_shader *fs = cmd->state.fs;
+   if (r->ds.image == NULL || !r->has_depth || fs == NULL ||
+       !(fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) ||
+       unlikely(g4vk_debug & G4VK_DEBUG_XDEPTHLAYER))
+      return true;
+   const uint32_t layer = r->ds.layer + r->layer_offset;
+   if ((r->ds.level == 0 && layer == 0) ||
+       r->ds.image->surf.dim_layout == ISL_DIM_LAYOUT_GFX4_3D ||
+       ds_redirect_temp(r, layer) != NULL)
+      return true;
+   if (r->ds_redirect_count == ARRAY_SIZE(r->ds_redirect)) {
+      /* Not reachable: one layer per view, maxMultiviewViewCount views. */
+      refuse(cmd, "a pixel shader computing depth into more depth layers "
+                  "than views");
+      return false;
+   }
+
+   struct g4vk_image *temp = ds_temp_create(cmd, r->ds.image, r->ds.level);
+   if (temp == NULL)
+      return false;
+   const struct g4vk_rendering saved = *r;
+   ds_redirect_copy(cmd, &saved, temp, layer, true);
+   *r = saved;
+   r->ds_redirect[r->ds_redirect_count].layer = layer;
+   r->ds_redirect[r->ds_redirect_count].temp = temp;
+   r->ds_redirect_count++;
+   cmd->state.fb_emitted = false;
+   cmd->state.dirty |= G4VK_DIRTY_ALL;
+   g4vk_stat_cmd(cmd, ds_redirects, 1);
+   return !vk_command_buffer_has_error(&cmd->vk);
+}
+
+/* ds_redirect_begin for every view of the next application draw. */
+static bool
+ds_redirect_draw(struct g4vk_cmd_buffer *cmd)
+{
+   const struct g4vk_rendering *r = &cmd->state.rendering;
+   const struct g4vk_shader *fs = cmd->state.fs;
+   if (likely(r->ds.image == NULL || !r->has_depth || fs == NULL ||
+              !(fs->nir->info.outputs_written &
+                BITFIELD64_BIT(FRAG_RESULT_DEPTH))))
+      return true;
+   if (r->view_mask == 0)
+      return ds_redirect_begin(cmd);
+   bool ok = true;
+   u_foreach_bit(view, r->view_mask) {
+      set_layer_offset(cmd, view);
+      ok = ok && ds_redirect_begin(cmd);
+   }
+   set_layer_offset(cmd, 0);
+   return ok;
+}
+
+void
+genX(cmd_buffer_ds_redirect_end)(struct g4vk_cmd_buffer *cmd)
+{
+   const struct g4vk_rendering saved = cmd->state.rendering;
+   for (uint32_t i = 0; i < saved.ds_redirect_count; i++) {
+      ds_redirect_copy(cmd, &saved, saved.ds_redirect[i].temp,
+                       saved.ds_redirect[i].layer, false);
+   }
+   cmd->state.rendering = saved;
+   cmd->state.rendering.ds_redirect_count = 0;
+   cmd->state.fb_emitted = false;
+   cmd->state.dirty |= G4VK_DIRTY_ALL;
+}
+/* ------------------------------------------------------------------------
  * Dirty tracking (the early-out of application draws)
  *
  * An application draw re-derives only the groups (G_*) whose inputs changed
@@ -2774,6 +3367,15 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
  *  memory (g4vk_memory.c)    ImageMemory2                checked by every draw
  *                                                         while programs push:
  *                                                         G4VK_DIRTY_DESC
+ *  adaptive UBO push choice  the draw's size, the        ubo_adapt_draw
+ *  (ubo_adapt.cur_pull, read prepare_app_draw estimate   (prepare_app_draw):
+ *  by ubo_push_mask)         ("Adaptive UBO push")       G4VK_DIRTY_UBO_CHOICE
+ *                                                         when it changes:
+ *                                                         G_PROG, G_CURBE; while
+ *                                                         it pulls, a descriptor
+ *                                                         bind runs G_PROG only
+ *                                                         if texture_key reads
+ *                                                         descriptors
  *  push constants            vkCmdPushConstants          G4VK_DIRTY_PUSH
  *                                                         (memcmp): G_CURBE
  *  vertex buffers            vkCmdBindVertexBuffers      G4VK_DIRTY_VB: F_VB;
@@ -2837,8 +3439,11 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
 struct app_draw {
    struct draw_state ds;      /* unscaled, from the dynamic state */
    struct draw_ctx c;
-   /* The shaders' variant keys read descriptors (texture_key). */
+   /* The shaders' variant keys read descriptors (texture_key,
+    * ubo_push_mask), and without the UBO push masks (texture_key only).
+    */
    bool prog_reads_desc;
+   bool prog_reads_tex;
    /* checkdirty: the inputs of the bindings when G_BIND last ran. */
    struct g4vk_descriptor_state desc;
    uint64_t desc_set_serial[G4VK_MAX_SETS];
@@ -3096,13 +3701,24 @@ dirty_groups(struct g4vk_cmd_buffer *cmd, uint32_t *fills)
    }
 
    if (d & G4VK_DIRTY_DESC) {
-      g |= G_BIND | (app_draw(cmd)->prog_reads_desc ? G_PROG : 0);
+      /* Pulled by the adaptive choice, the variant keys read no UBO
+       * descriptors (ubo_push_mask is 0).
+       */
+      const struct app_draw *ad = app_draw(cmd);
+      const bool reads = cmd->state.ubo_adapt.cur_pull ? ad->prog_reads_tex :
+                                                         ad->prog_reads_desc;
+      g |= G_BIND | (reads ? G_PROG : 0);
       /* Pushed UBO ranges come from the bound buffers at their offsets. */
       if (cmd->state.ubo_push_in_force)
          g |= G_CURBE;
    }
    if (d & G4VK_DIRTY_PUSH)
       g |= G_CURBE;
+   /* The other variants ("Adaptive UBO push"); a different variant adds
+    * its readers, G_CURBE among them.
+    */
+   if (d & G4VK_DIRTY_UBO_CHOICE)
+      g |= G_PROG | G_CURBE;
    if (d & G4VK_DIRTY_VB) {
       f |= F_VB;
       g |= G_VB;
@@ -3328,7 +3944,7 @@ check_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a,
        u.cc_vp != a->c.u.cc_vp)
       dirty_check_failed("viewport offsets");
    emit_units(cmd, ds, &p, &urb, &curbe, &a->c.b, &d, &u);
-   emit_curbe(cmd, ds, &p, &curbe, &a->c.b, &u);
+   emit_curbe(cmd, ds, &p, &curbe, &a->c.b, &u, NULL);
    emit_pointers(cmd, &urb, &curbe, &a->c.b, &u);
    emit_constant_color(cmd, ds);
    emit_depth_offset_clamp(cmd, ds, &d);
@@ -3359,6 +3975,155 @@ draw_views(const struct g4vk_cmd_buffer *cmd)
    return cmd->state.rendering.view_mask ? cmd->state.rendering.view_mask : 1;
 }
 
+/* ------------------------------------------------------------------------
+ * Adaptive UBO push
+ *
+ * A pushed UBO range costs per CURBE, a pulled one per vertex.  When a
+ * draw's UBO source differs from the last draw's, the push needs another
+ * CURBE: a CONSTANT_BUFFER reload on the GPU, and, unless an equal CURBE
+ * of the segment is reused (emit_curbe's MRU), a new allocation and a copy
+ * at submit.  Pulling instead costs the VS's (and FS's) data-port reads of
+ * every vertex (pixel).  So for many small draws that each change the
+ * source the pull is cheaper, and for big draws the push.
+ *
+ * Costs (X200s, hw-int8 and hw-app1 measurements):
+ *   UBO_ADAPT_RELOAD_NS 110  GPU CURBE reload per draw (draws 1000 ubo,
+ *                            push vs pull: +0.11 ms wait per 1000 draws)
+ *   UBO_ADAPT_NEW_NS   1000  a new CURBE and its copy (+0.75 ms record,
+ *                            +0.26 ms submit per 1000 draws before the
+ *                            copy dedup and the CURBE MRU; an upper bound)
+ *   UBO_ADAPT_VERT_NS     4  the pulls per vertex: geom 10000 phong (30000
+ *                            vertices, the vkmark phong VS with 12 pulls)
+ *                            0.112 ms slower pulled; vkmark's phong model
+ *                            draw (43044 vertices) gained 0.68 ms pushed,
+ *                            16 ns per vertex.  The lower value is taken, so
+ *                            that a draw is called big only when the push
+ *                            wins even at the cheapest measured pull.
+ *   UBO_ADAPT_SWITCH_NS 2200 switching between the push and pull variants
+ *                            reloads the unit states (pipeline-switch cost,
+ *                            hw-int6 draws 1000 pipe: about 2.2 us per draw)
+ * A draw of at least UBO_ADAPT_BIG_VERTS = (NEW + RELOAD) / VERT = 277
+ * vertices x instances always pushes: its pulls cost more than a new CURBE
+ * even when every such draw needs one.  Indirect draws (counts unknown at
+ * record time) count as big: each starts a segment of its own and writes
+ * its CURBE anyway.  vkmark's model draws (43044) and geom 1000 (3000) are
+ * big; g4bench draws (3 vertices) and toggle cells (6) are small.
+ *
+ * Small draws follow one mode per command buffer, kept across recordings,
+ * from three decayed estimates (each step: x = x - x/8 + new), updated at
+ * every small draw with a descriptor change (G4VK_DIRTY_DESC, the only way
+ * a source can change) and after every 64 small-draw vertices without one:
+ * push_ns adds RELOAD (a source seen among the last four) or NEW + RELOAD
+ * (a new one) when the bound sources' signature changed
+ * (genX(draw_ubo_push_sources); the first source of a recording costs
+ * nothing, its CURBE is written in either variant);
+ * pull_ns adds VERT per small-draw vertex since the last step (draws
+ * without a change included); switch_ns adds SWITCH per change between a
+ * big and a small draw since the last step (pulling small draws would
+ * switch variants there).  Hysteresis: the mode becomes pull when push_ns >
+ * 2 (pull_ns + switch_ns) and push again when 2 push_ns < pull_ns +
+ * switch_ns, so alternating patterns settle on one variant.
+ *
+ * The choice of a draw (cur_pull = small and mode pull) is read by
+ * ubo_push_mask (genX_draw_programs.c), which the program signature's
+ * descriptor words include; a change sets G4VK_DIRTY_UBO_CHOICE, so G_PROG
+ * chooses the variants again, with G_CURBE ("Dirty tracking").  While a
+ * draw pulls by this choice its variant keys read no UBO descriptors, so a
+ * descriptor bind then runs G_PROG only for texture key bits (as with
+ * noubopush).  G4VK_DEBUG=noubopushadapt
+ * always pushes (the behaviour before), noubopush never.
+ * ------------------------------------------------------------------------ */
+
+#define UBO_ADAPT_RELOAD_NS 110
+#define UBO_ADAPT_NEW_NS    1000
+#define UBO_ADAPT_VERT_NS   4
+#define UBO_ADAPT_SWITCH_NS 2200
+#define UBO_ADAPT_BIG_VERTS                                                  \
+   ((UBO_ADAPT_NEW_NS + UBO_ADAPT_RELOAD_NS) / UBO_ADAPT_VERT_NS)
+
+/* One estimate step at a small draw: with a descriptor change (@desc), or
+ * after UBO_ADAPT_STEP_VERTS small-draw vertices without one (so that the
+ * pull cost of unchanging draws also reaches the mode).
+ */
+#define UBO_ADAPT_STEP_VERTS 64
+
+static void ATTRIBUTE_NOINLINE
+ubo_adapt_step(struct g4vk_cmd_buffer *cmd, bool desc)
+{
+   struct g4vk_ubo_adapt *a = &cmd->state.ubo_adapt;
+   const uint64_t sig = desc ? genX(draw_ubo_push_sources)(cmd) : a->sig;
+   uint64_t push = 0;
+   if (!a->have_sig) {
+      /* The recording's first source: a CURBE in either variant. */
+      a->have_sig = true;
+      a->sig = sig;
+      a->recent[a->recent_next++ % ARRAY_SIZE(a->recent)] = sig;
+   } else if (sig != a->sig) {
+      bool seen = false;
+      for (uint32_t i = 0; i < ARRAY_SIZE(a->recent); i++)
+         seen |= a->recent[i] == sig;
+      if (!seen)
+         a->recent[a->recent_next++ % ARRAY_SIZE(a->recent)] = sig;
+      push = seen ? UBO_ADAPT_RELOAD_NS :
+                    UBO_ADAPT_NEW_NS + UBO_ADAPT_RELOAD_NS;
+      a->sig = sig;
+   }
+   a->push_ns = a->push_ns - (a->push_ns >> 3) + push;
+   a->pull_ns = a->pull_ns - (a->pull_ns >> 3) +
+                a->pend_verts * UBO_ADAPT_VERT_NS;
+   a->switch_ns = a->switch_ns - (a->switch_ns >> 3) +
+                  (uint64_t)a->switches * UBO_ADAPT_SWITCH_NS;
+   a->pend_verts = 0;
+   a->switches = 0;
+   const uint64_t keep = a->pull_ns + a->switch_ns;
+   if (!a->pull && a->push_ns > 2 * keep) {
+      a->pull = true;
+      g4vk_stat_cmd(cmd, ubo_adapt_flips, 1);
+   } else if (a->pull && 2 * a->push_ns < keep) {
+      a->pull = false;
+      g4vk_stat_cmd(cmd, ubo_adapt_flips, 1);
+   }
+}
+
+/* The push/pull choice of an application draw of @verts vertices x
+ * instances (UINT64_MAX: unknown, an indirect draw).
+ */
+static ALWAYS_INLINE void
+ubo_adapt_draw(struct g4vk_cmd_buffer *cmd, uint64_t verts)
+{
+   struct g4vk_ubo_adapt *a = &cmd->state.ubo_adapt;
+   if (unlikely(cmd->state.dirty & (G4VK_DIRTY_SHADERS | G4VK_DIRTY_ALL))) {
+      const struct g4vk_shader *vs = cmd->state.vs, *fs = cmd->state.fs;
+      a->active = !(g4vk_debug & (G4VK_DEBUG_NOUBOPUSH |
+                                  G4VK_DEBUG_NOUBOPUSHADAPT)) &&
+                  ((vs != NULL && vs->ubo_cand_count > 0) ||
+                   (fs != NULL && fs->ubo_cand_count > 0));
+   }
+   if (likely(!a->active))
+      return;
+   const bool big = verts >= UBO_ADAPT_BIG_VERTS;
+   if (big != a->last_big) {
+      a->switches++;
+      a->last_big = big;
+   }
+   if (!big) {
+      a->pend_verts += verts;
+      const bool desc = cmd->state.dirty & G4VK_DIRTY_DESC;
+      if (desc || a->pend_verts >= UBO_ADAPT_STEP_VERTS)
+         ubo_adapt_step(cmd, desc);
+   }
+   const bool pull = !big && a->pull;
+   if (pull != a->cur_pull) {
+      a->cur_pull = pull;
+      cmd->state.dirty |= G4VK_DIRTY_UBO_CHOICE;
+      g4vk_stat_cmd(cmd, ubo_adapt_switches, 1);
+   }
+   if (pull)
+      g4vk_stat_cmd(cmd, ubo_adapt_pull, 1);
+   else
+      g4vk_stat_cmd(cmd, ubo_adapt_push, 1);
+}
+
 /* prepare_app_draw for a draw with something dirty (not inlined: the
  * draws that change nothing stay a short path in the draw entry points).
  */
@@ -3381,8 +4146,10 @@ prepare_app_draw_groups(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
       }
       g = G_ALL;
    }
-   if (fills & F_SHADERS)
-      a->prog_reads_desc = genX(draw_programs_read_descriptors)(&a->ds);
+   if (fills & F_SHADERS) {
+      a->prog_reads_desc = genX(draw_programs_read_descriptors)(&a->ds, true);
+      a->prog_reads_tex = genX(draw_programs_read_descriptors)(&a->ds, false);
+   }
    return g;
 }
 
@@ -3390,8 +4157,11 @@ prepare_app_draw_groups(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
  * the draw is refused.
  */
 static ALWAYS_INLINE uint32_t
-prepare_app_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
+prepare_app_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a,
+                 uint64_t verts)
 {
+   /* Push or pull the UBO ranges ("Adaptive UBO push"). */
+   ubo_adapt_draw(cmd, verts);
    /* UBO range push: a device-writable alias bound over memory of a
     * pushable UBO since the programs in force were chosen ("UBO range
     * push" (a)): choose the variants and the CURBE again.
@@ -3449,22 +4219,38 @@ genX(cmd_buffer_draw)(struct g4vk_cmd_buffer *cmd,
    if (cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable)
       return;
 
+   /* Computed depth into a depth layer or level other than 0: the layer
+    * through a layer-0 temporary, copied in here (before the draw state).
+    */
+   if (!ds_redirect_draw(cmd))
+      return;
+
    struct app_draw *a = app_draw(cmd);
-   const uint32_t g = prepare_app_draw(cmd, a);
+   uint32_t g = prepare_app_draw(cmd, a, (uint64_t)draw->vertex_count *
+                                               draw->instance_count);
    if (g == ~0u)
       return;
 
+   /* Bindings of stride 2048: repacked by a CPU job (a batch split), every
+    * group again.
+    */
+   struct draw_state repacked;
+   const struct draw_state *ds = vb_repack(cmd, &a->ds, draw, &repacked);
+   if (ds == NULL)
+      return;
+   if (ds != &a->ds)
+      g = G_ALL;
+
    /* Multiview: one draw per view, gl_ViewIndex in CURBE, the
-    * attachments at layer + view.  (A CPU pre/post step for a draw would
-    * go around this loop, through a host operation.)
+    * attachments at layer + view.
     */
    if (likely(cmd->state.rendering.view_mask == 0)) {
-      emit_draw(cmd, &a->ds, &a->c, g, draw, NULL);
+      emit_draw(cmd, ds, &a->c, g, draw, NULL);
       g4vk_stat_cmd(cmd, draws, 1);
    } else {
       u_foreach_bit(view, draw_views(cmd)) {
          set_layer_offset(cmd, view);
-         emit_draw(cmd, &a->ds, &a->c, g, draw, NULL);
+         emit_draw(cmd, ds, &a->c, g, draw, NULL);
          g4vk_stat_cmd(cmd, draws, 1);
       }
       set_layer_offset(cmd, 0);
@@ -3499,10 +4285,25 @@ genX(cmd_buffer_draw_indirect)(struct g4vk_cmd_buffer *cmd,
       return;
    }
 
+   if (!ds_redirect_draw(cmd))
+      return;
+
    struct app_draw *a = app_draw(cmd);
-   const uint32_t g = prepare_app_draw(cmd, a);
+   /* Counts unknown at record time: big ("Adaptive UBO push"). */
+   uint32_t g = prepare_app_draw(cmd, a, UINT64_MAX);
    if (g == ~0u)
       return;
+
+   /* Bindings of stride 2048: every row of the bound range repacked (the
+    * draw parameters are not known before submit), in the CPU jobs right
+    * before this draw's segment.
+    */
+   struct draw_state repacked;
+   const struct draw_state *ds = vb_repack(cmd, &a->ds, NULL, &repacked);
+   if (ds == NULL)
+      return;
+   if (ds != &a->ds)
+      g = G_ALL;
 
    /* A new segment: G4VK_DIRTY_BATCH, every emitted group again. */
    if (!g4vk_cmd_buffer_split(cmd))
@@ -3524,7 +4325,7 @@ genX(cmd_buffer_draw_indirect)(struct g4vk_cmd_buffer *cmd,
    };
    u_foreach_bit(view, draw_views(cmd)) {
       set_layer_offset(cmd, cmd->state.rendering.view_mask ? view : 0);
-      emit_draw(cmd, &a->ds, &a->c, g, &draw, &ind);
+      emit_draw(cmd, ds, &a->c, g, &draw, &ind);
       g4vk_stat_cmd(cmd, draws, count);
    }
    set_layer_offset(cmd, 0);

@@ -108,6 +108,9 @@ cmd_buffer_free_batches(struct g4vk_cmd_buffer *cmd)
    util_dynarray_foreach(&cmd->temp_bos, struct g4vk_bo *, b)
       g4vk_bo_cache_put(cmd_device(cmd), *b);
    util_dynarray_clear(&cmd->temp_bos);
+   util_dynarray_foreach(&cmd->temp_images, struct g4vk_image *, img)
+      vk_free(&cmd->vk.pool->alloc, *img);
+   util_dynarray_clear(&cmd->temp_images);
 
    util_dynarray_clear(&cmd->segments);
    util_dynarray_foreach(&cmd->host_ops, struct g4vk_host_op, op) {
@@ -174,6 +177,18 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    cmd->state.dirty = G4VK_DIRTY_ALL;
    cmd->state.dirty_check = false;
    cmd->state.ubo_push_in_force = false;
+   /* Adaptive UBO push: the mode and its estimates carry over to the next
+    * recording (an application records similar frames into one command
+    * buffer); the rest describes this recording.
+    */
+   cmd->state.ubo_adapt.active = false;
+   cmd->state.ubo_adapt.cur_pull = cmd->state.ubo_adapt.pull;
+   cmd->state.ubo_adapt.last_big = false;
+   cmd->state.ubo_adapt.have_sig = false;
+   cmd->state.ubo_adapt.sig = 0;
+   memset(cmd->state.ubo_adapt.recent, 0, sizeof(cmd->state.ubo_adapt.recent));
+   cmd->state.ubo_adapt.switches = 0;
+   cmd->state.ubo_adapt.pend_verts = 0;
    g4vk_cmd_buffer_invalidate_gfx(cmd);
    g4vk_cmd_buffer_invalidate_programs(cmd);
    g4vk_cmd_buffer_pack_reset(cmd);
@@ -567,6 +582,7 @@ g4vk_cmd_buffer_create(struct vk_command_pool *pool,
    util_dynarray_init(&cmd->batch_bos, NULL);
    util_dynarray_init(&cmd->state_bos, NULL);
    util_dynarray_init(&cmd->temp_bos, NULL);
+   util_dynarray_init(&cmd->temp_images, NULL);
    util_dynarray_init(&cmd->segments, NULL);
    util_dynarray_init(&cmd->host_ops, NULL);
    util_dynarray_init(&cmd->ubo_pushes, NULL);
@@ -611,6 +627,7 @@ g4vk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
    util_dynarray_fini(&cmd->batch_bos);
    util_dynarray_fini(&cmd->state_bos);
    util_dynarray_fini(&cmd->temp_bos);
+   util_dynarray_fini(&cmd->temp_images);
    util_dynarray_fini(&cmd->segments);
    util_dynarray_fini(&cmd->host_ops);
    util_dynarray_fini(&cmd->ubo_pushes);

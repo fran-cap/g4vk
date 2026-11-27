@@ -93,6 +93,7 @@ reports success for work that was not done.
 | `G4VK_DEBUG=capture` | implemented (shim) | (bit 9) one `.g4c` draw capture per executed draw for the g4sim simulator (`g4vk_capture.c`, format `sim/g4sim_capture_format.h`): the VS, FS, CLIP and SF kernels as uploaded with their variant keys, the prog_data fields of the payloads (register blocks, dispatch enables, CURBE/URB layouts, `urb_setup`, VUE map, params), the unit-state fields that shape the thread payloads, the CURBE as committed, vertex elements, vertex and index data of the draw's range (inside the bound ranges), the 3DPRIMITIVE parameters, viewport, scissor, drawing rectangle and render targets. The kernels and state are serialised when the draw is recorded; the vertex and index data (and indirect parameters, one file per command) are read by a CPU job after the segment holding the draw has executed, so every captured draw ends its batch and the batch counters differ from a run without it. `G4VK_CAPTURE_DIR`, `_FILTER` (app, internal, all), `_RANGE`, `_MAX`, `_MAX_BYTES`, `_NOTE`. Not captured: surfaces and samplers (tier 2), refused draws. Off: one predictable branch per draw. Under the shim `api.smoke.triangle` and g4bench `draws` give captures that `g4sim info` prints with disassembly, and with the variable unset g4bench `draws 64 all` gives the same counters as the build before. Not run on the X200s yet |
 | `G4VK_DEBUG=noidivlower` | experiment switch | (bit 10) skips both `nir_lower_idiv` calls (`g4vk_preprocess_nir`, `g4vk_nir_lower_tex_emu`), so integer division and modulo reach elk's Gen4 math-box path, which is wrong for a uniform first operand (After M6 acceptance). For the simulator's regression tests and hardware A/B runs only; never a fix. Latched at the first physical device of the process and part of the pipeline cache UUID, so no cached shader of the other setting is reused. Built and run under the shim only; the hardware A/B run is pending |
 | `G4VK_DEBUG=noubopush` | experiment switch | (bit 31) no UBO range is pushed into CURBE: every UBO read is pulled, as before the UBO range push (`ubo_push` key masks 0). For hardware A/B runs and the image compare of the g4bench UBO classes |
+| `G4VK_DEBUG=noubopushadapt` | experiment switch | (bit 36; the word is 64-bit since bits 0-31 were all assigned or reserved, bits 32-35 are taken by the gap-misc switches, and the draw capture header records bits 0-31 only) no adaptive choice: every draw whose UBO is pushable takes the push variant, as after the first UBO push round ("UBO range push, second round"). For hardware A/B runs. Host-verified only |
 | `G4VK_DEBUG=nofpowlower` | experiment switch | (bit 11) leaves the compiler option `lower_fpow` false, so `pow` reaches elk's Gen4 POW message (same defect as `noidivlower`). Same latching, cache UUID and verification state as `noidivlower` |
 | Every other device entrypoint | fails | generated stub (`g4vk_stubs_gen.py`): logs "vkX is not implemented yet" once; VkResult commands return `VK_ERROR_FEATURE_NOT_PRESENT`, `vkCmd*` commands put the command buffer into that error state, others return 0 or do nothing |
 
@@ -208,7 +209,7 @@ Advertised: the extension, and the features `vulkanMemoryModel`,
 | Item | Status | Notes |
 |---|---|---|
 | Pipelines | implemented | common `vk_pipeline` on `vk_device_shader_ops` (`g4vk_shader.c`). A `vk_shader` keeps the lowered NIR, its binding map and a variant cache; VS, FS, CLIP and SF kernels are compiled by elk at draw time per key (crocus-style), cached per key, and live in their own BOs. No GS kernel: no Vulkan topology needs the Gen4 fixed-function GS. A pipeline without a fragment shader draws with an internal empty one |
-| Shader stages | VS + FS (+ compute on the CPU) | refused at creation (`VK_ERROR_FEATURE_NOT_PRESENT`): other stages, storage writes and atomics in VS/FS (`vertexPipelineStoresAndAtomics` and `fragmentStoresAndAtomics` are false), cube and multisampled storage images in VS/FS, dynamically indexed arrays of images or samplers, cull distances; texture operations listed under Textures. `bitCount` and `bitfieldReverse` are lowered to shifts and adds (`nir_lower_alu`): elk emits CBIT/BFREV, which Gen4 lacks (its generator asserts ver >= 7; GL never exposes them on Gen4-6), and does not run that pass itself; before M5b part 2 any VS/FS using them aborted. Elk never emits constant-data relocations here (`supports_shader_constants` is false on Gen4: constant arrays are lowered to scratch/uniform code), so non-constant indexing into constant arrays works. Since M6: `OpQuantizeToF16`, `packHalf2x16` and `unpackHalf2x16` are 32-bit integer code in VS/FS (`g4vk_nir_lower_half_floats`; elk emits F32TO16/F16TO32, Gen7+ only, and aborted); `EarlyFragmentTests` drops the `gl_FragDepth` write (the test uses the interpolated depth); a pixel shader computing depth into a depth array layer or mip level other than 0 is refused at draw time (it hangs the G45, see "Verification at M6"); a fragment input the VS does not write reads 0 (elk's Gen4 URB setup has no slot for it and asserted in `interp_reg`; `glsl.linkage.varying.rules.vertex_declare_fragment_use`); the SF URB entry may take the 5-bit field's 32 units (i965's table said 12, which crocus does not enforce; 15 vec4 varyings need 16, `pipeline.monolithic.max_varyings.*`); integer division and modulo are ALU code (`nir_lower_idiv`), not elk's Gen4 math-box INT_QUOTIENT/INT_REMAINDER sends, which gave wrong results (`value % pushC.bufferSize` in a SIMD16 FS loop: the uniform divisor went in as the first operand, every odd-x pixel wrong; `memory.pipeline_barrier.graphics.host_write_{uniform_buffer,uniform_texel_buffer,storage_texel_buffer}.*`, `all.1024_*`); `OpKill`/`OpTerminateInvocation` in a FS become demote plus a return that `nir_lower_returns` turns into loop exits (elk's Gen4 discard leaves the channel running and its HALT jumps only for a fully dead subspan, so `while (true) { discard; }` next to a returned pixel looped forever: a GPU hang, `graphicsfuzz.while-inside-switch`); demotes inside loops are collected into a flag and applied by one demote at the end of the shader (elk follows each demote with a HALT that, taken inside a loop, skips the WHILE and leaves the loop's entries on the EU mask stack: measured, after `glsl.discard.dynamic_loop_*` a few pixels of later control-flow shaders were wrong, `glsl.functions.control_flow.return_after_loop_sequence_fragment` and three `glsl.loops.*` cases, in every sweep, while passing alone); a VS/FS whose generated code nests IF deeper than 16 or loops deeper than 8 is refused (the EU's mask stacks hold 16 entries, deeper nesting needs an overflow system routine, PRM G45 Vol. 4; `do` pushes two entries. Measured: 36 nested loops hang the GPU, `graphicsfuzz.cov-dfdx-dfdy-after-nested-loops`. The scan walks the generated code, 8 bytes for a compacted instruction and 16 otherwise; under the shim it refuses 7 of the 757 `graphicsfuzz` cases (loop depths 10 to 36, and one at if depth 17, `cov-value-tracking-selection-dag-negation-clamp-loop`, which rendered correctly on the X200 before the refusal) and nothing in `glsl.*`) |
+| Shader stages | VS + FS (+ compute on the CPU) | refused at creation (`VK_ERROR_FEATURE_NOT_PRESENT`): other stages, storage writes and atomics in VS/FS (`vertexPipelineStoresAndAtomics` and `fragmentStoresAndAtomics` are false), cube and multisampled storage images in VS/FS, dynamically indexed arrays of images or samplers, cull distances; texture operations listed under Textures. `bitCount` and `bitfieldReverse` are lowered to shifts and adds (`nir_lower_alu`): elk emits CBIT/BFREV, which Gen4 lacks (its generator asserts ver >= 7; GL never exposes them on Gen4-6), and does not run that pass itself; before M5b part 2 any VS/FS using them aborted. Elk never emits constant-data relocations here (`supports_shader_constants` is false on Gen4: constant arrays are lowered to scratch/uniform code), so non-constant indexing into constant arrays works. Since M6: `OpQuantizeToF16`, `packHalf2x16` and `unpackHalf2x16` are 32-bit integer code in VS/FS (`g4vk_nir_lower_half_floats`; elk emits F32TO16/F16TO32, Gen7+ only, and aborted); `EarlyFragmentTests` drops the `gl_FragDepth` write (the test uses the interpolated depth); a pixel shader computing depth into a depth array layer or mip level other than 0 renders into a layer-0 temporary that is copied in and back (the direct form hangs the G45, see open item 16); a fragment input the VS does not write reads 0 (elk's Gen4 URB setup has no slot for it and asserted in `interp_reg`; `glsl.linkage.varying.rules.vertex_declare_fragment_use`); the SF URB entry may take the 5-bit field's 32 units (i965's table said 12, which crocus does not enforce; 15 vec4 varyings need 16, `pipeline.monolithic.max_varyings.*`); integer division and modulo are ALU code (`nir_lower_idiv`), not elk's Gen4 math-box INT_QUOTIENT/INT_REMAINDER sends, which gave wrong results (`value % pushC.bufferSize` in a SIMD16 FS loop: the uniform divisor went in as the first operand, every odd-x pixel wrong; `memory.pipeline_barrier.graphics.host_write_{uniform_buffer,uniform_texel_buffer,storage_texel_buffer}.*`, `all.1024_*`); `OpKill`/`OpTerminateInvocation` in a FS become demote plus a return that `nir_lower_returns` turns into loop exits (elk's Gen4 discard leaves the channel running and its HALT jumps only for a fully dead subspan, so `while (true) { discard; }` next to a returned pixel looped forever: a GPU hang, `graphicsfuzz.while-inside-switch`); demotes inside loops are collected into a flag and applied by one demote at the end of the shader (elk follows each demote with a HALT that, taken inside a loop, skips the WHILE and leaves the loop's entries on the EU mask stack: measured, after `glsl.discard.dynamic_loop_*` a few pixels of later control-flow shaders were wrong, `glsl.functions.control_flow.return_after_loop_sequence_fragment` and three `glsl.loops.*` cases, in every sweep, while passing alone); a VS/FS whose generated code nests IF deeper than 16 or loops deeper than 8 (the EU's mask stacks hold 16 entries, deeper nesting needs an overflow system routine, PRM G45 Vol. 4; `do` pushes two entries. Measured: 36 nested loops hang the GPU, `graphicsfuzz.cov-dfdx-dfdy-after-nested-loops`) is compiled again with its control flow flattened until it fits (open item 17). The scan walks the generated code, 8 bytes for a compacted instruction and 16 otherwise; before the flattening it refused 7 of the 757 `graphicsfuzz` cases under the shim (loop depths 10 to 36, and one at if depth 17) and nothing in `glsl.*` |
 | Shader built-ins | implemented | `gl_FragCoord` (pixel centre: elk's Gen4 payload is the pixel corner, so `nir_lower_wpos_center` runs after `elk_preprocess_nir`, which creates the `load_frag_coord` it rewrites; before M5a's fix it ran earlier, found nothing, and `gl_FragCoord.xy` read x.0, measured), `gl_FrontFacing`, `gl_PointCoord` (computed by the SF kernel: points are sprites with an upper-left origin and no texture-coordinate replacement; before M6 the SF key had no point sprite, the FS read an URB slot nobody set up, and `glsl.builtin_var.simple.pointcoord` failed), `gl_PointSize` (size 1 only: `largePoints` is not claimed), discard, derivatives, `gl_FragDepth`, flat/noperspective interpolation, `VertexIndex`/`InstanceIndex`/`BaseVertex`/`BaseInstance`/`DrawIndex`, `ViewIndex` (CURBE parameter `G4VK_PARAM_VIEW_INDEX`); `gl_SampleID`, `gl_SamplePosition`, `gl_SampleMaskIn`, `gl_SampleMask` and the interpolation functions (see "Multisampling") |
 | Clip distances | implemented | `gl_ClipDistance[8]` from the VS (`shaderClipDistance`, `maxClipDistances` 8): the CLIP kernel gets one user plane per element (`nr_userclip`), reads the distances from the VUE (`elk_clip_tri.c` load_clip_distance) and `UserClipDistanceClipTestEnableBitmask` selects them. elk's pre-Gen6 VS takes the outcodes from the register of the component-0 store only, so the compact array is rewritten as two whole vec4 outputs (`lower_clip_distance_vec4`). FS reads of `gl_ClipDistance` work. Cull distances: not claimed |
 | Push constants | implemented | 128 bytes; every uniform dword of a variant is a CURBE parameter `G4VK_PARAM_PUSH(offset)`. Dynamically indexed push constants in the VS are selected per component from all dword offsets (elk's vec4 `MOV_INDIRECT` is Gen6+) |
@@ -224,7 +225,7 @@ Advertised: the extension, and the features `vulkanMemoryModel`,
 | Depth/stencil tests | implemented | `COLOR_CALC_STATE` depth test/write/compare, two-sided stencil (ops, compare, masks, reference); the WM key's `iz_lookup` set as crocus. Depth bounds test refused (`depthBounds` not claimed) |
 | Colour attachments | implemented, up to 8 | FS binding-table entries 0..n-1 are the render targets (elk's RT write index), n taken from the FS output variables; null surfaces for unused slots |
 | Blending | implemented | all core blend factors and ops including the dual-source factors (`dualSrcBlend`, one dual-source target: G45 has the dual-source RT write, crocus `verx10 >= 45`); colour write masks per attachment (SURFACE_STATE write disables, A = 8, R = 4, G = 2, B = 1). No per-attachment blend state on Gen4 (factors and functions are global in `COLOR_CALC_STATE`; only the enable and the write mask are per RT), so `independentBlend` is false. Advanced ops refused. Logic ops: `logicOp` not claimed, see Features |
-| Vertex input | implemented | per-vertex and per-instance (divisor 1) bindings, any format with an ISL vertex-fetch format, up to 16 bindings and 16 attributes. Draw parameters through crocus's two extra elements (VID/IID plus a draw-parameter buffer in vertex buffer 16). `VERTEX_BUFFER_STATE.MaxIndex` is the last index whose every attribute of the binding lies inside the bound range, so out-of-range fetches return zero (robustBufferAccess; buffers of one element are unchecked, PRM V2). Stride above 2047 refused (U11 pitch, see Limits) |
+| Vertex input | implemented | per-vertex and per-instance (divisor 1) bindings, any format with an ISL vertex-fetch format, up to 16 bindings and 16 attributes. Draw parameters through crocus's two extra elements (VID/IID plus a draw-parameter buffer in vertex buffer 16). `VERTEX_BUFFER_STATE.MaxIndex` is the last index whose every attribute of the binding lies inside the bound range, so out-of-range fetches return zero (robustBufferAccess; buffers of one element are unchecked, PRM V2). Stride 2048 (above the U11 pitch): repacked per draw on the CPU, see Limits and open item 12 |
 | Index buffers | implemented | UINT16/UINT32, primitive restart via cut index |
 | Indirect draws | implemented | `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect` and the `KHR_draw_indirect_count` variants, see "Indirect draws" |
 | Dynamic rendering, render passes | implemented | up to 8 colour attachments (1 or 4 samples) plus a packed depth/stencil attachment (depth and stencil the same image subresource: Gen4 has packed depth/stencil only), at any level and layer (G45's `3DSTATE_DEPTH_BUFFER` LOD and Minimum Array Element; docs/research/07 D4 is 965-only); faces of a cube image with the Gen4 cube layout (single-image surface plus tile X/Y offsets; for depth, Depth Coordinate Offset when 8-aligned, else the drawing-rectangle origin). Layered framebuffers: draws go to the base layer (no `gl_Layer` without a GS), clears to every layer. 2D/2D-array views of 3D images (maintenance1): the slice is the render target's Minimum Array Element of the 3D surface, as the blits to 3D images do. Colour resolve attachments (AVERAGE; SAMPLE_ZERO for integer formats) are draws at the end of the pass (not when it suspends); depth/stencil resolves need VK_KHR_depth_stencil_resolve (not exposed) and are refused |
@@ -261,14 +262,20 @@ supersampling:
 
 | Item | Status | Notes |
 |---|---|---|
-| Image types and views | implemented | 1D, 2D, 3D, cube, 1D/2D arrays; views with level and layer subsets (SURFACE_STATE Surface Min LOD/Minimum Array Element; see "Cube base level" below), and single faces of cube images (see Dynamic rendering). Cube views of images with the 2D-array layout (cube-compatible images with other than 6 layers, cube arrays) are sampled as 2D arrays with the face selected in the shader (`g4vk_nir_tex.c`, CLAMP address modes: not seamless across faces, and implicit derivatives jump at the face edges). View component mappings in the shader (`nir_lower_tex` swizzles from the variant key; Gen4 SURFACE_STATE has no channel select), composed with the format swizzle (Formats); alpha of formats without alpha reads as 1 (docs/research/07 D3). Refused: cube views of part of a 6-layer cube-layout image, and non-cube views of several layers or levels of a 6-layer cube image (the Gen4 cube layout cannot start at another layer) |
-| Samplers | implemented | SAMPLER_STATE + `SAMPLER_BORDER_COLOR_STATE` per sampler (crocus `crocus_upload_sampler_state`): nearest/linear/anisotropic (2:1 to 16:1), mipmap nearest/linear, LOD bias/min/max, all core address modes and border colours. Integer border colours: the G45 border path returns garbage on integer surfaces (measured), so for integer formats with a CLAMP_TO_BORDER axis the variant key carries the border and the shader selects it for coordinates outside [0, 1) (`apply_int_border`, after projection and offsets, swizzled like the texel; until M5b part 2 the key bits were stored in elk's one-byte `gfx6_gather_wa` enum, which dropped the texture bits, so this substitution never ran). 3D lookups with only R clamping to the border return wrong texels for 14 of 30 formats (measured): R clamps to the edge and the shader blends the border in by the filter footprint outside [0, 1); comparison (`PREFILTEROP` flipped as crocus). Cube samplers use TEXCOORDMODE_CUBE on all three coordinates (REPEAT on a cube hangs the GPU, measured) or CLAMP with a compare op; 1D textures wrap T. Unnormalized coordinates: the shader divides by the level-0 size (`apply_unnormalized`, Gen4 has no non-normalized mode, docs/research/07 D11) |
-| Texture functions | implemented | `texture`, `textureLod`, `textureGrad` (array gradients lowered to an explicit LOD: Gen4 `sample_d` has no form for an array coordinate, elk asserts on it), `textureOffset` variants, `textureProj`, `texelFetch`, `textureSize` (1D arrays: elk leaves the layer count in `.y` as 0 for one layer, clamped to 1 in NIR), `textureQueryLevels`; 2D shadow samplers. Emulated per variant with the sampler state in the key (`g4vk_nir_tex.c`): depth compares on cube and 1D/2D-array textures (sampled without the compare, compared in the shader; within a level LINEAR compares the filtered depth, and since M6 LINEAR mipmapping of an array texture blends the compare results of the two levels, each looked up at an explicit LOD computed in the shader; cube maps keep the hardware LOD and blend, see missing item 9); `textureGather` (four `ld` at the bilinear footprint with the address modes, offsets and depth compares; `shaderImageGatherExtended`); `textureQueryLod` (from the derivatives, with the sampler's bias, min/max LOD and mipmap mode; cube maps since M6 from the derivatives of the selected face's coordinates); integer `textureLod`/`textureGrad` in vertex shaders (level and texel computed in the shader, read with `ld`) |
+| Image types and views | implemented | 1D, 2D, 3D, cube, 1D/2D arrays; views with level and layer subsets (SURFACE_STATE Surface Min LOD/Minimum Array Element; see "Cube base level" below), and single faces of cube images (see Dynamic rendering). Cube layout per image (`g4vk_CreateImage`):
+
+- **Native Gen4 cube layout.** Used for cube-compatible images with six layers of square power-of-two faces, in a colour format that is not integer or compressed. Full cube views with base level 0 are sampled by the hardware, one message per lookup, as before.
+- **2D-array layout.** Used for every other cube-compatible image (NPOT faces, depth, integer, compressed, other layer counts). Cube views of it are sampled as 2D arrays of their faces, with the face, the face coordinates and the LOD computed in the shader (`lower_cube`): an explicit-LOD hardware lookup inside the face, and a seamless software bilinear filter where the footprint touches a face edge.
+- **Read by direction.** On the native layout, gathers and LINEAR lookups of views with base level > 0 read texels by direction (`lower_cube_native`: NEAREST `sample_l` at the texel centre's direction, through a fetch-class sampler entry).
+- **Debug switches.** `G4VK_DEBUG=nocubelayout` gives every image the 2D-array layout, and `G4VK_DEBUG=cubesoft` sends every filtered 2D-array cube lookup through the software path.
+- **Not verified on hardware.** The 2D-array path, the direction path and the per-image choice are host-verified only (see missing items 3, 7, 9-11 and 13). View component mappings in the shader (`nir_lower_tex` swizzles from the variant key; Gen4 SURFACE_STATE has no channel select), composed with the format swizzle (Formats); alpha of formats without alpha reads as 1 (docs/research/07 D3). Views of cube-compatible images with the 2D-array layout can cover any layer and level subset, cube or not (host-verified only). A non-cube view of a native cube-layout image covers one face at one level (a single-image surface); one with several faces or levels is refused (missing item 7) |
+| Samplers | implemented | SAMPLER_STATE + `SAMPLER_BORDER_COLOR_STATE` per sampler (crocus `crocus_upload_sampler_state`): nearest/linear/anisotropic (2:1 to 16:1), mipmap nearest/linear, LOD bias/min/max, all core address modes and border colours. Integer border colours: the G45 border path returns garbage on integer surfaces (measured), so for integer formats with a CLAMP_TO_BORDER axis the variant key carries the border and the shader selects it for coordinates outside [0, 1) (`apply_int_border`, after projection and offsets, swizzled like the texel; until M5b part 2 the key bits were stored in elk's one-byte `gfx6_gather_wa` enum, which dropped the texture bits, so this substitution never ran). 3D lookups with only R clamping to the border return wrong texels for 14 of 30 formats (measured): R clamps to the edge and the shader blends the border in by the filter footprint outside [0, 1); comparison (`PREFILTEROP` flipped as crocus). Cube samplers use TEXCOORDMODE_CUBE on all three coordinates for native cube views (REPEAT on a cube hangs the GPU, measured). They use CLAMP when a cube view with the 2D-array layout is bound to the shader (the face is a layer; the edges are filtered in the shader). A shader with both kinds bound at once therefore filters its native cubes without crossing faces. Samplers used only for the emulation's texel reads are programmed NEAREST, CLAMP, without anisotropy, compare function, LOD bias or LOD clamp (`G4VK_SAMPLER_USED_FETCH`). Those reads are gathers, array and cube compares, and direction reads on the native layout. 1D textures wrap T. Unnormalized coordinates: the shader divides by the level-0 size (`apply_unnormalized`, Gen4 has no non-normalized mode, docs/research/07 D11) |
+| Texture functions | implemented | `texture`, `textureLod`, `textureGrad` (array gradients lowered to an explicit LOD: Gen4 `sample_d` has no form for an array coordinate, elk asserts on it), `textureOffset` variants, `textureProj`, `texelFetch`, `textureSize` (1D arrays: elk leaves the layer count in `.y` as 0 for one layer, clamped to 1 in NIR), `textureQueryLevels`; 2D shadow samplers. Emulated per variant with the sampler state in the key (`g4vk_nir_tex.c`): cube lookups of the 2D-array layout (face selection, LOD from the derivatives of the face coordinates, seamless edges; missing items 3 and 13) and gathers and base-level views of the native one; depth compares on cube and 1D/2D-array textures, per texel (four `ld` per level, compared, then blended with the bilinear weights; two levels for LINEAR mipmapping; missing item 9); `textureGather` (four `ld` at the bilinear footprint with the address modes, offsets and depth compares; on cube maps across the face edges; `shaderImageGatherExtended`); `textureQueryLod` (from the derivatives, with the sampler's bias, min/max LOD and mipmap mode); integer `textureLod`/`textureGrad` in vertex shaders (level and texel computed in the shader, read with `ld`; on cube maps with the face as the layer). The cube, PCF and cube-gather paths are host-verified only (lowering-equivalence harness, `toolchain/texemu.sh`) |
 | Uniform texel buffers | implemented | buffer SURFACE_STATE, `texelFetch` and `textureSize` only; not on sRGB formats (sampled wrong on hardware, not claimed) |
-| Refused | | `textureGather` on cube maps, integer `textureLod`/`textureGrad` of cube maps in a vertex shader (the emulation would need texel fetches across the face edges of the cube surface layout). Rendering into a view of a block-compressed image; VS/FS sampling of an uncompressed (block-texel) view of a 3D image (see Extensions; views of several levels or layers are invalid usage in Vulkan 1.1, and since the gap-rest round such a view is accepted as an input attachment, host-verified only). Why the others are emulated: no gather4 on Gen4 and no LOD message in elk (both assert); `sample_c` on 1D/2D arrays is not supported before GT (ILK PRM Vol 4 Part 1) and cube compares hang the GPU (measured); the PRM excludes UINT/SINT from `sample_l`/`sample_g` and the VS's SIMD4x2 `sample_l` returns wrong texels at LOD > 0 (measured) |
-| Cube seams | hardware quirk | linear filtering across cube faces leaves visible errors at the face edges (about 10 pixels per face edge in the CTS comparisons); the ILK PRM notes for TEXCOORDMODE_CUBE that "some artifacts at cube corners may still be present" |
-| Cube base level | hardware quirk | docs/research/07 D8 ("MinLOD ... don't work properly for cube maps"). Measured: a cube view with a base level > 0 samples the right level, but linear filtering across the face edges blends over a band as wide as a much smaller level's texels (`texture.mipmap.cubemap.base_level.linear_*`, 6811 of 16384 pixels). Moving the base level to SAMPLER_STATE (Base Mip Level, Min/Max LOD offset by it, surface from level 0) is no substitute: measured, magnified pixels then sample level 0. Nearest filtering is unaffected |
-| NPOT + REPEAT + linear minification | hardware quirk | about 0.8% of the pixels of non-power-of-two REPEAT textures minified with linear filtering differ from the reference (10 cases of `texture.explicit_lod.2d.sizes`) |
+| Refused | | Rendering into a view of a block-compressed image; VS/FS sampling of an uncompressed (block-texel) view of several levels or layers, of a 3D image, or as an input attachment (see Extensions). Why the others are emulated: no gather4 on Gen4 and no LOD message in elk (both assert); `sample_c` on 1D/2D arrays is not supported before GT (ILK PRM Vol 4 Part 1) and cube compares hang the GPU (measured); the PRM excludes UINT/SINT from `sample_l`/`sample_g` and the VS's SIMD4x2 `sample_l` returns wrong texels at LOD > 0 (measured) |
+| Cube seams | emulated for NPOT faces (host-verified only) | the hardware cube mode left visible errors at the face edges of non-power-of-two faces only (every failing `texture.filtering.cube` case uses 63x63 or 7x7 faces; 8, 64 and 128 pass, and so does a 63x63 interior: docs/release-1.0.md row A; the ILK PRM notes for TEXCOORDMODE_CUBE that "some artifacts at cube corners may still be present"). NPOT cube images have the 2D-array layout. On it, a LINEAR lookup whose footprint, at either level used, reaches past the face edge (s x size < 0.5 or > size - 0.5) takes the software path inside an IF: the four (eight with LINEAR mipmapping) texels are fetched with `ld`, those outside the face are reprojected onto the neighbouring face, and the corner texel is the average of the other three (as the CTS reference, `tcuTexture.cpp` `getCubeLinearSamples`). Missing item 13 |
+| Cube base level | emulated (host-verified only) | docs/research/07 D8 ("MinLOD ... don't work properly for cube maps"); measured on the cube layout: linear filtering across the face edges of a view with a base level > 0 blended over a band as wide as a much smaller level's texels (`texture.mipmap.cubemap.base_level.linear_*`, 6811 of 16384 pixels). Native cube layout: LINEAR lookups of a view with base level > 0 are filtered in the shader from texels read by direction (NEAREST, which the measurement shows is unaffected). 2D-array layout: the 2D-array Surface Min LOD, with the edges filtered in the shader. Missing item 3 |
+| NPOT + REPEAT + linear minification | lowered (host-verified only) | measured: about 0.8% of the pixels of non-power-of-two REPEAT textures minified with linear filtering through `sample_l` differed from the reference (10 cases of `texture.explicit_lod.2d.sizes`). The same filters with implicit LOD pass. 2D `textureLod` (LOD not constant 0) and `textureGrad` of float textures with a LINEAR minification filter now wrap REPEAT coordinates into [0, 1) and MIRRORED_REPEAT into [0, 2) in the shader (`lower_2d_wrap`), so the sampler's wrap only places the filter footprint at the edge. The wrapped coordinate addresses the same texels, and the LOD and gradients are explicit. The cause is not confirmed: the probe in the hardware list below compares 31x55 against 32x64 |
 
 ## Depth convention
 
@@ -311,7 +318,7 @@ image and the index of their sampler in the stage's SAMPLER_STATE array
 (one entry per (set, binding, element) and texture dimensionality class,
 cube, 1D or other, since M7a: the cube and 1D address-mode overrides of
 `emit_samplers` then apply only to the lookups of that class, so a sampler
-shared by a cube and a 2D lookup takes two entries; at most 64 entries:
+shared by a cube and a 2D lookup takes two entries; at most 96 entries:
 the descriptor's sampler index is 4 bits, and entries from 16 on are
 selected through the sampling message header's Sampler State Pointer,
 driver/patches/0005, gap-rest2 round; the entries of one sampler share a
@@ -439,7 +446,7 @@ under-claims marked as such.
 | maxMultiviewViewCount | 6 | implemented | per-view replay |
 | maxClipDistances, maxCombinedClipAndCullDistances | 8 | implemented (with up to 16 generic VS outputs since the gap-rest2 round, host-verified only; open item 20, closed) | CLIP kernel; FS discard for a VUE of more than 12 slots |
 | maxDrawIndirectCount | 65535 | implemented | CPU-patched draws |
-| maxVertexInputBindingStride | 2048 | claimed, not implemented (open item) | the spec minimum is 2048 but `VERTEX_BUFFER_STATE.BufferPitch` is U11 (max 2047). Strides up to 2047 work; 2048 is refused at draw time |
+| maxVertexInputBindingStride | 2048 | implemented (emulated, host-verified only) | `VERTEX_BUFFER_STATE.BufferPitch` is U11 (max 2047): strides up to 2047 native; a stride-2048 binding is repacked per draw on the CPU into a temporary of a legal stride (open item 12) |
 | maxTexelBufferElements | 65536 | implemented (uniform texel buffers) | native (buffer surfaces) |
 | maxViewportDimensions, maxFramebufferWidth/Height, attachment maxExtent | 4096 | implemented (reporting) | native; capped by the (-8192, 8191) viewport bounds range |
 | Image extents: maxImageDimension2D 4096 (images that can be multisampled; see Multisampling), 8192 for 1D, cube and the 2D images that cannot; 2048 (3D), 512 layers | as listed | implemented | native |
@@ -523,71 +530,132 @@ requirements), with the planned route. Closed items keep their number.
 2. (closed in M5b part 1: compute pipelines and dispatch, storage buffers,
    storage images, storage texel buffers and their mandatory formats and
    atomics, the memory model, occlusion queries.)
-3. Cube views with a base level > 0 and linear filtering (see "Cube base
-   level" under Textures): no workaround found.
+3. (closed, host-verified only: see "Cube maps as 2D arrays" below.)
+   Cube views with a base level > 0 and linear filtering. On the native
+   cube layout, such lookups are filtered in the shader (one or two levels
+   of four texels each, read by direction with NEAREST `sample_l` at the
+   view-relative LOD). On the 2D-array layout they use the 2D-array
+   Surface Min LOD, with the face edges filtered in the shader.
 4. (Pipeline statistics are optional and not claimed. Timestamps are
    implemented since the gap-rest round, verified on the X200s in hw-int9.)
 5. (closed in M6: device-side events, as CPU jobs.)
 6. (closed: secondary command buffers, replayed from a `vk_cmd_queue`;
    see the table above.)
-7. Cube views of part of a 6-layer cube-layout image, and
-   multi-layer/multi-level non-cube views of such images (the Gen4 cube
-   layout cannot start at another layer). Cube views of the 2D-array
-   layout (other layer counts, cube arrays) are emulated since M5b part 2.
+7. Partly closed (host-verified only: see "Cube maps as 2D arrays"
+   below). Images with the 2D-array layout (every cube-compatible image
+   but six layers of square power-of-two colour faces) take any view.
+   On the native cube layout, kept for its one-message seamless lookups
+   (performance), these two remain:
+   - a cube view of part of the image: impossible, since a cube view needs
+     its six layers;
+   - a non-cube view of several faces or several levels: refused by
+     `g4vk_image_view_fill_surface`. Single-face single-level views work.
+
+   `G4VK_DEBUG=nocubelayout` lifts that refusal by giving every image the
+   2D-array layout. A route without the switch would sample such views
+   through the cube surface by direction. That would mean keying every
+   2D and 2D-array lookup's shader on the view, so it is not done. No
+   baseline entry is known to reach the refusal.
 8. (closed in M5b part 2: rendering into 2D/2D-array views of 3D images.)
-9. Shadow compares on cube and array textures: emulated since M5b part 2.
-   Since M6 LINEAR mipmapping of a 2D array blends the compare results of
-   the two levels (lambda from the coordinate derivatives), so the 4
-   `texture.shadow.2d_array.linear_mipmap_linear.*` baseline cases pass.
-   Within a level the hardware filter still blends the depths before the
-   one compare, not each texel (PCF). Cube maps keep the hardware LOD and
-   blend: the same blend on cube face coordinates failed 36
-   `texture.shadow.cube.{nearest,linear}_mipmap_linear.*` cases that pass
-   with the hardware LOD, and the 12 `texture.shadow.cube.
-   linear_mipmap_linear.*` cases with LESS/GREATER compares on 24- and
-   32-bit depth still fail. Route: per-texel compares (four point samples
-   per level) with the cube LOD taken from the hardware (`textureQueryLod`
-   path). The emulated lookup samples the depth as R32_FLOAT or
-   R24_UNORM_X8_TYPELESS with the application's LINEAR min/mag/mip filters,
-   which the G45 surface format table does not list under "Sampling Engine
-   Filtering" (PRM Vol. 4: only NEAREST "unless using the sample_c message
-   type"; ISL: filtering from Ironlake on). The compare result stays 0 or 1
-   (or a blend of two such), which Vulkan allows for formats without
-   `SAMPLED_IMAGE_FILTER_LINEAR`, and the cases pass without a hang. The
-   validator reports the filter as M-06, waived in
-   `driver/ci/g4val-waivers.txt`. Measured on the X200s (`perfvfy
-   depthfilter`, an 8x8 0/1 column pattern in a 2D-array layer and in
-   every cube face, plain lookups at a texel boundary, at a 1-texel and a
-   0-texel centre and a quarter texel off): R24_UNORM_X8 with LINEAR is
-   filtered exactly (0.5, 1, 0, 0.75), so a D24 compare sees the bilinear
-   depth; R32_FLOAT with LINEAR is not filtered and not NEAREST either: it
-   returns the upper texel of the bilinear pair (0, 1, 0, 0 where NEAREST
-   gives 0, 1, 0, 1), so a D32 compare uses one texel of the footprint,
-   up to half a texel from the nearest one. Both 2D array and cube alike,
-   no hang. The per-texel route above removes the dependency.
-10. `textureGather` on cube maps (emulated for every other type since M5b
-    part 2): a gather on a cube needs the four texels across face edges,
-    which the face-coordinate emulation does not fetch. Refused at
-    pipeline creation. `textureQueryLod` on cube maps is emulated since M6
-    (face coordinates; the 20 `texturequerylod` cube cases pass).
-11. Integer `textureLod`/`textureGrad` of cube maps in vertex shaders
-    (other types emulated since M5b part 2): the emulation fetches texels
-    with `ld`, which on a cube needs the face selection and the face
-    coordinates mapped onto the cube surface layout. Refused at pipeline
-    creation. Route: the face-coordinate code of the cube
-    `textureQueryLod` emulation, then `ld` with the face as the layer.
-12. `maxVertexInputBindingStride` 2048 (one byte above the hardware pitch
-    field). Kept as a draw-time refusal: a repacking path would need a CPU
-    scan of the vertex range of every draw.
-13. Cube-map edge filtering artefacts (suspected hardware limitation, see
-    Textures); not fixable by claim changes.
+9. (closed, host-verified only: see "Cube maps as 2D arrays" below.)
+   Shadow compares on cube and array textures are per texel (PCF): each
+   level used is read with four `ld` at the bilinear footprint (one with
+   NEAREST filters), each texel is compared with the reference, and the
+   results are blended with the bilinear weights, then across the two
+   levels for LINEAR mipmapping. The level comes from the derivatives,
+   with the cube LOD from the face coordinates. 1D/2D arrays apply the
+   address modes and the border depth to the footprint. On cube maps the
+   footprint crosses the face edges like any cube lookup (item 13). Since
+   the depth is no longer filtered by the sampler, there is no LINEAR
+   filter on R32_FLOAT or R24_UNORM_X8 any more. Before this, the M6
+   blend-of-filtered-depth route depended on the sampler's filtering of
+   those formats, measured on the X200s with `perfvfy depthfilter`:
+   R24_UNORM_X8 was filtered bilinearly, and R32_FLOAT returned one texel
+   of the footprint. M-06 is no longer waived: the sampler of these
+   lookups has the fetch class (NEAREST, no compare function). Expected to
+   pass: the 12 `texture.shadow.cube.linear_mipmap_linear.*` baseline
+   cases.
+10. (closed, host-verified only: see "Cube maps as 2D arrays" below.)
+    `textureGather` on cube maps: four texel reads at the base-level
+    footprint of the selected face (`ld` on the 2D-array layout, NEAREST
+    `sample_l` by direction on the native one), the texels outside the
+    face reprojected onto the neighbouring face, the corner texel the average of the other three
+    (before the compare, for depth gathers; integer formats average with
+    an integer divide), returned in gather order. The refusal in
+    `g4vk_nir_lower.c` is gone. `textureQueryLod` on cube maps has been
+    emulated since M6.
+11. (closed, host-verified only: see "Cube maps as 2D arrays" below.)
+    Integer `textureLod`/`textureGrad` of cube maps in vertex shaders: the
+    face and face coordinates as for any cube lookup, the NEAREST level,
+    then `ld` with the layer face + 6 x cube index. The refusal is gone.
+12. (closed after the performance milestone, host-verified only:
+    `maxVertexInputBindingStride` 2048, one byte above the U11
+    `VERTEX_BUFFER_STATE.BufferPitch`.) A binding of stride 2048 that a
+    draw reads is repacked per draw by a CPU job into a temporary buffer
+    of a legal stride (`vb_repack`, genX_draw.c): the binding's attributes
+    packed at 4-byte aligned offsets, row r of the temporary = index r of
+    the source, so indices, `gl_VertexIndex`, instancing and the draw
+    parameters are unchanged; rows copied: the vertex range of a
+    non-indexed draw, the instance range of a per-instance binding, the
+    index range scanned from the index buffer at submit time (restart
+    indices skipped) for an indexed draw, every row of the bound range for
+    indirect draws. `MaxIndex` (robustBufferAccess) is computed from the
+    temporary exactly as from the source. The draw after a repacked one
+    runs every dirty group (the batch holds the temporary's state).
+    `G4VK_DEBUG=checkrepack` compares every fetched attribute of the
+    temporary with the source on the CPU and logs the counts. Cost: one
+    batch split and one CPU copy per such draw. No dEQP-VK case of the
+    vk-main list reaches a stride above 2047 with the extensions exposed
+    (the only one, `pipeline.*.extended_dynamic_state.*large_stride*`,
+    needs VK_EXT_extended_dynamic_state); covered by `perfvfy vbstride`
+    (non-indexed, indexed with first index and vertex offset, instanced
+    with a per-instance stride-2048 binding and a first instance,
+    indirect, indexed indirect, rebinding at an offset). Host evidence and
+    hardware list: "Gap closure (gap-misc)" below.
+13. (closed, host-verified only: see "Cube maps as 2D arrays" below.)
+    Cube-map edge filtering artefacts of the hardware cube mode, on
+    non-power-of-two faces (docs/release-1.0.md row A). Such images have
+    the 2D-array layout, and LINEAR lookups whose footprint leaves the
+    face are filtered in the shader across the edge (seamless; see "Cube
+    seams" under Textures). Power-of-two faces keep the hardware seamless
+    filter.
 14. Storage access from VS/FS is read-only; stores and atomics there are
     optional features (`vertexPipelineStoresAndAtomics`,
     `fragmentStoresAndAtomics`) and not claimed.
 15. (closed in M6: `textureCompressionBC`, BC6H/BC7 decoded on the CPU.)
-16. An application pixel shader computing depth into a depth array layer
-    or mip level other than 0 is refused at draw time (`emit_wm_unit`).
-    Measured to hang (M6, `renderpass2.suballocation.low_resolution_z.
+16. (closed after the performance milestone, host-verified only: the
+    fallback below.) An application pixel shader computing depth into a
+    depth array layer or mip level other than 0 renders into a layer-0
+    temporary instead (`ds_redirect_begin`, genX_draw.c): at the first such
+    draw of a rendering, the attachment's level and layer (per view in
+    multiview) is copied into a single-level, single-layer depth/stencil
+    temporary of the level's size (render area; depth, and stencil when the
+    rendering has it; 4-sample attachments as their 2W x 2H surface)
+    through the depth/stencil copy path (ds_read + ds_write and the stencil
+    bit-plane passes, which run in every hardware sweep without a hang),
+    every later draw and clear of that layer in the rendering goes to the
+    temporary, and the rendering's end or suspension copies it back (a
+    resumed rendering redirects again). Load-op clears happen in the real
+    layer before the copy; `vkCmdClearAttachments` after it clears the
+    temporary; null render targets of such a draw take the temporary's
+    size, LOD 0 and element 0 like the depth buffer (validator S-11; before
+    the fix a draw without a colour target paired a null surface at element
+    1 with the temporary). Input-attachment reads of the depth attachment read the real
+    layer, which equals the temporary while depth writes are off (the only
+    way a pass may read the depth attachment it renders to). Faces of a
+    cube-layout image are reached through tile offsets, not Minimum Array
+    Element, and stay direct. Cost: two depth copies (and with stencil 9
+    passes each way) per rendering and redirected layer. The refusal in
+    `emit_wm_unit` stays as the safety net for a draw that was not
+    redirected; `G4VK_DEBUG=xdepthlayer` draws directly (the experiment of
+    `driver/tools/depthlayer`, below). Validator: U-16 sees the fallback as
+    computed depth at element 0 (clean) and the copies as internal depth
+    writes (`draw:internal`); the direct form stays HANG-class
+    (`g4val-rules`: "U-16 direct HANG, fallback clean").
+    Since cube-compatible depth images have the 2D-array layout (items 3,
+    7), faces 1-5 of such an image are layers other than 0 as well and
+    take the same fallback.
+    History. Measured to hang (M6, `renderpass2.suballocation.low_resolution_z.
     fuzz.4`, GPU HANG ecode 4:1:fdfffffd, the 3DPRIMITIVE never retires):
     an application FS writing `gl_FragDepth` and a colour output, into
     Minimum Array Element 1 of a 1024x1024, 3-layer D24S8 image. It still
@@ -610,16 +678,43 @@ requirements), with the planned route. Closed items keep their number.
     render-area and attachment geometry) and no measurement that separates
     them. Validator: rule U-16 reports both; the internal path is waived
     by test case in `driver/ci/g4val-waivers.txt` until the driver hooks
-    (P6) annotate internal draws (`draw:internal`). Route: a minimal draw
-    to isolate it (each of those differences in turn), else render such
-    draws into a temporary single-layer depth surface and copy it back.
-17. Shaders whose generated code nests IF deeper than 16 or loops deeper
-    than 8 are refused (VS/FS): the EU's mask stacks hold 16 entries and
-    deeper nesting needs a mask-stack overflow system routine (PRM G45
-    Vol. 4), which the driver does not provide; without one, deep nesting
-    hung the GPU (see "Shader stages" under Graphics). Route: a system
-    routine at STATE_SIP that spills the stacks to scratch, or flattening
-    the innermost control flow in NIR.
+    (P6) annotate internal draws (`draw:internal`). Experiment to isolate
+    the difference (not yet run on the X200s): `driver/tools/depthlayer`
+    (`run.sh --direct`, one case per process under the watchdog sysctls,
+    about 10 minutes for both passes): the hang reference (D24S8 1024^2 x
+    3, layer 1, colour target, FS colour + depth), layer 0, without a
+    colour target, a colour target with an FS without colour output, an
+    FS colour output without a target, 64x64, a 256x192 render area, layer
+    2, D32_SFLOAT, D16_UNORM, LOD 1 with and without a colour target, and
+    depth compare LESS.
+17. (closed after the performance milestone, host-verified only.) VS/FS
+    whose generated code nests IF deeper than 16 or loops deeper than 8
+    (the EU mask stacks; deeper nesting needs an overflow system routine,
+    PRM G45 Vol. 4, and hung the GPU) are compiled again with their control
+    flow flattened in NIR (`g4vk_nir_flatten.c`), at increasing levels until
+    the nesting measured on the generated EU code fits (`variant_get`):
+    1. if-conversion: every IF without loops, jumps or stores becomes
+       selects (`nir_opt_peephole_select` without a size limit; demotes
+       become conditional, texture fetches and loads run on both sides);
+    2. state machines: every loop at loop depth 8 that contains a loop, and
+       every IF at IF depth 14 that nests deeper, becomes one dispatch loop
+       (`loop { if (st == 0) { block 0; st = next } ... if (st >= exit)
+       break; }`, breaks and continues of outer loops taken after it); in
+       fragment shaders the block after a node containing a loop, and the
+       first block of a loop containing a loop, wait until no invocation of
+       the thread is still inside (`vote_any` over the state range), which
+       keeps the SIMT order of the structured program for derivatives;
+    3. last resort, correct for every structured shader and slow: the whole
+       entry point as one dispatch loop (one loop and one IF level of its
+       own).
+    A shader still too deep at level 3 is refused (not reached by any case
+    known). Cost: only shaders that did not fit pay; the dispatch loop
+    tests each basic block's state once per iteration. `G4VK_DEBUG=flattencf`
+    (`G4VK_FLATTEN` = 1..3, default 3) forces a level for every variant
+    (test switch); counter `cf_flattened` (G4VK_PERF); `G4VK_DEBUG=cfnote`
+    prints one line per flattened variant (stage, nesting before, level,
+    nesting after). Host evidence and hardware list: "Gap closure
+    (gap-misc)" below.
 18. (closed after the performance milestone, verified on the X200s; see
     "Verification after the performance milestone".) UBO and
     storage-buffer reads of the FS at a dynamic offset fetched 16 bytes
@@ -2651,6 +2746,144 @@ stays the default: it gains in vkmark (+6 % score, vertex and shading
 scenes +12-22 %) and costs only in these synthetic
 per-draw-UBO cases; Quake3e is unaffected.
 
+### UBO range push, second round (perf-ubopush2; host-verified only)
+
+The three candidate rules above, implemented, plus the push-constant case.
+Goal: keep the vkmark gains and bring `draws 1000 ubo` and `pc` back to
+the `noubopush` cost. `G4VK_DEBUG=noubopushadapt` (bit 36) restores the
+always-push choice of the first round for A/B runs; `noubopush` stays.
+
+1. Source reads (g4vk_queue.c `run_ubo_pushes`). The copies read the
+   source through a second, read-only write-back mapping of the memory's BO
+   (`I915_MMAP_OFFSET_WB`, `g4vk_bo_map_wb`) instead of the write-combined
+   one. Coherency, from the kernel source (v6.8, `third_party/linux`):
+   the WB fault path (`i915_gem_mman.c` `vm_fault_cpu`) maps the shmem
+   pages without a domain change and without a wait; the application
+   writes through its WC map, which bypasses the CPU caches, so a line of
+   the WB map cached earlier (an earlier read, a speculative fill) can hold
+   older bytes. The copies of a segment therefore first flush and invalidate
+   the lines of each distinct (BO, offset, size) once (CLFLUSH, unprivileged;
+   a range read after an alias wait is flushed after the wait), then one
+   MFENCE (CLFLUSH is ordered only by MFENCE, which also drains this thread's
+   WC buffers), then all copies, which read memory as it is at that point.
+   The WB map is never written, so it holds no dirty line. `I915_GEM_PREAD`
+   was not chosen: `i915_gem_pread_ioctl` waits for the object's write
+   fences (`i915_gem_object_prepare_read`, `i915_gem_object_wait` without
+   `I915_WAIT_ALL`), so a memory BO that also holds a render target or a
+   storage buffer would stall the submit until the GPU is done with it. If
+   the kernel refuses the WB map, the WC map is used as before. Counter
+   `ubo_push_flushes`.
+2. CURBE reuse (genX_draw.c `emit_curbe`). Besides the CURBE in force, the
+   last four CURBEs written in the same epoch (one state BO and one segment:
+   `g4vk_cmd_buffer_invalidate_gfx` bumps the epoch at every split, state
+   BO switch and render context) are compared, and CONSTANT_BUFFER points
+   at an equal one. Counter `curbe_mru_hits`.
+3. Adaptive choice (genX_draw.c "Adaptive UBO push"). A draw of at least
+   277 vertices x instances always pushes; indirect draws (counts unknown
+   at record time) count as big, since each starts a segment of its own
+   and writes its CURBE anyway. Small draws follow one mode per command
+   buffer (kept across recordings) from three decayed estimates
+   (x - x/8 + new), updated at every small draw with a descriptor change
+   and after every 64 small-draw vertices without one: the push cost (when
+   the bound sources' signature changed: 110 ns for a source among the last
+   four, 1110 ns for a new one; the first source of a recording costs
+   nothing, its CURBE is written in either variant), the pull cost (4 ns
+   per small-draw vertex since the last update) and the switch cost (2200 ns per change between
+   a big and a small draw, where pulling the small draws would switch
+   variants); pull when push > 2 (pull + switch), push again when 2 push <
+   pull + switch. Derivation of the constants: CURBE reload 0.11 ms GPU
+   per 1000 draws (hw-int8, `draws 1000 ubo`); new CURBE and copy
+   0.75 + 0.26 ms per 1000 draws before rules 1 and 2 (an upper bound,
+   1000 ns); pull cost per vertex 4 ns from `geom 10000 phong` (30000
+   vertices, 0.112 ms slower pulled), the lower of the two measurements
+   (vkmark's phong model draw, 43044 vertices, gained 0.68 ms: 16 ns), so
+   that a draw counts as big only where the push wins even at the cheapest
+   pull; (1000 + 110) / 4 = 277. A variant switch reloads the unit states
+   (hw-int6 `draws 1000 pipe`, about 2.2 us per switch). vkmark's model
+   draws and every `geom` case are big; g4bench `draws` (3 vertices) and
+   toggle cells (6) are small. Counters `ubo_adapt_push`, `ubo_adapt_pull`,
+   `ubo_adapt_switches`, `ubo_adapt_flips`.
+4. Push constants (`pc`). A draw that changes only push constants needs a
+   new CURBE in both variants; the push added a copy per draw (removed by
+   rule 1's dedup: one flush per segment, then cached reads) and a walk of
+   the descriptors per draw in `fill_ubo_push`: the application draw
+   context now keeps the sources it found, valid until G_PROG or G_BIND
+   runs again (descriptor binds, dynamic offsets and a moved alias
+   generation all reach G_BIND through G4VK_DIRTY_DESC). Copying the UBO
+   part from the previous CURBE instead was not done: that would read the
+   state BO through its WC map.
+
+Ordering argument (the three items of "UBO range push" above) after these
+changes:
+
+* The copies still run in `g4vk_queue_submit` after the segment's host
+  operations and right before its execbuf, in segment order; the source is
+  read from memory after the flush and MFENCE inside that window, so item
+  2 (host writes) holds as before.
+* Reuse within a segment is by content: an equal CURBE has equal tags
+  (BO, source offset, copy and range sizes), i.e. the same source bytes,
+  copied once at this segment's submit; the flush dedup is per segment
+  likewise. "Same tag implies same bytes at that point in queue order"
+  needs that no write can be ordered between two draws of one segment:
+  device writes cannot reach a pushable range (item 1; an alias bound
+  later either makes the next draw choose again or makes the copy wait,
+  and a waited copy is flushed after its wait, never served by the dedup);
+  host writes are ordered before a device read only by vkQueueSubmit and by
+  vkCmdWaitEvents with HOST in the source mask. vkCmdWaitEvents outside a
+  render pass is always a CPU job at a segment split, whatever its stage
+  mask (g4vk_cmd_buffer.c, `g4vk_CmdWaitEvents2` adds one job per event;
+  `g4vk_cmd_buffer_add_cpu_job` splits, and the split bumps the epoch), so
+  draws on either side of it are in different segments and share neither a
+  CURBE nor a flushed range; inside a render pass HOST is not a valid
+  source stage. Consecutive CPU jobs share a segment only when nothing was
+  recorded between them, so no draw lies between them either.
+* The adaptive choice only selects between the two variants that existed
+  before (the `ubo_push` key mask), so the pull path and its bounds are
+  those of `noubopush`.
+
+Dirty tracking: the choice (`ubo_adapt.cur_pull`, read by `ubo_push_mask`
+and so by the program signature's descriptor words) changes only in
+`prepare_app_draw`, which then sets G4VK_DIRTY_UBO_CHOICE (G_PROG,
+G_CURBE); a row in the table in genX_draw.c. While a draw pulls by this
+choice its variant keys read no UBO descriptors, so a descriptor bind runs
+G_PROG only when the texture keys read descriptors, as under `noubopush`. checkdirty rebuilds the
+programs with the choice in force and the CURBE without the source cache,
+and still compares the CURBE with the one in force before the MRU lookup.
+
+Host evidence (no-op shim, container on the build host, 2026-11-27; build
+g4vk-ce559c80d1c8; zero warnings in vulkan_gen4; simtest PASS). g4bench
+record + submit ms per frame of 1000 draws, median over 5 runs of each
+run's minimum (300 frames per run; other build containers were running,
+so the per-run medians were bimodal and are not used):
+
+| case | before (first round) | default | noubopushadapt | noubopush |
+|---|---|---|---|---|
+| draws same | 0.021 | 0.022 | 0.021 | 0.021 |
+| draws pc | 0.071 | 0.076 | 0.075 | 0.068 |
+| draws ubo | 0.174 | 0.111 | 0.169 | 0.105 |
+| draws tex | 0.177 | 0.136 | 0.172 | 0.128 |
+| draws all | 0.641 | 0.630 | 0.662 | 0.614 |
+| mix 1000 | - | 0.151 | 0.256 | 0.144 |
+
+("before": c179f9c, whose `noubopush` column read 0.057 / 0.107 / 0.129
+for pc / ubo / tex in the same run; `geom` cases are below the timer's
+resolution on the shim.) Counters, `draws 1000 ubo` (55 frames): before
+55055 CURBEs and 55000 copies; now 111 CURBEs, 1 copy, 54999 draws pulled,
+1 variant switch; under `noubopushadapt` 165 CURBEs, 110 copies, 54890
+MRU hits. `draws 1000 pc`: CURBE per draw in every mode (push constants),
+one 32-byte copy per draw while pushing, no G_PROG per draw. `mix 1000`:
+the big draws push, the small ones pull. Remaining gap: `pc` keeps about
+8 ns per draw of copy bookkeeping (pushing stays right by the model: the
+pull of a 3-vertex draw is estimated at 12 ns of GPU time, invisible on
+the shim). Toggle runs (14 classes x default, noubopushadapt, noubopush,
+checkdirty, noubopushadapt+checkdirty) and the bench cases under
+checkdirty: no checkdirty finding, no abort (the shim renders nothing, so
+the image compare is a hardware item). g4val `validate quick`: default and checkdirty
+CLEAN (A/B DATA 5 EQUAL 283, A/N DATA 4 EQUAL 284, glsl-2 unstable as
+before); `noubopushadapt` and `noubopush`: 0 rule findings above WARN, 0
+crashes, 0 STRUCTURE; their A/B and A/N DIFFs are only the variant
+components (CURBE, kernels, VS/WM/CLIP_STATE read lengths), since the
+debug mode applies to run A only. Not yet run on the X200s.
 ### gap-rest round: release 1.0 gaps (verified on the X200s, hw-int9, with one correction)
 
 Verified on the X200s on 2026-11-27 (hw-int9; merged tree
@@ -2913,10 +3146,11 @@ Not run on the X200s yet. Every item below is host-verified only.
   them were Fail before (the baseline entries, waiver W-H1). Expected on
   hardware: those 88 baseline entries become NotSupported; the compute
   `3d_image` cases that passed on the CPU path are NotSupported as well.
-* More than 16 (sampler, class) pairs per stage: implemented. Up to 64
-  SAMPLER_STATE entries per stage (16 samplers, each with the cube, 1D
-  and other classes, plus the internal entry of `texelFetch` /
-  `textureSize`: 49 in the worst case). The descriptor's Sampler Index is
+* More than 16 (sampler, class) pairs per stage: implemented. Up to 96
+  SAMPLER_STATE entries per stage (16 samplers, each with the cube, 1D,
+  other, fetch and cube-fetch classes, the fetch classes from "Cube maps
+  as 2D arrays", plus the internal entry of `texelFetch` /
+  `textureSize`: 81 in the worst case). The descriptor's Sampler Index is
   4 bits; elk patch `driver/patches/0005` writes the message header
   explicitly for a sample message with an index above 15 and adds
   16 * (index / 16) entries to its Sampler State Pointer (M0.3 31:5,
@@ -3016,6 +3250,255 @@ Not run on the X200s yet. Every item below is host-verified only.
   the expected changes on hardware are in `docs/release-1.0.md` section 5
   item 7.
 
+## Cube maps as 2D arrays (host-verified only)
+
+This closes missing items 3, 7 (partly), 9, 10, 11 and 13, and the "NPOT +
+REPEAT" quirk. The baseline rows it targets are docs/release-1.0.md rows
+A-G: 351 W1 entries, plus 10 (G) and 1 (F).
+
+Nothing here has run on the X200s. The evidence is the lowering-equivalence
+harness (`toolchain/texemu.sh`, docs/toolchain.md section 10), the build,
+simtest, the validator and shim-gate. The hardware list is at the end of
+this section.
+
+### Routes
+
+- **Cube layout per image.** The native Gen4 cube layout is kept for six
+  layers of square power-of-two faces in a colour format that is not
+  integer or compressed. Full cube views with base level 0 of such an
+  image keep the one-message seamless hardware lookup. The shader is
+  unchanged, only keyed (see "Cost" below).
+
+  Every other cube-compatible image has the 2D-array layout: NPOT faces,
+  depth, integer, compressed, other layer counts. Its cube views are
+  sampled as 2D arrays (`lower_cube`):
+  - the face, face coordinates and LOD are computed in the shader, with
+    the analytic derivative of the projection
+    (`ds = 0.5 (dsc ma - sc dma) / ma^2`);
+  - inside the face, `sample_l` on the face layer with CLAMP is used;
+  - a LINEAR lookup whose footprint (at the coarser level read, `d0 + 1`)
+    comes within half a texel of an edge takes the software path instead,
+    inside an IF: 4 `ld` (8 with LINEAR mipmapping), out-of-face texels
+    reprojected onto the neighbouring face, and the corner texel averaged
+    from the other three (`tcuTexture.cpp` `getCubeLinearSamples`).
+
+  Why the edge band is tested at `d0 + 1`: a sampler that rounds a
+  NEAREST mip level of k + 0.5 up reads level k + 1, which Vulkan does
+  not. Measured in the harness (`texture.mipmap.cubemap.min_lod.
+  linear_nearest`).
+
+  `G4VK_DEBUG=cubesoft` sends every filtered lookup through the software
+  path. `G4VK_DEBUG=nocubelayout` gives every image the 2D-array layout.
+- **Native layout, emulated lookups.** On the native layout, gathers and
+  LINEAR lookups of a view with base level > 0 read texels by direction
+  (`lower_cube_native`). Each read is NEAREST `sample_l` at the direction
+  of the texel's centre, at the view-relative level, through the
+  lookup's fetch-class sampler entry (NEAREST, CLAMP, no bias or LOD
+  clamp, no compare). The hardware then selects the texel's face. The
+  footprint and corner are as on the 2D-array path.
+
+  Filtered cube lookups take a second, fetch-class sampler entry for this
+  (`tex->backend_flags`). Fetch-class entries count against the 96
+  SAMPLER_STATE entries of a stage like the others; from entry 16 on they
+  are reached through the message header's Sampler State Pointer (patch
+  0005, gap-rest2 round). With no free entry such a view would keep the
+  hardware filter; 16 samplers in 5 classes plus the internal entry are
+  81, so the case is not reached.
+- **PCF.** Depth compares of cube and 1D/2D-array textures are per texel:
+  four `ld` per level, compared, then bilinearly weighted, with two levels
+  for LINEAR mipmapping. NEAREST filters weight the nearest texel; a
+  NEAREST-only sampler reads one texel. Arrays apply the address modes
+  and the border depth.
+- **Cube gather.** Four texels at the base-level footprint, across the
+  face edges, with the corner averaged before the compare (integer
+  formats average with an integer divide). Returned in gather order.
+- **VS integer cube lookups.** The NEAREST level, then `ld` at layer
+  face + 6 x cube.
+- **NPOT 2D REPEAT.** `textureLod` (LOD not constant 0) and `textureGrad`
+  on 2D float textures, with LINEAR minification, wrap REPEAT and
+  MIRRORED_REPEAT coordinates in the shader (`lower_2d_wrap`).
+- **Sampler classes.** `G4VK_SAMPLER_USED_FETCH` covers gathers,
+  array/cube compares and direction reads. It has NEAREST filters, no
+  anisotropy, no ShadowFunction and no LOD bias or clamp, so validator
+  rule M-06 no longer fires and its waivers are gone. Cube samplers use
+  CUBE mode for native views and CLAMP when a 2D-array cube view is bound
+  to the shader.
+
+### NPOT and POT cubes under one shader
+
+The view key carries `G4VK_TX_CUBE_ARRAY` (2D-array layout) or nothing, or
+`G4VK_TX_CUBE_BASE` (native layout with a base level > 0). So the FS has
+one variant per kind, each compiled once and found in the program
+signature cache afterwards. Alternating draws switch the program and
+repack the sampler array (CUBE against CLAMP). After the first draw of
+each kind there is no recompile.
+
+A shader with a native and a 2D-array cube bound in the same draw gets
+CLAMP for all its cube samplers. Its native cube then filters without
+crossing face edges. That is a known limit; no CTS case does it.
+
+### Cost (elk, SIMD16 FS, from `INTEL_DEBUG=fs` under the shim; whole CTS shaders)
+
+Native POT cube: not lowered, so the code is the same as before. The only
+difference is that the shader is keyed (`G4VK_SHADER_TEX_EMU`).
+
+Measured on g4vk-764ed370a2c1 (`INTEL_DEBUG=vs,fs` under the no-op shim).
+
+| Lookup | FS instructions | sends |
+|---|---|---|
+| native POT cube, `filtering.cube.formats.r8g8b8a8_unorm.linear.seamless` (one hardware `sample`) | 36 | 5 |
+| native POT cube, `filtering.cube.sizes.64x64.linear.seamless` | 36 | 5 |
+| NPOT cube (2D array), `sizes.63x63.linear.seamless`: whole shader, interior and edge paths | 698 | 20 |
+| NPOT cube (2D array), `sizes.63x63.linear_mipmap_linear.seamless` | 1198 | 29 |
+| shadow cube, `linear_mipmap_linear`, D24 (PCF, 2 x 4 `ld`) | 1038 | 29 |
+| shadow 2D array, `linear_mipmap_linear`, D24 (PCF) | 435 | 20 |
+| gather, cube rgba8 (native, 4 `sample_l` by direction) | 596 | 15 |
+| gather, cube depth32f (2D array, 4 `ld`) | 485 | 14 |
+| `textureQueryLod`, cube | 155 | 9 |
+| VS: `textureLod` isamplerCube (NEAREST level, `ld`) | 104 (VS) | 9 |
+
+The NPOT shader runs one of two paths per pixel. Interior pixels run one
+`sample_l` on the face layer plus the face, coordinate and LOD arithmetic.
+Pixels whose footprint touches an edge skip that `sample_l` and run the IF
+branch instead: 4 `ld` per level and the remap. The static counts above
+include both paths. The sends of the FS program, counted per branch in the
+disassembly:
+
+| Case | every pixel | interior branch | edge branch (with its nested IF) |
+|---|---|---|---|
+| `63x63.linear` | 10 | 1 | 9 (4 + 5) |
+| `63x63.linear_mipmap_linear` | 10 | 1 | 18 (8 + 10) |
+
+"Every pixel" includes the size and level queries and the framebuffer
+write. Static counts do not give per-path cycles; those need the X200s.
+
+The PCF, gather and NPOT shaders compile without spills. The deepest IF nesting
+the lowering adds is 2: the edge branch, plus the out-of-face remap inside
+the footprint.
+
+### Host evidence
+
+Baseline entries (`texemu.sh --baseline`: the 364 entries of rows A-G and
+O), `/out/texemu/base-3`, harness sources 97619ace5e47, in four slices:
+
+| Mode | Pass | Other |
+|---|---|---|
+| plain lavapipe | 362 | 2 NotSupported (row O) |
+| `emu` | 362 | 2 NotSupported; lost 0 |
+| `soft` | 362 | 2 NotSupported; lost 0 |
+
+Every targeted entry that lavapipe passes also passes lowered. An earlier
+run with one large slice had 3-4 crashes or flakes per lowered mode. Those
+cases passed when rerun alone: they were resource limits of two harness
+jobs under the 4 GiB cap.
+
+Expected to turn into Pass on the X200s (the baseline entries stay until
+then):
+
+| Row | Entries |
+|---|---|
+| A: `texture.filtering.cube` (NPOT) | 235 |
+| B: `glsl.texture_gather.graphics.basic.cube` | 98 |
+| C: `glsl.texture_functions.texture{lod,grad}.{i,u}samplercube_vertex` | 4 |
+| D: `texture.shadow.cube.linear_mipmap_linear` | 12 |
+| E: `texture.mipmap.cubemap.base_level` | 2 |
+| F: `texture.mipmap.cubemap.max_level.linear_nearest` | 1 |
+| G: `texture.explicit_lod.2d.sizes.*_repeat` | 10 |
+| Total | 362 |
+
+Row O (`image.sample_texture.*two_samplers_cubemap`, 2) is not closed. A
+block-texel cube view of a compressed image has 6 layers, and the
+block-texel surface path takes one. Route: one surface per face, or the
+CPU-decoded copy that BC6H/BC7 use.
+
+Default sets of the harness (`/out/texemu/full-3`, harness sources
+97619ace5e47, sampled as in `texemu.sh`), cases that lavapipe passes and
+what the lowered modes did with them:
+
+| Set | plain Pass | emu | soft |
+|---|---|---|---|
+| `shadow` (cube, 2D/1D array) | 134 | 134, lost 0 | 134, lost 0 |
+| `gather` | 189 | 189, lost 0 | not run |
+| `functions` (cube, shadow) | 187 | 187, lost 0 | not run |
+| `filtering_cube` | 179 | 179, lost 0 | 179, lost 0 |
+| `mipmap_cube` | 97 | 97, lost 0 | 97, lost 0 |
+| `image_view` (cube views) | 38 | 38, lost 0 | not run |
+| `query_lod` | 190 | 190, lost 0 | not run |
+| `explicit_lod` (NPOT REPEAT) | 103 | 103, lost 0 | not run |
+
+The "emu" and "soft" cells count the passing cases, plus the ones that fail
+only because they are `not g4vk` (listed, not counted): 55 non-seamless
+cube cases, 20 non-seamless shadow cube cases, 74 sparse gathers, 15
+sparse or `*Clamp` texture functions and 1 `image_view_min_lod` case.
+g4vk reports all of those NotSupported. `soft` runs only on the sets with
+a filtered cube path.
+
+The first full run found one real error. `textureGatherOffsets` with
+explicit offsets added the footprint corner on top of the offset. In the
+driver that code is not reached: elk splits explicit offsets first. It is
+fixed anyway, and every `graphics.offsets` case now passes.
+
+The same gates found a second error, in the driver. The texture lowering
+emitted flrp after flrp had been lowered, and the Gen4 vec4 backend
+asserts on LRP. This hit vertex shaders with a filtered cube lookup:
+binding_model `*.vertex*.cube*`, 16 cases, which crashed in the validate
+tier. It is fixed by lowering flrp after the pass.
+
+Gates on g4vk-764ed370a2c1, each built in the same container run, with
+the driver hash checked:
+- zero warnings in `vulkan_gen4`;
+- validate quick tier, in three chunks: CLEAN, no crashes, differential
+  DATA only;
+- simtest: PASS;
+- shim-gate (`texture.shadow`, `texture.filtering.cube`,
+  `texture.mipmap.cubemap`, `texture.explicit_lod`,
+  `glsl.texture_gather`, `glsl.texture_functions`,
+  `pipeline.monolithic.image_view`, `binding_model.shader_access`,
+  fraction 8): PASS.
+
+### Not proven without hardware
+
+- `sample_l` LOD semantics on the 2D-array and native cube surfaces: the
+  bias and min/max clamp of SAMPLER_STATE, and the round-half direction.
+- `ld` of sRGB formats.
+- TCM_CLAMP on SURFTYPE_CUBE for the fetch class. Measured before without
+  a compare, no hang.
+- The 63x63 diagnosis: the hardware 2D-array LINEAR filter inside an NPOT
+  face is assumed right.
+- The NPOT REPEAT cause (row G).
+- elk code generation of these shaders, and their run time.
+
+### Hardware list
+
+Under an hour; `hw-group.sh` groups with `BASELINE=` the current baseline:
+
+| Group | Regex | Expected |
+|---|---|---|
+| `cubefilt` | `dEQP-VK\.texture\.filtering\.cube\..*` | the 235 row-A entries Pass, no new failure |
+| `cubeprobe` | `dEQP-VK\.texture\.filtering\.cube\.sizes\.(63x63\|64x64)\..*` | all Pass. Rerun with `G4VK_DEBUG=cubesoft`: all Pass, no new failure. Rerun with `G4VK_DEBUG=nocubelayout`: 64x64 then takes the 2D-array path, all Pass |
+| `gather` | `dEQP-VK\.glsl\.texture_gather\.graphics\.basic\.cube\..*` | 98 baseline entries Pass |
+| `shadowcube` | `dEQP-VK\.texture\.shadow\.(cube\|2d_array\|1d_array)\..*` | 12 Pass, no new failure |
+| `mipcube` | `dEQP-VK\.texture\.mipmap\.cubemap\..*` | 3 Pass |
+| `vsint` | `dEQP-VK\.glsl\.texture_functions\.texture(lod\|grad)\..*samplercube.*` | 4 Pass |
+| `npot2d` | `dEQP-VK\.texture\.explicit_lod\.2d\..*` | 10 Pass |
+| `querylod` | `dEQP-VK\.glsl\.texture_functions\.query\.texturequerylod\..*` | no new failure |
+| `cubeviews` | `dEQP-VK\.pipeline\.monolithic\.image_view\.view_type\.cube.*@10` | no new failure |
+| `bindvscube` | `dEQP-VK\.binding_model\.shader_access\.primary_cmd_buf\..*vertex.*\.cube.*` | no new failure (VS cube lookups after the flrp lowering) |
+
+Hang risks and fences:
+
+- **Cube compares hang.** Fence: no sample_c on cubes; the fetch class has
+  no ShadowFunction.
+- **REPEAT on a cube hangs.** Fence: cube and fetch-class samplers on
+  cubes are CUBE or CLAMP only.
+- **Depth through LINEAR.** Fence: depth is read with `ld`, sampler
+  NEAREST.
+- **Mask stack.** The lowering adds at most 2 IF levels, so a shader
+  near the 16-level limit can be refused by the existing check, never
+  hung.
+
+After each group, check `/sys/class/drm/card0/error` and dmesg for
+`GPU HANG`.
 ## g4sim (host EU simulator), tier 1
 
 `g4sim` (`src/intel/vulkan_gen4/sim/`, design `docs/design/eu-simulator.md`)
@@ -3145,11 +3628,16 @@ changes no driver behaviour. Run by `toolchain\run.ps1 -Action simtest`.
   divergent loops at depth 9, and the sin/cos argument reduction above
   2^20 (no model fits; replays below 2^20 only).
 
-* Open item (from the probes): elk's `isinf`/`isnan`/`==` lowering gives
-  `isinf(+-inf) == false`, `isnan(+-inf) == true` and `inf == inf` false on
-  hardware. Vulkan 1.1 without `shaderSignedZeroInfNanPreserve` does not
-  require infinities to be preserved, so no driver change was made; listed
-  as upstream candidate 12 in `docs/research/08-upstream-bug-candidates.md`.
+* Accepted behaviour (owner's ruling 2026-11-26: same behaviour as
+  crocus): elk's `isinf`/`isnan`/`==` lowering gives `isinf(+-inf) ==
+  false`, `isnan(+-inf) == true` and `inf == inf` false on hardware (`cmp.z`
+  of equal infinities is false on GM45, measured by the probes). crocus
+  uses the same compiler and behaves the same on G4x; Vulkan 1.1 without
+  `shaderSignedZeroInfNanPreserve` (not claimed) does not require
+  infinities to be preserved. No driver change. Upstream candidate 12 in
+  `docs/research/08-upstream-bug-candidates.md` stays for the owner to
+  report or not.
+
 ## Buffer reads at the end of a range (open items 18 and 19)
 
 What each path of a UBO or storage-buffer read in the VS and FS can reach,
@@ -3380,3 +3868,113 @@ recorded once and submitted many times (vkmark), `draw_ns` is folded in at
 every submission and includes the first-draw variant compiles (vkmark
 phong: 3.8 ms "per draw", the 11 ms of compiles over three command
 buffers), so it does not measure per-frame work there.
+## Gap closure (gap-misc): open items 12, 16, 17 (host-verified only)
+
+Not run on the X200s yet. Commits: 701a422 (item 17), f9ff5ec (item 12),
+2f344ac (item 16), 75c4abb (validator tiers), 67cf41a (`cfnote`), and
+5892405 (the simulator tests below), the fix of the null render target of
+a redirected draw (S-11, below). The two intermediate commits 701a422 and
+f9ff5ec were each built on their own (exit 0, 0 warnings in
+`vulkan_gen4`); they were not squashed. Every result below was taken in
+one lock hold with a build of this tree and the driver hash checked
+against the worktree (g4vk-00b9e4df5eaf for the final runs).
+
+Host evidence:
+
+* Build: 0 warnings in `vulkan_gen4`. `simtest`: PASS, 933 results
+  (default, with the 7 gf- tests; 926 before them), and 926 with `G4VK_DEBUG=flattencf` at each of
+  `G4VK_FLATTEN` = 3, 2, 1 (every variant of the corpus flattened at
+  that level, compared with lavapipe in g4sim).
+* Item 17, refused cases: the 139 dEQP-VK cases refused under the no-op
+  shim before (graphicsfuzz, the low_resolution_z groups) ran again: the
+  7 graphicsfuzz cases and `renderpass2.suballocation.low_resolution_z.
+  fuzz.4` compile and draw; 5 stay refused for fragment storage writes
+  (open item 14: `renderpass1...fuzz.15`, `renderpass{1,2}...
+  fragment_shader.{atomics,image_store}`). `G4VK_DEBUG=cfnote` on the 7
+  (IF / loop depth of the EU code; level; depth after):
+
+  | case | before | level | after |
+  |---|---|---|---|
+  | cov-dfdx-dfdy-after-nested-loops | 10 / 36 | 2 | 2 / 8 |
+  | cov-nested-loops-global-loop-counter-do-while-accumulate-float | 0 / 16 | 2 | 1 / 8 |
+  | cov-nested-loops-set-struct-data-verify-in-function | 12 / 35 | 2 | 1 / 8 |
+  | cov-optimize-phis-for | 1 / 11 | 2 | 0 / 8 |
+  | cov-scaled-number-nested-loops-array-access | 0 / 10 | 2 | 1 / 8 |
+  | cov-scaled-number-nested-loops | 1 / 10 | 2 | 1 / 8 |
+  | cov-value-tracking-selection-dag-negation-clamp-loop | 17 / 1 | 1 | 15 / 1 |
+
+* Item 17, simulator execution (g4sim against lavapipe, not only
+  compiled): the dEQP captures of `cov-dfdx-dfdy-after-nested-loops` and
+  `cov-nested-loops-set-struct-data-verify-in-function` replayed, 256 of
+  256 pixels the expected red, 0 errors; the other 5 read their constants
+  from a UBO, which tier 1 does not replay, so each of the 7 is also a
+  corpus test with the same GLSL and its buffers as push constants
+  (`sim/tests/shaders/gf-*.g4t`, written by `sim/gen-gf-tests.py`;
+  `cov-scaled-number-nested-loops-array-access` runs 6912 innermost
+  iterations per pixel and gets `step-limit: 50000000`, a key added to
+  `g4sim replay` and `run-corpus.py`). The new corpus cases nest IF 17, 20
+  and 32 deep (`cf-if17`, `cf-if20`, `cf-if32`, each also at forced
+  levels 1 and 2), loops 9, 12 and 36 deep (`cf-loop9`, `cf-loop12`,
+  `cf-loop36`), loops 9 with IF 17 (`cf-loop9-if17`) and a VS at IF 17
+  (`cf-vs-if17`). `simtest --filter '^(cf-|gf-)'` with cfnote: 23 results, all Pass (16 cf-, 7 gf-).
+* Item 12: `perfvfy vbstride` with `G4VK_DEBUG=checkrepack` (no-op shim):
+  87 repacks checked (stride 2048 -> 12; 16 or 640 rows; non-indexed,
+  indexed, instanced, indirect, offsets), 0 attribute mismatches, 0
+  nonzero tail bytes, exit 0; with `checkrepack,checkdirty` no message.
+  Under the validator shim: 65 captures, 58 draws, 0 findings.
+* Item 16: `depthlayer` all 14 cases run with 0 refusals under the no-op
+  shim (pixel values meaningless there). Validator (capture +
+  `g4vk-batchcheck print`): in the fallback the application draw renders
+  into the temporary at element 0 (hang-ref: draws 4-15 copy in, draw 16
+  is the application draw, draw 18 the ds_write back into element 1;
+  d32: draw 6 application, draw 8 copy-back); the one U-16 occurrence of
+  each fallback case (hang-ref, lod1, nocolor, d32) is that copy-back
+  ds_write, the internal path of the other U-16 waivers. Without
+  annotations from the driver (P6) the stream does not tell it from an
+  application FS, so `driver/ci/g4val-waivers.txt` waives U-16 by case
+  for `depthlayer-*` and `renderpass2.suballocation.low_resolution_z.*`
+  (host-verified only). With `xdepthlayer` (direct) U-16 HANG at the
+  application draw (draw 3 or 4). `g4val-rules`: 92 passed, including
+  "U-16 direct HANG, fallback clean".
+* `validate.sh --tier quick` (modes A, B, E, N) with the new
+  `driver/ci/validate/quick.txt` entries (the 7 graphicsfuzz cases, the
+  low_resolution_z group of renderpass2, `perfvfy vbstride`, 7
+  `depthlayer` cases): CLEAN (296 workloads, 32349 dEQP cases, 102662 draws per mode; 0 findings above WARN outside the waivers, 19360 waived of which 36 the two new U-16 lines; A/B DATA 6 EQUAL 290, A/N DATA 5 EQUAL 291, every new workload EQUAL; 0 crashes). The first run found S-11 HANG in `depthlayer-nocolor`: the null render target of a redirected draw kept element 1 of the real attachment; fixed (genX_draw_bindings.c), then CLEAN. Mode A with `checkdirty`: CLEAN (0 findings above WARN, 0 crashes).
+
+Expected to pass on the X200s (host-verified only; the baseline
+`driver/ci/g4vk-gm45-fails.txt` still lists them and is to be edited
+after the hardware run): `dEQP-VK.graphicsfuzz.` +
+`cov-dfdx-dfdy-after-nested-loops`,
+`cov-nested-loops-global-loop-counter-do-while-accumulate-float`,
+`cov-nested-loops-set-struct-data-verify-in-function`,
+`cov-optimize-phis-for`, `cov-scaled-number-nested-loops-array-access`,
+`cov-scaled-number-nested-loops`,
+`cov-value-tracking-selection-dag-negation-clamp-loop`, and
+`dEQP-VK.renderpasses.renderpass2.suballocation.low_resolution_z.fuzz.4`.
+
+Not proven: everything on the GPU (the flattened code's timing, the
+redirected depth path, the repack on real memory); the cause of the
+direct-form hang of item 16 (the experiment separates the candidates).
+The cf corpus is simulator-only.
+
+Hardware list (about 30 minutes; `BASELINE=` a copy of the baseline):
+
+1. `hw-group.sh <out> "cfdeep=dEQP-VK\.graphicsfuzz\.cov-(dfdx-dfdy-after-nested-loops|nested-loops-global-loop-counter-do-while-accumulate-float|nested-loops-set-struct-data-verify-in-function|optimize-phis-for|scaled-number-nested-loops-array-access|scaled-number-nested-loops|value-tracking-selection-dag-negation-clamp-loop)"`:
+   7 Pass (7 "Fail" entries of the baseline become unexpected passes).
+   Hang risk: the flattened loops; fence: the watchdog of hw-group.sh,
+   and the GPU error state after the group.
+2. `hw-group.sh <out> "lowresz=dEQP-VK\.renderpasses\.renderpass2\.suballocation\.low_resolution_z\..*"`:
+   `fuzz.4` Pass (the measured hang of M6, now through the temporary),
+   the others as the baseline (`fragment_shader.atomics`, `image_store`
+   NotSupported/Fail as before). Hang risk: the redirect missing a draw;
+   fence: the refusal in `emit_wm_unit` stays behind it.
+3. `driver/tools/depthlayer`: `build.sh`, then `run.sh` (fallback, 14
+   cases, every one rc=0 and hangs unchanged), then `run.sh --direct`
+   (the experiment: hangs expected for some cases, one case per process,
+   under the watchdog sysctls; record which cases hang). About 10 minutes.
+4. `perfvfy vbstride` with `G4VK_DEBUG=checkrepack`: exit 0, every
+   checkrepack line with 0 mismatches. Hang risk: none known (native
+   stride of the temporary).
+
+After every step: `/sys/class/drm/card0/error` and `dmesg | grep 'GPU
+HANG'` (none expected except in step 3 `--direct`).

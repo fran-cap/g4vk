@@ -45,6 +45,11 @@ struct g4vk_bo {
    /* Write-combined CPU mapping of the whole object, or NULL. */
    void *map;
 
+   /* Read-only CPU-cached (WB) mapping of the whole object, or NULL; only
+    * for the UBO range push copies (g4vk_bo_map_wb).
+    */
+   void *map_wb;
+
    /* Validation-list bookkeeping while one execbuf is being built: the
     * index is valid only if exec_serial matches the current submission.
     */
@@ -105,6 +110,20 @@ void g4vk_bo_unref(struct g4vk_device *device, struct g4vk_bo *bo);
  * calls.  The error is logged with the kernel's errno.
  */
 VkResult g4vk_bo_map(struct g4vk_device *device, struct g4vk_bo *bo);
+
+/* A read-only write-back (CPU-cached) mapping of the whole object in
+ * bo->map_wb, for the UBO range push copies at submit (g4vk_queue.c), which
+ * read memory the application writes through its WC map.  Reads through it
+ * are coherent only after the lines are flushed and invalidated and an
+ * MFENCE (util_flush_inval_range_no_fence, util_post_flush_inval_fence): the
+ * WC writes bypass the CPU caches, so a line cached earlier (an earlier
+ * read, a speculative fill) can hold older bytes.  The kernel's fault path
+ * for I915_MMAP_OFFSET_WB maps the pages without a domain change or a wait
+ * (i915_gem_mman.c vm_fault_cpu), unlike I915_GEM_PREAD, which waits for the
+ * object's write fences (i915_gem_object_prepare_read).  Never written
+ * through.  If the kernel refuses it, map_wb is the WC map.
+ */
+VkResult g4vk_bo_map_wb(struct g4vk_device *device, struct g4vk_bo *bo);
 
 /* The device's cache of driver-internal BOs.  Thread-safe: command pools on
  * different threads share it.

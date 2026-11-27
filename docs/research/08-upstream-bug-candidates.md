@@ -624,7 +624,9 @@ No patch; data for whoever looks at these upstream.
 ## 12. elk on Gen4: `isinf()` false and `isnan()` true for an infinity
 
 **Status: measured on the X200s (g4sim hardware probe `hw-alu-minmax`, build
-g4vk-158a1d148871); no patch; affects crocus too (same compiler).**
+g4vk-158a1d148871); no patch; affects crocus too (same compiler). In g4vk
+accepted as is (owner's ruling 2026-11-26: same behaviour as crocus; STATUS,
+g4sim section).**
 
 Measured: `cmp.z` of two infinities of the same sign gives *false* and
 `cmp.nz` *true* on GM45, while `cmp.ge` / `cmp.l` treat them as equal

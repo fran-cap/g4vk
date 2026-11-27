@@ -27,16 +27,15 @@ U-16 case:dEQP-VK.api.image_clearing.*clear_depth_stencil_image* internal ds_wri
 U-16 case:dEQP-VK.texture.shadow.* internal ds_write upload of depth mip levels 1-6; M7 sweep: 372 mipmap cases pass, no GPU hang (STATUS open item 16)
 U-16 case:dEQP-VK.glsl.texture_gather.*depth* internal ds_write upload of depth mip levels 1+; M6/M7 sweeps: 269 texture_gather depth cases ran (238 Pass, 31 expected failures), no GPU hang (STATUS open item 16)
 U-16 case:dEQP-VK.glsl.texture_functions.*shadow* internal ds_write upload of depth mip levels 1+; M6/M7 sweeps: 280 Pass results of texture_functions shadow cases, no GPU hang (STATUS open item 16)
+# The layer-0 temporary of item 16 is copied back into the real layer or
+# level by the same internal ds_write; the application draws themselves go
+# to element 0 / LOD 0 (g4val-rules "U-16 direct HANG, fallback clean").
+# Host-verified only: confirmed or removed by the hardware run of STATUS
+# "Gap closure (gap-misc)".
+U-16 case:depthlayer-* internal ds_write copy-back of the layer-0 temporary (STATUS open item 16, host-verified only)
+U-16 case:dEQP-VK.renderpasses.renderpass2.suballocation.low_resolution_z.* internal ds_write copy-back of the layer-0 temporary (STATUS open item 16, host-verified only)
 
-# M-06 (LINEAR filters on a format outside "Sampling Engine Filtering"): the
-# emulated depth compare of cube and array textures (g4vk_nir_tex.c
-# lower_shadow) samples the depth as R32_FLOAT / R24_UNORM_X8_TYPELESS with
-# the application's filters and compares in the shader.  The result is 0 or
-# 1 whatever the filter returns, and Vulkan leaves the filtering of a
-# compare to the implementation for formats without
-# SAMPLED_IMAGE_FILTER_LINEAR (not claimed for 24/32-bit depth).  Measured
-# on the X200s (perfvfy depthfilter, STATUS missing item 9): R24_UNORM_X8
-# is filtered bilinearly, R32_FLOAT returns one texel of the bilinear
-# footprint.  Removed when the compare is done per texel.
-M-06 case:dEQP-VK.texture.shadow.2d_array.* emulated array depth compare filters R32_FLOAT/R24_UNORM_X8 in the sampler; M7 and perf sweeps: 128 linear 2d_array cases Pass, no GPU hang; sampler output measured: R24 filtered, R32 one footprint texel (STATUS missing item 9)
-M-06 case:dEQP-VK.texture.shadow.cube.* emulated cube depth compare filters R32_FLOAT/R24_UNORM_X8 in the sampler; M7 and perf sweeps: 180 Pass and the 12 linear_mipmap_linear baseline failures, no GPU hang; sampler output measured: R24 filtered, R32 one footprint texel (STATUS missing item 9)
+# M-06: no waiver since the per-texel compare (STATUS missing item 9): the
+# emulated compares and gathers read the depth with ld through a sampler of
+# the fetch class (NEAREST, no compare function), so the rule no longer
+# fires for them.
