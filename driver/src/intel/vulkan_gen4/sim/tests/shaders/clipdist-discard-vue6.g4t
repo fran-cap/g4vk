@@ -1,0 +1,54 @@
+# Clip distances clipped by FS discard (genX_draw_programs.c): sixteen
+# vec4 outputs and eight clip distances are a 21-slot VUE, too large for
+# elk's CLIP kernel with eight user planes (more than 128 GRFs), so the FS
+# reads the interpolated distances and discards where one is negative.
+# The replay has no CLIP stage: the image matches lavapipe's geometric
+# clipping only through the discard.  Distance 0 clips x < -0.3 and
+# distance 5 clips y > 0.6; the boundaries fall between pixel centres.
+name: clipdist-discard-vue6
+kind: shader
+origin: driver/STATUS.md gap-rest2 round, "Clip distances with many outputs"; Vulkan 1.1 s.23.4 (clip distances)
+target: 32x32 r32g32b32a32_sfloat
+vs: |
+  #version 450
+  layout(location = 0) in vec4 g4_position;
+  layout(location = 0) out vec4 o[16];
+  out float gl_ClipDistance[8];
+  void main()
+  {
+     gl_Position = vec4(g4_position.xy, 0.0, 1.0);
+     const vec4 a = vec4(g4_position.xy * 0.5 + 0.5, 0.25, 1.0);
+     for (int i = 0; i < 16; i++)
+        o[i] = a.yzwx * (1.0 / float(1 << (i & 3))) + vec4(float(i) / 64.0);
+     for (int i = 0; i < 8; i++)
+        gl_ClipDistance[i] = 1.0 + float(i);
+     gl_ClipDistance[0] = g4_position.x + 0.3;
+     gl_ClipDistance[5] = 0.6 - g4_position.y;
+  }
+fs: |
+  #version 450
+  layout(location = 0) in vec4 o[16];
+  layout(location = 0) out vec4 c;
+  void main()
+  {
+     vec4 s = vec4(0.0);
+     for (int i = 0; i < 16; i++)
+        s += o[i] * float(i + 1);
+     c = s;
+  }
+# The VS's clip flags (elk_vec4_visitor emit_psiz_and_flags, pre-Gen6):
+# and(1) of f0 as a UW reads the flag bits of channels 8-15, which a SIMD4x2
+# cmp never writes, and masks them off (0xf / 0xf0); the first write of
+# m2.w is replaced by the or() that combines both halves before the URB
+# write.  Neither changes a result.  The FS discard is a halt on f0.1.
+allow: FLAG_UNINIT@ip=0x230
+allow: FLAG_UNINIT@ip=0x240
+allow: FLAG_UNINIT@ip=0x280
+allow: FLAG_UNINIT@ip=0x290
+allow: MRF_CLOBBER@ip=0x2c0
+allow: F01_USED
+tolerance: rel 1e-5
+probe: 2,2 = 0,0,0,0
+probe: 20,30 = 0,0,0,0
+expect: pass
+expect-with: INTEL_SIMD_DEBUG=fs8 -> pass

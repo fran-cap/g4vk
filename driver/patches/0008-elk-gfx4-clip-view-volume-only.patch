@@ -1,0 +1,77 @@
+elk: Gfx4 CLIP kernel that clips against the view volume only
+
+The Gen4 CLIP kernel keeps every VUE slot of each vertex a clipped
+triangle can have in registers: 3 + 6 + nr_userclip vertices.  With a
+large VUE that exceeds the 128 GRFs that CLIP_STATE's GRF Register Count
+can describe (3 bits of 16-register blocks): a 22-slot VUE (16 generic
+outputs, gl_ClipDistance, the edge flag and the 3-slot header) needs
+209 GRFs with 8 user planes, and still 129 with nr_userclip 1, which a
+driver needs to read the view-volume planes from CURBE (a Vulkan near
+plane z >= 0 instead of the built-in GL one).
+
+The new key field view_volume_only says that no user plane is selected:
+the kernel ignores the user clip outcodes and allocates 3 + 6 vertices,
+while nr_userclip keeps selecting the CURBE planes.  The 22-slot VUE
+then needs 118 GRFs.  The driver clips the user clip distances in the
+fragment shader instead.
+
+Applied by toolchain/build-mesa.sh after mesa-wiring.patch.
+
+Generated-by: LLM
+
+diff -ru a/src/intel/compiler/elk/elk_clip_tri.c b/src/intel/compiler/elk/elk_clip_tri.c
+--- a/src/intel/compiler/elk/elk_clip_tri.c	2026-11-27 17:15:50.099352200 -0500
++++ b/src/intel/compiler/elk/elk_clip_tri.c	2026-11-27 17:15:50.118355500 -0500
+@@ -598,7 +598,8 @@
+ void elk_emit_tri_clip( struct elk_clip_compile *c )
+ {
+    struct elk_codegen *p = &c->func;
+-   elk_clip_tri_alloc_regs(c, 3 + c->key.nr_userclip + 6);
++   elk_clip_tri_alloc_regs(c, 3 + 6 +
++                           (c->key.view_volume_only ? 0 : c->key.nr_userclip));
+    elk_clip_tri_init_vertices(c);
+    elk_clip_init_clipmask(c);
+    elk_clip_init_ff_sync(c);
+diff -ru a/src/intel/compiler/elk/elk_clip_unfilled.c b/src/intel/compiler/elk/elk_clip_unfilled.c
+--- a/src/intel/compiler/elk/elk_clip_unfilled.c	2026-11-27 17:15:50.101350200 -0500
++++ b/src/intel/compiler/elk/elk_clip_unfilled.c	2026-11-27 17:15:50.121355600 -0500
+@@ -454,7 +454,8 @@
+ 			c->key.copy_bfc_cw ||
+ 			c->key.copy_bfc_ccw);
+ 
+-   elk_clip_tri_alloc_regs(c, 3 + c->key.nr_userclip + 6);
++   elk_clip_tri_alloc_regs(c, 3 + 6 +
++                           (c->key.view_volume_only ? 0 : c->key.nr_userclip));
+    elk_clip_tri_init_vertices(c);
+    elk_clip_init_ff_sync(c);
+ 
+diff -ru a/src/intel/compiler/elk/elk_clip_util.c b/src/intel/compiler/elk/elk_clip_util.c
+--- a/src/intel/compiler/elk/elk_clip_util.c	2026-11-27 17:16:12.549119200 -0500
++++ b/src/intel/compiler/elk/elk_clip_util.c	2026-11-27 17:16:12.558488300 -0500
+@@ -390,7 +390,8 @@
+     */
+    elk_SHR(p, c->reg.planemask, incoming, elk_imm_ud(26));
+ 
+-   if (c->key.nr_userclip) {
++   /* view_volume_only: the user clip outcodes are ignored even if set. */
++   if (c->key.nr_userclip && !c->key.view_volume_only) {
+       struct elk_reg tmp = retype(vec1(get_tmp(c)), ELK_REGISTER_TYPE_UD);
+ 
+       /* Rearrange userclip outcodes so that they come directly after
+diff -ru a/src/intel/compiler/elk/elk_compiler.h b/src/intel/compiler/elk/elk_compiler.h
+--- a/src/intel/compiler/elk/elk_compiler.h	2026-11-27 17:15:50.098349500 -0500
++++ b/src/intel/compiler/elk/elk_compiler.h	2026-11-27 17:15:50.114356100 -0500
+@@ -421,7 +421,12 @@
+    bool copy_bfc_cw:1;
+    bool copy_bfc_ccw:1;
+    enum elk_clip_mode clip_mode:3;
+-   uint64_t padding:51;
++   /* No user plane is ever selected (the clip test's user clip distance
++    * mask is 0): the planes still come from CURBE when nr_userclip is not
++    * 0, but a clipped triangle has at most 3 + 6 vertices.
++    */
++   bool view_volume_only:1;
++   uint64_t padding:50;
+ };
+ 
+ /* A big lookup table is used to figure out which and how many

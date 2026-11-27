@@ -26,7 +26,8 @@
  * of each texture, applied here with nir_lower_tex because Gen4 surface
  * state has no channel select; and ::gather_channel_quirk_mask (read by elk
  * only for gather4, which is refused) carrying the samplers with
- * unnormalizedCoordinates, whose coordinates are divided by the texture
+ * unnormalizedCoordinates (by sampler key slot, g4vk_sampler_key_slot),
+ * whose coordinates are divided by the texture
  * size here: Gen4 SAMPLER_STATE has no non-normalized mode
  * (docs/research/07 D11).
  */
@@ -79,6 +80,16 @@ g4vk_physical_device_init_compiler(struct g4vk_physical_device *pdevice)
    pdevice->compiler->shader_perf_log = g4vk_compiler_log;
    /* As crocus: no NIR constant data (there is no buffer to put it in). */
    pdevice->compiler->supports_shader_constants = false;
+   /* Batched spilling (anv's default is 11): after n spills the
+    * allocator spills n / 8 registers per round instead of one, each round
+    * a full graph coloring.  The fully unrolled graphicsfuzz shaders
+    * (43000 instructions, 2000 spills) compiled in about 4.5 s per
+    * variant on the host with one spill per round and 2.5 s with 8; the
+    * cost is a few more spills in shaders that spill thousands of times.
+    * Up to 16 spills the allocator still spills one register per round,
+    * so shaders that spill little are not affected.
+    */
+   pdevice->compiler->spilling_rate = 8;
    pdevice->compiler->constant_buffer_0_is_relative = true;
    /* driver/patches/0003: the FS varying pull (sampler ld) addresses the
     * UBO/SSBO surface in 16-byte entries, as the data port does whatever
@@ -236,6 +247,7 @@ apply_view_swizzles(nir_shader *nir, const struct elk_sampler_prog_key_data *tex
 struct int_border_keys {
    const struct elk_sampler_prog_key_data *key;
    const struct g4vk_tex_key *gk;
+   const struct g4vk_bind_map *map;
 };
 
 /* The size of the level @tex reads, to turn its texel offsets into
@@ -284,10 +296,12 @@ lower_int_border_instr(nir_builder *b, nir_instr *instr, void *data)
         tex->op != nir_texop_txb && tex->op != nir_texop_txd) ||
        nir_alu_type_get_base_type(tex->dest_type) == nir_type_float ||
        tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ||
-       tex->sampler_index >= ELK_MAX_SAMPLERS ||
        tex->texture_index >= ELK_MAX_SAMPLERS)
       return false;
-   const uint32_t samp = keys->gk->samp[tex->sampler_index];
+   const int slot = g4vk_sampler_key_slot(keys->map, tex->sampler_index);
+   if (slot < 0)
+      return false;
+   const uint32_t samp = keys->gk->samp[slot];
    const uint32_t texk = keys->gk->tex[tex->texture_index];
    if (!(samp & G4VK_IB_SAMPLER_VALID) || !(texk & G4VK_IB_TEX_INT))
       return false;
@@ -348,28 +362,35 @@ lower_int_border_instr(nir_builder *b, nir_instr *instr, void *data)
 
 static void
 apply_int_border(nir_shader *nir, const struct elk_sampler_prog_key_data *tex,
-                 const struct g4vk_tex_key *gk)
+                 const struct g4vk_tex_key *gk, const struct g4vk_bind_map *map)
 {
    bool any = false;
-   for (uint32_t i = 0; i < ELK_MAX_SAMPLERS; i++)
+   for (uint32_t i = 0; i < G4VK_MAX_SAMPLER_SLOTS; i++)
       any |= (gk->samp[i] & G4VK_IB_SAMPLER_VALID) != 0;
    if (any) {
-      struct int_border_keys keys = { tex, gk };
+      struct int_border_keys keys = { tex, gk, map };
       NIR_PASS(_, nir, nir_shader_instructions_pass, lower_int_border_instr,
                nir_metadata_control_flow, &keys);
    }
 }
 
+struct unnormalized_keys {
+   uint32_t mask;                        /* by sampler key slot */
+   const struct g4vk_bind_map *map;
+};
+
 static bool
 lower_unnormalized_instr(nir_builder *b, nir_instr *instr, void *data)
 {
-   const uint32_t mask = *(const uint32_t *)data;
+   const struct unnormalized_keys *keys = data;
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
-       tex->op == nir_texop_txf || tex->sampler_index >= 32 ||
-       !(mask & (1u << tex->sampler_index)))
+       tex->op == nir_texop_txf)
+      return false;
+   const int slot = g4vk_sampler_key_slot(keys->map, tex->sampler_index);
+   if (slot < 0 || !(keys->mask & (1u << slot)))
       return false;
    const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (c < 0)
@@ -394,12 +415,13 @@ lower_unnormalized_instr(nir_builder *b, nir_instr *instr, void *data)
 }
 
 static void
-apply_unnormalized(nir_shader *nir, const struct elk_sampler_prog_key_data *tex)
+apply_unnormalized(nir_shader *nir, const struct elk_sampler_prog_key_data *tex,
+                   const struct g4vk_bind_map *map)
 {
-   uint32_t mask = tex->gather_channel_quirk_mask;
-   if (mask != 0) {
+   struct unnormalized_keys keys = { tex->gather_channel_quirk_mask, map };
+   if (keys.mask != 0) {
       NIR_PASS(_, nir, nir_shader_instructions_pass, lower_unnormalized_instr,
-               nir_metadata_control_flow, &mask);
+               nir_metadata_control_flow, &keys);
    }
 }
 
@@ -436,6 +458,23 @@ tex_emu_flags(void)
            G4VK_TEX_EMU_CUBE_SOFT : 0);
 }
 
+/* g4vk_nir_lower_tex_emu() on a copy of the variant's texture key with the
+ * key slot of every SAMPLER_STATE entry of @map (g4vk_tex_key::entry_slot).
+ */
+static const char *
+lower_tex_emu(nir_shader *nir, const uint16_t *swizzles,
+              const struct g4vk_tex_key *key, const struct g4vk_bind_map *map)
+{
+   struct g4vk_tex_key gk = *key;
+   memset(gk.entry_slot, 0xff, sizeof(gk.entry_slot));
+   for (uint32_t i = 0; i < map->sampler_count; i++) {
+      const int slot = g4vk_sampler_key_slot(map, i);
+      if (slot >= 0)
+         gk.entry_slot[i] = slot + 1;
+   }
+   return g4vk_nir_lower_tex_emu(nir, swizzles, &gk, tex_emu_flags());
+}
+
 static const unsigned *
 variant_compile(struct g4vk_device *device, const struct variant_job *job,
                 void *mem_ctx, void **prog_data_out, size_t *prog_data_size,
@@ -454,10 +493,8 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
       const struct g4vk_vs_key *g4_vs_key = job->key;
       const struct elk_vs_prog_key *vs_key = &g4_vs_key->elk;
       if (job->shader->bind.flags & G4VK_SHADER_TEX_EMU) {
-         const char *emu = g4vk_nir_lower_tex_emu(nir,
-                                                  vs_key->base.tex.swizzles,
-                                                  &g4_vs_key->tex,
-                                                  tex_emu_flags());
+         const char *emu = lower_tex_emu(nir, vs_key->base.tex.swizzles,
+                                         &g4_vs_key->tex, &job->shader->bind);
          if (emu != NULL) {
             mesa_loge("g4vk: vertex shader variant uses %s", emu);
             break;
@@ -465,8 +502,9 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
       }
       /* Varying linking: the outputs the FS of the draw does not read. */
       g4vk_nir_drop_vs_outputs(nir, g4_vs_key->drop_outputs);
-      apply_unnormalized(nir, &vs_key->base.tex);
-      apply_int_border(nir, &vs_key->base.tex, &g4_vs_key->tex);
+      apply_unnormalized(nir, &vs_key->base.tex, &job->shader->bind);
+      apply_int_border(nir, &vs_key->base.tex, &g4_vs_key->tex,
+                       &job->shader->bind);
       apply_view_swizzles(nir, &vs_key->base.tex);
       if (vs_key->copy_edgeflag) {
          /* Polygon mode LINE/POINT (genX_draw.c): a constant edge flag of
@@ -515,21 +553,24 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
       const struct g4vk_fs_key *g4_key = job->key;
       const struct elk_fs_prog_key *fs_key = &g4_key->elk;
       if (job->shader->bind.flags & G4VK_SHADER_TEX_EMU) {
-         const char *emu = g4vk_nir_lower_tex_emu(nir,
-                                                  fs_key->base.tex.swizzles,
-                                                  &g4_key->tex,
-                                                  tex_emu_flags());
+         const char *emu = lower_tex_emu(nir, fs_key->base.tex.swizzles,
+                                         &g4_key->tex, &job->shader->bind);
          if (emu != NULL) {
             mesa_loge("g4vk: fragment shader variant uses %s", emu);
             break;
          }
       }
-      apply_unnormalized(nir, &fs_key->base.tex);
-      apply_int_border(nir, &fs_key->base.tex, &g4_key->tex);
+      apply_unnormalized(nir, &fs_key->base.tex, &job->shader->bind);
+      apply_int_border(nir, &fs_key->base.tex, &g4_key->tex, &job->shader->bind);
       apply_view_swizzles(nir, &fs_key->base.tex);
       /* Varying linking: inputs with one value for the whole draw. */
       g4vk_nir_flat_fs_inputs(nir, (uint64_t)g4_key->flat_inputs <<
                                    VARYING_SLOT_VAR0);
+      if (!g4vk_nir_lower_fs_clip_discard(nir, g4_key->clip_discard)) {
+         mesa_loge("g4vk: fragment shader variant: clip distances by "
+                   "discard on lowered inputs");
+         break;
+      }
       g4vk_nir_lower_fs_msaa(nir, g4_key);
       g4vk_nir_zero_unwritten_inputs(nir, fs_key->input_slots_valid);
       g4vk_nir_flatten_cf(nir, flatten);

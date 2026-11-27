@@ -160,17 +160,26 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 
 - 4: unchanged, route documented (internal sampler of `texelFetch` /
   `textureSize` not needed by the PRM; more than 16 states need the header
-  Sampler State Pointer, an elk patch).
+  Sampler State Pointer, an elk patch). Lifted in gap-rest2 (host-verified
+  only): up to 96 entries per stage (with the fetch classes of the cube
+  work: 81 at most), entries from 16 on through the header pointer (elk
+  patch 0005).
 - 5: the CURBE bound is at most 19 of 32 units within the claimed limits
   (unreachable). The VUE bound was reachable (16 varyings, clip distances
   and the edge flag: 6 URB units against a maximum of 5). Raising the
   maximum to the PRM's 32 showed on the X200s (hw-int9) that elk's CLIP
   kernel for such VUEs needs more than 128 GRFs, already at 5 units with
   15 outputs and 8 clip distances; the maximum is 5 again and those draws
-  are refused (STATUS open item 20, open).
+  are refused (STATUS open item 20). Closed in gap-rest2 (host-verified
+  only): FS discard of the clip distances and a view-volume-only CLIP
+  kernel (patch 0008) when the kernel would exceed 128 GRFs; the limit is
+  32 again; 16 outputs, 8 clip distances and the edge flag take 118 GRFs.
 - 6: Vulkan 1.1 allows block-texel views of one level and layer only;
   input attachments of such views are accepted now; 3D views stay refused
-  (every graphics CTS case that makes one is in waiver W-H1).
+  (every graphics CTS case that makes one is in waiver W-H1). gap-rest2:
+  the format query no longer offers a 3D compressed image with the
+  block-texel-view flag, so the refusal is unreachable (the 88 W-H1
+  baseline entries become NotSupported).
 - 7: `maxFragmentDualSrcAttachments` is 1, so several attachments with
   dual-source blending are invalid usage. HOST_CACHED is optional.
 - Not audited items: both unreachable in valid usage (linear images are
@@ -184,17 +193,17 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 | W1: cube lookups with texel fetches across face edges in the shader (NPOT faces, gather, integer LOD in the VS, per-texel shadow compare; then base level) | rows A-E, 351 entries; STATUS 3, 9, 10, 11, 13 | driver | texture work (gap-tex) |
 | W2: timestamp queries | row I, 96 entries | driver (optional feature) | gap-rest: done, verified on the X200s (hw-int9): the 96 entries pass and are removed; `pipeline.monolithic.timestamp.*` 222 Pass |
 | W3: derivatives under the 4x emulation, or a ruling | row K, 66 | driver / ruling | gap-rest: done (logical-pixel derivatives), verified on the X200s (hw-int9): the 66 entries pass and are removed; Quake3e 4x unchanged |
-| W4: compile-time bound | row N, 7 | driver | gap-rest: profiled (elk FS register allocation, interference rebuild on a fully unrolled shader; over 100 s on the host), not fixed; routes need elk changes (STATUS "gap-rest round"); open |
+| W4: compile-time bound | row N, 7 | driver | gap-rest2: fixed, host-verified only. Cause: elk's Gen4 FS spill refused (spill MRFs counted as used), so register allocation never ended; patch 0004 (spilling next to varying pull loads), patch 0006 and `spilling_rate` 8 (batched spilling, no allocation attempts the register pressure rules out). Host 5 to 8 s per test (no-op shim), expected 45 to 65 s on the X200s against 120 s (STATUS "gap-rest2 round") |
 | STATUS 16 (computed depth into layer/level > 0) | row L | driver | gap-misc: done (layer-0 temporary), verified on the X200s (hw-int10): `low_resolution_z.fuzz.4` passes and is removed; `depthlayer` fallback 14/14 without a hang; the direct form hangs exactly with a colour attachment bound (9 of 14 cases) |
 | STATUS 17 (mask-stack depth) | row M, 7 | driver | gap-misc: done (control-flow flattening), verified on the X200s (hw-int10): the 7 entries pass and are removed |
 | STATUS 7 and row O (cube-layout views, block-texel cube faces) | 2 entries plus hidden gap 2, 6 | driver | texture work |
 | STATUS 12 (stride 2048) | hidden gap 1 | driver, or a ruling | gap-misc: done (CPU repack), verified on the X200s (hw-int10, `perfvfy vbstride` with `checkrepack`: 0 mismatches, 0 wrong pixels) |
-| Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | gap-rest: 4 documented, 5 CURBE part proved unreachable; the VUE part is open: a VS with clip distances and many outputs is refused (STATUS open item 20, hw-int9) |
+| Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | gap-rest: 4 documented, 5 CURBE part proved unreachable; the VUE part: open item 20 (hw-int9), closed in gap-rest2 (FS discard plus elk patch 0008, host-verified only). gap-rest2: 4 lifted (up to 96 SAMPLER_STATE entries per stage, elk patch 0005, host-verified only) |
 | Rows H, J | 382 | waiver with the source evidence above; CTS reports are the owner's to file | gap-rest: `driver/ci/g4vk-gm45-waivers.txt` (W-H1..W-H7, W-J); CTS reports owner |
 | Rows P, Q | 2 | waiver | gap-rest: W-P, W-Q (Q confirmed on the X200s with the bundled loader, hw-int9) |
 | Row Q | 1 | CTS run with the bundled loader | done (hw-int9): passes with `X200_BUNDLED_LOADER=1` |
 | Rows F, G | 11 | probe on hardware | hardware session |
-| `VK_KHR_timeline_semaphore` | mpv (secondary application) | driver: emulated timeline over the binary syncobj type | gap-rest: tried and withdrawn (SIGSEGV under the shim in `timeline_semaphore.device_host.*` with compute work, deferred submit mode; STATUS "Timeline semaphores"); open |
+| `VK_KHR_timeline_semaphore` | mpv (secondary application) | driver: emulated timeline over the binary syncobj type | gap-rest2: enabled; the gap-rest crash was the no-op shim (waits that succeeded at once), fixed in the shim (patch 0007 syncobj model); host: the crashing case passes, `synchronization.*` sample 16030 cases without crash or timeout, mpv runs under apps-shim with the extension (host-verified only; STATUS "Timeline semaphores") |
 
 ## 4. Application plan
 
@@ -212,14 +221,16 @@ windowed and fullscreen up to 1440x900, and with `r_fbo 1`, 4x, bloom,
 HDR and 16x anisotropy; pictures equivalent to crocus, no driver message,
 no GPU hang. Timedemo against the same engine on crocus: +25 % at
 640x480, +24 % at 1440x900 fullscreen, +33 % with FBO, bloom and HDR
-(STATUS "Applications"). Still open for applications: mpv (timeline
-semaphores); the vkQuake fallback and PPSSPP are not built.
+(STATUS "Applications"). Still open for applications: mpv on the X200s
+(timeline semaphores enabled in gap-rest2; on the host mpv 0.34.1 plays
+120 frames under apps-shim and exits 0); the vkQuake fallback and PPSSPP
+are not built.
 
 ## 5. Remaining hardware sessions
 
 1. Applications: Quake3e/OpenArena done 2026-11-26 (hw-app1: picture,
    error state, `dmesg`, timedemo against crocus, `r_fbo 1` with 4x,
-   bloom, HDR). Left: mpv after the timeline-semaphore change; the
+   bloom, HDR). Left: mpv (timeline semaphores on since gap-rest2; the command line of `toolchain/apps-shim.sh`); the
    Quake3e timedemo once more on the release build
    (`scripts/apps/q3-timedemo.sh`).
 2. NPOT probe for rows A and G (cube 63 against 64, 2D 31x55 REPEAT), and
@@ -257,3 +268,34 @@ semaphores); the vkQuake fallback and PPSSPP are not built.
    pass and are removed; the direct form of item 16 hangs exactly with a
    colour attachment bound; one performance correction (CURBE reuse) and
    one open performance item (STATUS 21).
+8. gap-rest2 round (W4, sampler pairs, block-texel 3D, timeline
+   semaphores, open item 20; STATUS "gap-rest2 round"), with `BASELINE=`
+   the current fails file; error state and `dmesg` after each:
+   - `name=dEQP-VK\.graphicsfuzz\.(spv-access-chains|spv-copy-object|spv-dead-break-and-unroll|spv-stable-maze-O-dead-code|spv-stable-maze-O-memory-accesses|spv-stable-maze-flatten-copy-composite|cov-global-loop-counter-accumulate-integer-condition-large-array-elements)`:
+     the 7 Timeout entries expected to finish (about 45 to 65 s each)
+     and pass; then `name=dEQP-VK\.graphicsfuzz\..*` for regressions.
+     Hang risk: low (spill and fill code, scratch as before).
+   - `driver/tools/perfvfy samplers` (expected: 0 pixels wrong in the FS
+     and the VS; 57 lookups, among them a native and an NPOT cube and
+     depth 2D-array and cube compares through fetch-class entries above
+     15), `name=dEQP-VK\.binding_model\..*@1/8`,
+     `name=dEQP-VK\.pipeline\.monolithic\.sampler\..*@1/4`,
+     `name=dEQP-VK\.texture\..*@1/8`: no new failures. Risk: a wrong
+     SAMPLER_STATE for entries 16 and above (wrong pixels), no hang
+     expected.
+   - `name=dEQP-VK\.image\.texel_view_compatible\..*3d_image.*`: the 88
+     baseline Fail entries (W-H1) become NotSupported.
+   - `name=dEQP-VK\.synchronization2?\..*timeline.*@1/4` (about 13700
+     cases; the external-semaphore, multi-queue and tessellation/geometry
+     variants stay NotSupported, 74 run under the shim at this
+     fraction, none ran before): expected Pass.
+     Then mpv as in `toolchain/apps-shim.sh` (`--vo=gpu --gpu-api=vulkan`,
+     a test picture, 120 frames) on the X200s. Hang risk: low; a failed
+     wait would show as device lost or a timeout.
+   - g4bench `geom 1000 vue5`, `vue6`, `vue6line` (rc 2 before, now
+     expected rc 0, with the clipped left quarter visible as in the
+     other geom pictures), then `name=dEQP-VK\.clipping\..*` and
+     `name=dEQP-VK\.pipeline\.monolithic\.max_varyings\..*` (56 Pass and
+     1 Pass as in hw-int9). Hang risk: medium: the view-volume-only CLIP
+     kernel (patch 0008), a CLIP GRF Register Count of 7 (113 to 128
+     GRFs) and 6-unit VUE entries have not run on hardware.

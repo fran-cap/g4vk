@@ -79,7 +79,7 @@ reports success for work that was not done.
 | `vkCmdPipelineBarrier(2)` | implemented | conservative `MI_FLUSH` (render-cache flush, state/instruction cache invalidate), then a `PIPE_CONTROL` with Texture Cache Flush Enable: on the G45 MI_FLUSH does not invalidate the sampler cache (crocus uses the PIPE_CONTROL bit on G4X; the kernel's G4X flush between batches leaves the cache alone too). Every segment's first draw also invalidates it after `PIPELINE_SELECT`. Before M6 only MI_FLUSH was emitted, on the assumption (docs/research/07 E4) that holds for the 965 |
 | vkQueueSubmit / vkQueueSubmit2 | implemented | one `execbuffer2` per command buffer segment on the render ring and the device's GEM context (non-recoverable), passing only the segment's own batch and state BOs and their relocation targets: relocations with presumed offsets, `I915_EXEC_HANDLE_LUT`, and `I915_EXEC_NO_RELOC` when every relocation's presumed value is the target's last known placement and no target is unplaced (the kernel still relocates if it moved an object: shown on kernel 6.8 with `driver/tools/k1test`, which forces a target to a new placement under NO_RELOC and checks the rewritten address and the GPU's write; `exec_moved` counts such moves; `G4VK_DEBUG=forcereloc` never sets it); the execbuf arrays stay allocated in the queue between submissions; waits on the first execbuf, signals on the last, via `I915_EXEC_FENCE_ARRAY` (an execbuf without fences passes a zero `cliprects_ptr`: before M6 the next segment after a semaphore wait reused the cleared array's pointer, i915 rejected it with EINVAL and the device was lost, `synchronization.*.binary_semaphore.*` with compute readers); a submit with no command buffers but with semaphores or a fence runs an 8-byte trivial batch; a failed execbuf other than ENOMEM/ENOSPC marks the device lost; since M7a any failure after an execbuf of the same submit has reached the kernel also marks the device lost (the earlier segments have run and the signal semaphores and fence were never attached, so an out-of-memory code would leave waiters blocked), and a failed execbuf invalidates the presumed offsets of the command buffer's relocations |
 | Fences, binary semaphores | implemented | common runtime on DRM syncobj, signalled by the kernel when the batch completes |
-| Timeline semaphores | not claimed | (1.2) the syncobj type has the timeline feature masked, so the common runtime submits immediately. Tried in the gap-rest round (`vk_sync_timeline` over the binary syncobjs, deferred submit mode) and withdrawn: under the no-op shim `synchronization.timeline_semaphore.device_host.*` cases with compute work crashed (SIGSEGV in `vk_sync_signal_unwrap` from `vk_queue_flush` on a host-signal thread), copy-only cases did not. Suspected: in deferred mode the submission, and with it the CPU compute jobs (embedded llvmpipe), runs on whichever application thread flushes the queue, concurrently with pipeline creation and other submissions on another thread. Not root-caused; needed for mpv (secondary application) |
+| Timeline semaphores | implemented (emulated; gap-rest2 round, host-verified only) | `VK_KHR_timeline_semaphore` (`timelineSemaphore` true, `maxTimelineSemaphoreValueDifference` UINT64_MAX) through the common runtime's `vk_sync_timeline` over the binary syncobj type: the device runs in the deferred submit mode (a submission that waits on a timeline point not yet submitted is held until the point is submitted or signalled from the host), and the driver itself only ever sees binary syncobjs; the kernel's timeline syncobjs are not used (the syncobj type keeps the timeline feature masked). The crash that withdrew the gap-rest attempt (SIGSEGV in `vk_sync_signal_unwrap` from `vk_queue_flush` on a host-signal thread, `synchronization.timeline_semaphore.device_host.*`) came from the no-op shim: drm-shim gave every syncobj handle 1 and let every wait succeed at once, so `vkWaitForFences` returned before the deferred submission had reached the kernel, the test destroyed its fence, and the later flush signalled freed memory. With the shim's syncobj model (`driver/patches/0007`, `DRM_SHIM_SYNCOBJ=1`, set by the shim gate, validate and apps-shim) the case passes. Needed for mpv (secondary application) |
 | vkQueueWaitIdle / vkDeviceWaitIdle | implemented | common runtime (submits the trivial batch and waits on it) |
 | Swapchains (`vkCreateSwapchainKHR`, acquire, present) | implemented | common WSI, X11 DRI3/Present (xcb and xlib): native images exported as dma-bufs without modifiers (legacy scanout, one dedicated allocation each), implicit fencing through the render-target relocations. Images linear until the performance work; since package S X-tiled with the kernel tiling set on the BO, which the X server's crocus reads back with `GET_TILING` on import (rendering to a linear target measured 3x slower). Run on the X200s (kernel 6.8, modesetting, openbox): `driver/tools/tiling_probe` passes (X with the requested stride for 128 to 1440 pixels wide, `GET_TILING` X after a PRIME import on a second fd, a stride that is not a multiple of 512 refused); screenshots of vkcube at 500x500, 1001x701 and 1280x800 and during moves, resizes (down to 1x1), partial occlusion, full screen on and off and minimise show no garbage or skew, and the 1001x701 window is pixel-identical to the linear layout; vkcube 1280x800 IMMEDIATE 101 to 139 fps, vkmark 800x600 IMMEDIATE score 197 to 261. Full-screen windows are flipped with MAILBOX and FIFO (the primary plane alternates between the swapchain images) and copied with IMMEDIATE, linear or tiled alike: i915 leaves G4X out of async flips (`artifacts/perf/kernel-asyncflip.md`), and the copy costs about 3.7 ms per frame at 1440x900, before and after package S. `G4VK_DEBUG=linearscanout` restores the linear images for A/B runs. Images of the buffer-blit paths (`MESA_VK_WSI_DEBUG=buffer`, X server on another GPU) are ordinary optimal images and were X-tiled before |
 | `INTEL_DEBUG=bat` | implemented | prints every submitted batch BO with the Gen4.5 decoder, including the unit states, kernels, viewports, binding tables and surface states it points at. Under the shim every BO has address 0, so pointed-at state is decoded from the wrong BO; only hardware decodes are meaningful |
@@ -318,11 +318,14 @@ image and the index of their sampler in the stage's SAMPLER_STATE array
 (one entry per (set, binding, element) and texture dimensionality class,
 cube, 1D or other, since M7a: the cube and 1D address-mode overrides of
 `emit_samplers` then apply only to the lookups of that class, so a sampler
-shared by a cube and a 2D lookup takes two entries; at most 16 entries,
-the sampler index is 4 bits, and a stage with more (sampler, class) pairs
-is refused at pipeline creation). Push constants are not in the binding table (CURBE). The VS gets a
+shared by a cube and a 2D lookup takes two entries; at most 96 entries:
+the descriptor's sampler index is 4 bits, and entries from 16 on are
+selected through the sampling message header's Sampler State Pointer,
+driver/patches/0005, gap-rest2 round; the entries of one sampler share a
+key slot, at most 16 samplers per stage as `maxPerStageDescriptorSamplers`). Push constants are not in the binding table (CURBE). The VS gets a
 SAMPLER_STATE pointer but `SamplerCount` 0 (crocus leaves it 0 on Gen4);
-the WM gets `SamplerCount` = ceil(n/4).
+the WM gets `SamplerCount` = ceil(min(n, 16)/4), a prefetch hint of at most
+four groups.
 
 Pre-packed state (performance package D): `vkCreateImageView` packs the
 SURFACE_STATE of the view as a sampled image (views with `SAMPLED` usage)
@@ -412,7 +415,7 @@ at the same offset).
 | KHR_shader_draw_parameters, KHR_multiview | implemented |
 | KHR_driver_properties, KHR_format_feature_flags2 | implemented |
 | KHR_get_memory_requirements2, KHR_dedicated_allocation, KHR_bind_memory2, KHR_descriptor_update_template, KHR_maintenance3, KHR_relaxed_block_layout, KHR_external_fence/memory/semaphore (no handle types) | implemented (dedicated allocations are required and preferred only for WSI scanout images, for their kernel tiling) |
-| KHR_device_group, KHR_maintenance1, KHR_maintenance2, KHR_storage_buffer_storage_class | implemented (1.1-promoted). Uncompressed views of block-compressed images (`BLOCK_TEXEL_VIEW_COMPATIBLE`, maintenance2) in compute shaders: the image shadow of such a view is the view's level only, one texel per block, in the view's format (`g4vk_compute.c`); views of several levels, or block-texel and compressed views of one image, in one dispatch are refused. In VS/FS (since M6) a block-texel view of one level and layer is sampled as a single-image surface in the view format at the level's tile plus SURFACE_STATE X/Y Offset (`isl_surf_get_uncompressed_surf`), over the stored blocks (the block store of BC6H/BC7) Rendering to 2D/2D-array views of 3D images (maintenance1): see "Dynamic rendering, render passes" |
+| KHR_device_group, KHR_maintenance1, KHR_maintenance2, KHR_storage_buffer_storage_class | implemented (1.1-promoted). Uncompressed views of block-compressed images (`BLOCK_TEXEL_VIEW_COMPATIBLE`, maintenance2) in compute shaders: the image shadow of such a view is the view's level only, one texel per block, in the view's format (`g4vk_compute.c`); views of several levels, or block-texel and compressed views of one image, in one dispatch are refused. In VS/FS (since M6) a block-texel view of one level and layer is sampled as a single-image surface in the view format at the level's tile plus SURFACE_STATE X/Y Offset (`isl_surf_get_uncompressed_surf`), over the stored blocks (the block store of BC6H/BC7). 3D compressed images cannot be created block-texel compatible (the format query refuses the flag for them, gap-rest2 round). Rendering to 2D/2D-array views of 3D images (maintenance1): see "Dynamic rendering, render passes" |
 | KHR_create_renderpass2 | implemented: the common `vk_render_pass` code over the driver's dynamic rendering, as for the 1.0 render passes. No depth/stencil resolve (`VK_KHR_depth_stencil_resolve` not exposed) |
 | KHR_image_format_list | implemented (informational) |
 | KHR_imageless_framebuffer | implemented (common `vk_common_CmdBeginRenderPass2`) |
@@ -441,7 +444,7 @@ under-claims marked as such.
 | maxPerStageDescriptorStorageImages | 4 | implemented | compute: CPU (image shadows); VS/FS: read-only (`txf`) |
 | Compute limits (16 KiB shared, 128 invocations, 65535 groups), subgroup size 4, BASIC, COMPUTE stage only | 1.1 minimums | implemented | CPU (llvmpipe; the subgroup size is its SIMD width in 32-bit lanes, 4 with SSE on the Core 2, as lavapipe reports) |
 | maxMultiviewViewCount | 6 | implemented | per-view replay |
-| maxClipDistances, maxCombinedClipAndCullDistances | 8 | implemented, except with more than 13 generic VS outputs (open item 20) | CLIP kernel |
+| maxClipDistances, maxCombinedClipAndCullDistances | 8 | implemented (with up to 16 generic VS outputs since the gap-rest2 round, host-verified only; open item 20, closed) | CLIP kernel; FS discard for a VUE of more than 12 slots |
 | maxDrawIndirectCount | 65535 | implemented | CPU-patched draws |
 | maxVertexInputBindingStride | 2048 | implemented (emulated, verified on the X200s in hw-int10) | `VERTEX_BUFFER_STATE.BufferPitch` is U11 (max 2047): strides up to 2047 native; a stride-2048 binding is repacked per draw on the CPU into a temporary of a legal stride (open item 12) |
 | maxTexelBufferElements | 65536 | implemented (uniform texel buffers) | native (buffer surfaces) |
@@ -508,8 +511,8 @@ features and extensions under Features and Extensions) are all implemented:
 
 * features: 0
 * extensions: 0
-* limits: 2 (vertex stride 2048; clip distances with more than 13 generic
-  VS outputs, open item 20)
+* limits: 1 (vertex stride 2048; clip distances with many generic VS
+  outputs, open item 20, closed in the gap-rest2 round)
 * format classes: 0
 * memory types: 0
 
@@ -781,6 +784,12 @@ requirements), with the planned route. Closed items keep their number.
     measured (the CTS `clipping.*` cases, with few outputs, pass). Route:
     a CLIP kernel that keeps fewer vertices or only the clipped
     attributes in registers (elk change).
+    **Closed in the gap-rest2 round (host-verified only):** when the CLIP
+    kernel with the user planes would exceed 128 GRFs, the FS clips the
+    distances by discard and the kernel clips against the view volume
+    only (patch 0008); the VS/CLIP URB entry limit is the field range
+    (32) again. Measurements and the hardware list in the gap-rest2
+    section.
 21. Performance, not correctness: under the adaptive UBO push (default)
     a stream of small draws that change only push constants and also
     read a pushable UBO range (g4bench `draws 1000 pc`) keeps pushing,
@@ -3122,8 +3131,10 @@ as written then, with (b) corrected.
   only. Baseline entries unchanged.
 * Timeline semaphores: tried and withdrawn (crash under the shim with
   compute work in deferred submit mode); see the "Object" table.
+  Enabled in the gap-rest2 round (a shim artifact).
 * Hidden gaps:
-  * (a) More than 16 (sampler, class) pairs in one stage: still refused.
+  * (a) More than 16 (sampler, class) pairs in one stage: still refused
+    (lifted in the gap-rest2 round).
     Lookups without a sampler (`texelFetch`, `textureSize`) take one
     internal SAMPLER_STATE, which the PRM does not need (Vol 4 s.4.8.1.1:
     Sampler Index is ignored for `ld` and `resinfo`); reusing entry 0
@@ -3148,13 +3159,15 @@ as written then, with (b) corrected.
     Corrected in hw-int9: the field range holds, but elk's CLIP kernel
     for such a VUE needs more than the 128 GRFs that the CLIP_STATE GRF
     Register Count can give, so the maximum is 5 again and such draws are
-    refused (open item 20).
+    refused (open item 20). Lifted in the gap-rest2 round (32 again, FS
+    discard for such VUEs).
   * (c) Block-texel views: Vulkan 1.1 restricts them to one level and one
     layer, so only the input-attachment use (accepted now) and 3D views
     remained. 3D sampled block-texel views in the VS/FS stay refused:
     every CTS case that creates them (`texel_view_compatible.graphic.
     *3d_image*`) also stores from the FS and is waived (W-H1); the compute
-    variants pass on the CPU path.
+    variants pass on the CPU path. Superseded by the gap-rest2 round: the
+    image format query no longer offers the combination.
   * (d) `dualSrcBlend` with several attachments: `maxFragmentDualSrcAttachments`
     is 1 (the minimum), so more is invalid usage. HOST_CACHED: no type
     offers it; it is optional (at least one HOST_VISIBLE | HOST_COHERENT
@@ -3187,6 +3200,215 @@ as written then, with (b) corrected.
   waits, the rest Fail or Skip; `api.{info,feature_info,device_init}.*`
   6175 Pass, 4564 Skip, no Fail (g4vk-181b19dbab71, so the new limits and
   properties are consistent).
+
+### gap-rest2 round (host-verified only)
+
+Not run on the X200s yet. Every item below is host-verified only.
+
+* Compile-time timeouts (the 7 `graphicsfuzz` Timeout entries): fixed.
+  Cause: elk's FS register allocator never finished. On Gen4 `spill_reg()`
+  refused to spill because the spill MRFs (m14-m15 in SIMD8, m13-m15 in
+  SIMD16) counted as in use, `spilled_any_registers` stayed false and
+  `assign_regs()` rebuilt the graph and picked the same register forever
+  (the stack samples of the gap-rest round, all in
+  `build_interference_graph`). The MRFs counted as used because
+  `get_used_mrfs()` included the implied writes of message instructions
+  and because the Gen4 varying pull-constant load put its SIMD16 payload
+  in m13-m15. Patch 0004 counts only explicit MRF writes, moves the pull
+  payload below the spill MRFs and fails the compile if a spill is
+  refused. The shaders are fully unrolled FS of about 43000 instructions
+  with about 2000 spills, two or three variants per test; patch 0006
+  skips the no-spill allocation attempts a register-pressure bound rules
+  out, and `spilling_rate` 8 spills several registers per coloring round
+  after 16 spills. Host seconds per test (no-op shim, deqp-runner),
+  before 0004 (killed at 60 s), with 0004 alone, and final
+  (g4vk-c6d0c3f87947): `spv-access-chains` >57 / 9.3 / 5.4,
+  `spv-copy-object` >57 / 9.5 / 5.7, `spv-dead-break-and-unroll` >57 /
+  9.8 / 5.2, `spv-stable-maze-flatten-copy-composite` >57 / 15.3 / 8.0
+  (three variants), `spv-stable-maze-O-dead-code` >57 / 10.2 / 5.5,
+  `spv-stable-maze-O-memory-accesses` >57 / 9.0 / 5.8,
+  `cov-global-loop-counter-accumulate-integer-condition-large-array-elements`
+  >57 / 0.3 / 0.1. Code: g4sim corpus 3364 kernels, every one of the same
+  size before and after (none spills); the `spv-stable-maze-O-*` FS grow
+  from 43225 to 45350 instructions (2030 to 2268 spills), `cov-global`
+  from 3726 to 3902, the other four are unchanged (43096). Expected on
+  hardware: the 7 entries no longer time out (about 8x the host time,
+  some 45 to 65 s per test against the 120 s limit); the six `spv-*`
+  passed under the shim, `cov-global` compiles and is expected to pass.
+* Block-texel views of 3D compressed images: the format query
+  (`g4vk_formats.c` `get_image_format_properties`) reports a 3D image of
+  a compressed format with `VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT`
+  as unsupported, so `vkCreateImage` cannot make one in valid usage and
+  the VS/FS refusal in `g4vk_image_view_fill_surface` is unreachable.
+  Spec basis (Vulkan 1.1, chapter 33 "Image Format Properties"):
+  the combination of format, type, tiling, usage and flags is the
+  implementation's to support, a superset of flags may be more
+  restricted, and the mandatory BC support for 3D images
+  (`textureCompressionBC`) is a format-feature requirement that holds
+  without the flag (`api.info.image_format_properties*` and
+  `api.info.format_properties*` 2597 Pass under the no-op shim). Why not
+  implemented: a view of one level would be a 3D surface of that level's
+  blocks, but the Gen4 3D layout (`ISL_DIM_LAYOUT_GFX4_3D`) places the
+  slices of every level after level 0 side by side in rows that depend on
+  the whole chain, which no single-level SURFACE_STATE describes. Under
+  the shim `image.texel_view_compatible.*`, `image.sample_texture.*` and
+  `image.compression_translation*`: 11245 cases, no crash; every
+  `3d_image` case (2160, graphics and compute) is NotSupported now, 88 of
+  them were Fail before (the baseline entries, waiver W-H1). Expected on
+  hardware: those 88 baseline entries become NotSupported; the compute
+  `3d_image` cases that passed on the CPU path are NotSupported as well.
+* More than 16 (sampler, class) pairs per stage: implemented. Up to 96
+  SAMPLER_STATE entries per stage (16 samplers, each with the cube, 1D,
+  other, fetch and cube-fetch classes, the fetch classes from "Cube maps
+  as 2D arrays", plus the internal entry of `texelFetch` /
+  `textureSize`: 81 in the worst case). The descriptor's Sampler Index is
+  4 bits; elk patch `driver/patches/0005` writes the message header
+  explicitly for a sample message with an index above 15 and adds
+  16 * (index / 16) entries to its Sampler State Pointer (M0.3 31:5,
+  copied from g0.3, which holds the unit's pointer: G45 PRM Vol 4
+  4.8.1.2, Vol 2 R0.3), as elk already did for Haswell; `ld` and
+  `resinfo` ignore the sampler state. The per-sampler parts of the
+  variant key (integer border colours, emulated texture state, LOD
+  range, unnormalized coordinates) are indexed by a key slot, one per
+  (set, binding, element), shared by the entries of its classes and
+  kept in bits 15:8 of the entry's flags. `SamplerCount` is clamped to 4
+  groups (a prefetch hint). `perfvfy samplers`: 16 samplers (filters,
+  LOD ranges, edge/border address modes and border colours differing
+  per sampler) with a 2D, a 1D and a cube image each, plus a texel fetch,
+  in one FS and in one VS: lavapipe 0 of 64 pixels wrong in both; under
+  the shim both pipelines build and submit (FS SIMD16, 470 instructions,
+  `add(1) m2.3 g0.3 0x100` before the lookups of entries 16..31 in the
+  disassembly). dEQP under the shim (`binding_model.*` 1/40,
+  `pipeline.monolithic.{sampler,image}.*` 1/16, `texture.*` 1/16, 24420
+  cases): no crash, no timeout, no sampler refusal. Unproven without
+  hardware: that the G45 sampler honours the header pointer (a wrong
+  pointer reads the wrong SAMPLER_STATE; no hang expected). g4val sees
+  only the first 16 entries of such a stage.
+* `VK_KHR_timeline_semaphore`: enabled (STATUS "Timeline semaphores").
+  Cause of the gap-rest crash, from gdb under the shim: the pending
+  submission in `vk_queue_flush` was a fence signal with a dangling
+  `sync` pointer; the test had already returned from `vkWaitForFences`
+  and destroyed the fence, because drm-shim's `SYNCOBJ_WAIT` returned
+  success at once for a syncobj nothing had signalled (the kernel blocks
+  with `WAIT_FOR_SUBMIT`). Patch 0007 models binary syncobjs in drm-shim
+  when `DRM_SHIM_SYNCOBJ=1` (unique handles, signalled state, waits with
+  `WAIT_FOR_SUBMIT`/`WAIT_ALL`/timeout, reset, signal, sync-file export
+  and import) and signals the `I915_EXEC_FENCE_ARRAY` entries in the
+  i915 no-op shim's execbuffer2 (EINVAL for a wait on a syncobj without
+  a fence, as i915); the modelling shim (g4val) calls the same handler.
+  Without the variable the shim behaves as before. Host results (no-op
+  shim with the model, g4vk-7229a1217551): the crashing case
+  (`timeline_semaphore.device_host.write_ssbo_compute_read_ssbo_compute_indirect.buffer_262144`)
+  Pass, also under gdb; every 4th `synchronization.*timeline*` case and
+  every 40th other `synchronization.*` case (16030 cases): 56 Pass, 66
+  Fail (data compares, nothing executes), 15908 NotSupported, no crash,
+  no timeout; of the timeline cases, 74 run (the external-semaphore,
+  multi-queue, tessellation/geometry and vertex-store variants are
+  NotSupported): 43 Pass, 31 Fail (data). mpv
+  (apps-shim, jammy mpv 0.34.1 / libplacebo 4.192.1, 120 frames of a
+  test picture) creates its device with `VK_KHR_timeline_semaphore` and
+  exits 0 with no driver message. Unproven without hardware: the
+  deferred-mode paths with real kernel waits (expected as on every
+  other Mesa driver using `vk_sync_timeline` over binary syncobjs).
+* Clip distances with many outputs (open item 20): closed. Why the CLIP
+  kernel is large: elk's Gen4 triangle clipper keeps each of the
+  3 + 6 + k vertices a triangle clipped against 6 view-volume and k user
+  planes can have as a full VUE copy in registers. Measured GRFs (no-op
+  shim, every draw's programs logged; the compiler output is the same
+  on the X200s, and hw-int9 saw 190 for `geom vue5` there):
+  1 + (6 + k + 1) / 2 + (9 + k) * ceil(slots / 2) + 12, 2 more with
+  polygon mode LINE/POINT; exact for every measured point (slots 5 and 6
+  with k 1..8 from `clipping.user_defined.*`: 47 to 71; 20 slots k 8:
+  190; 21: 207; 22 with the edge flag: 209). So before this round, with
+  8 clip distances, a VUE of at most 12 slots fitted: 7 generic vec4
+  outputs, 6 with polygon mode LINE/POINT (the old "13 outputs" in the
+  Limits table was not measured). Now, when the kernel with the user
+  planes exceeds 128 GRFs (`get_programs`): the FS variant reads the
+  interpolated CLIP_DIST slots and discards where any distance is
+  negative (`g4vk_nir_lower_fs_clip_discard`; the distances are linear in
+  clip space and interpolated perspective-correctly, so the kept
+  fragments are those of the clipped primitive), CLIP_STATE's
+  UserClipDistanceClipTestEnableBitmask is 0, and the CLIP kernel has
+  nr_userclip 1 (CURBE planes with the Vulkan near plane) and the new elk
+  key bit `view_volume_only` (patch 0008: ignores user clip outcodes and
+  allocates 3 + 6 vertices). Kernel sizes then (VS / CLIP / SF): `geom
+  vue5` 18 / 107 / 34, `vue6` 19 / 116 / 37, `vue6line` 20 / 118 / 37,
+  so 16 vec4 outputs, 8 clip distances and the edge flag together fit
+  (maxVertexOutputComponents 64, maxClipDistances 8 and
+  maxCombinedClipAndCullDistances 8 at once; no limit lowered). The
+  VS/CLIP URB entry limit is back at the field range, 32 units: g4vk's
+  largest VUE is 22 slots (6 units), and the GRF check in
+  `compute_layouts` stays. Draws that fit keep the CLIP-stage clipping
+  unchanged. Host results (g4vk-163746d39432): `geom 20 vue5|vue6|vue6line`
+  rc 0 (before: rc 2, refused by the GRF check or the URB layout),
+  var8x8/ubo unchanged; new g4sim test `clipdist-discard-vue6` (16
+  outputs, 8 clip distances, two clipping; the replay has no CLIP stage,
+  so only the discard can match lavapipe's geometric clipping): Pass in
+  SIMD16 and SIMD8, with checker allowances for the VS clip-flag code
+  elk has always emitted (documented in the test); `clipping.*`,
+  `pipeline.monolithic.max_varyings.*` and every 8th `draw.*` case
+  (3998): no crash, no timeout, no refusal (4 Pass, 162 Fail for lack of
+  pixels, 3832 NotSupported). Unproven without hardware: the
+  CLIP kernel with `view_volume_only`, the GRF Register Count field at
+  7 (113 to 128 GRFs) and the 6-unit VUEs on the X200s, and the pictures
+  of the discard path.
+* Host checks of the final tree (g4vk-163746d39432, patches 0002-0008):
+  zero warnings in vulkan_gen4; simtest PASS, 877 tests, 920 of 920
+  results (918 plus the two of `clipdist-discard-vue6`); g4val quick tier
+  CLEAN in modes A/B/E/N (292 workloads, 32524 dEQP cases, no crash or
+  timeout, `glsl-2` reported A/A2 unstable, which the tool does not count); the timeline
+  sample above repeated with the same counts. Baseline entries unchanged:
+  the expected changes on hardware are in `docs/release-1.0.md` section 5
+  item 7.
+* Merge with gap-misc, perf-ubopush2 and gap-tex (host-verified only).
+  Sampler entries: gap-tex's fetch class (`G4VK_SAMPLER_USED_FETCH`, now
+  part of `G4VK_SAMPLER_USED_MASK`) is a class like the others in
+  `sampler_entry()`: a fetch or cube-fetch entry shares the key slot of
+  its sampler and counts against the stage's entries, now 96 (16 samplers
+  in 5 classes plus the internal entry: 81). The texture lowering reads
+  the per-sampler key (`samp[]`, `lod[]`) by key slot through
+  `g4vk_tex_key.entry_slot`, which the driver fills from the bind map in
+  its copy of the key before `g4vk_nir_lower_tex_emu()` (the hashed
+  variant key keeps it zero); zero means "index = slot", which the
+  texemu harness relies on. A lowered lookup through an entry of 16 or
+  more is an ordinary sample message and takes patch 0005's header
+  pointer (`ld` and `resinfo` ignore the sampler). Pass order in the FS
+  variant: texture lowering, unnormalized/border/swizzle, flat inputs,
+  clip-distance discard, multisample lowering, zeroed inputs, control-flow
+  flattening. The clip discard is now a demote at the top of the shader
+  (a clipped fragment stays a helper for its quad's derivatives, which
+  the multisample pass doubles at 4x); it reads the inputs before the
+  multisample pass rewrites them, so at 4x the distance is the sample's
+  (the physical pixel). Flattening levels 1 and 2 leave a top-level
+  demote where it is; level 3 (the whole entry point one dispatch loop)
+  defers it to the end of the shader like every demote in a loop, with
+  the same result, since a demoted invocation runs on as a helper either
+  way.
+  No debug bit added. Spilling (patches 0004/0006) with the new shaders:
+  the gap-tex cube lookups do not spill (63x63 `linear_mipmap_linear`
+  1195 SIMD16 instructions, 0 spills; VS integer cube lookups 136 vec4
+  instructions; at most 0.12 s per case under the no-op shim, 64 cases
+  of the filtering/shadow/gather/VS cube groups, no crash or timeout); the
+  7 W4 graphicsfuzz cases 4.6 to 6.8 s per test, `cov-global` 3902
+  instructions as before; the flattened gf-/cf- corpus tests pass in
+  g4sim. `perfvfy samplers` extended: 14 filtering samplers with 2D, 1D
+  and native cube images, 6 of them with a 7x7 (2D-array, lowered) cube,
+  and two compare samplers (LESS, GREATER) with a depth 2D array and a
+  depth cube (per-texel compares through fetch-class entries), 57
+  lookups: lavapipe 0 of 64 pixels wrong in the FS and the VS; under the
+  shim both pipelines build and submit (FS SIMD16 3891 instructions, 0
+  spills, 151 sends; `add(1) m2.3 g0.3 0x100` before the lookups of the
+  high entries). Gate on the merged tree (g4vk-4868f467c466): zero
+  warnings in vulkan_gen4; simtest PASS, 943 results; shim-gate PASS
+  (smoke set; and gap-tex's texture groups at 1/8); texemu `--baseline`
+  (4 slices) plain 362 Pass, `emu` 362, `soft` 362, lost 0; dEQP sampler
+  groups under the shim as before the merge (24420 cases, no crash, no
+  timeout, no sampler refusal); g4val quick tier CLEAN in modes A/B/E/N
+  (309 workloads, 32871 dEQP cases, 0 findings above WARN outside the
+  waivers, 0 crashes or timeouts, A/B DATA 6 EQUAL 302, A/N DATA 5 EQUAL
+  303, `glsl-2` A/A2 unstable as before). The committed tree differs from
+  the gated one by one code comment (`g4vk_nir_lower_fs_clip_discard`),
+  rebuilt with zero warnings (g4vk-a5476dcff187).
 
 ## Cube maps as 2D arrays (host-verified only)
 
@@ -3236,8 +3458,12 @@ this section.
   footprint and corner are as on the 2D-array path.
 
   Filtered cube lookups take a second, fetch-class sampler entry for this
-  (`tex->backend_flags`). With no free entry among the 16, such a view
-  keeps the hardware filter.
+  (`tex->backend_flags`). Fetch-class entries count against the 96
+  SAMPLER_STATE entries of a stage like the others; from entry 16 on they
+  are reached through the message header's Sampler State Pointer (patch
+  0005, gap-rest2 round). With no free entry such a view would keep the
+  hardware filter; 16 samplers in 5 classes plus the internal entry are
+  81, so the case is not reached.
 - **PCF.** Depth compares of cube and 1D/2D-array textures are per texel:
   four `ld` per level, compared, then bilinearly weighted, with two levels
   for LINEAR mipmapping. NEAREST filters weight the nearest texel; a

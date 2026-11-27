@@ -118,7 +118,7 @@ map_add(struct lower_state *st, enum g4vk_bind_kind kind, uint32_t set,
 
    if (*n + count > max) {
       st->error = kind == G4VK_BIND_SAMPLER ?
-                  "more than 16 samplers in one stage" :
+                  "more SAMPLER_STATE entries than one stage supports" :
                   "more binding-table entries than one stage supports";
       return -1;
    }
@@ -136,6 +136,9 @@ map_add(struct lower_state *st, enum g4vk_bind_kind kind, uint32_t set,
          .set = set,
          .binding = binding,
          .element = element + c,
+         /* (Only the internal sampler comes through here: no key slot.) */
+         .flags = kind == G4VK_BIND_SAMPLER ?
+                  G4VK_SAMPLER_SLOT_NONE << G4VK_SAMPLER_SLOT_SHIFT : 0,
       };
    }
    return first;
@@ -503,6 +506,12 @@ g4vk_nir_lower_ms_tex(nir_tex_instr *tex, bool *removed)
  * (genX_draw_bindings.c pack_sampler) apply only to the lookups of that
  * class, so a sampler shared by a cube (or 1D) and a 2D lookup takes two
  * entries.  Not map_add, which matches (set, binding, element) only.
+ * The entries of one sampler share its key slot (bits 15:8 of the flags,
+ * first-use order, < G4VK_MAX_SAMPLER_SLOTS), by which the variant key
+ * holds the sampler's state.  Up to G4VK_MAX_STAGE_SAMPLERS entries,
+ * fetch-class ones included; entries from 16 on are selected through the
+ * message header (driver/patches/0005), so the 16 samplers of
+ * maxPerStageDescriptorSamplers fit with every class each.
  * -1 when the stage has no free entry (with st->error if @required).
  */
 static int
@@ -510,16 +519,31 @@ sampler_entry(struct lower_state *st, uint32_t set, uint32_t binding,
               uint32_t element, uint32_t used, bool required)
 {
    struct g4vk_bind_map *map = st->map;
+   uint32_t slot = G4VK_SAMPLER_SLOT_NONE, slots = 0;
    for (uint32_t i = 0; i < map->sampler_count; i++) {
       const struct g4vk_bind_entry *e = &map->samplers[i];
-      if (e->kind == G4VK_BIND_SAMPLER && e->set == set &&
-          e->binding == binding && e->element == element && e->flags == used)
-         return i;
+      if (e->kind != G4VK_BIND_SAMPLER || e->set == G4VK_BIND_SET_INTERNAL)
+         continue;
+      const uint32_t es = (e->flags >> G4VK_SAMPLER_SLOT_SHIFT) & 0xffu;
+      slots = MAX2(slots, es + 1);
+      if (e->set == set && e->binding == binding && e->element == element) {
+         slot = es;
+         if ((e->flags & G4VK_SAMPLER_USED_MASK) == used)
+            return i;
+      }
+   }
+   if (slot == G4VK_SAMPLER_SLOT_NONE) {
+      if (slots >= G4VK_MAX_SAMPLER_SLOTS) {
+         if (required)
+            st->error = "more than 16 samplers in one stage";
+         return -1;
+      }
+      slot = slots;
    }
    if (map->sampler_count >= G4VK_MAX_STAGE_SAMPLERS) {
       if (required)
-         st->error = "more than 16 (sampler, texture dimensionality) "
-                     "pairs in one stage";
+         st->error = "more (sampler, lookup class) pairs in one stage than "
+                     "SAMPLER_STATE entries";
       return -1;
    }
    const int s = map->sampler_count++;
@@ -528,7 +552,7 @@ sampler_entry(struct lower_state *st, uint32_t set, uint32_t binding,
       .set = set,
       .binding = binding,
       .element = element,
-      .flags = used,
+      .flags = used | slot << G4VK_SAMPLER_SLOT_SHIFT,
    };
    return s;
 }
@@ -1529,6 +1553,99 @@ g4vk_nir_flat_fs_inputs(nir_shader *nir, uint64_t flat)
       progress = true;
    }
    return progress;
+}
+
+/* ------------------------------------------------------------------------
+ * Clip distances by discard (genX_draw_programs.c, "CLIP kernel key")
+ *
+ * For a VUE too large for a CLIP kernel with the user planes the
+ * gl_ClipDistance elements of @mask are not clipped by the CLIP stage: the
+ * FS reads them as interpolated inputs (the VS writes them as the vec4
+ * slots CLIP_DIST0/1, lower_clip_distance_vec4) and discards a fragment
+ * where any of them is negative.  The distances are linear in clip space
+ * and interpolated perspective-correctly, so the fragments kept are those
+ * of the clipped primitive (Vulkan 1.1 s.23.4: the distances interpolated
+ * at a fragment are non-negative inside the clip half-space).  A
+ * gl_ClipDistance input the FS declares itself (compact float[]) is read
+ * as it is, extended to the elements of @mask.  Returns false if the FS
+ * no longer has input variables (nothing lowers them before this).
+ * ------------------------------------------------------------------------ */
+
+bool
+g4vk_nir_lower_fs_clip_discard(nir_shader *nir, uint8_t mask)
+{
+   if (mask == 0)
+      return true;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_input:
+            case nir_intrinsic_load_interpolated_input:
+               return false;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   const unsigned n = util_last_bit(mask);
+   nir_variable *compact = NULL;
+   nir_variable *slot[2] = { NULL, NULL };
+   nir_foreach_shader_in_variable(var, nir) {
+      if (var->data.location == VARYING_SLOT_CLIP_DIST0 && var->data.compact)
+         compact = var;
+      else if (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
+               var->data.location == VARYING_SLOT_CLIP_DIST1)
+         slot[var->data.location - VARYING_SLOT_CLIP_DIST0] = var;
+   }
+   if (compact != NULL) {
+      if (glsl_get_length(compact->type) < n)
+         compact->type = glsl_array_type(glsl_float_type(), n, sizeof(float));
+   } else {
+      for (unsigned s = 0; s < DIV_ROUND_UP(n, 4); s++) {
+         if (slot[s] != NULL)
+            continue;
+         slot[s] = nir_variable_create(nir, nir_var_shader_in,
+                                       glsl_vec4_type(),
+                                       s ? "clip_distance1" : "clip_distance0");
+         slot[s]->data.location = VARYING_SLOT_CLIP_DIST0 + s;
+         slot[s]->data.interpolation = INTERP_MODE_SMOOTH;
+      }
+   }
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *vec[2] = { NULL, NULL };
+   nir_def *cond = NULL;
+   u_foreach_bit(i, mask) {
+      nir_def *d;
+      if (compact != NULL) {
+         d = nir_load_deref(&b, nir_build_deref_array_imm(
+                                   &b, nir_build_deref_var(&b, compact), i));
+      } else {
+         if (vec[i / 4] == NULL)
+            vec[i / 4] = nir_load_var(&b, slot[i / 4]);
+         d = nir_channel(&b, vec[i / 4], i % 4);
+      }
+      nir_def *out = nir_flt_imm(&b, d, 0.0);
+      cond = cond != NULL ? nir_ior(&b, cond, out) : out;
+   }
+   /* A demote, not a terminate: a clipped fragment stays a helper for the
+    * derivatives of its quad, as a pixel outside a geometrically clipped
+    * primitive is.  At the top of the shader, outside all control flow:
+    * before the multisample pass (the distance read is the sample's, the
+    * physical pixel of the 4x surface) and the control-flow flattening
+    * (which defers it to the end of the shader at level 3, the same
+    * result for a demote).
+    */
+   nir_demote_if(&b, cond);
+   nir->info.fs.uses_discard = true;
+   nir_progress(true, impl, nir_metadata_control_flow);
+   return true;
 }
 
 /* ------------------------------------------------------------------------

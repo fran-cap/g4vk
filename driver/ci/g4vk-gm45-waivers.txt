@@ -20,6 +20,10 @@
 #   FS imageStore into a storage image, no fragmentStoresAndAtomics check:
 #   external/vulkancts/modules/vulkan/image/vktImageCompressionTranscodingSupport.cpp:3427-3436 (shader),
 #   :3523 TexelViewCompatibleCase::checkSupport (no feature check).
+#   Since the gap-rest2 round the 88 3d_image entries are expected to be
+#   NotSupported (the image format query refuses BLOCK_TEXEL_VIEW_COMPATIBLE
+#   for 3D compressed images; STATUS "gap-rest2 round"); they stay listed
+#   until the release sweep regenerates the baseline.
 dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgba_srgb_block.r16g16b16a16_sint,Fail
 dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgba_srgb_block.r16g16b16a16_uint,Fail
 dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgba_srgb_block.r32g32_sint,Fail

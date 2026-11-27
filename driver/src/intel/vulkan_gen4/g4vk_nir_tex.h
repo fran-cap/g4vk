@@ -17,23 +17,46 @@
 
 #include "nir.h"
 
-/* Slots of struct g4vk_tex_key: ELK_MAX_SAMPLERS binding-table / sampler
- * indices, and G4VK_MAX_STAGE_SAMPLERS for the LOD parameters (checked in
- * g4vk_private.h).
+/* Slots of struct g4vk_tex_key (checked in g4vk_private.h): ELK_MAX_SAMPLERS
+ * binding-table indices; G4VK_MAX_SAMPLER_SLOTS sampler key slots (one per
+ * sampler of the application, shared by its SAMPLER_STATE entries of every
+ * lookup class); G4VK_MAX_STAGE_SAMPLERS SAMPLER_STATE entries (a texture
+ * instruction's sampler_index).
  */
 #define G4VK_TEX_KEY_SLOTS     32
 #define G4VK_TEX_KEY_LOD_SLOTS 16
+#define G4VK_TEX_KEY_ENTRIES   96
 
 /* Driver texture state of a variant key: G4VK_IB_SAMPLER_* and G4VK_TS_*
- * by sampler index, G4VK_IB_TEX_* and G4VK_TX_* by binding-table index.
+ * by sampler key slot, G4VK_IB_TEX_* and G4VK_TX_* by binding-table index.
  * (Not in elk's gfx6_gather_wa: that is a PACKED enum, one byte.)
  */
 struct g4vk_tex_key {
-   uint32_t samp[G4VK_TEX_KEY_SLOTS];
+   uint32_t samp[G4VK_TEX_KEY_LOD_SLOTS];
    uint32_t tex[G4VK_TEX_KEY_SLOTS];
-   /* G4VK_SHADER_TEX_EMU: mipLodBias, minLod, maxLod by sampler index. */
+   /* G4VK_SHADER_TEX_EMU: mipLodBias, minLod, maxLod by sampler key slot. */
    float lod[G4VK_TEX_KEY_LOD_SLOTS][3];
+   /* The key slot of each sampler index: 0 for "the sampler index is its
+    * key slot" (the harness, whose sampler indices are below
+    * G4VK_TEX_KEY_LOD_SLOTS), else slot + 1, or 0xff for none (the
+    * driver's internal sampler).  The driver fills it from the shader's
+    * bind map on its copy of the key for the lowering only; the hashed
+    * variant key keeps it zero.
+    */
+   uint8_t entry_slot[G4VK_TEX_KEY_ENTRIES];
 };
+
+/* Key slot of sampler index @index in @gk, -1 for none. */
+static inline int
+g4vk_tex_key_slot(const struct g4vk_tex_key *gk, uint32_t index)
+{
+   if (index >= G4VK_TEX_KEY_ENTRIES)
+      return -1;
+   const uint8_t s = gk->entry_slot[index];
+   if (s == 0)
+      return index < G4VK_TEX_KEY_LOD_SLOTS ? (int)index : -1;
+   return s == 0xff || s - 1u >= G4VK_TEX_KEY_LOD_SLOTS ? -1 : (int)s - 1;
+}
 
 /* Integer border colours in the shader (genX_draw.c texture_key,
  * g4vk_shader.c apply_int_border), carried in struct g4vk_tex_key (until

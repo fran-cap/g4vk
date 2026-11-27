@@ -1485,7 +1485,11 @@ out:
    }
    if (cap != NULL)
       capture_finish(cap);
-   return 0;
+   /* The fence array with drm-shim's syncobj model (DRM_SHIM_SYNCOBJ=1,
+    * driver/patches/0007): signals the batch's syncobjs.  Its EINVAL for
+    * a wait on a syncobj without a fence comes after the checks above.
+    */
+   return i915_ioctl_gem_execbuffer2(fd, request, arg);
 }
 
 /* --- test controls ------------------------------------------------------------- */

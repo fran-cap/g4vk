@@ -228,8 +228,8 @@ shadow_ref(nir_builder *b, const struct tex_emu *st, const nir_tex_instr *tex,
 static uint32_t
 sampler_bits(const struct tex_emu *st, const nir_tex_instr *tex)
 {
-   const uint32_t samp = tex->sampler_index < G4VK_TEX_KEY_SLOTS ?
-                         st->gk->samp[tex->sampler_index] : 0;
+   const int slot = g4vk_tex_key_slot(st->gk, tex->sampler_index);
+   const uint32_t samp = slot >= 0 ? st->gk->samp[slot] : 0;
    return (samp & G4VK_TS_VALID) ? samp : st->default_samp;
 }
 
@@ -238,10 +238,10 @@ static const float *
 sampler_lod(const struct tex_emu *st, const nir_tex_instr *tex)
 {
    static const float defaults[3] = { 0.0f, -1000.0f, 1000.0f };
-   if (tex->sampler_index >= G4VK_TEX_KEY_LOD_SLOTS ||
-       !(st->gk->samp[tex->sampler_index] & G4VK_TS_VALID))
+   const int slot = g4vk_tex_key_slot(st->gk, tex->sampler_index);
+   if (slot < 0 || !(st->gk->samp[slot] & G4VK_TS_VALID))
       return defaults;
-   return st->gk->lod[tex->sampler_index];
+   return st->gk->lod[slot];
 }
 
 static nir_def *

@@ -74,10 +74,17 @@ texture_key(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       key_tex->swizzles[index] = vkey->swizzle;
       gk->tex[index] |= emu ? vkey->tex_emu : vkey->tex;
    }
-   /* Samplers with unnormalized coordinates (see g4vk_shader.c). */
-   for (uint32_t i = 0; i < map->sampler_count && i < 32; i++) {
-      if (map->samplers[i].set == G4VK_BIND_SET_INTERNAL)
+   /* Per sampler, by key slot (the entries of one sampler for several
+    * dimensionality classes share it): unnormalized coordinates (see
+    * g4vk_shader.c), the emulation state and integer border colours.
+    */
+   uint32_t done = 0;
+   for (uint32_t i = 0; i < map->sampler_count; i++) {
+      const int slot = g4vk_sampler_key_slot(map, i);
+      if (map->samplers[i].set == G4VK_BIND_SET_INTERNAL || slot < 0 ||
+          (done & (1u << slot)))
          continue;
+      done |= 1u << slot;
       const struct g4vk_descriptor *d =
          lookup_descriptor(cmd, ds->desc, &map->samplers[i], NULL);
       if (d == NULL)
@@ -88,15 +95,13 @@ texture_key(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       struct g4vk_sampler_key tmp;
       const struct g4vk_sampler_key *sk = sampler_key(s, &tmp);
       if (sk->unnormalized)
-         key_tex->gather_channel_quirk_mask |= 1u << i;
-      if (emu && i < ELK_MAX_SAMPLERS) {
-         gk->samp[i] |= sk->ts;
-         if (i < G4VK_MAX_STAGE_SAMPLERS)
-            memcpy(gk->lod[i], sk->lod, sizeof(gk->lod[i]));
+         key_tex->gather_channel_quirk_mask |= 1u << slot;
+      if (emu) {
+         gk->samp[slot] |= sk->ts;
+         memcpy(gk->lod[slot], sk->lod, sizeof(gk->lod[slot]));
       }
       /* Integer border colours, substituted in the shader. */
-      if (sk->ib != 0 && i < ELK_MAX_SAMPLERS)
-         gk->samp[i] |= sk->ib;
+      gk->samp[slot] |= sk->ib;
    }
    return true;
 }
@@ -392,6 +397,47 @@ get_programs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       return false;
    }
    p->clip_pd = p->clip->prog_data;
+   p->clip_test_mask = p->vs_pd->base.clip_distance_mask & 0xff;
+
+   /* Clip distances by FS discard.  elk's kernel keeps every VUE slot of
+    * the 3 + 6 + nr_userclip vertices a clipped triangle can have in
+    * registers, and CLIP_STATE's GRF Register Count gives at most 128.
+    * Measured (g4vk-measure, gap-rest2): 1 + (6 + k + 1) / 2 + (9 + k) *
+    * ceil(slots / 2) + 12 GRFs for k user planes, 2 more with polygon mode
+    * LINE/POINT; with 8 clip distances a VUE of at most 12 slots fits (7
+    * generic outputs, 6 with the edge flag).  For a larger one the kernel
+    * clips against the view volume only (nr_userclip 1 for the CURBE
+    * planes with Vulkan's near plane, view_volume_only: 3 + 6 vertices,
+    * driver/patches/0008), the hardware clip test leaves the distances
+    * out, and the FS discards the fragments where an interpolated
+    * distance is negative (g4vk_nir_lower_fs_clip_discard).  That kernel
+    * fits every VUE g4vk can produce: 22 slots (16 generic outputs,
+    * gl_ClipDistance, the edge flag, the header) take 118 GRFs.
+    */
+   if (p->clip_pd->total_grf > 128 && p->clip_test_mask != 0) {
+      g4_key.clip_discard = p->clip_test_mask;
+      g4_key.elk.iz_lookup |= ELK_WM_IZ_PS_KILL_ALPHATEST_BIT;
+      p->fs = g4vk_shader_get_fs(device, ds->fs, &g4_key, vue_map);
+      if (p->fs == NULL) {
+         refuse(cmd, "the fragment shader does not compile");
+         return false;
+      }
+      p->fs_pd = p->fs->prog_data;
+      clip_key.contains_flat_varying = p->fs_pd->contains_flat_varying;
+      clip_key.contains_noperspective_varying =
+         p->fs_pd->contains_noperspective_varying;
+      memcpy(clip_key.interp_mode, p->fs_pd->interp_mode,
+             sizeof(clip_key.interp_mode));
+      clip_key.nr_userclip = 1;
+      clip_key.view_volume_only = true;
+      p->clip = g4vk_get_clip_kernel(device, &clip_key, vue_map);
+      if (p->clip == NULL) {
+         refuse(cmd, "the CLIP kernel does not compile");
+         return false;
+      }
+      p->clip_pd = p->clip->prog_data;
+      p->clip_test_mask = 0;
+   }
 
    /* SF kernel key (crocus_update_compiled_sf): unfilled triangles when
     * the VUE has the edge flag (polygon mode LINE/POINT), no two-sided
@@ -524,7 +570,7 @@ shader_reads_descriptors(const struct g4vk_shader *shader, bool push)
           map->surfaces[i].kind == G4VK_BIND_INPUT_ATTACHMENT)
          return true;
    }
-   for (uint32_t i = 0; i < map->sampler_count && i < 32; i++) {
+   for (uint32_t i = 0; i < map->sampler_count; i++) {
       if (map->samplers[i].set != G4VK_BIND_SET_INTERNAL)
          return true;
    }
@@ -576,9 +622,14 @@ desc_words(const struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          }
          w[(*n)++] = word;
       }
-      for (uint32_t i = 0; i < map->sampler_count && i < 32; i++) {
-         if (map->samplers[i].set == G4VK_BIND_SET_INTERNAL)
+      /* One word per sampler (its entries share the key slot). */
+      uint32_t done = 0;
+      for (uint32_t i = 0; i < map->sampler_count; i++) {
+         const int slot = g4vk_sampler_key_slot(map, i);
+         if (map->samplers[i].set == G4VK_BIND_SET_INTERNAL || slot < 0 ||
+             (done & (1u << slot)))
             continue;
+         done |= 1u << slot;
          const struct g4vk_descriptor *d =
             peek_descriptor(ds->desc, &map->samplers[i]);
          if (d == NULL || *n >= G4VK_PROG_DESC_WORDS)

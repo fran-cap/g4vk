@@ -13,6 +13,7 @@
  *   perfvfy wsi <frames-per-size> <rounds> [WxH ...]
  *   perfvfy views
  *   perfvfy depthfilter
+ *   perfvfy samplers
  *
  * A draw fills one cell of a grid; its colour is (VS UBO of set 0 | texel
  * buffer of set 1, dynamic FS UBO, texture of set 1 read through one of two
@@ -41,6 +42,9 @@
 #include "vcube_spv.h"
 #include "vvol_spv.h"
 #include "vdepth_spv.h"
+#include "samp_spv.h"
+#include "sampv_spv.h"
+#include "sampc_spv.h"
 #include "vbs_spv.h"
 #include "vbsf_spv.h"
 
@@ -1676,8 +1680,9 @@ vclear_layers(struct ctx *c, const struct vimg *o, uint32_t layers)
 }
 
 static VkPipeline
-vpipe(struct ctx *c, VkRenderPass rp, VkPipelineLayout pl, VkShaderModule vs,
-      VkShaderModule fs, uint32_t w, uint32_t h)
+vpipe_topo(struct ctx *c, VkRenderPass rp, VkPipelineLayout pl,
+           VkShaderModule vs, VkShaderModule fs, uint32_t w, uint32_t h,
+           VkPrimitiveTopology topology)
 {
    VkPipelineShaderStageCreateInfo st[2] = {
       { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
@@ -1689,7 +1694,7 @@ vpipe(struct ctx *c, VkRenderPass rp, VkPipelineLayout pl, VkShaderModule vs,
       VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
    VkPipelineInputAssemblyStateCreateInfo ia = {
       VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
-   ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   ia.topology = topology;
    VkViewport vp = { 0, 0, (float)w, (float)h, 0, 1 };
    VkRect2D sc = { { 0, 0 }, { w, h } };
    VkPipelineViewportStateCreateInfo vps = {
@@ -1727,6 +1732,14 @@ vpipe(struct ctx *c, VkRenderPass rp, VkPipelineLayout pl, VkShaderModule vs,
    VkPipeline p;
    CHECK(vkCreateGraphicsPipelines(c->dev, VK_NULL_HANDLE, 1, &pi, NULL, &p));
    return p;
+}
+
+static VkPipeline
+vpipe(struct ctx *c, VkRenderPass rp, VkPipelineLayout pl, VkShaderModule vs,
+      VkShaderModule fs, uint32_t w, uint32_t h)
+{
+   return vpipe_topo(c, rp, pl, vs, fs, w, h,
+                     VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 }
 
 /* Render pass: attachment 0 an input attachment (loaded, read only), 1 the
@@ -2277,7 +2290,7 @@ test_depthfilter(void)
          VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
    VkDescriptorSetLayoutCreateInfo li = {
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-   li.bindingCount = 4;
+   li.bindingCount = 7;
    li.pBindings = lb;
    VkDescriptorSetLayout dsl;
    CHECK(vkCreateDescriptorSetLayout(c->dev, &li, NULL, &dsl));
@@ -2463,6 +2476,430 @@ test_depthfilter(void)
    vkDestroyDescriptorSetLayout(c->dev, dsl, NULL);
    ctx_destroy(c);
    return 0;
+}
+
+/* ---------------------------------------------------------------- samplers
+ *
+ * 16 separate samplers used with 2D, 1D, cube, NPOT cube and depth images
+ * in one shader (samp_lookups.glsl): more (sampler, lookup class) pairs
+ * than the 16 SAMPLER_STATE entries of a Gen4 message's Sampler Index,
+ * with the fetch-class entries of the texture emulation (cube lookups,
+ * per-texel depth compares) among the high ones.  Once in the FS (pixel
+ * k), once in the VS (point k).  Sampler i < 14: minLod = maxLod = i % 4
+ * (the level), CLAMP_TO_BORDER on all axes if (i / 4) is odd (else
+ * CLAMP_TO_EDGE), border white if i >= 8 (else transparent black), LINEAR
+ * filtering, NEAREST mipmapping.  Samplers 14 and 15 compare (LESS,
+ * GREATER).  Every level and layer of the colour images is one colour
+ * (samp_color) and every layer of the depth images one depth
+ * (samp_depth_value), so only the level, the border, the face and the
+ * compare decide a result.
+ */
+
+#define SW 64
+#define SAMP_LOOKUPS 57
+
+static void
+samp_color(int kind, int layer, int level, uint8_t out[4])
+{
+   out[0] = 20 + 50 * level;
+   out[1] = 30 + 70 * kind;
+   out[2] = 10 + 35 * layer;
+   out[3] = 255 - 20 * level;
+}
+
+/* Depth of layer @l: 2D array 0.25, 0.75; cube face f 0.1 + 0.15 f. */
+static float
+samp_depth_value(bool cube, int l)
+{
+   return cube ? 0.1f + 0.15f * l : (l ? 0.75f : 0.25f);
+}
+
+static void
+samp_expect(int k, bool fs, uint8_t out[4])
+{
+   if (k < 42) {
+      const int i = k < 14 ? k : k < 28 ? k - 14 : k - 28;
+      const int level = i % 4;
+      if (k < 14) {
+         if ((i / 4) & 1) {
+            memset(out, i >= 8 ? 255 : 0, 4);
+            return;
+         }
+         samp_color(0, 0, level, out);
+      } else if (k < 28) {
+         samp_color(1, 0, level, out);
+      } else {
+         samp_color(2, i % 6, level, out);
+      }
+   } else if (k < 48) {
+      const int i = k - 42;
+      samp_color(3, i, (i % 4 < 2 ? i % 4 : 2), out);   /* 7x7: levels 0..2 */
+   } else if (k == 48) {
+      samp_color(0, 0, 2, out);
+   } else if (k < SAMP_LOOKUPS) {
+      const int j = k - 49;
+      const bool cube = j >= 4;
+      const float d = samp_depth_value(cube, cube ? ((j & 1) ? 4 : 1) : (j & 1));
+      const bool less = (j & 2) == 0;
+      const bool pass = less ? 0.5f < d : 0.5f > d;
+      memset(out, pass ? 255 : 0, 3);
+      out[3] = 255;
+   } else if (fs) {
+      const uint8_t e[4] = { 0, 0, 255, 255 };   /* lookup()'s default */
+      memcpy(out, e, 4);
+   } else {
+      memset(out, 0, 4);                       /* not drawn: the clear */
+   }
+}
+
+/* A depth image (D32_SFLOAT, one level) of @layers layers, each cleared to
+ * samp_depth_value(), and its view of type @vtype.
+ */
+static VkImageView
+samp_depth(struct ctx *c, VkImageViewType vtype, uint32_t w, uint32_t layers,
+           VkImage *img, VkDeviceMemory *mem)
+{
+   const bool cube = vtype == VK_IMAGE_VIEW_TYPE_CUBE;
+   VkImageCreateInfo ii = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+   ii.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+   ii.imageType = VK_IMAGE_TYPE_2D;
+   ii.format = VK_FORMAT_D32_SFLOAT;
+   ii.extent = (VkExtent3D) { w, w, 1 };
+   ii.mipLevels = 1;
+   ii.arrayLayers = layers;
+   ii.samples = VK_SAMPLE_COUNT_1_BIT;
+   ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+   ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   CHECK(vkCreateImage(c->dev, &ii, NULL, img));
+   VkMemoryRequirements req;
+   vkGetImageMemoryRequirements(c->dev, *img, &req);
+   VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL,
+                               req.size, mem_type(c, req.memoryTypeBits, 0) };
+   CHECK(vkAllocateMemory(c->dev, &ai, NULL, mem));
+   CHECK(vkBindImageMemory(c->dev, *img, *mem, 0));
+
+   VkCommandBuffer cb = cmd_begin(c, c->pool, 0);
+   VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+   b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+   b.image = *img;
+   b.subresourceRange = (VkImageSubresourceRange) {
+      VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, layers };
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                        &b);
+   for (uint32_t l = 0; l < layers; l++) {
+      const VkClearDepthStencilValue v = { samp_depth_value(cube, l), 0 };
+      const VkImageSubresourceRange r = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, l, 1 };
+      vkCmdClearDepthStencilImage(cb, *img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                  &v, 1, &r);
+   }
+   b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+   b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0,
+                        NULL, 1, &b);
+   CHECK(vkEndCommandBuffer(cb));
+   submit_wait(c, cb, VK_NULL_HANDLE);
+   vkFreeCommandBuffers(c->dev, c->pool, 1, &cb);
+
+   VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+   vi.image = *img;
+   vi.viewType = vtype;
+   vi.format = VK_FORMAT_D32_SFLOAT;
+   vi.subresourceRange = (VkImageSubresourceRange) {
+      VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, layers };
+   VkImageView v;
+   CHECK(vkCreateImageView(c->dev, &vi, NULL, &v));
+   return v;
+}
+static VkImageView
+samp_image(struct ctx *c, VkImageType type, VkImageViewType vtype, uint32_t w,
+           uint32_t h, uint32_t layers, int kind, VkImage *img,
+           VkDeviceMemory *mem)
+{
+   uint32_t levels = 1;
+   while (levels < 4 && ((w > h ? w : h) >> levels) > 0)
+      levels++;
+   VkImageCreateInfo ii = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+   ii.flags = vtype == VK_IMAGE_VIEW_TYPE_CUBE ?
+              VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+   ii.imageType = type;
+   ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+   ii.extent = (VkExtent3D) { w, h, 1 };
+   ii.mipLevels = levels;
+   ii.arrayLayers = layers;
+   ii.samples = VK_SAMPLE_COUNT_1_BIT;
+   ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+   ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   CHECK(vkCreateImage(c->dev, &ii, NULL, img));
+   VkMemoryRequirements req;
+   vkGetImageMemoryRequirements(c->dev, *img, &req);
+   VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL,
+                               req.size, mem_type(c, req.memoryTypeBits, 0) };
+   CHECK(vkAllocateMemory(c->dev, &ai, NULL, mem));
+   CHECK(vkBindImageMemory(c->dev, *img, *mem, 0));
+
+   VkCommandBuffer cb = cmd_begin(c, c->pool, 0);
+   VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+   b.srcAccessMask = 0;
+   b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+   b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+   b.image = *img;
+   b.subresourceRange = (VkImageSubresourceRange) {
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, layers };
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
+                        &b);
+   for (uint32_t l = 0; l < layers; l++) {
+      for (uint32_t m = 0; m < levels; m++) {
+         uint8_t k[4];
+         samp_color(kind, l, m, k);
+         VkClearColorValue cc = { { k[0] / 255.0f, k[1] / 255.0f,
+                                    k[2] / 255.0f, k[3] / 255.0f } };
+         VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, m, 1, l, 1 };
+         vkCmdClearColorImage(cb, *img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              &cc, 1, &r);
+      }
+   }
+   b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+   b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+   b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0,
+                        NULL, 1, &b);
+   CHECK(vkEndCommandBuffer(cb));
+   submit_wait(c, cb, VK_NULL_HANDLE);
+   vkFreeCommandBuffers(c->dev, c->pool, 1, &cb);
+
+   VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+   vi.image = *img;
+   vi.viewType = vtype;
+   vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+   vi.subresourceRange = (VkImageSubresourceRange) {
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, layers };
+   VkImageView v;
+   CHECK(vkCreateImageView(c->dev, &vi, NULL, &v));
+   return v;
+}
+
+static int
+test_samplers(void)
+{
+   struct ctx *c = ctx_create(false);
+   const VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
+
+   VkImage img[6];
+   VkDeviceMemory mem[6];
+   VkImageView view[6] = {
+      samp_image(c, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 8, 8, 1, 0,
+                 &img[0], &mem[0]),
+      samp_image(c, VK_IMAGE_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D, 8, 1, 1, 1,
+                 &img[1], &mem[1]),
+      samp_image(c, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE, 8, 8, 6, 2,
+                 &img[2], &mem[2]),
+      samp_image(c, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE, 7, 7, 6, 3,
+                 &img[3], &mem[3]),
+      samp_depth(c, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 4, 2, &img[4], &mem[4]),
+      samp_depth(c, VK_IMAGE_VIEW_TYPE_CUBE, 4, 6, &img[5], &mem[5]),
+   };
+
+   VkSampler samp[16];
+   for (int i = 0; i < 16; i++) {
+      VkSamplerCreateInfo si = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+      si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+      si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      const VkSamplerAddressMode m = ((i / 4) & 1) ?
+         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER :
+         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+      si.addressModeU = si.addressModeV = si.addressModeW = m;
+      si.minLod = si.maxLod = (float)(i % 4);
+      si.borderColor = i >= 8 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE :
+                                VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+      if (i >= 14) {
+         si.addressModeU = si.addressModeV = si.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+         si.minLod = si.maxLod = 0.0f;
+         si.compareEnable = VK_TRUE;
+         si.compareOp = i == 14 ? VK_COMPARE_OP_LESS : VK_COMPARE_OP_GREATER;
+      }
+      CHECK(vkCreateSampler(c->dev, &si, NULL, &samp[i]));
+   }
+
+   const VkShaderStageFlags stages =
+      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+   VkDescriptorSetLayoutBinding lb[7] = {
+      { 0, VK_DESCRIPTOR_TYPE_SAMPLER, 16, stages, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, stages, NULL },
+      { 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, stages, NULL },
+      { 3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, stages, NULL },
+      { 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, stages, NULL },
+      { 5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, stages, NULL },
+      { 6, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, stages, NULL },
+   };
+   VkDescriptorSetLayoutCreateInfo li = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+   li.bindingCount = 7;
+   li.pBindings = lb;
+   VkDescriptorSetLayout dsl;
+   CHECK(vkCreateDescriptorSetLayout(c->dev, &li, NULL, &dsl));
+   VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+   pli.setLayoutCount = 1;
+   pli.pSetLayouts = &dsl;
+   VkPipelineLayout pl;
+   CHECK(vkCreatePipelineLayout(c->dev, &pli, NULL, &pl));
+   VkDescriptorPoolSize ps[2] = {
+      { VK_DESCRIPTOR_TYPE_SAMPLER, 16 },
+      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 6 },
+   };
+   VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+   dpi.maxSets = 1;
+   dpi.poolSizeCount = 2;
+   dpi.pPoolSizes = ps;
+   VkDescriptorPool pool;
+   CHECK(vkCreateDescriptorPool(c->dev, &dpi, NULL, &pool));
+   VkDescriptorSetAllocateInfo sai = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, pool, 1, &dsl };
+   VkDescriptorSet set;
+   CHECK(vkAllocateDescriptorSets(c->dev, &sai, &set));
+   VkDescriptorImageInfo si[16], ti[6];
+   for (int i = 0; i < 16; i++)
+      si[i] = (VkDescriptorImageInfo) { samp[i], VK_NULL_HANDLE,
+                                        VK_IMAGE_LAYOUT_UNDEFINED };
+   for (int i = 0; i < 6; i++)
+      ti[i] = (VkDescriptorImageInfo) { VK_NULL_HANDLE, view[i],
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+   VkWriteDescriptorSet w[7] = {
+      { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 16,
+        VK_DESCRIPTOR_TYPE_SAMPLER, si, NULL, NULL },
+      { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ti[0], NULL, NULL },
+      { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 2, 0, 1,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ti[1], NULL, NULL },
+      { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 3, 0, 1,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ti[2], NULL, NULL },
+      { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 4, 0, 1,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ti[3], NULL, NULL },
+      { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 5, 0, 1,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ti[4], NULL, NULL },
+      { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 6, 0, 1,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ti[5], NULL, NULL },
+   };
+   vkUpdateDescriptorSets(c->dev, 7, w, 0, NULL);
+
+   VkDeviceMemory tmem, rbmem;
+   VkImage timg = make_image(c, rgba, SW, 1,
+                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &tmem);
+   VkImageView tview = make_view(c, timg, rgba);
+   void *map;
+   VkBuffer rb = host_buffer(c, SW * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &map,
+                             &rbmem);
+   VkRenderPass rp = make_rp(c, rgba, false);
+   VkFramebufferCreateInfo fi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+   fi.renderPass = rp;
+   fi.attachmentCount = 1;
+   fi.pAttachments = &tview;
+   fi.width = SW;
+   fi.height = 1;
+   fi.layers = 1;
+   VkFramebuffer fb;
+   CHECK(vkCreateFramebuffer(c->dev, &fi, NULL, &fb));
+
+   VkShaderModule fsq = make_shader(c, fsq_spv, sizeof(fsq_spv));
+   VkShaderModule fs = make_shader(c, samp_spv, sizeof(samp_spv));
+   VkShaderModule vs = make_shader(c, sampv_spv, sizeof(sampv_spv));
+   VkShaderModule fsc = make_shader(c, sampc_spv, sizeof(sampc_spv));
+   VkPipeline pipe[2] = {
+      vpipe_topo(c, rp, pl, fsq, fs, SW, 1, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST),
+      vpipe_topo(c, rp, pl, vs, fsc, SW, 1, VK_PRIMITIVE_TOPOLOGY_POINT_LIST),
+   };
+   printf("samplers: 16 samplers x (2D, 1D, cube, NPOT cube, depth compare) + "
+          "texelFetch, pipelines created\n");
+
+   int fails = 0;
+   for (int p = 0; p < 2; p++) {
+      VkCommandBuffer cb = cmd_begin(c, c->pool, 0);
+      VkClearValue clear;
+      memset(&clear, 0, sizeof(clear));
+      VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+      rbi.renderPass = rp;
+      rbi.framebuffer = fb;
+      rbi.renderArea = (VkRect2D) { { 0, 0 }, { SW, 1 } };
+      rbi.clearValueCount = 1;
+      rbi.pClearValues = &clear;
+      vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+      vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe[p]);
+      vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1,
+                              &set, 0, NULL);
+      vkCmdDraw(cb, p == 0 ? 3 : SAMP_LOOKUPS, 1, 0, 0);
+      vkCmdEndRenderPass(cb);
+      VkBufferImageCopy reg = { 0 };
+      reg.imageSubresource = (VkImageSubresourceLayers) {
+         VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+      reg.imageExtent = (VkExtent3D) { SW, 1, 1 };
+      vkCmdCopyImageToBuffer(cb, timg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             rb, 1, &reg);
+      CHECK(vkEndCommandBuffer(cb));
+      memset(map, 0x5a, SW * 4);
+      submit_wait(c, cb, VK_NULL_HANDLE);
+      vkFreeCommandBuffers(c->dev, c->pool, 1, &cb);
+
+      int bad = 0;
+      for (int k = 0; k < SW; k++) {
+         uint8_t e[4];
+         samp_expect(k, p == 0, e);
+         const uint8_t *px = (const uint8_t *)map + 4 * k;
+         bool ok = true;
+         for (int ch = 0; ch < 4; ch++)
+            ok &= abs((int)px[ch] - (int)e[ch]) <= 1;
+         if (!ok && bad++ < 8)
+            printf("  %s lookup %d: expected %d %d %d %d, got %d %d %d %d\n",
+                   p == 0 ? "FS" : "VS", k, e[0], e[1], e[2], e[3], px[0],
+                   px[1], px[2], px[3]);
+      }
+      printf("  %s: %d of %d pixels wrong: %s\n", p == 0 ? "FS" : "VS", bad,
+             SW, bad ? "FAIL" : "ok");
+      fails += bad != 0;
+   }
+
+   for (int p = 0; p < 2; p++)
+      vkDestroyPipeline(c->dev, pipe[p], NULL);
+   vkDestroyShaderModule(c->dev, fsq, NULL);
+   vkDestroyShaderModule(c->dev, fs, NULL);
+   vkDestroyShaderModule(c->dev, vs, NULL);
+   vkDestroyShaderModule(c->dev, fsc, NULL);
+   vkDestroyFramebuffer(c->dev, fb, NULL);
+   vkDestroyRenderPass(c->dev, rp, NULL);
+   vkDestroyImageView(c->dev, tview, NULL);
+   vkDestroyImage(c->dev, timg, NULL);
+   vkFreeMemory(c->dev, tmem, NULL);
+   vkDestroyBuffer(c->dev, rb, NULL);
+   vkFreeMemory(c->dev, rbmem, NULL);
+   for (int i = 0; i < 6; i++) {
+      vkDestroyImageView(c->dev, view[i], NULL);
+      vkDestroyImage(c->dev, img[i], NULL);
+      vkFreeMemory(c->dev, mem[i], NULL);
+   }
+   for (int i = 0; i < 16; i++)
+      vkDestroySampler(c->dev, samp[i], NULL);
+   vkDestroyDescriptorPool(c->dev, pool, NULL);
+   vkDestroyPipelineLayout(c->dev, pl, NULL);
+   vkDestroyDescriptorSetLayout(c->dev, dsl, NULL);
+   ctx_destroy(c);
+   printf("samplers: %s\n", fails ? "FAILED" : "ok");
+   return fails ? 1 : 0;
 }
 
 /* ------------------------------------------------------------ vbstride */
@@ -2780,6 +3217,8 @@ main(int argc, char **argv)
       return test_depthfilter();
    if (argc == 2 && !strcmp(argv[1], "views"))
       return test_views();
+   if (argc == 2 && !strcmp(argv[1], "samplers"))
+      return test_samplers();
    if (argc == 2 && !strcmp(argv[1], "vbstride"))
       return test_vbstride();
    if (argc == 4 && !strcmp(argv[1], "pingpong"))

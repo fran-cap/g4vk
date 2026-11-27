@@ -223,22 +223,23 @@ static const struct {
    uint32_t min_entry_size;
    uint32_t max_entry_size;
 } urb_limits[URB_CS + 1] = {
-   /* VS and CLIP (their entries are VUEs): i965's limit of 5 units (four
-    * VUE slots per unit: the 3-slot Gen4 header and 17 slots, all GL 2.1
-    * on Gen4 can write).  The URB Entry Allocation Size field of VS_STATE /
-    * CLIP_STATE takes [1,32] (PRM G45 Vol 2, VS_STATE p.119, CLIP_STATE
-    * p.168), but a VUE above 5 units always carries gl_ClipDistance (16
-    * generic outputs, the header and the edge flag are at most 20 slots),
-    * and elk's CLIP kernel for such a VUE with its user planes needs more
-    * than the 128 GRFs: on the X200s a 21-slot VUE (16 outputs and 8 clip
-    * distances) gave a CLIP/SF GRF Register Count of 12 (13 with polygon
-    * mode LINE) for a 3-bit field whose maximum is 7 (hw-int9, g4bench
-    * geom vue6).  Such draws stay refused below ("the VUE or the
-    * constants do not fit in the URB").
+   /* VS and CLIP (their entries are VUEs): the URB Entry Allocation Size
+    * field of VS_STATE / CLIP_STATE takes [1,32] (PRM G45 Vol 2, VS_STATE
+    * p.119, CLIP_STATE p.168; i965's table says 5, the 3-slot Gen4 header
+    * and the 17 slots GL 2.1 can write).  g4vk's largest VUE is 22 slots,
+    * 6 units: 16 generic outputs, gl_ClipDistance (2 slots), the edge
+    * flag of polygon modes LINE/POINT and the header.  Between the
+    * gap-rest round and the gap-rest2 round the limit was 5 again: elk's
+    * CLIP kernel for such a VUE with 8 user planes needed more than the
+    * 128 GRFs of CLIP_STATE's 3-bit GRF Register Count (hw-int9, g4bench
+    * geom vue6: 12 blocks, 13 with polygon mode LINE).  Since gap-rest2 the
+    * FS clips by discard when the kernel would not fit
+    * (genX_draw_programs.c), and compute_layouts still refuses any kernel
+    * above 128 GRFs.
     */
-   { 16, 32, 1, 5 },   /* vs */
+   { 16, 32, 1, 32 },  /* vs */
    {  4,  8, 1, 5 },   /* gs (no GS entries, see compute_urb_layout) */
-   {  5, 10, 1, 5 },   /* clp */
+   {  5, 10, 1, 32 },  /* clp */
    /* SF: up to the 5-bit URB Entry Allocation Size field (gen45.xml
     * SF_STATE).  i965's table says 12, which crocus does not enforce
     * either; elk asks for 16 with 15 vec4 varyings (nr_setup_regs * 2,
@@ -1250,8 +1251,7 @@ emit_clip_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
        * VS's gl_ClipDistance outcodes; without any, the CURBE user plane is
        * never selected.
        */
-      clip.UserClipDistanceClipTestEnableBitmask =
-         p->vs_pd->base.clip_distance_mask & 0xff;
+      clip.UserClipDistanceClipTestEnableBitmask = p->clip_test_mask;
       /* Vulkan clip-space Z in [0, 1]: z < 0 must-clip, and the CLIP
        * kernel clips against the CURBE near plane z >= 0.
        */
@@ -1408,7 +1408,10 @@ emit_wm_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          wm.FloatingPointMode = FLOATING_POINT_MODE_Alternate;
       wm.BindingTableEntryCount = MIN2(b->fs_bt_count, 255);
       if (ds->fs->bind.sampler_count > 0) {
-         wm.SamplerCount = DIV_ROUND_UP(ds->fs->bind.sampler_count, 4);
+         /* A prefetch hint, [0,4] groups of 4; entries from 16 on are
+          * reached through the message header (driver/patches/0005).
+          */
+         wm.SamplerCount = DIV_ROUND_UP(MIN2(ds->fs->bind.sampler_count, 16), 4);
          wm.SamplerStatePointer = g4vk_state_addr(cmd, b->fs_samp);
       }
       wm.MaximumNumberofThreads = devinfo->max_wm_threads - 1;

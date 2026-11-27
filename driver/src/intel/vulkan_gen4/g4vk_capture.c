@@ -480,7 +480,7 @@ emit_units(struct g4vk_cmd_buffer *cmd, struct util_dynarray *out, bool *oom,
       .urb_read_length = fs->num_varying_inputs * 2,
       .max_threads = devinfo->max_wm_threads,
       .binding_table_entries = MIN2(b->fs_bt_count, 255),
-      .sampler_count = DIV_ROUND_UP(ds->fs->bind.sampler_count, 4),
+      .sampler_count = DIV_ROUND_UP(MIN2(ds->fs->bind.sampler_count, 16), 4),
       .scratch_per_thread = p->fs->scratch_bo != NULL ?
                             p->fs->scratch_per_thread : 0,
       .ksp0_simd_width = ksp0,
@@ -511,7 +511,7 @@ emit_units(struct g4vk_cmd_buffer *cmd, struct util_dynarray *out, bool *oom,
       .urb_entry_alloc_size = urb->vsize,
       .max_threads = urb->nr[URB_CLP] >= 10 ? 2 : 1,
       .clip_mode = p->clip_pd->clip_mode,
-      .userclip_enable_mask = vue->clip_distance_mask & 0xff,
+      .userclip_enable_mask = p->clip_test_mask,
       .nr_userclip = ck != NULL ? ck->nr_userclip : 0,
    };
    emit_unit(out, oom, &clip);

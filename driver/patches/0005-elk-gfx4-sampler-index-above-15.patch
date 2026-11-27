@@ -1,0 +1,90 @@
+elk: Gfx4-5 sampler indices above 15 through the header's state pointer
+
+The message descriptor's Sampler Index has 4 bits, so a Gfx4-5 stage was
+limited to 16 SAMPLER_STATE entries.  The sampling engine's message
+header has a Sampler State Pointer (G45 PRM Vol 4 4.8.1.2, M0.3 31:5,
+relative to General State Base), and the thread payload's g0.3 holds the
+pointer of the unit (Vol 2, R0.3 of the VS and WM payloads), which the
+copy of g0 into the header passes on.  elk_adjust_sampler_state_pointer()
+already adds 16 * (index / 16) entries to it for Haswell; the FS and vec4
+generators now use it on Gfx4-5 as well, writing the header explicitly
+(instead of the implied move of g0) when a sample message uses an index
+above 15.  ld and resinfo ignore the sampler state and keep the implied
+move.  Gfx5 messages without a header are not covered.
+
+Applied by toolchain/build-mesa.sh after mesa-wiring.patch.
+
+Generated-by: LLM
+
+diff -ru a/src/intel/compiler/elk/elk_eu_emit.c b/src/intel/compiler/elk/elk_eu_emit.c
+--- a/src/intel/compiler/elk/elk_eu_emit.c	2026-11-27 16:00:44.695207400 -0500
++++ b/src/intel/compiler/elk/elk_eu_emit.c	2026-11-27 16:01:11.758406700 -0500
+@@ -2314,7 +2314,10 @@
+       uint32_t sampler = sampler_index.ud;
+ 
+       if (sampler >= 16) {
+-         assert(devinfo->verx10 >= 75);
++         /* Gfx4-5 have the pointer in the header too (G45 PRM Vol 4
++          * 4.8.1.2); Gfx6-7.0 are not handled.
++          */
++         assert(devinfo->verx10 >= 75 || devinfo->ver < 6);
+          elk_ADD(p,
+                  get_element_ud(header, 3),
+                  get_element_ud(elk_vec8_grf(0, 0), 3),
+diff -ru a/src/intel/compiler/elk/elk_fs_generator.cpp b/src/intel/compiler/elk/elk_fs_generator.cpp
+--- a/src/intel/compiler/elk/elk_fs_generator.cpp	2026-11-27 16:00:44.687680100 -0500
++++ b/src/intel/compiler/elk/elk_fs_generator.cpp	2026-11-27 16:00:54.758922600 -0500
+@@ -1056,9 +1056,19 @@
+     * we need to set it up explicitly and load the offset bitfield.
+     * Otherwise, we can use an implied move from g0 to the first message reg.
+     */
++   /* Gfx4-5: a sampler index above 15 selects its group of 16 through the
++    * header's Sampler State Pointer (G45 PRM Vol 4 4.8.1.2, M0.3; g0.3 holds
++    * the unit's pointer, Vol 2 R0.3), so the header is written explicitly.
++    * ld and resinfo ignore the sampler state.
++    */
++   const bool high_sampler =
++      devinfo->ver < 6 && sampler_index.file == ELK_IMMEDIATE_VALUE &&
++      sampler_index.ud >= 16 && inst->opcode != ELK_SHADER_OPCODE_TXF &&
++      inst->opcode != ELK_SHADER_OPCODE_TXS;
++
+    struct elk_reg src = elk_null_reg();
+    if (inst->header_size != 0) {
+-      if (devinfo->ver < 6 && !inst->offset) {
++      if (devinfo->ver < 6 && !inst->offset && !high_sampler) {
+          /* Set up an implied move from g0 to the MRF. */
+          src = retype(elk_vec8_grf(0, 0), ELK_REGISTER_TYPE_UW);
+       } else {
+@@ -1079,6 +1089,9 @@
+                        elk_imm_ud(inst->offset));
+          }
+ 
++         if (high_sampler)
++            elk_adjust_sampler_state_pointer(p, header_reg, sampler_index);
++
+          elk_pop_insn_state(p);
+       }
+    }
+diff -ru a/src/intel/compiler/elk/elk_vec4_generator.cpp b/src/intel/compiler/elk/elk_vec4_generator.cpp
+--- a/src/intel/compiler/elk/elk_vec4_generator.cpp	2026-11-27 16:00:44.688679900 -0500
++++ b/src/intel/compiler/elk/elk_vec4_generator.cpp	2026-11-27 16:01:19.646381000 -0500
+@@ -195,8 +195,18 @@
+     * to set it up explicitly and load the offset bitfield.  Otherwise, we can
+     * use an implied move from g0 to the first message register.
+     */
++   /* Gfx4-5: a sampler index above 15 needs the explicit header, whose
++    * Sampler State Pointer elk_adjust_sampler_state_pointer() moves to the
++    * index's group of 16 (G45 PRM Vol 4 4.8.1.2, M0.3).  ld and resinfo
++    * ignore the sampler state.
++    */
++   const bool high_sampler =
++      devinfo->ver < 6 && sampler_index.file == ELK_IMMEDIATE_VALUE &&
++      sampler_index.ud >= 16 && inst->opcode != ELK_SHADER_OPCODE_TXF &&
++      inst->opcode != ELK_SHADER_OPCODE_TXS;
++
+    if (inst->header_size != 0) {
+-      if (devinfo->ver < 6 && !inst->offset) {
++      if (devinfo->ver < 6 && !inst->offset && !high_sampler) {
+          /* Set up an implied move from g0 to the MRF. */
+          src = elk_vec8_grf(0, 0);
+       } else {

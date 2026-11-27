@@ -35,6 +35,7 @@
 #include "vk_image.h"
 #include "vk_instance.h"
 #include "vk_log.h"
+#include "vk_sync_timeline.h"
 #include "vk_physical_device.h"
 #include "vk_query_pool.h"
 #include "vk_queue.h"
@@ -128,7 +129,8 @@ struct g4vk_physical_device {
    uint8_t device_uuid[VK_UUID_SIZE];
 
    struct vk_sync_type sync_syncobj_type;
-   const struct vk_sync_type *sync_types[2];
+   struct vk_sync_timeline_type sync_timeline_type;
+   const struct vk_sync_type *sync_types[3];
 
    struct wsi_device wsi_device;
 
@@ -240,7 +242,20 @@ struct g4vk_variant {
  * first and must stay below 32.
  */
 #define G4VK_MAX_STAGE_SURFACES  64
-#define G4VK_MAX_STAGE_SAMPLERS  16   /* 4-bit sampler index */
+/* SAMPLER_STATE entries of a stage: one per (sampler, lookup class) plus
+ * the internal one.  The classes are cube, 1D, other, and the fetch
+ * classes of the texture emulation (fetch, fetch cube; g4vk_nir_lower.c
+ * lower_tex): at most 16 * 5 + 1 = 81 within the claimed
+ * maxPerStageDescriptorSamplers of 16.  The message's Sampler Index has 4
+ * bits; entries from 16 on are reached through the header's Sampler State
+ * Pointer (driver/patches/0005).
+ */
+#define G4VK_MAX_STAGE_SAMPLERS  96
+/* Samplers of the application in one stage (maxPerStageDescriptorSamplers):
+ * the slots of the per-sampler variant key (g4vk_tex_key samp/lod and the
+ * unnormalized mask), shared by the entries of one sampler.
+ */
+#define G4VK_MAX_SAMPLER_SLOTS   16
 
 enum g4vk_bind_kind {
    G4VK_BIND_TEXTURE,
@@ -277,6 +292,14 @@ enum g4vk_bind_kind {
  * array textures): NEAREST filters (pack_sampler).
  */
 #define G4VK_SAMPLER_USED_FETCH  (1u << 3)
+#define G4VK_SAMPLER_USED_MASK   0xfu
+/* Bits 15:8 of a sampler entry's flags: its key slot (first-use order of
+ * the application's samplers, < G4VK_MAX_SAMPLER_SLOTS), or
+ * G4VK_SAMPLER_SLOT_NONE for the internal sampler.  The fetch-class entry
+ * of a sampler shares its slot.
+ */
+#define G4VK_SAMPLER_SLOT_SHIFT  8
+#define G4VK_SAMPLER_SLOT_NONE   0xffu
 
 struct g4vk_bind_entry {
    uint8_t kind;        /* enum g4vk_bind_kind */
@@ -304,6 +327,19 @@ struct g4vk_bind_map {
    uint32_t flags;
 };
 
+/* Key slot of SAMPLER_STATE entry @entry (a texture instruction's
+ * sampler_index), -1 for the internal sampler or an index out of range.
+ */
+static inline int
+g4vk_sampler_key_slot(const struct g4vk_bind_map *map, uint32_t entry)
+{
+   if (entry >= map->sampler_count)
+      return -1;
+   const uint32_t s = (map->samplers[entry].flags >> G4VK_SAMPLER_SLOT_SHIFT) &
+                      0xffu;
+   return s < G4VK_MAX_SAMPLER_SLOTS ? (int)s : -1;
+}
+
 /* g4vk_bind_map::flags: the pipeline enables sample shading (FS). */
 #define G4VK_SHADER_SAMPLE_SHADING (1u << 0)
 /* The shader has texture operations emulated per variant with the sampler
@@ -315,8 +351,10 @@ struct g4vk_bind_map {
  * g4vk_nir_tex.h (shared with the lowering-equivalence harness).
  */
 static_assert(G4VK_TEX_KEY_SLOTS == ELK_MAX_SAMPLERS, "texture key slots");
-static_assert(G4VK_TEX_KEY_LOD_SLOTS == G4VK_MAX_STAGE_SAMPLERS,
-              "texture key LOD slots");
+static_assert(G4VK_TEX_KEY_LOD_SLOTS == G4VK_MAX_SAMPLER_SLOTS,
+              "texture key sampler slots");
+static_assert(G4VK_TEX_KEY_ENTRIES == G4VK_MAX_STAGE_SAMPLERS,
+              "texture key sampler entries");
 
 /* The draw-time VS variant key.  Hashed as bytes: memset it. */
 struct g4vk_vs_key {
@@ -348,6 +386,10 @@ struct g4vk_fs_key {
    uint32_t flat_inputs;
    /* UBO range push, as g4vk_vs_key::ubo_push. */
    uint8_t ubo_push;
+   /* gl_ClipDistance elements the FS clips by discard instead of the CLIP
+    * kernel (genX_draw_programs.c, a VUE too large for the kernel).
+    */
+   uint8_t clip_discard;
 };
 
 /* g4vk_nir_lower.c: texelFetch/textureSize/textureSamples of a 4-sample
@@ -1884,6 +1926,8 @@ bool g4vk_nir_zero_unwritten_inputs(struct nir_shader *nir,
 uint64_t g4vk_nir_vs_convergent_outputs(const struct nir_shader *nir);
 bool g4vk_nir_drop_vs_outputs(struct nir_shader *nir, uint64_t drop);
 bool g4vk_nir_flat_fs_inputs(struct nir_shader *nir, uint64_t flat);
+/* gl_ClipDistance elements clipped by FS discard (g4vk_nir_lower.c). */
+bool g4vk_nir_lower_fs_clip_discard(struct nir_shader *nir, uint8_t mask);
 bool g4vk_nir_defer_loop_demotes(struct nir_shader *nir);
 
 /* g4vk_nir_flatten.c: control flow that fits the EU mask stacks (open item
