@@ -95,3 +95,19 @@ g4bench toggle-progs        toggle progs 1
 # VS and FS at dynamic, unaligned and out-of-range offsets (K-05 with the
 # message reach of buffer surfaces; STATUS open items 18 and 19).
 g4bench uboedge             uboedge 8
+
+# Gap closure (gap-misc): control flow flattened for the EU mask stacks
+# (STATUS open item 17; the cases refused before it), vertex bindings of
+# stride 2048 repacked per draw (item 12), computed depth into a layer or
+# level other than 0 through a layer-0 temporary (item 16; the dEQP case
+# that hung, and every difference of driver/tools/depthlayer).
+deqp cfdeep     dEQP-VK\.graphicsfuzz\.(cov-dfdx-dfdy-after-nested-loops|cov-nested-loops-global-loop-counter-do-while-accumulate-float|cov-nested-loops-set-struct-data-verify-in-function|cov-optimize-phis-for|cov-scaled-number-nested-loops-array-access|cov-scaled-number-nested-loops|cov-value-tracking-selection-dag-negation-clamp-loop)
+deqp lowresz    dEQP-VK\.renderpasses\.renderpass2\.suballocation\.low_resolution_z\..*
+perfvfy vbstride            vbstride
+depthlayer hang-ref         hang-ref
+depthlayer nocolor          nocolor
+depthlayer area             area
+depthlayer d32              d32
+depthlayer d16              d16
+depthlayer lod1             lod1
+depthlayer less             less

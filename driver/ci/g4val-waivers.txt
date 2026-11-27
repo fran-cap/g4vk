@@ -27,6 +27,13 @@ U-16 case:dEQP-VK.api.image_clearing.*clear_depth_stencil_image* internal ds_wri
 U-16 case:dEQP-VK.texture.shadow.* internal ds_write upload of depth mip levels 1-6; M7 sweep: 372 mipmap cases pass, no GPU hang (STATUS open item 16)
 U-16 case:dEQP-VK.glsl.texture_gather.*depth* internal ds_write upload of depth mip levels 1+; M6/M7 sweeps: 269 texture_gather depth cases ran (238 Pass, 31 expected failures), no GPU hang (STATUS open item 16)
 U-16 case:dEQP-VK.glsl.texture_functions.*shadow* internal ds_write upload of depth mip levels 1+; M6/M7 sweeps: 280 Pass results of texture_functions shadow cases, no GPU hang (STATUS open item 16)
+# The layer-0 temporary of item 16 is copied back into the real layer or
+# level by the same internal ds_write; the application draws themselves go
+# to element 0 / LOD 0 (g4val-rules "U-16 direct HANG, fallback clean").
+# Host-verified only: confirmed or removed by the hardware run of STATUS
+# "Gap closure (gap-misc)".
+U-16 case:depthlayer-* internal ds_write copy-back of the layer-0 temporary (STATUS open item 16, host-verified only)
+U-16 case:dEQP-VK.renderpasses.renderpass2.suballocation.low_resolution_z.* internal ds_write copy-back of the layer-0 temporary (STATUS open item 16, host-verified only)
 
 # M-06 (LINEAR filters on a format outside "Sampling Engine Filtering"): the
 # emulated depth compare of cube and array textures (g4vk_nir_tex.c
