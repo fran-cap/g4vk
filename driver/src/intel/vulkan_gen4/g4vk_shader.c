@@ -677,11 +677,16 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
             g4vk_stat_dev(device, cf_flattened, 1);
             if (first_depths[0] > G4VK_MASK_STACK_ENTRIES ||
                 2 * first_depths[1] > G4VK_MASK_STACK_ENTRIES) {
-               mesa_logd("g4vk: %s shader nests if %d, loops %d: control "
-                         "flow flattened (level %u: if %d, loops %d)",
-                         job->kind == VARIANT_VS ? "vertex" : "fragment",
-                         first_depths[0], first_depths[1], flatten,
-                         depths[0], depths[1]);
+               /* G4VK_DEBUG=cfnote: one warning-level line per such
+                * variant (observable without debug logging).
+                */
+               mesa_log(unlikely(g4vk_debug & G4VK_DEBUG_CFNOTE) ?
+                           MESA_LOG_WARN : MESA_LOG_DEBUG, MESA_LOG_TAG,
+                        "g4vk: cfnote: %s shader nests if %d, loops %d: "
+                        "control flow flattened (level %u: if %d, loops %d)",
+                        job->kind == VARIANT_VS ? "vertex" : "fragment",
+                        first_depths[0], first_depths[1], flatten,
+                        depths[0], depths[1]);
             }
          }
          break;

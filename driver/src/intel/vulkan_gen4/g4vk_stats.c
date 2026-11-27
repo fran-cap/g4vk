@@ -48,6 +48,7 @@ static const struct debug_control debug_control[] = {
    { "flattencf", G4VK_DEBUG_FLATTENCF },
    { "xdepthlayer", G4VK_DEBUG_XDEPTHLAYER },
    { "checkrepack", G4VK_DEBUG_CHECKREPACK },
+   { "cfnote", G4VK_DEBUG_CFNOTE },
    { NULL, 0 },
 };
 

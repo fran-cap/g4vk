@@ -284,6 +284,11 @@ extern uint64_t g4vk_debug;
  * attribute against the source buffer and logs the counts.
  */
 #define G4VK_DEBUG_CHECKREPACK  (1ull << 34)
+/* A VS/FS variant that did not fit the mask stacks: one warning-level line
+ * with its nesting before and after and the flattening level that fitted
+ * (g4vk_shader.c variant_get).
+ */
+#define G4VK_DEBUG_CFNOTE       (1ull << 35)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 
