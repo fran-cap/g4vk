@@ -92,6 +92,7 @@ reports success for work that was not done.
 | `G4VK_DEBUG=capture` | implemented (shim) | (bit 9) one `.g4c` draw capture per executed draw for the g4sim simulator (`g4vk_capture.c`, format `sim/g4sim_capture_format.h`): the VS, FS, CLIP and SF kernels as uploaded with their variant keys, the prog_data fields of the payloads (register blocks, dispatch enables, CURBE/URB layouts, `urb_setup`, VUE map, params), the unit-state fields that shape the thread payloads, the CURBE as committed, vertex elements, vertex and index data of the draw's range (inside the bound ranges), the 3DPRIMITIVE parameters, viewport, scissor, drawing rectangle and render targets. The kernels and state are serialised when the draw is recorded; the vertex and index data (and indirect parameters, one file per command) are read by a CPU job after the segment holding the draw has executed, so every captured draw ends its batch and the batch counters differ from a run without it. `G4VK_CAPTURE_DIR`, `_FILTER` (app, internal, all), `_RANGE`, `_MAX`, `_MAX_BYTES`, `_NOTE`. Not captured: surfaces and samplers (tier 2), refused draws. Off: one predictable branch per draw. Under the shim `api.smoke.triangle` and g4bench `draws` give captures that `g4sim info` prints with disassembly, and with the variable unset g4bench `draws 64 all` gives the same counters as the build before. Not run on the X200s yet |
 | `G4VK_DEBUG=noidivlower` | experiment switch | (bit 10) skips both `nir_lower_idiv` calls (`g4vk_preprocess_nir`, `g4vk_nir_lower_tex_emu`), so integer division and modulo reach elk's Gen4 math-box path, which is wrong for a uniform first operand (After M6 acceptance). For the simulator's regression tests and hardware A/B runs only; never a fix. Latched at the first physical device of the process and part of the pipeline cache UUID, so no cached shader of the other setting is reused. Built and run under the shim only; the hardware A/B run is pending |
 | `G4VK_DEBUG=noubopush` | experiment switch | (bit 31) no UBO range is pushed into CURBE: every UBO read is pulled, as before the UBO range push (`ubo_push` key masks 0). For hardware A/B runs and the image compare of the g4bench UBO classes |
+| `G4VK_DEBUG=noubopushadapt` | experiment switch | (bit 32; the word is 64-bit since bits 0-31 were all assigned or reserved, and the draw capture header records bits 0-31 only) no adaptive choice: every draw whose UBO is pushable takes the push variant, as after the first UBO push round ("UBO range push, second round"). For hardware A/B runs. Host-verified only |
 | `G4VK_DEBUG=nofpowlower` | experiment switch | (bit 11) leaves the compiler option `lower_fpow` false, so `pow` reaches elk's Gen4 POW message (same defect as `noidivlower`). Same latching, cache UUID and verification state as `noidivlower` |
 | Every other device entrypoint | fails | generated stub (`g4vk_stubs_gen.py`): logs "vkX is not implemented yet" once; VkResult commands return `VK_ERROR_FEATURE_NOT_PRESENT`, `vkCmd*` commands put the command buffer into that error state, others return 0 or do nothing |
 
@@ -2617,6 +2618,145 @@ allocations exceed a share of its draws. (1) and (2) keep the vkmark and
 stays the default: it gains in vkmark (+6 % score, vertex and shading
 scenes +12-22 %) and costs only in these synthetic
 per-draw-UBO cases; Quake3e is unaffected.
+
+### UBO range push, second round (perf-ubopush2; host-verified only)
+
+The three candidate rules above, implemented, plus the push-constant case.
+Goal: keep the vkmark gains and bring `draws 1000 ubo` and `pc` back to
+the `noubopush` cost. `G4VK_DEBUG=noubopushadapt` (bit 32) restores the
+always-push choice of the first round for A/B runs; `noubopush` stays.
+
+1. Source reads (g4vk_queue.c `run_ubo_pushes`). The copies read the
+   source through a second, read-only write-back mapping of the memory's BO
+   (`I915_MMAP_OFFSET_WB`, `g4vk_bo_map_wb`) instead of the write-combined
+   one. Coherency, from the kernel source (v6.8, `third_party/linux`):
+   the WB fault path (`i915_gem_mman.c` `vm_fault_cpu`) maps the shmem
+   pages without a domain change and without a wait; the application
+   writes through its WC map, which bypasses the CPU caches, so a line of
+   the WB map cached earlier (an earlier read, a speculative fill) can hold
+   older bytes. The copies of a segment therefore first flush and invalidate
+   the lines of each distinct (BO, offset, size) once (CLFLUSH, unprivileged;
+   a range read after an alias wait is flushed after the wait), then one
+   MFENCE (CLFLUSH is ordered only by MFENCE, which also drains this thread's
+   WC buffers), then all copies, which read memory as it is at that point.
+   The WB map is never written, so it holds no dirty line. `I915_GEM_PREAD`
+   was not chosen: `i915_gem_pread_ioctl` waits for the object's write
+   fences (`i915_gem_object_prepare_read`, `i915_gem_object_wait` without
+   `I915_WAIT_ALL`), so a memory BO that also holds a render target or a
+   storage buffer would stall the submit until the GPU is done with it. If
+   the kernel refuses the WB map, the WC map is used as before. Counter
+   `ubo_push_flushes`.
+2. CURBE reuse (genX_draw.c `emit_curbe`). Besides the CURBE in force, the
+   last four CURBEs written in the same epoch (one state BO and one segment:
+   `g4vk_cmd_buffer_invalidate_gfx` bumps the epoch at every split, state
+   BO switch and render context) are compared, and CONSTANT_BUFFER points
+   at an equal one. Counter `curbe_mru_hits`.
+3. Adaptive choice (genX_draw.c "Adaptive UBO push"). A draw of at least
+   277 vertices x instances always pushes; indirect draws (counts unknown
+   at record time) count as big, since each starts a segment of its own
+   and writes its CURBE anyway. Small draws follow one mode per command
+   buffer (kept across recordings) from three decayed estimates
+   (x - x/8 + new), updated at every small draw with a descriptor change
+   and after every 64 small-draw vertices without one: the push cost (when
+   the bound sources' signature changed: 110 ns for a source among the last
+   four, 1110 ns for a new one; the first source of a recording costs
+   nothing, its CURBE is written in either variant), the pull cost (4 ns
+   per small-draw vertex since the last update) and the switch cost (2200 ns per change between
+   a big and a small draw, where pulling the small draws would switch
+   variants); pull when push > 2 (pull + switch), push again when 2 push <
+   pull + switch. Derivation of the constants: CURBE reload 0.11 ms GPU
+   per 1000 draws (hw-int8, `draws 1000 ubo`); new CURBE and copy
+   0.75 + 0.26 ms per 1000 draws before rules 1 and 2 (an upper bound,
+   1000 ns); pull cost per vertex 4 ns from `geom 10000 phong` (30000
+   vertices, 0.112 ms slower pulled), the lower of the two measurements
+   (vkmark's phong model draw, 43044 vertices, gained 0.68 ms: 16 ns), so
+   that a draw counts as big only where the push wins even at the cheapest
+   pull; (1000 + 110) / 4 = 277. A variant switch reloads the unit states
+   (hw-int6 `draws 1000 pipe`, about 2.2 us per switch). vkmark's model
+   draws and every `geom` case are big; g4bench `draws` (3 vertices) and
+   toggle cells (6) are small. Counters `ubo_adapt_push`, `ubo_adapt_pull`,
+   `ubo_adapt_switches`, `ubo_adapt_flips`.
+4. Push constants (`pc`). A draw that changes only push constants needs a
+   new CURBE in both variants; the push added a copy per draw (removed by
+   rule 1's dedup: one flush per segment, then cached reads) and a walk of
+   the descriptors per draw in `fill_ubo_push`: the application draw
+   context now keeps the sources it found, valid until G_PROG or G_BIND
+   runs again (descriptor binds, dynamic offsets and a moved alias
+   generation all reach G_BIND through G4VK_DIRTY_DESC). Copying the UBO
+   part from the previous CURBE instead was not done: that would read the
+   state BO through its WC map.
+
+Ordering argument (the three items of "UBO range push" above) after these
+changes:
+
+* The copies still run in `g4vk_queue_submit` after the segment's host
+  operations and right before its execbuf, in segment order; the source is
+  read from memory after the flush and MFENCE inside that window, so item
+  2 (host writes) holds as before.
+* Reuse within a segment is by content: an equal CURBE has equal tags
+  (BO, source offset, copy and range sizes), i.e. the same source bytes,
+  copied once at this segment's submit; the flush dedup is per segment
+  likewise. "Same tag implies same bytes at that point in queue order"
+  needs that no write can be ordered between two draws of one segment:
+  device writes cannot reach a pushable range (item 1; an alias bound
+  later either makes the next draw choose again or makes the copy wait,
+  and a waited copy is flushed after its wait, never served by the dedup);
+  host writes are ordered before a device read only by vkQueueSubmit and by
+  vkCmdWaitEvents with HOST in the source mask. vkCmdWaitEvents outside a
+  render pass is always a CPU job at a segment split, whatever its stage
+  mask (g4vk_cmd_buffer.c, `g4vk_CmdWaitEvents2` adds one job per event;
+  `g4vk_cmd_buffer_add_cpu_job` splits, and the split bumps the epoch), so
+  draws on either side of it are in different segments and share neither a
+  CURBE nor a flushed range; inside a render pass HOST is not a valid
+  source stage. Consecutive CPU jobs share a segment only when nothing was
+  recorded between them, so no draw lies between them either.
+* The adaptive choice only selects between the two variants that existed
+  before (the `ubo_push` key mask), so the pull path and its bounds are
+  those of `noubopush`.
+
+Dirty tracking: the choice (`ubo_adapt.cur_pull`, read by `ubo_push_mask`
+and so by the program signature's descriptor words) changes only in
+`prepare_app_draw`, which then sets G4VK_DIRTY_UBO_CHOICE (G_PROG,
+G_CURBE); a row in the table in genX_draw.c. While a draw pulls by this
+choice its variant keys read no UBO descriptors, so a descriptor bind runs
+G_PROG only when the texture keys read descriptors, as under `noubopush`. checkdirty rebuilds the
+programs with the choice in force and the CURBE without the source cache,
+and still compares the CURBE with the one in force before the MRU lookup.
+
+Host evidence (no-op shim, container on the build host, 2026-11-27; build
+g4vk-ce559c80d1c8; zero warnings in vulkan_gen4; simtest PASS). g4bench
+record + submit ms per frame of 1000 draws, median over 5 runs of each
+run's minimum (300 frames per run; other build containers were running,
+so the per-run medians were bimodal and are not used):
+
+| case | before (first round) | default | noubopushadapt | noubopush |
+|---|---|---|---|---|
+| draws same | 0.021 | 0.022 | 0.021 | 0.021 |
+| draws pc | 0.071 | 0.076 | 0.075 | 0.068 |
+| draws ubo | 0.174 | 0.111 | 0.169 | 0.105 |
+| draws tex | 0.177 | 0.136 | 0.172 | 0.128 |
+| draws all | 0.641 | 0.630 | 0.662 | 0.614 |
+| mix 1000 | - | 0.151 | 0.256 | 0.144 |
+
+("before": c179f9c, whose `noubopush` column read 0.057 / 0.107 / 0.129
+for pc / ubo / tex in the same run; `geom` cases are below the timer's
+resolution on the shim.) Counters, `draws 1000 ubo` (55 frames): before
+55055 CURBEs and 55000 copies; now 111 CURBEs, 1 copy, 54999 draws pulled,
+1 variant switch; under `noubopushadapt` 165 CURBEs, 110 copies, 54890
+MRU hits. `draws 1000 pc`: CURBE per draw in every mode (push constants),
+one 32-byte copy per draw while pushing, no G_PROG per draw. `mix 1000`:
+the big draws push, the small ones pull. Remaining gap: `pc` keeps about
+8 ns per draw of copy bookkeeping (pushing stays right by the model: the
+pull of a 3-vertex draw is estimated at 12 ns of GPU time, invisible on
+the shim). Toggle runs (14 classes x default, noubopushadapt, noubopush,
+checkdirty, noubopushadapt+checkdirty) and the bench cases under
+checkdirty: no checkdirty finding, no abort (the shim renders nothing, so
+the image compare is a hardware item). g4val `validate quick`: default and checkdirty
+CLEAN (A/B DATA 5 EQUAL 283, A/N DATA 4 EQUAL 284, glsl-2 unstable as
+before); `noubopushadapt` and `noubopush`: 0 rule findings above WARN, 0
+crashes, 0 STRUCTURE; their A/B and A/N DIFFs are only the variant
+components (CURBE, kernels, VS/WM/CLIP_STATE read lengths), since the
+debug mode applies to run A only. Not yet run on the X200s.
 
 ## g4sim (host EU simulator), tier 1
 
