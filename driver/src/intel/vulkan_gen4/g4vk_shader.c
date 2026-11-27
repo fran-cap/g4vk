@@ -79,6 +79,16 @@ g4vk_physical_device_init_compiler(struct g4vk_physical_device *pdevice)
    pdevice->compiler->shader_perf_log = g4vk_compiler_log;
    /* As crocus: no NIR constant data (there is no buffer to put it in). */
    pdevice->compiler->supports_shader_constants = false;
+   /* Batched spilling (anv's default is 11): after n spills the
+    * allocator spills n / 8 registers per round instead of one, each round
+    * a full graph coloring.  The fully unrolled graphicsfuzz shaders
+    * (43000 instructions, 2000 spills) compiled in about 4.5 s per
+    * variant on the host with one spill per round and 2.5 s with 8; the
+    * cost is a few more spills in shaders that spill thousands of times.
+    * Up to 16 spills the allocator still spills one register per round,
+    * so shaders that spill little are not affected.
+    */
+   pdevice->compiler->spilling_rate = 8;
    pdevice->compiler->constant_buffer_0_is_relative = true;
    /* driver/patches/0003: the FS varying pull (sampler ld) addresses the
     * UBO/SSBO surface in 16-byte entries, as the data port does whatever

@@ -2777,6 +2777,36 @@ Not run on the X200s yet. Every item below is host-verified only.
 
 Not run on the X200s yet. Every item below is host-verified only.
 
+* Compile-time timeouts (the 7 `graphicsfuzz` Timeout entries): fixed.
+  Cause: elk's FS register allocator never finished. On Gen4 `spill_reg()`
+  refused to spill because the spill MRFs (m14-m15 in SIMD8, m13-m15 in
+  SIMD16) counted as in use, `spilled_any_registers` stayed false and
+  `assign_regs()` rebuilt the graph and picked the same register forever
+  (the stack samples of the gap-rest round, all in
+  `build_interference_graph`). The MRFs counted as used because
+  `get_used_mrfs()` included the implied writes of message instructions
+  and because the Gen4 varying pull-constant load put its SIMD16 payload
+  in m13-m15. Patch 0004 counts only explicit MRF writes, moves the pull
+  payload below the spill MRFs and fails the compile if a spill is
+  refused. The shaders are fully unrolled FS of about 43000 instructions
+  with about 2000 spills, two or three variants per test; patch 0006
+  skips the no-spill allocation attempts a register-pressure bound rules
+  out, and `spilling_rate` 8 spills several registers per coloring round
+  after 16 spills. Host seconds per test (no-op shim, deqp-runner),
+  before 0004 (killed at 60 s), with 0004 alone, and final
+  (g4vk-c6d0c3f87947): `spv-access-chains` >57 / 9.3 / 5.4,
+  `spv-copy-object` >57 / 9.5 / 5.7, `spv-dead-break-and-unroll` >57 /
+  9.8 / 5.2, `spv-stable-maze-flatten-copy-composite` >57 / 15.3 / 8.0
+  (three variants), `spv-stable-maze-O-dead-code` >57 / 10.2 / 5.5,
+  `spv-stable-maze-O-memory-accesses` >57 / 9.0 / 5.8,
+  `cov-global-loop-counter-accumulate-integer-condition-large-array-elements`
+  >57 / 0.3 / 0.1. Code: g4sim corpus 3364 kernels, every one of the same
+  size before and after (none spills); the `spv-stable-maze-O-*` FS grow
+  from 43225 to 45350 instructions (2030 to 2268 spills), `cov-global`
+  from 3726 to 3902, the other four are unchanged (43096). Expected on
+  hardware: the 7 entries no longer time out (about 8x the host time,
+  some 45 to 65 s per test against the 120 s limit); the six `spv-*`
+  passed under the shim, `cov-global` compiles and is expected to pass.
 * Block-texel views of 3D compressed images: the format query
   (`g4vk_formats.c` `get_image_format_properties`) reports a 3D image of
   a compressed format with `VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT`

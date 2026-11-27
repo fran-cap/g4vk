@@ -1,0 +1,61 @@
+elk: skip FS register allocation attempts a pressure bound rules out
+
+allocate_registers() tries each pre-RA scheduling mode with an
+allocation that may not spill, and only then allocates with spilling in
+the mode of lowest pressure.  On a fully unrolled shader of about 43000
+instructions each failed attempt builds and colors an interference
+graph of several thousand nodes; the attempts took most of a compile of
+four to five seconds on a desktop CPU, and on the Core 2 Duo of the
+target several times that.
+
+At any instruction, the values live there, apart from those whose live
+range starts at that instruction, interfere pairwise (vgrfs_interfere()
+tests start < end in both directions), and they interfere with the
+payload registers still to be read.  That set is part of the pressure
+compute_max_register_pressure() reports; the rest is at most the
+destination and the sources of one instruction.  When the pressure
+exceeds ELK_MAX_GRF by more than 4 * MAX_VGRF_SIZE, no allocation
+without spilling exists, so the attempt is skipped.  The pressure is
+still recorded for the choice of the spilling mode, so the generated
+code is unchanged.
+
+Applied by toolchain/build-mesa.sh after mesa-wiring.patch.
+
+Generated-by: LLM
+
+diff -ru a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+--- a/src/intel/compiler/elk/elk_fs.cpp	2026-11-27 15:50:51.091783200 -0500
++++ b/src/intel/compiler/elk/elk_fs.cpp	2026-11-27 16:33:12.894020900 -0500
+@@ -5843,13 +5843,28 @@
+       /* We should only spill registers on the last scheduling. */
+       assert(!spilled_any_registers);
+ 
+-      allocated = assign_regs(false, spill_all);
+-      if (allocated)
+-         break;
+-
+       /* Save the maximum register pressure */
+       uint32_t this_pressure = compute_max_register_pressure();
+ 
++      /* A lower bound on the registers any allocation needs: the values
++       * live at one instruction, apart from those whose live range starts
++       * there (its destination, or a source read before any write), all
++       * interfere with each other (vgrfs_interfere()) and with the payload
++       * registers still to be read.  If that exceeds the register file,
++       * allocation without spilling must fail, and the graph build and
++       * coloring are skipped; the result is the same.  A very large
++       * shader (an unrolled one of 40k instructions) otherwise spends most
++       * of its compile time in these attempts.
++       */
++      const bool cannot_fit = !spill_all &&
++         this_pressure > ELK_MAX_GRF + 4 * MAX_VGRF_SIZE(devinfo);
++
++      if (!cannot_fit) {
++         allocated = assign_regs(false, spill_all);
++         if (allocated)
++            break;
++      }
++
+       if (0) {
+          fprintf(stderr, "Scheduler mode \"%s\" spilled, max pressure = %u\n",
+                  scheduler_mode_name[sched_mode], this_pressure);
