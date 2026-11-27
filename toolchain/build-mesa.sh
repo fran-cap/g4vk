@@ -308,7 +308,12 @@ fi
 
 log "install to staging"
 STAGE="$X200_STAGE_ROOT/mesa-$MARCH$EXPERIMENT"
-rm -rf "$STAGE"
+# In a slot (run.ps1 -Slot) the stage tree is a mount point: empty it.
+if mountpoint -q "$STAGE" 2>/dev/null; then
+  find "$STAGE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+else
+  rm -rf "$STAGE"
+fi
 DESTDIR="$STAGE" meson install -C "$BUILD" --no-rebuild >"$BUILD/meson-logs/x200-install.log"
 ROOT="$STAGE$PREFIX"
 [ -d "$ROOT/lib" ] || die "expected $ROOT/lib after install"
