@@ -180,6 +180,11 @@ struct g4vk_variant {
    /* VS/FS that spill: scratch for every thread of the stage. */
    struct g4vk_bo *scratch_bo;
    uint32_t scratch_per_thread;   /* bytes, power of two >= 1 KiB */
+
+   /* VS/FS: UBO ranges pushed into CURBE (prog_data ubo_ranges with a
+    * length after elk's budget; genX_draw.c "UBO range push").
+    */
+   uint32_t ubo_push_count;
 };
 
 /* CURBE parameter of a VS/FS: a push-constant dword at byte offset x.
@@ -307,6 +312,10 @@ struct g4vk_vs_key {
     * draw does not read, removed from this variant (0: none).
     */
    uint64_t drop_outputs;
+   /* UBO range push: bit i set pushes g4vk_shader::ubo_cand[i] into CURBE
+    * (genX_draw.c "UBO range push"); 0 pulls every UBO read.
+    */
+   uint8_t ubo_push;
 };
 
 /* The draw-time FS variant key: elk's key plus the state of the
@@ -323,6 +332,8 @@ struct g4vk_fs_key {
     * VS writes with the same value for every vertex of a draw, read flat.
     */
    uint32_t flat_inputs;
+   /* UBO range push, as g4vk_vs_key::ubo_push. */
+   uint8_t ubo_push;
 };
 
 /* g4vk_nir_lower.c: texelFetch/textureSize/textureSamples of a 4-sample
@@ -355,7 +366,25 @@ struct g4vk_shader {
     * (g4vk_nir_vs_convergent_outputs), read flat by the FS of a draw.
     */
    uint64_t vs_convergent;
+   /* UBO range push candidates (g4vk_nir_ubo_push_candidates): constant-
+    * offset UBO ranges, block = binding-table index of a G4VK_BIND_UBO
+    * surface, in 32-byte registers, best first.  A variant pushes the ones
+    * its key selects (g4vk_vs_key::ubo_push).
+    */
+   struct elk_ubo_range ubo_cand[4];
+   uint32_t ubo_cand_count;
 };
+
+/* g4vk_nir_lower.c: the UBO ranges worth pushing into CURBE for @nir, at
+ * most @budget 32-byte registers in all; returns their count.  The
+ * budgets per stage, in 32-byte registers.
+ */
+#define G4VK_UBO_PUSH_VS_REGS 16
+#define G4VK_UBO_PUSH_FS_REGS 8
+uint32_t g4vk_nir_ubo_push_candidates(const struct nir_shader *nir,
+                                      const struct g4vk_bind_map *bind,
+                                      uint32_t budget,
+                                      struct elk_ubo_range out[4]);
 
 /* A compute shader (g4vk_compute.c): llvmpipe state plus the descriptor
  * table layout of its constant buffer 0.
@@ -425,6 +454,12 @@ struct g4vk_device {
    /* Bumped for every execbuf; see g4vk_bo::exec_serial. */
    uint64_t exec_serial;
 
+   /* Bumped (atomically) whenever a device-writable binding overlaps
+    * memory bound to a pushable UBO (struct g4vk_mem_alias): application
+    * draws that push UBO ranges choose their variants again.
+    */
+   uint32_t ubo_alias_gen;
+
    /* The driver's own command entrypoints, for primaries and for replaying
     * secondaries (vk_device::command_dispatch_table).
     */
@@ -484,9 +519,28 @@ struct g4vk_device {
 VK_DEFINE_HANDLE_CASTS(g4vk_device, vk.base, VkDevice,
                        VK_OBJECT_TYPE_DEVICE)
 
+/* Device-writable ranges of an allocation for the UBO range push
+ * (genX_draw.c "UBO range push", g4vk_memory.c): byte ranges bound to an
+ * image or to a buffer the device can write (TRANSFER_DST, STORAGE_BUFFER,
+ * STORAGE_TEXEL_BUFFER usage), never removed.  More ranges than the array
+ * holds merge into their hull.  @gen is bumped when a new device-writable
+ * binding overlaps the hull of the ranges bound to pushable buffers
+ * (push_lo, push_hi), and the device's ubo_alias_gen with it.
+ */
+#define G4VK_MEM_DW_RANGES 8
+struct g4vk_mem_alias {
+   simple_mtx_t lock;
+   uint32_t gen;                    /* atomic reads */
+   uint32_t count;
+   uint64_t start[G4VK_MEM_DW_RANGES], end[G4VK_MEM_DW_RANGES];
+   uint64_t push_lo, push_hi;       /* push_lo >= push_hi: none */
+   bool all;                        /* exported: every byte */
+};
+
 struct g4vk_device_memory {
    struct vk_device_memory vk;
    struct g4vk_bo *bo;
+   struct g4vk_mem_alias alias;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_device_memory, vk.base, VkDeviceMemory,
@@ -498,7 +552,28 @@ struct g4vk_buffer {
    /* Set by vkBindBufferMemory2; not owned. */
    struct g4vk_bo *bo;
    uint64_t offset;
+   struct g4vk_device_memory *mem;
+   /* UBO range push (g4vk_buffer_ubo_pushable): no usage lets the device
+    * write the buffer and, as of @alias_gen of mem->alias, no
+    * device-writable binding overlaps it.  Only ever cleared once set.
+    */
+   bool ubo_push_ok;
+   uint32_t alias_gen;
 };
+
+/* g4vk_memory.c: whether @buffer may be pushed (struct g4vk_mem_alias);
+ * *@gen receives the alias generation the answer holds for.
+ */
+bool g4vk_buffer_ubo_pushable(struct g4vk_buffer *buffer, uint32_t *gen);
+/* Whether a device-writable binding overlaps [@start, @end) of @mem. */
+bool g4vk_mem_range_device_writable(struct g4vk_device_memory *mem,
+                                    uint64_t start, uint64_t end);
+/* Records [@start, @end) of @mem as bound to something the device can
+ * write (an image, a writable buffer).
+ */
+void g4vk_mem_mark_device_writable(struct g4vk_device *device,
+                                   struct g4vk_device_memory *mem,
+                                   uint64_t start, uint64_t end);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_buffer, vk.base, VkBuffer,
                                VK_OBJECT_TYPE_BUFFER)
@@ -1015,6 +1090,25 @@ struct g4vk_segment {
    uint32_t first_batch;
    uint32_t first_op;
    uint32_t first_state;
+   uint32_t first_push;   /* ubo_pushes[first_push] onwards */
+};
+
+/* UBO range push (genX_draw.c "UBO range push"): @copy bytes at
+ * @src_offset of @src (the memory of the UBO, mapped) copied to
+ * @dst_offset of the state BO @state, then @zero zero bytes, on the CPU
+ * right before the execbuf of the segment the draw was recorded in, after
+ * that segment's host operations (g4vk_queue.c).  @mem and @alias_gen:
+ * the allocation and the alias generation under which the range was found
+ * pushable (re-checked there).
+ */
+struct g4vk_ubo_push {
+   struct g4vk_batch_bo *state;
+   uint32_t dst_offset;
+   uint32_t copy, zero;
+   struct g4vk_bo *src;
+   uint64_t src_offset;
+   struct g4vk_device_memory *mem;
+   uint32_t alias_gen;
 };
 
 /* The 3D state the last draw left in the batch, for the draw state cache
@@ -1381,6 +1475,12 @@ struct g4vk_cmd_buffer {
    struct util_dynarray segments;
    /* struct g4vk_host_op, in recording order. */
    struct util_dynarray host_ops;
+   /* struct g4vk_ubo_push, in recording order (struct g4vk_segment). */
+   struct util_dynarray ubo_pushes;
+   /* Begun with VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT: may still be
+    * pending when submitted again (the UBO copies wait for it).
+    */
+   bool simultaneous_use;
    /* Batch position right after the last host operation's commands: a
     * host operation recorded when nothing has been recorded since needs no
     * new split.
@@ -1433,6 +1533,12 @@ struct g4vk_cmd_buffer {
 
       /* G4VK_DIRTY_* since the last application draw. */
       uint32_t dirty;
+      /* UBO range push: the programs of the last application draw push
+       * UBO ranges, chosen under device->ubo_alias_gen == ubo_alias_gen
+       * (a change makes the next draw choose again: G4VK_DIRTY_DESC).
+       */
+      bool ubo_push_in_force;
+      uint32_t ubo_alias_gen;
       /* G4VK_DEBUG=checkdirty: the draw-state groups compare against what
        * is in force instead of emitting (genX_draw.c check_draw).
        */

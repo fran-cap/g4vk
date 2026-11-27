@@ -370,6 +370,13 @@ g4vk_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount,
          image->bo = mem->bo;
          image->offset = pBindInfos[i].memoryOffset;
       }
+      /* UBO range push (g4vk_memory.c): the device writes images, and a
+       * buffer may alias one.  From the offset to the end of the memory
+       * (a superset of the image's bytes).
+       */
+      if (bind_result == VK_SUCCESS)
+         g4vk_mem_mark_device_writable(device, mem, image->offset,
+                                       mem->bo->size);
 
       const VkBindMemoryStatusKHR *status =
          vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);

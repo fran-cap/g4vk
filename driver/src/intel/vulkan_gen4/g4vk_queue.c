@@ -619,6 +619,55 @@ run_host_ops(struct g4vk_queue *queue, struct g4vk_cmd_buffer *cmd,
    return VK_SUCCESS;
 }
 
+/* UBO range push (genX_draw.c "UBO range push"): the copies of segment
+ * @s of @cmd into its CURBE allocations, right before its execbuf and
+ * after its host operations.  A copy whose allocation has had a
+ * device-writable alias bound over the copied bytes since the draw was
+ * recorded first waits for the memory to be idle (every earlier execbuf
+ * on this queue that references it, in ring order).  Reads go through the
+ * write-combined map of the memory; the writes reach the state BO through
+ * its map like the record-time writes (drained before the execbuf).
+ */
+static VkResult
+run_ubo_pushes(struct g4vk_queue *queue, struct g4vk_cmd_buffer *cmd,
+               uint32_t s)
+{
+   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
+   const uint32_t total =
+      util_dynarray_num_elements(&cmd->ubo_pushes, struct g4vk_ubo_push);
+   const uint32_t seg_count =
+      util_dynarray_num_elements(&cmd->segments, struct g4vk_segment);
+   const struct g4vk_segment *seg = seg_count > 0 ?
+      util_dynarray_element(&cmd->segments, struct g4vk_segment, s) : NULL;
+   const uint32_t first = seg != NULL ? seg->first_push : 0;
+   const uint32_t end = seg != NULL && s + 1 < seg_count ? seg[1].first_push
+                                                         : total;
+   if (first >= end)
+      return VK_SUCCESS;
+
+   const int64_t start = unlikely(g4vk_perf) ? os_time_get_nano() : 0;
+   uint64_t bytes = 0;
+   for (uint32_t i = first; i < end; i++) {
+      const struct g4vk_ubo_push *op =
+         util_dynarray_element(&cmd->ubo_pushes, struct g4vk_ubo_push, i);
+      if (p_atomic_read(&op->mem->alias.gen) != op->alias_gen &&
+          g4vk_mem_range_device_writable(op->mem, op->src_offset,
+                                         op->src_offset + op->copy)) {
+         const VkResult result = wait_bo_idle(queue, op->src);
+         if (result != VK_SUCCESS)
+            return result;
+         g4vk_stat_dev(device, ubo_push_waits, 1);
+      }
+      char *dst = (char *)op->state->bo->map + op->dst_offset;
+      memcpy(dst, (const char *)op->src->map + op->src_offset, op->copy);
+      memset(dst + op->copy, 0, op->zero);
+      bytes += op->copy;
+   }
+   g4vk_stat_dev(device, ubo_push_bytes, bytes);
+   g4vk_stat_dev(device, ubo_push_ns, os_time_get_nano() - start);
+   return VK_SUCCESS;
+}
+
 /* One execbuf: a segment of a command buffer, or the trivial batch. */
 struct exec_unit {
    struct g4vk_cmd_buffer *cmd;   /* NULL: trivial batch */
@@ -723,6 +772,27 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                if (result != VK_SUCCESS)
                   break;
             }
+         }
+         if (util_dynarray_num_elements(&cmd->ubo_pushes,
+                                        struct g4vk_ubo_push) > 0) {
+            /* SIMULTANEOUS_USE: the copies rewrite CURBE allocations an
+             * earlier submission of this command buffer may still read;
+             * its last segment's first batch BO is in its last execbuf.
+             */
+            if (u->segment == 0 && cmd->simultaneous_use) {
+               const uint32_t last_batch = seg_count > 0 ?
+                  util_dynarray_element(&cmd->segments, struct g4vk_segment,
+                                        seg_count - 1)->first_batch : 0;
+               result = wait_bo_idle(queue,
+                                     (*util_dynarray_element(&cmd->batch_bos,
+                                                             struct g4vk_batch_bo *,
+                                                             last_batch))->bo);
+               if (result != VK_SUCCESS)
+                  break;
+            }
+            result = run_ubo_pushes(queue, cmd, u->segment);
+            if (result != VK_SUCCESS)
+               break;
          }
          first = *util_dynarray_element(&cmd->batch_bos,
                                         struct g4vk_batch_bo *,

@@ -244,6 +244,11 @@ struct draw_capture {
    uint32_t sf_cull_mode;            /* SF_STATE CullMode as programmed */
    bool thread_dispatch;             /* WM ThreadDispatchEnable */
    bool writes_depth, depth_bias;
+   /* The CURBE allocation, and whether it has pushed UBO ranges (filled
+    * at submit time, genX_draw.c "UBO range push").
+    */
+   uint32_t curbe_offset;
+   bool ubo_pushed;
 };
 
 /* Serialises the draw and records the CPU job that writes its capture at

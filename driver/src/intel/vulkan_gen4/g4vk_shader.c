@@ -402,6 +402,21 @@ apply_unnormalized(nir_shader *nir, const struct elk_sampler_prog_key_data *tex)
    }
 }
 
+/* UBO range push: the candidates @mask selects, in candidate order, as
+ * elk's push ranges (elk shortens them to its register limits; the draw
+ * reads the final ranges from the prog_data).
+ */
+static void
+set_ubo_ranges(struct elk_stage_prog_data *pd, const struct g4vk_shader *shader,
+               uint8_t mask)
+{
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < shader->ubo_cand_count; i++) {
+      if (mask & (1u << i))
+         pd->ubo_ranges[n++] = shader->ubo_cand[i];
+   }
+}
+
 static const unsigned *
 variant_compile(struct g4vk_device *device, const struct variant_job *job,
                 void *mem_ctx, void **prog_data_out, size_t *prog_data_size,
@@ -449,6 +464,7 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
 
       struct elk_vs_prog_data *pd = rzalloc(mem_ctx, struct elk_vs_prog_data);
       setup_params(mem_ctx, nir, &job->shader->bind, &pd->base.base);
+      set_ubo_ranges(&pd->base.base, job->shader, g4_vs_key->ubo_push);
       elk_compute_vue_map(devinfo, &pd->base.vue_map,
                           nir->info.outputs_written,
                           INTEL_VUE_LAYOUT_SEPARATE, 1);
@@ -496,6 +512,7 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
 
       struct elk_fs_prog_data *pd = rzalloc(mem_ctx, struct elk_fs_prog_data);
       setup_params(mem_ctx, nir, &job->shader->bind, &pd->base);
+      set_ubo_ranges(&pd->base, job->shader, g4_key->ubo_push);
 
       struct elk_compile_fs_params params = {
          .base = {
@@ -725,6 +742,8 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
          memcpy(v->param, spd->param, spd->nr_params * sizeof(uint32_t));
       spd->param = v->param;
       spd->relocs = NULL;
+      for (uint32_t i = 0; i < 4; i++)
+         v->ubo_push_count += spd->ubo_ranges[i].length > 0;
    }
 
 out:
@@ -896,6 +915,15 @@ shader_create(struct g4vk_device *device, nir_shader *nir,
    shader->bind = *bind;
    /* Varying linking (g4vk_nir_lower.c): the outputs an FS may read flat. */
    shader->vs_convergent = g4vk_nir_vs_convergent_outputs(nir);
+   /* UBO range push (genX_draw.c "UBO range push"): the VS may push 16
+    * registers of UBO data (elk's limit is 32 with the uniforms), the FS 8
+    * (elk's is 16; every FS thread receives them in its payload).
+    */
+   shader->ubo_cand_count =
+      g4vk_nir_ubo_push_candidates(nir, bind,
+                                   nir->info.stage == MESA_SHADER_VERTEX ?
+                                   G4VK_UBO_PUSH_VS_REGS : G4VK_UBO_PUSH_FS_REGS,
+                                   shader->ubo_cand);
    *out = shader;
    return VK_SUCCESS;
 }
@@ -1057,7 +1085,12 @@ g4vk_compile_shaders(struct vk_device *vk_device, uint32_t shader_count,
       default_vs_key(&key);
       key.drop_outputs = vs->nir->info.outputs_written & generic &
                          ~fs->nir->info.inputs_read;
-      if (key.drop_outputs != 0)
+      /* With every UBO range pushed, the usual case (genX_draw_programs.c
+       * ubo_push_mask).
+       */
+      if (!(g4vk_debug & G4VK_DEBUG_NOUBOPUSH))
+         key.ubo_push = BITFIELD_MASK(vs->ubo_cand_count);
+      if (key.drop_outputs != 0 || key.ubo_push != 0)
          (void)g4vk_shader_get_vs(device, vs, &key);
    }
    return VK_SUCCESS;

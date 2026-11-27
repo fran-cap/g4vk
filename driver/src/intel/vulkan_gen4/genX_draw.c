@@ -1486,9 +1486,218 @@ emit_units(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    return true;
 }
 
+/* ------------------------------------------------------------------------
+ * UBO range push
+ *
+ * The VS and FS variants of an application draw read the constant-offset
+ * UBO ranges g4vk_nir_ubo_push_candidates() chose from CURBE instead of
+ * pulling them through the data port or sampler (elk's ubo_ranges, Gen4
+ * paths as crocus uses them), when the buffer bound there is pushable;
+ * every other UBO read is a pull as before.  A stage's CURBE area is its
+ * parameters (push constants, driver uniforms), padded to 8 dwords, then
+ * the ranges in prog_data order.  CURBE is plain memory in the state BO,
+ * read by the CS unit when CONSTANT_BUFFER executes (G45 PRM Vol 1a
+ * 3.5.4), so the ranges have to be in it with the contents the draw would
+ * have read from the buffer at that point of execution.
+ *
+ * Contents are copied by the CPU from the buffer's memory into the CURBE
+ * allocation (struct g4vk_ubo_push) at submit time, in g4vk_queue.c right
+ * before the execbuf of the segment the draw is in, after that segment's
+ * host operations; at record time the allocation holds a tag of the
+ * source (magic, BO, offset, sizes), so that the draw state cache shares an
+ * allocation only between draws in one segment that push the same bytes
+ * (a split forgets the cache).  The copy is what the draw reads when no
+ * write to those bytes can be ordered between the copy and the draw's
+ * execution, and every write ordered before the draw has completed and is
+ * visible at the copy.  By the Vulkan 1.1 rules:
+ *
+ *  - Device writes.  A pushable buffer (g4vk_buffer_ubo_pushable,
+ *    g4vk_memory.c) has no usage through which a command can write it (all
+ *    of vkCmdCopyBuffer, vkCmdCopyImageToBuffer, vkCmdUpdateBuffer,
+ *    vkCmdFillBuffer and vkCmdCopyQueryPoolResults require TRANSFER_DST;
+ *    storage buffers and storage texel buffers, the CPU compute path's
+ *    writes, need their usage bits; the VS and FS write nothing:
+ *    vertexPipelineStoresAndAtomics and fragmentStoresAndAtomics are off;
+ *    no transform feedback), and no image or device-writable buffer is
+ *    bound over its bytes in an allocation that is not exported (WSI
+ *    images and every exportable allocation are never pushed).  An alias
+ *    bound later is caught three ways: (a) a draw that records after it
+ *    sees device->ubo_alias_gen moved (prepare_app_draw: G4VK_DIRTY_DESC,
+ *    the variants and the CURBE are chosen again and the buffer is now
+ *    pulled), so no command recorded after the alias exists precedes a
+ *    pushed draw in the same command buffer; (b) the copy compares the
+ *    allocation's alias generation with the one the draw recorded and, if
+ *    it moved and an alias overlaps the copied bytes, waits for the BO to
+ *    be idle first (GEM_WAIT: every execbuf submitted earlier on the
+ *    queue, which the render ring runs in order; CPU jobs of earlier
+ *    segments and submissions ran in the submitting thread before); (c)
+ *    recording that started before the alias existed cannot write through
+ *    it.  So no device command, earlier or later in submission order, can
+ *    write the pushed bytes unless the copy has waited for it.
+ *  - Host writes.  A host write is ordered before a device read only by
+ *    vkQueueSubmit (writes before the call are in its first
+ *    synchronization scope) or by vkSetEvent with a vkCmdWaitEvents whose
+ *    source stage mask has HOST (Vulkan 1.1 has no host-signalled
+ *    semaphores; g4vk exposes no timeline semaphores).  The copy runs
+ *    inside vkQueueSubmit, so writes before the call are seen; a
+ *    vkCmdWaitEvents outside a render pass is a CPU job at a segment split
+ *    that polls the event (g4vk_cmd_buffer.c), and the copies of the
+ *    segment after it run after that job returns, so writes before
+ *    vkSetEvent are seen; inside a render pass HOST is not allowed in the
+ *    source stage mask.  Any other host write to the bytes while the
+ *    command is pending races with the draw's read, which Vulkan leaves
+ *    undefined.  A host write after the copy can therefore not be ordered
+ *    before the draw.
+ *  - Resubmission.  The copy rewrites the CURBE allocation of a recorded
+ *    command buffer.  One without SIMULTANEOUS_USE is not pending when it
+ *    is submitted again (valid usage); with SIMULTANEOUS_USE the copies
+ *    first wait for its previous execution (GEM_WAIT on the first batch BO
+ *    of its last segment).
+ *
+ * The fallback is the pull path: a candidate whose bound buffer is not
+ * pushable gets a variant that pulls it (the key's ubo_push bit is clear).
+ * Bounds: the copy reads [start, start + length) of the range clamped to
+ * the bound range rounded up to 16 bytes, the reach of the pull paths
+ * ("Buffer reads at the end of a range" in STATUS.md), and the rest of the
+ * pushed registers is zero, which is what an OWord read past the surface
+ * returns.
+ * ------------------------------------------------------------------------ */
+
+#define UBO_PUSH_TAG 0x67347075u   /* "up4g" */
+
+/* One pushed range of a draw: @len bytes at CURBE dword @dw, of which the
+ * first @copy come from @bo at @offset.
+ */
+struct ubo_push_src {
+   uint32_t dw;
+   uint32_t len;
+   uint32_t copy;
+   struct g4vk_bo *bo;
+   uint64_t offset;
+   struct g4vk_device_memory *mem;
+   uint32_t gen;
+};
+
+/* The pushed ranges of @pd (stage area at CURBE dword @stage_dw): the tag
+ * of each copied range in @curbe_map, its source in @src[*@n].  The
+ * descriptor is the one the variant was chosen for (G4VK_DIRTY_DESC runs
+ * G_PROG with G_CURBE; ubo_push_mask).
+ */
+static void
+fill_ubo_push(const struct draw_state *ds, const struct g4vk_shader *shader,
+              const struct elk_stage_prog_data *pd, uint32_t *curbe_map,
+              uint32_t stage_dw, uint32_t end_dw, struct ubo_push_src *src,
+              uint32_t *n)
+{
+   const struct g4vk_bind_map *map = &shader->bind;
+   uint32_t reg = DIV_ROUND_UP(pd->nr_params, 8);
+   for (uint32_t i = 0; i < 4; i++) {
+      const struct elk_ubo_range *r = &pd->ubo_ranges[i];
+      if (r->length == 0)
+         continue;
+      const uint32_t dw = stage_dw + 8 * reg;
+      const uint32_t len = 32 * r->length;
+      reg += r->length;
+      if (dw + len / 4 > end_dw) {
+         assert(!"UBO range outside the stage's CURBE area");
+         continue;
+      }
+      const uint32_t slot = r->block - map->surface_start;
+      if (slot >= map->surface_count)
+         continue;
+      const struct g4vk_bind_entry *e = &map->surfaces[slot];
+      const struct g4vk_descriptor_set *set =
+         e->set < G4VK_MAX_SETS ? ds->desc->sets[e->set] : NULL;
+      if (set == NULL || e->binding >= set->layout->binding_count)
+         continue;
+      const struct g4vk_descriptor_set_binding_layout *bl =
+         &set->layout->bindings[e->binding];
+      if (e->element >= bl->descriptor_count)
+         continue;
+      const struct g4vk_descriptor *d =
+         &set->descriptors[bl->descriptor_index + e->element];
+      struct g4vk_buffer *buffer = d->buffer.buffer;
+      if (buffer == NULL || buffer->bo == NULL || buffer->mem == NULL)
+         continue;   /* zeros, as the null surface reads */
+
+      /* The bound range as emit_ubo_surface() computes it. */
+      uint64_t offset = d->buffer.offset;
+      if (bl->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+         const uint32_t dyn = bl->dynamic_index + e->element;
+         if (dyn < G4VK_MAX_DYNAMIC_BUFFERS)
+            offset += ds->desc->dynamic_offsets[e->set][dyn];
+      }
+      uint64_t range = vk_buffer_range(&buffer->vk, d->buffer.offset,
+                                       d->buffer.range);
+      range = MIN2(range, buffer->vk.size > offset ? buffer->vk.size - offset
+                                                   : 0);
+      const uint64_t bound = align64(range, 16);
+      const uint64_t start = 32 * (uint64_t)r->start;
+      uint64_t copy = start < bound ? MIN2(len, bound - start) : 0;
+      const uint64_t src_off = buffer->offset + offset + start;
+      copy = src_off < buffer->bo->size ?
+             MIN2(copy, buffer->bo->size - src_off) : 0;
+      if (copy == 0)
+         continue;
+
+      uint32_t gen;
+      if (!g4vk_buffer_ubo_pushable(buffer, &gen))
+         gen = ~gen;   /* an alias since the variant was chosen: re-check */
+      uint32_t *tag = curbe_map + dw;
+      tag[0] = UBO_PUSH_TAG;
+      tag[1] = (uint32_t)(uintptr_t)buffer->bo;
+      tag[2] = (uint32_t)((uint64_t)(uintptr_t)buffer->bo >> 32);
+      tag[3] = (uint32_t)src_off;
+      tag[4] = (uint32_t)(src_off >> 32);
+      tag[5] = (uint32_t)copy;
+      tag[6] = len;
+      tag[7] = UBO_PUSH_TAG;
+      src[(*n)++] = (struct ubo_push_src) {
+         .dw = dw,
+         .len = len,
+         .copy = (uint32_t)copy,
+         .bo = buffer->bo,
+         .offset = src_off,
+         .mem = buffer->mem,
+         .gen = gen,
+      };
+   }
+}
+
+/* The copies of the CURBE just committed at @curbe_off. */
+static bool
+record_ubo_push(struct g4vk_cmd_buffer *cmd, uint32_t curbe_off,
+                const struct ubo_push_src *src, uint32_t n)
+{
+   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
+   for (uint32_t i = 0; i < n; i++) {
+      /* Read at submit time through the CPU map (as indirect draws). */
+      VkResult result = g4vk_bo_map(device, src[i].bo);
+      const struct g4vk_ubo_push op = {
+         .state = cmd->state_bo,
+         .dst_offset = curbe_off + 4 * src[i].dw,
+         .copy = src[i].copy,
+         .zero = src[i].len - src[i].copy,
+         .src = src[i].bo,
+         .src_offset = src[i].offset,
+         .mem = src[i].mem,
+         .alias_gen = src[i].gen,
+      };
+      if (result != VK_SUCCESS ||
+          !g4vk_dynarray_push(&cmd->ubo_pushes, struct g4vk_ubo_push, op)) {
+         vk_command_buffer_set_error(&cmd->vk, result != VK_SUCCESS ? result :
+                                     VK_ERROR_OUT_OF_HOST_MEMORY);
+         return false;
+      }
+      g4vk_stat_cmd(cmd, ubo_pushes, 1);
+   }
+   return true;
+}
+
 /* CURBE: FS parameters, clip planes, VS parameters.  Filled on the stack
  * and compared with the last committed contents; equal, the same offset
  * is used again (u->curbe_changed false).  No relocations: plain data.
+ * Pushed UBO ranges are tags here, copied at submit ("UBO range push").
  */
 static bool
 emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
@@ -1515,6 +1724,14 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    fill_params(curbe_map + curbe->vs_start * 16, p->vs->param,
                p->vs_pd->base.base.nr_params, ds->push, view_index,
                b->vs_sizes);
+   struct ubo_push_src push[8];
+   uint32_t npush = 0;
+   if (unlikely(p->fs->ubo_push_count | p->vs->ubo_push_count)) {
+      fill_ubo_push(ds, ds->fs, &p->fs_pd->base, curbe_map,
+                    curbe->wm_start * 16, curbe->clip_start * 16, push, &npush);
+      fill_ubo_push(ds, ds->vs, &p->vs_pd->base.base, curbe_map,
+                    curbe->vs_start * 16, ndw, push, &npush);
+   }
 
    if ((e->valid & G4VK_EMIT_CURBE) && e->curbe_len == curbe->total &&
        memcmp(e->curbe_data, curbe_map, ndw * 4) == 0) {
@@ -1530,6 +1747,8 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    if (dst == NULL)
       return false;
    memcpy(dst, curbe_map, ndw * 4);
+   if (npush > 0 && !record_ubo_push(cmd, u->curbe, push, npush))
+      return false;
    memcpy(e->curbe_data, curbe_map, ndw * 4);
    e->curbe_len = curbe->total;
    e->curbe = u->curbe;
@@ -2157,6 +2376,8 @@ capture_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                          p->fs_pd->uses_kill,
       .writes_depth = d->writes_depth,
       .depth_bias = d->depth_bias,
+      .curbe_offset = u->curbe,
+      .ubo_pushed = (p->vs->ubo_push_count | p->fs->ubo_push_count) != 0,
    };
    genX(capture_draw)(cmd, &dc);
 }
@@ -2246,6 +2467,13 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       const struct urb_layout prev = c->urb;
       if (!compute_layouts(cmd, &c->p, &prev, &c->urb, &c->curbe))
          return;
+      /* Application draws: whether a later alias generation has to make
+       * the next draw choose again ("UBO range push").
+       */
+      if (ds->desc == &cmd->state.desc) {
+         cmd->state.ubo_push_in_force =
+            (c->p.vs->ubo_push_count | c->p.fs->ubo_push_count) != 0;
+      }
    }
    if (!reserve_draw_state(cmd, ds, &c->p, &c->curbe, ind))
       return;
@@ -2504,7 +2732,18 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
  *  dynamic offsets                                       compared): G_BIND,
  *                                                         G_PROG if the shaders'
  *                                                         variant keys read
- *                                                         descriptors
+ *                                                         descriptors (texture
+ *                                                         bits, UBO push masks),
+ *                                                         G_CURBE if the
+ *                                                         programs in force push
+ *                                                         UBO ranges (their
+ *                                                         source: buffer, offset,
+ *                                                         dynamic offset, range)
+ *  device-writable alias     vkBindBufferMemory2 of a    device->ubo_alias_gen
+ *  over a pushable UBO's     writable buffer, vkBind-    moved since G_PROG ran,
+ *  memory (g4vk_memory.c)    ImageMemory2                checked by every draw
+ *                                                         while programs push:
+ *                                                         G4VK_DIRTY_DESC
  *  push constants            vkCmdPushConstants          G4VK_DIRTY_PUSH
  *                                                         (memcmp): G_CURBE
  *  vertex buffers            vkCmdBindVertexBuffers      G4VK_DIRTY_VB: F_VB;
@@ -2826,8 +3065,12 @@ dirty_groups(struct g4vk_cmd_buffer *cmd, uint32_t *fills)
       g |= G_PROG | G_PROG_READERS;
    }
 
-   if (d & G4VK_DIRTY_DESC)
+   if (d & G4VK_DIRTY_DESC) {
       g |= G_BIND | (app_draw(cmd)->prog_reads_desc ? G_PROG : 0);
+      /* Pushed UBO ranges come from the bound buffers at their offsets. */
+      if (cmd->state.ubo_push_in_force)
+         g |= G_CURBE;
+   }
    if (d & G4VK_DIRTY_PUSH)
       g |= G_CURBE;
    if (d & G4VK_DIRTY_VB) {
@@ -3119,6 +3362,14 @@ prepare_app_draw_groups(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
 static ALWAYS_INLINE uint32_t
 prepare_app_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
 {
+   /* UBO range push: a device-writable alias bound over memory of a
+    * pushable UBO since the programs in force were chosen ("UBO range
+    * push" (a)): choose the variants and the CURBE again.
+    */
+   if (unlikely(cmd->state.ubo_push_in_force) &&
+       p_atomic_read(&g4vk_cmd_buffer_device(cmd)->ubo_alias_gen) !=
+       cmd->state.ubo_alias_gen)
+      cmd->state.dirty |= G4VK_DIRTY_DESC;
    const BITSET_WORD dyn_dirty = g4vk_cmd_dyn_fold(cmd);
    if (likely((cmd->state.dirty & ~G4VK_DIRTY_BATCH) == 0 && dyn_dirty == 0 &&
               cmd->state.fb_emitted && !(g4vk_debug & DIRTY_OFF_BITS)))

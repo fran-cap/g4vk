@@ -543,7 +543,8 @@ emit_units(struct g4vk_cmd_buffer *cmd, struct util_dynarray *out, bool *oom,
  * CURB, RAST, NOTE
  * ------------------------------------------------------------------------ */
 
-static void
+/* Returns where in @out the CURBE contents start. */
+static size_t
 emit_curb(struct g4vk_cmd_buffer *cmd, struct util_dynarray *out, bool *oom,
           const struct curbe_layout *curbe)
 {
@@ -565,7 +566,9 @@ emit_curb(struct g4vk_cmd_buffer *cmd, struct util_dynarray *out, bool *oom,
     */
    h.data_size = units * 64;
    h.data_offset = cbuf_put(&c, e->curbe_data, h.data_size);
+   const size_t pos = out->size + sizeof(struct g4c_chunk) + h.data_offset;
    cbuf_emit(out, oom, G4C_CHUNK_CURB, &c, &h, sizeof(h));
+   return pos;
 }
 
 static void
@@ -674,6 +677,14 @@ struct capture_vb {
 struct capture_job {
    /* KERN, UNIT, CURB, RAST, NOTE chunks, complete. */
    struct util_dynarray chunks;
+   /* UBO range push: the CURBE holds tags at record time; the job takes
+    * the contents from the allocation (@curb_size bytes at @curb_offset of
+    * @curb_state), copied there before the segment ran, into the CURB
+    * chunk at @curb_pos.  @curb_state NULL: as recorded.
+    */
+   const struct g4vk_batch_bo *curb_state;
+   uint32_t curb_offset, curb_size;
+   size_t curb_pos;
    struct g4c_head head;        /* without seq and the per-execution flags */
    const void *build_id;
    struct g4c_vertex_element ve[CAPTURE_MAX_VE];
@@ -920,7 +931,13 @@ write_capture(const struct capture_job *j, const struct g4vk_draw *draw,
 static VkResult
 capture_job_execute(struct g4vk_device *device, void *data)
 {
-   const struct capture_job *j = data;
+   struct capture_job *jw = data;
+   if (jw->curb_state != NULL &&
+       jw->curb_pos + jw->curb_size <= jw->chunks.size) {
+      read_bo((char *)jw->chunks.data + jw->curb_pos, jw->curb_state->bo,
+              jw->curb_offset, jw->curb_size);
+   }
+   const struct capture_job *j = jw;
    if (j->ind_bo == NULL) {
       write_capture(j, &j->draw, 0);
       return VK_SUCCESS;
@@ -1114,7 +1131,13 @@ genX(capture_draw)(struct g4vk_cmd_buffer *cmd, const struct draw_capture *dc)
    emit_kern_clip(&j->chunks, &oom, dc->p);
    emit_kern_sf(&j->chunks, &oom, dc->p);
    emit_units(cmd, &j->chunks, &oom, dc);
-   emit_curb(cmd, &j->chunks, &oom, dc->curbe);
+   const size_t curb_pos = emit_curb(cmd, &j->chunks, &oom, dc->curbe);
+   if (dc->ubo_pushed) {
+      j->curb_state = cmd->state_bo;
+      j->curb_offset = dc->curbe_offset;
+      j->curb_size = MIN2(dc->curbe->total, 32) * 64;
+      j->curb_pos = curb_pos;
+   }
    emit_rast(cmd, &j->chunks, &oom, ds);
    if (capture_env.note_size > 0) {
       struct cbuf c;
