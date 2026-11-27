@@ -161,6 +161,7 @@ are written with zeros and marked defined.
 | `vs-spvasm`, `fs-spvasm` | - | instead of GLSL: SPIR-V assembly for `spirv-as` |
 | `push` | none | repeats: `<f32\|i32\|u32> v1 v2 ...`, appended in order from push-constant offset 0, 4 bytes per value |
 | `simd` | `both` | `8`, `16` or `both` (`both` adds the SIMD_MISMATCH differential) |
+| `step-limit` | `1000000` | step budget per thread for `g4sim replay` (HANG); raised only for shaders that run long loops by design |
 | `tolerance` | `exact` for integer targets, `unorm 1` for UNORM, `rel 2^-18` for float | `exact`, `unorm N` (LSBs), `abs X`, `rel X`, `ulp N` |
 | `probe` | none | repeats: `x,y = r,g,b,a`; absolute expectation for one pixel, checked against lavapipe and the simulator |
 | `expect` | - | `pass`, `fail` (image differs from lavapipe), `check <ID>`, `status <S>` |
