@@ -152,6 +152,9 @@
  *                       early-out, and those that re-derived only some
  *                       groups (genX_draw.c "Dirty tracking"); the others
  *                       ran every group
+ *   vb_repacks          draws whose vertex bindings of stride 2048 were
+ *                       repacked by a CPU job (genX_draw.c "Vertex strides
+ *                       above the pitch field")
  */
 #define G4VK_CMD_STATS(X)                                                   \
    X(draws) X(internal_draws) X(state_bytes) X(batch_bytes) X(relocs)       \
@@ -171,6 +174,7 @@
    X(samp_emitted) X(samp_reused) X(samp_shared)                            \
    X(get_programs) X(signature_hits)                                        \
    X(dyn_full) X(dyn_delta) X(dyn_skip)                                     \
+   X(vb_repacks)                                                            \
    X(draw_ns)
 
 /* Per device:
@@ -267,6 +271,10 @@ extern uint64_t g4vk_debug;
  * a test switch for g4vk_nir_flatten.c (simulator corpus, dEQP).
  */
 #define G4VK_DEBUG_FLATTENCF    (1ull << 32)
+/* Vertex bindings of stride 2048: the CPU job checks every repacked
+ * attribute against the source buffer and logs the counts.
+ */
+#define G4VK_DEBUG_CHECKREPACK  (1ull << 34)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 
