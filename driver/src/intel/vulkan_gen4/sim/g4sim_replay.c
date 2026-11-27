@@ -394,6 +394,70 @@ thread_status(enum g4_status st)
    return st;
 }
 
+/* The stored value of one component as a float (UNORM/SNORM/F16 after
+ * the attachment's quantisation).
+ */
+static float
+stored_float(const struct fmt *f, uint32_t raw)
+{
+   const uint32_t v = convert_component(f, raw);
+   switch (f->kind) {
+   case K_F16:
+      return _mesa_half_to_float((uint16_t)v);
+   case K_UNORM:
+      return v / (float)((1u << f->bits) - 1);
+   case K_SNORM: {
+      const int32_t s = (int32_t)(v << (32 - f->bits)) >> (32 - f->bits);
+      const float m = (float)((1u << (f->bits - 1)) - 1);
+      return MAX2(s / m, -1.0f);
+   }
+   default:
+      return g4_bitsf(v);
+   }
+}
+
+/* Colour attachment 0 as the .g4i; a 4-sample attachment (a surface of
+ * twice the size) resolved as the driver's resolve does: the average of
+ * the 2x2 texels of a pixel, sample s at (2x + (s & 1), 2y + (s >> 1)).
+ */
+static int
+write_rt0(const struct replay *r, const char *path)
+{
+   const struct g4_rt_buffer *rt = &r->ctx.rt[0];
+   if (r->rast->rt[0].samples != 4)
+      return write_g4i(path, rt);
+   const struct fmt *f = find_fmt(rt->vk_format);
+   struct g4_rt_buffer res = *rt;
+   res.width = rt->width / 2;
+   res.height = rt->height / 2;
+   const size_t n = (size_t)res.width * res.height;
+   res.texel = calloc(n * 4, sizeof(uint32_t));
+   res.covered = calloc(n, 1);
+   res.poison = NULL;
+   int ret = -1;
+   if (f != NULL && res.texel != NULL && res.covered != NULL) {
+      for (unsigned y = 0; y < res.height; y++) {
+         for (unsigned x = 0; x < res.width; x++) {
+            const size_t p = (size_t)y * res.width + x;
+            for (unsigned c = 0; c < 4; c++) {
+               float sum = 0.0f;
+               for (unsigned s = 0; s < 4; s++) {
+                  const size_t q = (size_t)(2 * y + (s >> 1)) * rt->width +
+                                   2 * x + (s & 1);
+                  sum += stored_float(f, rt->texel[4 * q + c]);
+                  res.covered[p] |= rt->covered[q];
+               }
+               res.texel[4 * p + c] = g4_fbits(sum * 0.25f);
+            }
+         }
+      }
+      ret = write_g4i(path, &res);
+   }
+   free(res.texel);
+   free(res.covered);
+   return ret;
+}
+
 /* ---- capture access ---------------------------------------------------- */
 
 static const struct g4c_unit *
@@ -467,9 +531,26 @@ check_supported(struct replay *r)
       unsupported_msg("needs-depth: depth or stencil test (tier 3a)");
       return false;
    }
+   /* 4 samples: the driver draws a single-sample surface of twice the
+    * size (STATUS "Multisampling"), and the capture holds that surface and
+    * the scaled viewport and scissor, so the replay draws it as it is and
+    * resolves the image it writes (write_rt0).  Only float and normalized
+    * colour attachments, which the resolve averages.
+    */
    if (rs->samples > 1 || rs->rt[0].samples > 1) {
-      unsupported_msg("multisampling (%u samples): tier 3a", rs->samples);
-      return false;
+      bool ok = rs->samples == 4;
+      for (unsigned i = 0; ok && i < rs->num_rt; i++) {
+         const struct fmt *f = find_fmt(rs->rt[i].vk_format);
+         ok = rs->rt[i].samples == 4 && (rs->rt[i].width & 1) == 0 &&
+              (rs->rt[i].height & 1) == 0 && f != NULL &&
+              (f->kind == K_F32 || f->kind == K_F16 || f->kind == K_UNORM ||
+               f->kind == K_SNORM);
+      }
+      if (!ok) {
+         unsupported_msg("multisampling (%u samples) other than 4 samples on float or "
+                         "normalized attachments", rs->samples);
+         return false;
+      }
    }
    if (rs->polygon_mode != VK_POLYGON_MODE_FILL) {
       unsupported_msg("polygon mode %u (tier 3a)", rs->polygon_mode);
@@ -1408,7 +1489,7 @@ g4_replay(const struct g4c_file *f, struct g4_env *env,
    st = replay_once(r, widths, true);
    const struct replay_stats base_stats = r->stats;
    if (st == G4_OK && opt->out_path != NULL &&
-       write_g4i(opt->out_path, &r->ctx.rt[0]) != 0) {
+       write_rt0(r, opt->out_path) != 0) {
       fprintf(stderr, "g4sim replay: cannot write %s\n", opt->out_path);
       st = G4_ERR_IO;
    }

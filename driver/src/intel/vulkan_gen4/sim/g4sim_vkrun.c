@@ -22,6 +22,9 @@
  * (R32G32B32A32_SFLOAT, binding 0, stride 16), no depth, no blending, cull
  * none, one push-constant range for the vertex and fragment stages holding
  * the test's "push" values, then a copy of the attachment into a buffer.
+ * With "samples: 4" the colour attachment has 4 samples
+ * (rasterizationSamples 4, no sample shading) and is resolved into the
+ * target by the subpass's resolve attachment; the target is read back.
  * A "vs" GLSL block receives the same vertex buffer at location 0.
  *
  * Shaders: GLSL blocks are compiled with
@@ -345,6 +348,7 @@ struct test_desc {
    struct shader_src vs, fs;
    uint32_t push[MAX_PUSH_WORDS];
    unsigned push_words;
+   uint32_t samples;   /* 1 or 4: a 4-sample attachment resolved into the target */
 };
 
 static int
@@ -451,6 +455,25 @@ parse_test(struct test_desc *t, const struct g4t_file *f)
       int r = parse_push(t, e);
       if (r)
          return r;
+   }
+
+   t->samples = 1;
+   e = g4t_get(f, "samples", 0);
+   if (e) {
+      if (strcmp(e->value, "1") == 0) {
+         t->samples = 1;
+      } else if (strcmp(e->value, "4") == 0) {
+         t->samples = 4;
+      } else {
+         errorf("line %u: samples: expected 1 or 4", e->line);
+         return EXIT_USAGE;
+      }
+      /* The resolve averages: float and normalized targets only. */
+      if (t->samples == 4 && (strstr(t->fmt->name, "int") != NULL)) {
+         errorf("line %u: samples 4 needs a float or normalized target",
+                e->line);
+         return EXIT_USAGE;
+      }
    }
    return EXIT_OK;
 }
@@ -690,9 +713,9 @@ struct ctx {
    VkQueue queue;
    uint32_t queue_family;
 
-   VkImage image;
-   VkDeviceMemory image_mem;
-   VkImageView view;
+   VkImage image, ms_image;
+   VkDeviceMemory image_mem, ms_image_mem;
+   VkImageView view, ms_view;
    VkBuffer vbuf, rbuf;
    VkDeviceMemory vbuf_mem, rbuf_mem;
    VkRenderPass pass;
@@ -829,15 +852,10 @@ create_buffer(struct ctx *c, VkDeviceSize size, VkBufferUsageFlags usage,
 }
 
 static int
-create_target(struct ctx *c, const struct test_desc *t)
+create_color_image(struct ctx *c, const struct test_desc *t,
+                   VkSampleCountFlagBits samples, VkImageUsageFlags usage,
+                   VkImage *image, VkDeviceMemory *mem, VkImageView *view)
 {
-   VkFormatProperties fp;
-   c->vk.GetPhysicalDeviceFormatProperties(c->pdev, t->fmt->format, &fp);
-   if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
-      errorf("%s is not a colour attachment format on this device",
-             t->fmt->name);
-      return EXIT_UNSUPPORTED;
-   }
    const VkImageCreateInfo ici = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,
@@ -845,16 +863,15 @@ create_target(struct ctx *c, const struct test_desc *t)
       .extent = { t->width, t->height, 1 },
       .mipLevels = 1,
       .arrayLayers = 1,
-      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .samples = samples,
       .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-               VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | usage,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
       .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
    };
-   VKCHECK(c->vk.CreateImage(c->dev, &ici, NULL, &c->image));
+   VKCHECK(c->vk.CreateImage(c->dev, &ici, NULL, image));
    VkMemoryRequirements req;
-   c->vk.GetImageMemoryRequirements(c->dev, c->image, &req);
+   c->vk.GetImageMemoryRequirements(c->dev, *image, &req);
    uint32_t type;
    int r = find_memory_type(c, req.memoryTypeBits, 0, &type);
    if (r)
@@ -864,35 +881,81 @@ create_target(struct ctx *c, const struct test_desc *t)
       .allocationSize = req.size,
       .memoryTypeIndex = type,
    };
-   VKCHECK(c->vk.AllocateMemory(c->dev, &ai, NULL, &c->image_mem));
-   VKCHECK(c->vk.BindImageMemory(c->dev, c->image, c->image_mem, 0));
+   VKCHECK(c->vk.AllocateMemory(c->dev, &ai, NULL, mem));
+   VKCHECK(c->vk.BindImageMemory(c->dev, *image, *mem, 0));
 
    const VkImageViewCreateInfo vci = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-      .image = c->image,
+      .image = *image,
       .viewType = VK_IMAGE_VIEW_TYPE_2D,
       .format = t->fmt->format,
       .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
    };
-   VKCHECK(c->vk.CreateImageView(c->dev, &vci, NULL, &c->view));
+   VKCHECK(c->vk.CreateImageView(c->dev, &vci, NULL, view));
+   return EXIT_OK;
+}
 
-   const VkAttachmentDescription att = {
-      .format = t->fmt->format,
-      .samples = VK_SAMPLE_COUNT_1_BIT,
-      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-      .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-      .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-      .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+static int
+create_target(struct ctx *c, const struct test_desc *t)
+{
+   VkFormatProperties fp;
+   c->vk.GetPhysicalDeviceFormatProperties(c->pdev, t->fmt->format, &fp);
+   if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+      errorf("%s is not a colour attachment format on this device",
+             t->fmt->name);
+      return EXIT_UNSUPPORTED;
+   }
+   const bool ms = t->samples == 4;
+   int r = create_color_image(c, t, VK_SAMPLE_COUNT_1_BIT,
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &c->image,
+                              &c->image_mem, &c->view);
+   if (r)
+      return r;
+   if (ms) {
+      r = create_color_image(c, t, VK_SAMPLE_COUNT_4_BIT, 0, &c->ms_image,
+                             &c->ms_image_mem, &c->ms_view);
+      if (r)
+         return r;
+   }
+
+   /* Without samples: the target is attachment 0.  With 4 samples: the
+    * 4-sample attachment 0, resolved into the target (attachment 1) at
+    * the end of the subpass.
+    */
+   const VkAttachmentDescription atts[2] = {
+      {
+         .format = t->fmt->format,
+         .samples = ms ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = ms ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE,
+         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .finalLayout = ms ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                           : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      },
+      {
+         .format = t->fmt->format,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      },
    };
    const VkAttachmentReference ref = {
       0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+   };
+   const VkAttachmentReference resolve_ref = {
+      1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
    };
    const VkSubpassDescription sub = {
       .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
       .colorAttachmentCount = 1,
       .pColorAttachments = &ref,
+      .pResolveAttachments = ms ? &resolve_ref : NULL,
    };
    const VkSubpassDependency dep = {
       .srcSubpass = 0,
@@ -904,8 +967,8 @@ create_target(struct ctx *c, const struct test_desc *t)
    };
    const VkRenderPassCreateInfo rpci = {
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-      .attachmentCount = 1,
-      .pAttachments = &att,
+      .attachmentCount = ms ? 2 : 1,
+      .pAttachments = atts,
       .subpassCount = 1,
       .pSubpasses = &sub,
       .dependencyCount = 1,
@@ -916,8 +979,8 @@ create_target(struct ctx *c, const struct test_desc *t)
    const VkFramebufferCreateInfo fbci = {
       .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
       .renderPass = c->pass,
-      .attachmentCount = 1,
-      .pAttachments = &c->view,
+      .attachmentCount = ms ? 2 : 1,
+      .pAttachments = ms ? (const VkImageView[2]){ c->ms_view, c->view } : &c->view,
       .width = t->width,
       .height = t->height,
       .layers = 1,
@@ -1017,7 +1080,8 @@ create_pipeline(struct ctx *c, const struct test_desc *t, const char *spv_dir)
    };
    const VkPipelineMultisampleStateCreateInfo ms = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      .rasterizationSamples = t->samples == 4 ? VK_SAMPLE_COUNT_4_BIT
+                                              : VK_SAMPLE_COUNT_1_BIT,
    };
    const VkPipelineColorBlendAttachmentState cba = {
       .blendEnable = VK_FALSE,
@@ -1217,6 +1281,12 @@ destroy(struct ctx *c)
          vk->DestroyImageView(c->dev, c->view, NULL);
       if (c->image)
          vk->DestroyImage(c->dev, c->image, NULL);
+      if (c->ms_view)
+         vk->DestroyImageView(c->dev, c->ms_view, NULL);
+      if (c->ms_image)
+         vk->DestroyImage(c->dev, c->ms_image, NULL);
+      if (c->ms_image_mem)
+         vk->FreeMemory(c->dev, c->ms_image_mem, NULL);
       if (c->vbuf)
          vk->DestroyBuffer(c->dev, c->vbuf, NULL);
       if (c->rbuf)
