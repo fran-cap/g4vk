@@ -535,6 +535,13 @@ g4vk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(g4vk_cmd_buffer, cmd, commandBuffer);
 
+   /* Depth layers that computed-depth draws rendered through a layer-0
+    * temporary: copied back, also when the pass suspends (a resumed part
+    * redirects again at its first such draw).
+    */
+   if (cmd->state.rendering.active && cmd->state.rendering.ds_redirect_count)
+      gfx45_cmd_buffer_ds_redirect_end(cmd);
+
    /* Colour resolves (draws), unless the pass is suspended; no aux
     * surfaces.  Later reads are ordered by barriers (MI_FLUSH).
     */

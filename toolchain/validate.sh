@@ -135,6 +135,23 @@ if ! bash "$G4B/build.sh" > "$OUT/g4bench-build.log" 2>&1; then
     die "g4bench build failed ($OUT/g4bench-build.log)"
 fi
 
+# --- perfvfy, depthlayer (self-checking tools; built when the case list names
+# one) ---------------------------------------------------------------------------
+build_tool() {   # name -> path of the binary on stdout
+  local d="$WORK/$1"
+  cp -r "$DRIVER/tools/$1" "$d"
+  if ! bash "$d/build.sh" > "$OUT/$1-build.log" 2>&1; then
+    local inc
+    inc=$(dirname "$(dirname "$(find /work /usr -path '*/vulkan/vulkan.h' 2>/dev/null | head -n1)")")
+    VK_INC="$inc" bash "$d/build.sh" >> "$OUT/$1-build.log" 2>&1 ||
+      die "$1 build failed ($OUT/$1-build.log)"
+  fi
+  echo "$d/$1"
+}
+PVF="" DLY=""
+if grep -q '^perfvfy' "$CASES"; then PVF=$(build_tool perfvfy); fi
+if grep -q '^depthlayer' "$CASES"; then DLY=$(build_tool depthlayer); fi
+
 # --- workloads ----------------------------------------------------------------------
 CASELIST="$WORK/vk-main.txt"
 zstd -dcq "$DEQP_DIR/mustpass/vk-main.txt.zst" > "$CASELIST"
@@ -145,6 +162,7 @@ python3 "$X200_TOOLCHAIN_DIR/validate/make_config.py" \
   --out "$OUT" --work "$WORK/w" --check "$CHECK" --waivers "$WAIVERS" \
   --crashes "$CRASHES" --shim "$SHIM" --icd "$ICD" --lib "$LIB" \
   --deqp "$DEQP_VK" --deqp-dir "$DEQP_DIR" --g4bench "$G4B/g4bench" \
+  --perfvfy "$PVF" --depthlayer "$DLY" \
   --debug-a "$DEBUG_A" \
   > "$OUT/config.json" || die "case list $CASES: see above"
 

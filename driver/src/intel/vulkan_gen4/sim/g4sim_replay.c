@@ -1609,6 +1609,10 @@ g4sim_cmd_replay(int argc, char **argv)
          trace_path = argv[++i];
       } else if (strcmp(a, "--seed") == 0 && has_val) {
          env.seed = strtoull(argv[++i], NULL, 0);
+      } else if (strcmp(a, "--step-limit") == 0 && has_val) {
+         env.step_limit = strtoull(argv[++i], NULL, 0);
+         if (env.step_limit == 0)
+            return replay_usage();
       } else if (strcmp(a, "--no-noise") == 0) {
          opt.noise = false;
       } else if (strcmp(a, "--quirk-diff") == 0) {

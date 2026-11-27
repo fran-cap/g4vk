@@ -157,6 +157,12 @@
  *                       ran every group
  *   ubo_pushes          UBO ranges recorded for a copy into CURBE at submit
  *                       time (genX_draw.c "UBO range push")
+ *   vb_repacks          draws whose vertex bindings of stride 2048 were
+ *                       repacked by a CPU job (genX_draw.c "Vertex strides
+ *                       above the pitch field")
+ *   ds_redirects        depth layers or levels redirected to a layer-0
+ *                       temporary for a pixel shader computing depth
+ *                       (genX_draw.c "Computed depth into a layer or level")
  */
 #define G4VK_CMD_STATS(X)                                                   \
    X(draws) X(internal_draws) X(state_bytes) X(batch_bytes) X(relocs)       \
@@ -177,6 +183,7 @@
    X(get_programs) X(signature_hits)                                        \
    X(dyn_full) X(dyn_delta) X(dyn_skip)                                     \
    X(ubo_pushes)                                                            \
+   X(vb_repacks) X(ds_redirects)                                            \
    X(draw_ns)
 
 /* Per device:
@@ -213,10 +220,12 @@
  *                       CURBE at submit time: bytes copied, waits for the
  *                       memory to go idle (a device-writable alias bound
  *                       after the draw was recorded), time
+ *   cf_flattened        VS/FS variants compiled again with flattened
+ *                       control flow (the mask stacks, g4vk_nir_flatten.c)
  */
 #define G4VK_DEV_STATS(X)                                                   \
    X(cmd_submits) X(cmd_resubmits)                                          \
-   X(variant_lookups) X(variant_compiles) X(compile_ns)                     \
+   X(variant_lookups) X(variant_compiles) X(compile_ns) X(cf_flattened)     \
    X(gem_creates) X(gem_create_bytes) X(mmaps)                              \
    X(bo_cache_hits) X(bo_cache_misses) X(bo_cached_bytes)                   \
    X(execbufs) X(exec_objects) X(exec_objects_max) X(exec_relocs)           \
@@ -243,7 +252,7 @@ enum g4vk_stat {
  * creation.
  */
 extern int g4vk_perf;
-extern uint32_t g4vk_debug;
+extern uint64_t g4vk_debug;
 
 #define G4VK_DEBUG_NOSTATECACHE (1u << 0)
 #define G4VK_DEBUG_NOPROGCACHE  (1u << 1)
@@ -270,6 +279,29 @@ extern uint32_t g4vk_debug;
 #define G4VK_DEBUG_NOVARYFLAT   (1u << 30)
 /* UBO range push A/B (see above). */
 #define G4VK_DEBUG_NOUBOPUSH    (1u << 31)
+/* Bits from 32 on: g4vk_debug is 64 bits wide; a capture
+ * header records the low 32 (g4sim_capture_format.h).
+ */
+/* Every VS/FS variant compiled with flattened control flow at level
+ * G4VK_FLATTEN (1-3, default 3), whether it fits the mask stacks or not:
+ * a test switch for g4vk_nir_flatten.c (simulator corpus, dEQP).
+ */
+#define G4VK_DEBUG_FLATTENCF    (1ull << 32)
+/* Experiment switch (driver/tools/depthlayer): a pixel shader computing
+ * depth into a depth layer or level other than 0 is drawn directly, with
+ * neither the layer-0 temporary nor the refusal.  Reaches the measured
+ * GPU hang; only for the hardware experiment under the watchdog.
+ */
+#define G4VK_DEBUG_XDEPTHLAYER  (1ull << 33)
+/* Vertex bindings of stride 2048: the CPU job checks every repacked
+ * attribute against the source buffer and logs the counts.
+ */
+#define G4VK_DEBUG_CHECKREPACK  (1ull << 34)
+/* A VS/FS variant that did not fit the mask stacks: one warning-level line
+ * with its nesting before and after and the flattening level that fitted
+ * (g4vk_shader.c variant_get).
+ */
+#define G4VK_DEBUG_CFNOTE       (1ull << 35)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 

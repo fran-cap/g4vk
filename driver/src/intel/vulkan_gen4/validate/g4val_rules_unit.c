@@ -558,6 +558,12 @@ g4val_check_U_15(struct g4val_ctx *ctx, const struct g4val_event *ev)
 /* U-16 (STATUS open item 16, measured): no WM with Pixel Shader Computed
  * Depth while the depth buffer is at Minimum Array Element != 0 or LOD
  * != 0 (the depth surface selected natively, not through a face/offset).
+ * The driver's fallback renders such application draws into a layer-0
+ * temporary (genX_draw.c ds_redirect_begin), which this rule sees as
+ * computed depth at element 0: clean; the copies in and out are internal
+ * depth writes (waiver draw:internal).  A finding is the direct form: only
+ * G4VK_DEBUG=xdepthlayer (the hardware experiment) emits it; otherwise the
+ * driver refuses a draw it could not redirect (emit_wm_unit).
  */
 void
 g4val_check_U_16(struct g4val_ctx *ctx, const struct g4val_event *ev)

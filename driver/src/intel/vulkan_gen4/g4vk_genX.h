@@ -97,6 +97,11 @@ void genX(cmd_buffer_clear)(struct g4vk_cmd_buffer *cmd,
  * mask.  write: depth of @rect in @dst (level 0, layer 0) from the temp
  * texel at the same position minus rect.offset.
  */
+/* At the end (or suspension) of a rendering: the depth layers redirected
+ * to layer-0 temporaries (computed depth, genX_draw.c) copied back.
+ */
+void genX(cmd_buffer_ds_redirect_end)(struct g4vk_cmd_buffer *cmd);
+
 /* Resolves @area (logical pixels of the source, at the same place in the
  * destination) of layer @src_layer of 4-sample @src into @dst.
  */

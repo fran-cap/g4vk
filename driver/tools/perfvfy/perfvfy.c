@@ -41,6 +41,8 @@
 #include "vcube_spv.h"
 #include "vvol_spv.h"
 #include "vdepth_spv.h"
+#include "vbs_spv.h"
+#include "vbsf_spv.h"
 
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { \
    fprintf(stderr, "%s:%d: %s = %d\n", __FILE__, __LINE__, #x, r_); exit(2); } } while (0)
@@ -2463,6 +2465,283 @@ test_depthfilter(void)
    return 0;
 }
 
+/* ------------------------------------------------------------ vbstride */
+
+/* Vertex bindings of stride 2048, one above the 11-bit pitch field
+ * (STATUS item 12): the driver repacks them per draw on the CPU.  64 cells
+ * of 8x8 pixels in a 64x64 target, drawn by: non-indexed draws (cells
+ * 0-15), indexed draws with a first index and vertex offset (16-31), one
+ * instanced draw with a per-instance binding of stride 2048 and a first
+ * instance (32-39), an indirect draw (40-47), non-indexed draws after the
+ * stride-2048 binding was rebound to another buffer at an offset (48-55),
+ * an indexed indirect draw (56-63).  Each cell's colour comes from the
+ * per-vertex binding (R, G: the attribute at offset 2044, at the end of the
+ * stride), a binding of stride 16 (B) and the per-instance binding (A).
+ */
+
+#define VBS_STRIDE 2048
+#define VBS_CELLS 64
+#define VBS_W 64
+
+static uint8_t vbs_r(int buf, int c) { return (uint8_t)(17 + 3 * c + 101 * buf); }
+static uint8_t vbs_g(int buf, int c) { return (uint8_t)(250 - 3 * c - 37 * buf); }
+static uint8_t vbs_b(int c) { return (uint8_t)(5 + (c * 7) % 241); }
+static uint8_t vbs_a(int i) { return (uint8_t)(255 - 19 * i); }
+
+/* The corners of cell @c in NDC. */
+static void
+vbs_corners(int c, float x[2], float y[2])
+{
+   const float cw = 2.0f / 8.0f;
+   x[0] = -1.0f + cw * (c % 8);
+   x[1] = x[0] + cw;
+   y[0] = -1.0f + cw * (c / 8);
+   y[1] = y[0] + cw;
+}
+
+static void
+vbs_vertex(uint8_t *base, int index, float px, float py, int buf, int cell)
+{
+   uint8_t *v = base + (size_t)index * VBS_STRIDE;
+   memcpy(v, &px, 4);
+   memcpy(v + 4, &py, 4);
+   const uint8_t col[4] = { vbs_r(buf, cell), vbs_g(buf, cell), 0x5a, 0xa5 };
+   memcpy(v + 2044, col, 4);
+}
+
+static int
+test_vbstride(void)
+{
+   struct ctx *c = ctx_create(false);
+   struct target *t = target_create(c, VBS_W, VBS_W);
+
+   /* Binding 0: 6 vertices per cell (indices 0-383), then 4 per cell for
+    * the indexed draws (384-639); buffer 1 is a second copy with other
+    * colours, bound at an offset of two strides.
+    */
+   const int nv = 6 * VBS_CELLS + 4 * VBS_CELLS;
+   void *m0, *m1, *m2, *mi, *mx, *mind;
+   VkDeviceMemory mem[6];
+   VkBuffer vb0 = host_buffer(c, (VkDeviceSize)nv * VBS_STRIDE,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &m0, &mem[0]);
+   VkBuffer vb0b = host_buffer(c, (VkDeviceSize)(nv + 2) * VBS_STRIDE,
+                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &m1, &mem[1]);
+   VkBuffer vinst = host_buffer(c, 16 * VBS_STRIDE,
+                                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &mi, &mem[2]);
+   VkBuffer vx = host_buffer(c, (VkDeviceSize)nv * 16,
+                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &mx, &mem[3]);
+   VkBuffer ib = host_buffer(c, 6 * VBS_CELLS * 4,
+                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &m2, &mem[4]);
+   VkBuffer indirect = host_buffer(c, 64 * 20, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                                   &mind, &mem[5]);
+   memset(m0, 0xcc, (size_t)nv * VBS_STRIDE);
+   memset(m1, 0xcc, (size_t)(nv + 2) * VBS_STRIDE);
+   memset(mi, 0xcc, 16 * VBS_STRIDE);
+   uint8_t *b1 = (uint8_t *)m1 + 2 * VBS_STRIDE;
+   for (int cell = 0; cell < VBS_CELLS; cell++) {
+      float x[2], y[2];
+      vbs_corners(cell, x, y);
+      const float tri[6][2] = { { x[0], y[0] }, { x[1], y[0] }, { x[0], y[1] },
+                                { x[0], y[1] }, { x[1], y[0] }, { x[1], y[1] } };
+      for (int k = 0; k < 6; k++) {
+         vbs_vertex(m0, 6 * cell + k, tri[k][0], tri[k][1], 0, cell);
+         vbs_vertex(b1, 6 * cell + k, tri[k][0], tri[k][1], 1, cell);
+      }
+      const float quad[4][2] = { { x[0], y[0] }, { x[1], y[0] },
+                                 { x[0], y[1] }, { x[1], y[1] } };
+      for (int k = 0; k < 4; k++)
+         vbs_vertex(m0, 384 + 4 * cell + k, quad[k][0], quad[k][1], 0, cell);
+      static const uint32_t q[6] = { 0, 1, 2, 2, 1, 3 };
+      for (int k = 0; k < 6; k++)
+         ((uint32_t *)m2)[6 * cell + k] = 4 * cell + q[k];
+   }
+   for (int v = 0; v < nv; v++) {
+      /* One value per cell (the flat input comes from either triangle's
+       * provoking vertex), different for the two vertex ranges.
+       */
+      const int cell = v < 384 ? v / 6 : (v - 384) / 4 + VBS_CELLS;
+      const uint8_t e[4] = { 0, 0, vbs_b(cell), 0 };
+      memcpy((uint8_t *)mx + 16 * v, e, 4);
+   }
+   /* Instance i: offset i cells to the right of cell 32 for i in 1..8
+    * (instance 0: none), alpha vbs_a(i).
+    */
+   for (int i = 0; i < 16; i++) {
+      uint8_t *p = (uint8_t *)mi + (size_t)i * VBS_STRIDE;
+      const float off[2] = { i >= 1 && i <= 8 ? 0.25f * (i - 1) : 0.0f, 0.0f };
+      memcpy(p + 8, off, 8);
+      const uint8_t a[4] = { 0, 0, 0, vbs_a(i) };
+      memcpy(p + 1020, a, 4);
+   }
+   /* Indirect: 8 VkDrawIndirectCommand for cells 40-47, then 8
+    * VkDrawIndexedIndirectCommand for cells 56-63.
+    */
+   uint32_t *ind = mind;
+   for (int k = 0; k < 8; k++) {
+      const uint32_t d[4] = { 6, 1, 6 * (40 + k), 0 };
+      memcpy(ind + 4 * k, d, 16);
+   }
+   uint32_t *ind2 = ind + 32;
+   for (int k = 0; k < 8; k++) {
+      const uint32_t d[5] = { 6, 1, 6 * (56 + k), 384, 0 };
+      memcpy(ind2 + 5 * k, d, 20);
+   }
+
+   VkShaderModule vs = make_shader(c, vbs_spv, sizeof(vbs_spv));
+   VkShaderModule fs = make_shader(c, vbsf_spv, sizeof(vbsf_spv));
+   VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+   VkPipelineLayout pl;
+   CHECK(vkCreatePipelineLayout(c->dev, &pli, NULL, &pl));
+   VkPipelineShaderStageCreateInfo st[2] = {
+      { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
+        VK_SHADER_STAGE_VERTEX_BIT, vs, "main", NULL },
+      { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0,
+        VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", NULL },
+   };
+   VkVertexInputBindingDescription vbd[3] = {
+      { 0, VBS_STRIDE, VK_VERTEX_INPUT_RATE_VERTEX },
+      { 1, VBS_STRIDE, VK_VERTEX_INPUT_RATE_INSTANCE },
+      { 2, 16, VK_VERTEX_INPUT_RATE_VERTEX },
+   };
+   VkVertexInputAttributeDescription va[5] = {
+      { 0, 0, VK_FORMAT_R32G32_SFLOAT, 0 },
+      { 1, 0, VK_FORMAT_R8G8B8A8_UNORM, 2044 },
+      { 2, 1, VK_FORMAT_R32G32_SFLOAT, 8 },
+      { 3, 1, VK_FORMAT_R8G8B8A8_UNORM, 1020 },
+      { 4, 2, VK_FORMAT_R8G8B8A8_UNORM, 0 },
+   };
+   VkPipelineVertexInputStateCreateInfo vi = {
+      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+   vi.vertexBindingDescriptionCount = 3;
+   vi.pVertexBindingDescriptions = vbd;
+   vi.vertexAttributeDescriptionCount = 5;
+   vi.pVertexAttributeDescriptions = va;
+   VkPipelineInputAssemblyStateCreateInfo ia = {
+      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+   ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   VkPipelineViewportStateCreateInfo vps = {
+      VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+   vps.viewportCount = 1;
+   vps.scissorCount = 1;
+   VkPipelineRasterizationStateCreateInfo rs = {
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+   rs.polygonMode = VK_POLYGON_MODE_FILL;
+   rs.cullMode = VK_CULL_MODE_NONE;
+   rs.lineWidth = 1.0f;
+   VkPipelineMultisampleStateCreateInfo ms = {
+      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+   ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+   VkPipelineColorBlendAttachmentState ba = { 0 };
+   ba.colorWriteMask = 0xf;
+   VkPipelineColorBlendStateCreateInfo cbs = {
+      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+   cbs.attachmentCount = 1;
+   cbs.pAttachments = &ba;
+   VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+   VkPipelineDynamicStateCreateInfo dsi = {
+      VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+   dsi.dynamicStateCount = 2;
+   dsi.pDynamicStates = dyn;
+   VkGraphicsPipelineCreateInfo pi = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+   pi.stageCount = 2;
+   pi.pStages = st;
+   pi.pVertexInputState = &vi;
+   pi.pInputAssemblyState = &ia;
+   pi.pViewportState = &vps;
+   pi.pRasterizationState = &rs;
+   pi.pMultisampleState = &ms;
+   pi.pColorBlendState = &cbs;
+   pi.pDynamicState = &dsi;
+   pi.layout = pl;
+   pi.renderPass = c->rp;
+   VkPipeline pipe;
+   CHECK(vkCreateGraphicsPipelines(c->dev, VK_NULL_HANDLE, 1, &pi, NULL, &pipe));
+
+   VkCommandBuffer cb = cmd_begin(c, t->pool, 0);
+   VkClearValue clear = { .color = { .float32 = { 0, 0, 0, 0 } } };
+   VkRenderPassBeginInfo rbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+   rbi.renderPass = c->rp;
+   rbi.framebuffer = t->fb;
+   rbi.renderArea.extent = (VkExtent2D) { VBS_W, VBS_W };
+   rbi.clearValueCount = 1;
+   rbi.pClearValues = &clear;
+   vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+   VkViewport vp = { 0, 0, VBS_W, VBS_W, 0, 1 };
+   VkRect2D sc = { { 0, 0 }, { VBS_W, VBS_W } };
+   vkCmdSetViewport(cb, 0, 1, &vp);
+   vkCmdSetScissor(cb, 0, 1, &sc);
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   VkBuffer bufs[3] = { vb0, vinst, vx };
+   VkDeviceSize offs[3] = { 0, 0, 0 };
+   vkCmdBindVertexBuffers(cb, 0, 3, bufs, offs);
+   vkCmdBindIndexBuffer(cb, ib, 0, VK_INDEX_TYPE_UINT32);
+   for (int cell = 0; cell < 16; cell++)
+      vkCmdDraw(cb, 6, 1, 6 * cell, 0);
+   for (int cell = 16; cell < 32; cell++)
+      vkCmdDrawIndexed(cb, 6, 1, 6 * cell, 384, 0);
+   vkCmdDraw(cb, 6, 8, 6 * 32, 1);
+   vkCmdDrawIndirect(cb, indirect, 0, 8, 16);
+   /* Binding 0 rebound: buffer 1 at two strides, the indices unchanged. */
+   VkDeviceSize off2 = 2 * VBS_STRIDE;
+   vkCmdBindVertexBuffers(cb, 0, 1, &vb0b, &off2);
+   for (int cell = 48; cell < 56; cell++)
+      vkCmdDraw(cb, 6, 1, 6 * cell, 0);
+   vkCmdBindVertexBuffers(cb, 0, 1, &vb0, offs);
+   vkCmdDrawIndexedIndirect(cb, indirect, 128, 8, 20);
+   vkCmdEndRenderPass(cb);
+   VkBufferImageCopy rg = { 0 };
+   rg.imageSubresource = (VkImageSubresourceLayers) { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+   rg.imageExtent = (VkExtent3D) { VBS_W, VBS_W, 1 };
+   vkCmdCopyImageToBuffer(cb, t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->rb,
+                          1, &rg);
+   CHECK(vkEndCommandBuffer(cb));
+   submit_wait(c, cb, VK_NULL_HANDLE);
+
+   int bad = 0;
+   for (int y = 0; y < VBS_W; y++) {
+      for (int x = 0; x < VBS_W; x++) {
+         const int cell = (y / 8) * 8 + x / 8;
+         int buf = cell >= 48 && cell < 56 ? 1 : 0;
+         int base_cell = cell, inst = 0, vtx;
+         if (cell >= 32 && cell < 40) {
+            base_cell = 32;
+            inst = cell - 32 + 1;
+         }
+         if ((cell >= 16 && cell < 32) || cell >= 56)
+            vtx = cell + VBS_CELLS;     /* the indexed vertex range */
+         else
+            vtx = base_cell;
+         const uint8_t want[4] = { vbs_r(buf, base_cell), vbs_g(buf, base_cell),
+                                   vbs_b(vtx), vbs_a(inst) };
+         const uint8_t *got = t->rbmap + 4 * (y * VBS_W + x);
+         if (memcmp(got, want, 4) != 0) {
+            if (bad < 8)
+               printf("vbstride: pixel %d,%d (cell %d): got %02x%02x%02x%02x "
+                      "want %02x%02x%02x%02x\n", x, y, cell, got[0], got[1],
+                      got[2], got[3], want[0], want[1], want[2], want[3]);
+            bad++;
+         }
+      }
+   }
+   printf("vbstride: %d of %d pixels wrong\n", bad, VBS_W * VBS_W);
+   /* Under a no-op shim nothing renders: the image only reports (the
+    * repacked contents are checked by G4VK_DEBUG=checkrepack).
+    */
+   if (getenv("VFY_IGNORE_IMAGE") != NULL && atoi(getenv("VFY_IGNORE_IMAGE")))
+      bad = 0;
+   vkDestroyPipeline(c->dev, pipe, NULL);
+   vkDestroyPipelineLayout(c->dev, pl, NULL);
+   vkDestroyShaderModule(c->dev, vs, NULL);
+   vkDestroyShaderModule(c->dev, fs, NULL);
+   VkBuffer all[6] = { vb0, vb0b, vinst, vx, ib, indirect };
+   for (int i = 0; i < 6; i++) {
+      vkDestroyBuffer(c->dev, all[i], NULL);
+      vkFreeMemory(c->dev, mem[i], NULL);
+   }
+   target_destroy(t);
+   ctx_destroy(c);
+   return bad ? 1 : 0;
+}
 int
 main(int argc, char **argv)
 {
@@ -2501,6 +2780,8 @@ main(int argc, char **argv)
       return test_depthfilter();
    if (argc == 2 && !strcmp(argv[1], "views"))
       return test_views();
+   if (argc == 2 && !strcmp(argv[1], "vbstride"))
+      return test_vbstride();
    if (argc == 4 && !strcmp(argv[1], "pingpong"))
       return test_pingpong(atoi(argv[2]), atoi(argv[3]));
    if (argc >= 4 && !strcmp(argv[1], "wsi")) {

@@ -954,6 +954,9 @@ struct g4vk_attachment {
    VkResolveModeFlagBits resolve_mode;
 };
 
+/* maxMultiviewViewCount: a redirected depth layer per view. */
+#define G4VK_MAX_DS_REDIRECTS 6
+
 struct g4vk_rendering {
    bool active;
    VkRect2D area;
@@ -984,6 +987,17 @@ struct g4vk_rendering {
     * LOD / Minimum Array Element (computed depth refused: genX_draw.c).
     */
    bool ds_native_select;
+   /* Depth layers (ds.layer + layer offset) that application draws with a
+    * pixel shader computing depth render through a single-level,
+    * single-layer temporary instead (STATUS open item 16; genX_draw.c
+    * ds_redirect_begin): copied in before the first such draw, copied back
+    * when the rendering ends or suspends.  One per view at most.
+    */
+   uint32_t ds_redirect_count;
+   struct {
+      uint32_t layer;
+      struct g4vk_image *temp;
+   } ds_redirect[G4VK_MAX_DS_REDIRECTS];
    /* Sample count of the attachments (1 or 4).  A 4-sample rendering is
     * done at twice the width and height on the 2W x 2H surfaces of its
     * images (g4vk_image.c); width, height, area and every rectangle stay
@@ -1468,6 +1482,10 @@ struct g4vk_cmd_buffer {
     * copies), struct g4vk_bo *, released at reset.
     */
    struct util_dynarray temp_bos;
+   /* Internal images on temporaries (the layer-0 depth temporaries of
+    * genX_draw.c ds_redirect_begin), struct g4vk_image *, freed at reset.
+    */
+   struct util_dynarray temp_images;
 
    /* struct g4vk_segment: empty when the command buffer was never split
     * (one execbuf), else every segment including the first.
@@ -1797,6 +1815,16 @@ uint64_t g4vk_nir_vs_convergent_outputs(const struct nir_shader *nir);
 bool g4vk_nir_drop_vs_outputs(struct nir_shader *nir, uint64_t drop);
 bool g4vk_nir_flat_fs_inputs(struct nir_shader *nir, uint64_t flat);
 bool g4vk_nir_defer_loop_demotes(struct nir_shader *nir);
+
+/* g4vk_nir_flatten.c: control flow that fits the EU mask stacks (open item
+ * 17).  @level 1: if-conversion; 2: also state machines for the nodes that
+ * are too deep; 3: the whole entry point as one state machine.  Returns the
+ * number of state machines built.
+ */
+#define G4VK_FLATTEN_LEVELS 3
+unsigned g4vk_nir_flatten_cf(struct nir_shader *nir, unsigned level);
+void g4vk_nir_cf_depth(struct nir_shader *nir, unsigned *if_depth,
+                       unsigned *loop_depth);
 
 /* g4vk_nir_lower.c: returns NULL, or what the shader uses that is refused. */
 const char *g4vk_nir_lower_descriptors(struct nir_shader *nir,

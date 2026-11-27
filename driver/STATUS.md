@@ -208,7 +208,7 @@ Advertised: the extension, and the features `vulkanMemoryModel`,
 | Item | Status | Notes |
 |---|---|---|
 | Pipelines | implemented | common `vk_pipeline` on `vk_device_shader_ops` (`g4vk_shader.c`). A `vk_shader` keeps the lowered NIR, its binding map and a variant cache; VS, FS, CLIP and SF kernels are compiled by elk at draw time per key (crocus-style), cached per key, and live in their own BOs. No GS kernel: no Vulkan topology needs the Gen4 fixed-function GS. A pipeline without a fragment shader draws with an internal empty one |
-| Shader stages | VS + FS (+ compute on the CPU) | refused at creation (`VK_ERROR_FEATURE_NOT_PRESENT`): other stages, storage writes and atomics in VS/FS (`vertexPipelineStoresAndAtomics` and `fragmentStoresAndAtomics` are false), cube and multisampled storage images in VS/FS, dynamically indexed arrays of images or samplers, cull distances; texture operations listed under Textures. `bitCount` and `bitfieldReverse` are lowered to shifts and adds (`nir_lower_alu`): elk emits CBIT/BFREV, which Gen4 lacks (its generator asserts ver >= 7; GL never exposes them on Gen4-6), and does not run that pass itself; before M5b part 2 any VS/FS using them aborted. Elk never emits constant-data relocations here (`supports_shader_constants` is false on Gen4: constant arrays are lowered to scratch/uniform code), so non-constant indexing into constant arrays works. Since M6: `OpQuantizeToF16`, `packHalf2x16` and `unpackHalf2x16` are 32-bit integer code in VS/FS (`g4vk_nir_lower_half_floats`; elk emits F32TO16/F16TO32, Gen7+ only, and aborted); `EarlyFragmentTests` drops the `gl_FragDepth` write (the test uses the interpolated depth); a pixel shader computing depth into a depth array layer or mip level other than 0 is refused at draw time (it hangs the G45, see "Verification at M6"); a fragment input the VS does not write reads 0 (elk's Gen4 URB setup has no slot for it and asserted in `interp_reg`; `glsl.linkage.varying.rules.vertex_declare_fragment_use`); the SF URB entry may take the 5-bit field's 32 units (i965's table said 12, which crocus does not enforce; 15 vec4 varyings need 16, `pipeline.monolithic.max_varyings.*`); integer division and modulo are ALU code (`nir_lower_idiv`), not elk's Gen4 math-box INT_QUOTIENT/INT_REMAINDER sends, which gave wrong results (`value % pushC.bufferSize` in a SIMD16 FS loop: the uniform divisor went in as the first operand, every odd-x pixel wrong; `memory.pipeline_barrier.graphics.host_write_{uniform_buffer,uniform_texel_buffer,storage_texel_buffer}.*`, `all.1024_*`); `OpKill`/`OpTerminateInvocation` in a FS become demote plus a return that `nir_lower_returns` turns into loop exits (elk's Gen4 discard leaves the channel running and its HALT jumps only for a fully dead subspan, so `while (true) { discard; }` next to a returned pixel looped forever: a GPU hang, `graphicsfuzz.while-inside-switch`); demotes inside loops are collected into a flag and applied by one demote at the end of the shader (elk follows each demote with a HALT that, taken inside a loop, skips the WHILE and leaves the loop's entries on the EU mask stack: measured, after `glsl.discard.dynamic_loop_*` a few pixels of later control-flow shaders were wrong, `glsl.functions.control_flow.return_after_loop_sequence_fragment` and three `glsl.loops.*` cases, in every sweep, while passing alone); a VS/FS whose generated code nests IF deeper than 16 or loops deeper than 8 is refused (the EU's mask stacks hold 16 entries, deeper nesting needs an overflow system routine, PRM G45 Vol. 4; `do` pushes two entries. Measured: 36 nested loops hang the GPU, `graphicsfuzz.cov-dfdx-dfdy-after-nested-loops`. The scan walks the generated code, 8 bytes for a compacted instruction and 16 otherwise; under the shim it refuses 7 of the 757 `graphicsfuzz` cases (loop depths 10 to 36, and one at if depth 17, `cov-value-tracking-selection-dag-negation-clamp-loop`, which rendered correctly on the X200 before the refusal) and nothing in `glsl.*`) |
+| Shader stages | VS + FS (+ compute on the CPU) | refused at creation (`VK_ERROR_FEATURE_NOT_PRESENT`): other stages, storage writes and atomics in VS/FS (`vertexPipelineStoresAndAtomics` and `fragmentStoresAndAtomics` are false), cube and multisampled storage images in VS/FS, dynamically indexed arrays of images or samplers, cull distances; texture operations listed under Textures. `bitCount` and `bitfieldReverse` are lowered to shifts and adds (`nir_lower_alu`): elk emits CBIT/BFREV, which Gen4 lacks (its generator asserts ver >= 7; GL never exposes them on Gen4-6), and does not run that pass itself; before M5b part 2 any VS/FS using them aborted. Elk never emits constant-data relocations here (`supports_shader_constants` is false on Gen4: constant arrays are lowered to scratch/uniform code), so non-constant indexing into constant arrays works. Since M6: `OpQuantizeToF16`, `packHalf2x16` and `unpackHalf2x16` are 32-bit integer code in VS/FS (`g4vk_nir_lower_half_floats`; elk emits F32TO16/F16TO32, Gen7+ only, and aborted); `EarlyFragmentTests` drops the `gl_FragDepth` write (the test uses the interpolated depth); a pixel shader computing depth into a depth array layer or mip level other than 0 renders into a layer-0 temporary that is copied in and back (the direct form hangs the G45, see open item 16); a fragment input the VS does not write reads 0 (elk's Gen4 URB setup has no slot for it and asserted in `interp_reg`; `glsl.linkage.varying.rules.vertex_declare_fragment_use`); the SF URB entry may take the 5-bit field's 32 units (i965's table said 12, which crocus does not enforce; 15 vec4 varyings need 16, `pipeline.monolithic.max_varyings.*`); integer division and modulo are ALU code (`nir_lower_idiv`), not elk's Gen4 math-box INT_QUOTIENT/INT_REMAINDER sends, which gave wrong results (`value % pushC.bufferSize` in a SIMD16 FS loop: the uniform divisor went in as the first operand, every odd-x pixel wrong; `memory.pipeline_barrier.graphics.host_write_{uniform_buffer,uniform_texel_buffer,storage_texel_buffer}.*`, `all.1024_*`); `OpKill`/`OpTerminateInvocation` in a FS become demote plus a return that `nir_lower_returns` turns into loop exits (elk's Gen4 discard leaves the channel running and its HALT jumps only for a fully dead subspan, so `while (true) { discard; }` next to a returned pixel looped forever: a GPU hang, `graphicsfuzz.while-inside-switch`); demotes inside loops are collected into a flag and applied by one demote at the end of the shader (elk follows each demote with a HALT that, taken inside a loop, skips the WHILE and leaves the loop's entries on the EU mask stack: measured, after `glsl.discard.dynamic_loop_*` a few pixels of later control-flow shaders were wrong, `glsl.functions.control_flow.return_after_loop_sequence_fragment` and three `glsl.loops.*` cases, in every sweep, while passing alone); a VS/FS whose generated code nests IF deeper than 16 or loops deeper than 8 (the EU's mask stacks hold 16 entries, deeper nesting needs an overflow system routine, PRM G45 Vol. 4; `do` pushes two entries. Measured: 36 nested loops hang the GPU, `graphicsfuzz.cov-dfdx-dfdy-after-nested-loops`) is compiled again with its control flow flattened until it fits (open item 17). The scan walks the generated code, 8 bytes for a compacted instruction and 16 otherwise; before the flattening it refused 7 of the 757 `graphicsfuzz` cases under the shim (loop depths 10 to 36, and one at if depth 17) and nothing in `glsl.*` |
 | Shader built-ins | implemented | `gl_FragCoord` (pixel centre: elk's Gen4 payload is the pixel corner, so `nir_lower_wpos_center` runs after `elk_preprocess_nir`, which creates the `load_frag_coord` it rewrites; before M5a's fix it ran earlier, found nothing, and `gl_FragCoord.xy` read x.0, measured), `gl_FrontFacing`, `gl_PointCoord` (computed by the SF kernel: points are sprites with an upper-left origin and no texture-coordinate replacement; before M6 the SF key had no point sprite, the FS read an URB slot nobody set up, and `glsl.builtin_var.simple.pointcoord` failed), `gl_PointSize` (size 1 only: `largePoints` is not claimed), discard, derivatives, `gl_FragDepth`, flat/noperspective interpolation, `VertexIndex`/`InstanceIndex`/`BaseVertex`/`BaseInstance`/`DrawIndex`, `ViewIndex` (CURBE parameter `G4VK_PARAM_VIEW_INDEX`); `gl_SampleID`, `gl_SamplePosition`, `gl_SampleMaskIn`, `gl_SampleMask` and the interpolation functions (see "Multisampling") |
 | Clip distances | implemented | `gl_ClipDistance[8]` from the VS (`shaderClipDistance`, `maxClipDistances` 8): the CLIP kernel gets one user plane per element (`nr_userclip`), reads the distances from the VUE (`elk_clip_tri.c` load_clip_distance) and `UserClipDistanceClipTestEnableBitmask` selects them. elk's pre-Gen6 VS takes the outcodes from the register of the component-0 store only, so the compact array is rewritten as two whole vec4 outputs (`lower_clip_distance_vec4`). FS reads of `gl_ClipDistance` work. Cull distances: not claimed |
 | Push constants | implemented | 128 bytes; every uniform dword of a variant is a CURBE parameter `G4VK_PARAM_PUSH(offset)`. Dynamically indexed push constants in the VS are selected per component from all dword offsets (elk's vec4 `MOV_INDIRECT` is Gen6+) |
@@ -224,7 +224,7 @@ Advertised: the extension, and the features `vulkanMemoryModel`,
 | Depth/stencil tests | implemented | `COLOR_CALC_STATE` depth test/write/compare, two-sided stencil (ops, compare, masks, reference); the WM key's `iz_lookup` set as crocus. Depth bounds test refused (`depthBounds` not claimed) |
 | Colour attachments | implemented, up to 8 | FS binding-table entries 0..n-1 are the render targets (elk's RT write index), n taken from the FS output variables; null surfaces for unused slots |
 | Blending | implemented | all core blend factors and ops including the dual-source factors (`dualSrcBlend`, one dual-source target: G45 has the dual-source RT write, crocus `verx10 >= 45`); colour write masks per attachment (SURFACE_STATE write disables, A = 8, R = 4, G = 2, B = 1). No per-attachment blend state on Gen4 (factors and functions are global in `COLOR_CALC_STATE`; only the enable and the write mask are per RT), so `independentBlend` is false. Advanced ops refused. Logic ops: `logicOp` not claimed, see Features |
-| Vertex input | implemented | per-vertex and per-instance (divisor 1) bindings, any format with an ISL vertex-fetch format, up to 16 bindings and 16 attributes. Draw parameters through crocus's two extra elements (VID/IID plus a draw-parameter buffer in vertex buffer 16). `VERTEX_BUFFER_STATE.MaxIndex` is the last index whose every attribute of the binding lies inside the bound range, so out-of-range fetches return zero (robustBufferAccess; buffers of one element are unchecked, PRM V2). Stride above 2047 refused (U11 pitch, see Limits) |
+| Vertex input | implemented | per-vertex and per-instance (divisor 1) bindings, any format with an ISL vertex-fetch format, up to 16 bindings and 16 attributes. Draw parameters through crocus's two extra elements (VID/IID plus a draw-parameter buffer in vertex buffer 16). `VERTEX_BUFFER_STATE.MaxIndex` is the last index whose every attribute of the binding lies inside the bound range, so out-of-range fetches return zero (robustBufferAccess; buffers of one element are unchecked, PRM V2). Stride 2048 (above the U11 pitch): repacked per draw on the CPU, see Limits and open item 12 |
 | Index buffers | implemented | UINT16/UINT32, primitive restart via cut index |
 | Indirect draws | implemented | `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect` and the `KHR_draw_indirect_count` variants, see "Indirect draws" |
 | Dynamic rendering, render passes | implemented | up to 8 colour attachments (1 or 4 samples) plus a packed depth/stencil attachment (depth and stencil the same image subresource: Gen4 has packed depth/stencil only), at any level and layer (G45's `3DSTATE_DEPTH_BUFFER` LOD and Minimum Array Element; docs/research/07 D4 is 965-only); faces of a cube image with the Gen4 cube layout (single-image surface plus tile X/Y offsets; for depth, Depth Coordinate Offset when 8-aligned, else the drawing-rectangle origin). Layered framebuffers: draws go to the base layer (no `gl_Layer` without a GS), clears to every layer. 2D/2D-array views of 3D images (maintenance1): the slice is the render target's Minimum Array Element of the 3D surface, as the blits to 3D images do. Colour resolve attachments (AVERAGE; SAMPLE_ZERO for integer formats) are draws at the end of the pass (not when it suspends); depth/stencil resolves need VK_KHR_depth_stencil_resolve (not exposed) and are refused |
@@ -436,7 +436,7 @@ under-claims marked as such.
 | maxMultiviewViewCount | 6 | implemented | per-view replay |
 | maxClipDistances, maxCombinedClipAndCullDistances | 8 | implemented, except with more than 13 generic VS outputs (open item 20) | CLIP kernel |
 | maxDrawIndirectCount | 65535 | implemented | CPU-patched draws |
-| maxVertexInputBindingStride | 2048 | claimed, not implemented (open item) | the spec minimum is 2048 but `VERTEX_BUFFER_STATE.BufferPitch` is U11 (max 2047). Strides up to 2047 work; 2048 is refused at draw time |
+| maxVertexInputBindingStride | 2048 | implemented (emulated, host-verified only) | `VERTEX_BUFFER_STATE.BufferPitch` is U11 (max 2047): strides up to 2047 native; a stride-2048 binding is repacked per draw on the CPU into a temporary of a legal stride (open item 12) |
 | maxTexelBufferElements | 65536 | implemented (uniform texel buffers) | native (buffer surfaces) |
 | maxViewportDimensions, maxFramebufferWidth/Height, attachment maxExtent | 4096 | implemented (reporting) | native; capped by the (-8192, 8191) viewport bounds range |
 | Image extents: maxImageDimension2D 4096 (images that can be multisampled; see Multisampling), 8192 for 1D, cube and the 2D images that cannot; 2048 (3D), 512 layers | as listed | implemented | native |
@@ -573,18 +573,66 @@ requirements), with the planned route. Closed items keep their number.
     coordinates mapped onto the cube surface layout. Refused at pipeline
     creation. Route: the face-coordinate code of the cube
     `textureQueryLod` emulation, then `ld` with the face as the layer.
-12. `maxVertexInputBindingStride` 2048 (one byte above the hardware pitch
-    field). Kept as a draw-time refusal: a repacking path would need a CPU
-    scan of the vertex range of every draw.
+12. (closed after the performance milestone, host-verified only:
+    `maxVertexInputBindingStride` 2048, one byte above the U11
+    `VERTEX_BUFFER_STATE.BufferPitch`.) A binding of stride 2048 that a
+    draw reads is repacked per draw by a CPU job into a temporary buffer
+    of a legal stride (`vb_repack`, genX_draw.c): the binding's attributes
+    packed at 4-byte aligned offsets, row r of the temporary = index r of
+    the source, so indices, `gl_VertexIndex`, instancing and the draw
+    parameters are unchanged; rows copied: the vertex range of a
+    non-indexed draw, the instance range of a per-instance binding, the
+    index range scanned from the index buffer at submit time (restart
+    indices skipped) for an indexed draw, every row of the bound range for
+    indirect draws. `MaxIndex` (robustBufferAccess) is computed from the
+    temporary exactly as from the source. The draw after a repacked one
+    runs every dirty group (the batch holds the temporary's state).
+    `G4VK_DEBUG=checkrepack` compares every fetched attribute of the
+    temporary with the source on the CPU and logs the counts. Cost: one
+    batch split and one CPU copy per such draw. No dEQP-VK case of the
+    vk-main list reaches a stride above 2047 with the extensions exposed
+    (the only one, `pipeline.*.extended_dynamic_state.*large_stride*`,
+    needs VK_EXT_extended_dynamic_state); covered by `perfvfy vbstride`
+    (non-indexed, indexed with first index and vertex offset, instanced
+    with a per-instance stride-2048 binding and a first instance,
+    indirect, indexed indirect, rebinding at an offset). Host evidence and
+    hardware list: "Gap closure (gap-misc)" below.
 13. Cube-map edge filtering artefacts (suspected hardware limitation, see
     Textures); not fixable by claim changes.
 14. Storage access from VS/FS is read-only; stores and atomics there are
     optional features (`vertexPipelineStoresAndAtomics`,
     `fragmentStoresAndAtomics`) and not claimed.
 15. (closed in M6: `textureCompressionBC`, BC6H/BC7 decoded on the CPU.)
-16. An application pixel shader computing depth into a depth array layer
-    or mip level other than 0 is refused at draw time (`emit_wm_unit`).
-    Measured to hang (M6, `renderpass2.suballocation.low_resolution_z.
+16. (closed after the performance milestone, host-verified only: the
+    fallback below.) An application pixel shader computing depth into a
+    depth array layer or mip level other than 0 renders into a layer-0
+    temporary instead (`ds_redirect_begin`, genX_draw.c): at the first such
+    draw of a rendering, the attachment's level and layer (per view in
+    multiview) is copied into a single-level, single-layer depth/stencil
+    temporary of the level's size (render area; depth, and stencil when the
+    rendering has it; 4-sample attachments as their 2W x 2H surface)
+    through the depth/stencil copy path (ds_read + ds_write and the stencil
+    bit-plane passes, which run in every hardware sweep without a hang),
+    every later draw and clear of that layer in the rendering goes to the
+    temporary, and the rendering's end or suspension copies it back (a
+    resumed rendering redirects again). Load-op clears happen in the real
+    layer before the copy; `vkCmdClearAttachments` after it clears the
+    temporary; null render targets of such a draw take the temporary's
+    size, LOD 0 and element 0 like the depth buffer (validator S-11; before
+    the fix a draw without a colour target paired a null surface at element
+    1 with the temporary). Input-attachment reads of the depth attachment read the real
+    layer, which equals the temporary while depth writes are off (the only
+    way a pass may read the depth attachment it renders to). Faces of a
+    cube-layout image are reached through tile offsets, not Minimum Array
+    Element, and stay direct. Cost: two depth copies (and with stencil 9
+    passes each way) per rendering and redirected layer. The refusal in
+    `emit_wm_unit` stays as the safety net for a draw that was not
+    redirected; `G4VK_DEBUG=xdepthlayer` draws directly (the experiment of
+    `driver/tools/depthlayer`, below). Validator: U-16 sees the fallback as
+    computed depth at element 0 (clean) and the copies as internal depth
+    writes (`draw:internal`); the direct form stays HANG-class
+    (`g4val-rules`: "U-16 direct HANG, fallback clean").
+    History. Measured to hang (M6, `renderpass2.suballocation.low_resolution_z.
     fuzz.4`, GPU HANG ecode 4:1:fdfffffd, the 3DPRIMITIVE never retires):
     an application FS writing `gl_FragDepth` and a colour output, into
     Minimum Array Element 1 of a 1024x1024, 3-layer D24S8 image. It still
@@ -607,16 +655,43 @@ requirements), with the planned route. Closed items keep their number.
     render-area and attachment geometry) and no measurement that separates
     them. Validator: rule U-16 reports both; the internal path is waived
     by test case in `driver/ci/g4val-waivers.txt` until the driver hooks
-    (P6) annotate internal draws (`draw:internal`). Route: a minimal draw
-    to isolate it (each of those differences in turn), else render such
-    draws into a temporary single-layer depth surface and copy it back.
-17. Shaders whose generated code nests IF deeper than 16 or loops deeper
-    than 8 are refused (VS/FS): the EU's mask stacks hold 16 entries and
-    deeper nesting needs a mask-stack overflow system routine (PRM G45
-    Vol. 4), which the driver does not provide; without one, deep nesting
-    hung the GPU (see "Shader stages" under Graphics). Route: a system
-    routine at STATE_SIP that spills the stacks to scratch, or flattening
-    the innermost control flow in NIR.
+    (P6) annotate internal draws (`draw:internal`). Experiment to isolate
+    the difference (not yet run on the X200s): `driver/tools/depthlayer`
+    (`run.sh --direct`, one case per process under the watchdog sysctls,
+    about 10 minutes for both passes): the hang reference (D24S8 1024^2 x
+    3, layer 1, colour target, FS colour + depth), layer 0, without a
+    colour target, a colour target with an FS without colour output, an
+    FS colour output without a target, 64x64, a 256x192 render area, layer
+    2, D32_SFLOAT, D16_UNORM, LOD 1 with and without a colour target, and
+    depth compare LESS.
+17. (closed after the performance milestone, host-verified only.) VS/FS
+    whose generated code nests IF deeper than 16 or loops deeper than 8
+    (the EU mask stacks; deeper nesting needs an overflow system routine,
+    PRM G45 Vol. 4, and hung the GPU) are compiled again with their control
+    flow flattened in NIR (`g4vk_nir_flatten.c`), at increasing levels until
+    the nesting measured on the generated EU code fits (`variant_get`):
+    1. if-conversion: every IF without loops, jumps or stores becomes
+       selects (`nir_opt_peephole_select` without a size limit; demotes
+       become conditional, texture fetches and loads run on both sides);
+    2. state machines: every loop at loop depth 8 that contains a loop, and
+       every IF at IF depth 14 that nests deeper, becomes one dispatch loop
+       (`loop { if (st == 0) { block 0; st = next } ... if (st >= exit)
+       break; }`, breaks and continues of outer loops taken after it); in
+       fragment shaders the block after a node containing a loop, and the
+       first block of a loop containing a loop, wait until no invocation of
+       the thread is still inside (`vote_any` over the state range), which
+       keeps the SIMT order of the structured program for derivatives;
+    3. last resort, correct for every structured shader and slow: the whole
+       entry point as one dispatch loop (one loop and one IF level of its
+       own).
+    A shader still too deep at level 3 is refused (not reached by any case
+    known). Cost: only shaders that did not fit pay; the dispatch loop
+    tests each basic block's state once per iteration. `G4VK_DEBUG=flattencf`
+    (`G4VK_FLATTEN` = 1..3, default 3) forces a level for every variant
+    (test switch); counter `cf_flattened` (G4VK_PERF); `G4VK_DEBUG=cfnote`
+    prints one line per flattened variant (stage, nesting before, level,
+    nesting after). Host evidence and hardware list: "Gap closure
+    (gap-misc)" below.
 18. (closed after the performance milestone, verified on the X200s; see
     "Verification after the performance milestone".) UBO and
     storage-buffer reads of the FS at a dynamic offset fetched 16 bytes
@@ -2912,11 +2987,16 @@ changes no driver behaviour. Run by `toolchain\run.ps1 -Action simtest`.
   divergent loops at depth 9, and the sin/cos argument reduction above
   2^20 (no model fits; replays below 2^20 only).
 
-* Open item (from the probes): elk's `isinf`/`isnan`/`==` lowering gives
-  `isinf(+-inf) == false`, `isnan(+-inf) == true` and `inf == inf` false on
-  hardware. Vulkan 1.1 without `shaderSignedZeroInfNanPreserve` does not
-  require infinities to be preserved, so no driver change was made; listed
-  as upstream candidate 12 in `docs/research/08-upstream-bug-candidates.md`.
+* Accepted behaviour (owner's ruling 2026-11-26: same behaviour as
+  crocus): elk's `isinf`/`isnan`/`==` lowering gives `isinf(+-inf) ==
+  false`, `isnan(+-inf) == true` and `inf == inf` false on hardware (`cmp.z`
+  of equal infinities is false on GM45, measured by the probes). crocus
+  uses the same compiler and behaves the same on G4x; Vulkan 1.1 without
+  `shaderSignedZeroInfNanPreserve` (not claimed) does not require
+  infinities to be preserved. No driver change. Upstream candidate 12 in
+  `docs/research/08-upstream-bug-candidates.md` stays for the owner to
+  report or not.
+
 ## Buffer reads at the end of a range (open items 18 and 19)
 
 What each path of a UBO or storage-buffer read in the VS and FS can reach,
@@ -3147,3 +3227,113 @@ recorded once and submitted many times (vkmark), `draw_ns` is folded in at
 every submission and includes the first-draw variant compiles (vkmark
 phong: 3.8 ms "per draw", the 11 ms of compiles over three command
 buffers), so it does not measure per-frame work there.
+## Gap closure (gap-misc): open items 12, 16, 17 (host-verified only)
+
+Not run on the X200s yet. Commits: 701a422 (item 17), f9ff5ec (item 12),
+2f344ac (item 16), 75c4abb (validator tiers), 67cf41a (`cfnote`), and
+5892405 (the simulator tests below), the fix of the null render target of
+a redirected draw (S-11, below). The two intermediate commits 701a422 and
+f9ff5ec were each built on their own (exit 0, 0 warnings in
+`vulkan_gen4`); they were not squashed. Every result below was taken in
+one lock hold with a build of this tree and the driver hash checked
+against the worktree (g4vk-00b9e4df5eaf for the final runs).
+
+Host evidence:
+
+* Build: 0 warnings in `vulkan_gen4`. `simtest`: PASS, 933 results
+  (default, with the 7 gf- tests; 926 before them), and 926 with `G4VK_DEBUG=flattencf` at each of
+  `G4VK_FLATTEN` = 3, 2, 1 (every variant of the corpus flattened at
+  that level, compared with lavapipe in g4sim).
+* Item 17, refused cases: the 139 dEQP-VK cases refused under the no-op
+  shim before (graphicsfuzz, the low_resolution_z groups) ran again: the
+  7 graphicsfuzz cases and `renderpass2.suballocation.low_resolution_z.
+  fuzz.4` compile and draw; 5 stay refused for fragment storage writes
+  (open item 14: `renderpass1...fuzz.15`, `renderpass{1,2}...
+  fragment_shader.{atomics,image_store}`). `G4VK_DEBUG=cfnote` on the 7
+  (IF / loop depth of the EU code; level; depth after):
+
+  | case | before | level | after |
+  |---|---|---|---|
+  | cov-dfdx-dfdy-after-nested-loops | 10 / 36 | 2 | 2 / 8 |
+  | cov-nested-loops-global-loop-counter-do-while-accumulate-float | 0 / 16 | 2 | 1 / 8 |
+  | cov-nested-loops-set-struct-data-verify-in-function | 12 / 35 | 2 | 1 / 8 |
+  | cov-optimize-phis-for | 1 / 11 | 2 | 0 / 8 |
+  | cov-scaled-number-nested-loops-array-access | 0 / 10 | 2 | 1 / 8 |
+  | cov-scaled-number-nested-loops | 1 / 10 | 2 | 1 / 8 |
+  | cov-value-tracking-selection-dag-negation-clamp-loop | 17 / 1 | 1 | 15 / 1 |
+
+* Item 17, simulator execution (g4sim against lavapipe, not only
+  compiled): the dEQP captures of `cov-dfdx-dfdy-after-nested-loops` and
+  `cov-nested-loops-set-struct-data-verify-in-function` replayed, 256 of
+  256 pixels the expected red, 0 errors; the other 5 read their constants
+  from a UBO, which tier 1 does not replay, so each of the 7 is also a
+  corpus test with the same GLSL and its buffers as push constants
+  (`sim/tests/shaders/gf-*.g4t`, written by `sim/gen-gf-tests.py`;
+  `cov-scaled-number-nested-loops-array-access` runs 6912 innermost
+  iterations per pixel and gets `step-limit: 50000000`, a key added to
+  `g4sim replay` and `run-corpus.py`). The new corpus cases nest IF 17, 20
+  and 32 deep (`cf-if17`, `cf-if20`, `cf-if32`, each also at forced
+  levels 1 and 2), loops 9, 12 and 36 deep (`cf-loop9`, `cf-loop12`,
+  `cf-loop36`), loops 9 with IF 17 (`cf-loop9-if17`) and a VS at IF 17
+  (`cf-vs-if17`). `simtest --filter '^(cf-|gf-)'` with cfnote: 23 results, all Pass (16 cf-, 7 gf-).
+* Item 12: `perfvfy vbstride` with `G4VK_DEBUG=checkrepack` (no-op shim):
+  87 repacks checked (stride 2048 -> 12; 16 or 640 rows; non-indexed,
+  indexed, instanced, indirect, offsets), 0 attribute mismatches, 0
+  nonzero tail bytes, exit 0; with `checkrepack,checkdirty` no message.
+  Under the validator shim: 65 captures, 58 draws, 0 findings.
+* Item 16: `depthlayer` all 14 cases run with 0 refusals under the no-op
+  shim (pixel values meaningless there). Validator (capture +
+  `g4vk-batchcheck print`): in the fallback the application draw renders
+  into the temporary at element 0 (hang-ref: draws 4-15 copy in, draw 16
+  is the application draw, draw 18 the ds_write back into element 1;
+  d32: draw 6 application, draw 8 copy-back); the one U-16 occurrence of
+  each fallback case (hang-ref, lod1, nocolor, d32) is that copy-back
+  ds_write, the internal path of the other U-16 waivers. Without
+  annotations from the driver (P6) the stream does not tell it from an
+  application FS, so `driver/ci/g4val-waivers.txt` waives U-16 by case
+  for `depthlayer-*` and `renderpass2.suballocation.low_resolution_z.*`
+  (host-verified only). With `xdepthlayer` (direct) U-16 HANG at the
+  application draw (draw 3 or 4). `g4val-rules`: 92 passed, including
+  "U-16 direct HANG, fallback clean".
+* `validate.sh --tier quick` (modes A, B, E, N) with the new
+  `driver/ci/validate/quick.txt` entries (the 7 graphicsfuzz cases, the
+  low_resolution_z group of renderpass2, `perfvfy vbstride`, 7
+  `depthlayer` cases): CLEAN (296 workloads, 32349 dEQP cases, 102662 draws per mode; 0 findings above WARN outside the waivers, 19360 waived of which 36 the two new U-16 lines; A/B DATA 6 EQUAL 290, A/N DATA 5 EQUAL 291, every new workload EQUAL; 0 crashes). The first run found S-11 HANG in `depthlayer-nocolor`: the null render target of a redirected draw kept element 1 of the real attachment; fixed (genX_draw_bindings.c), then CLEAN. Mode A with `checkdirty`: CLEAN (0 findings above WARN, 0 crashes).
+
+Expected to pass on the X200s (host-verified only; the baseline
+`driver/ci/g4vk-gm45-fails.txt` still lists them and is to be edited
+after the hardware run): `dEQP-VK.graphicsfuzz.` +
+`cov-dfdx-dfdy-after-nested-loops`,
+`cov-nested-loops-global-loop-counter-do-while-accumulate-float`,
+`cov-nested-loops-set-struct-data-verify-in-function`,
+`cov-optimize-phis-for`, `cov-scaled-number-nested-loops-array-access`,
+`cov-scaled-number-nested-loops`,
+`cov-value-tracking-selection-dag-negation-clamp-loop`, and
+`dEQP-VK.renderpasses.renderpass2.suballocation.low_resolution_z.fuzz.4`.
+
+Not proven: everything on the GPU (the flattened code's timing, the
+redirected depth path, the repack on real memory); the cause of the
+direct-form hang of item 16 (the experiment separates the candidates).
+The cf corpus is simulator-only.
+
+Hardware list (about 30 minutes; `BASELINE=` a copy of the baseline):
+
+1. `hw-group.sh <out> "cfdeep=dEQP-VK\.graphicsfuzz\.cov-(dfdx-dfdy-after-nested-loops|nested-loops-global-loop-counter-do-while-accumulate-float|nested-loops-set-struct-data-verify-in-function|optimize-phis-for|scaled-number-nested-loops-array-access|scaled-number-nested-loops|value-tracking-selection-dag-negation-clamp-loop)"`:
+   7 Pass (7 "Fail" entries of the baseline become unexpected passes).
+   Hang risk: the flattened loops; fence: the watchdog of hw-group.sh,
+   and the GPU error state after the group.
+2. `hw-group.sh <out> "lowresz=dEQP-VK\.renderpasses\.renderpass2\.suballocation\.low_resolution_z\..*"`:
+   `fuzz.4` Pass (the measured hang of M6, now through the temporary),
+   the others as the baseline (`fragment_shader.atomics`, `image_store`
+   NotSupported/Fail as before). Hang risk: the redirect missing a draw;
+   fence: the refusal in `emit_wm_unit` stays behind it.
+3. `driver/tools/depthlayer`: `build.sh`, then `run.sh` (fallback, 14
+   cases, every one rc=0 and hangs unchanged), then `run.sh --direct`
+   (the experiment: hangs expected for some cases, one case per process,
+   under the watchdog sysctls; record which cases hang). About 10 minutes.
+4. `perfvfy vbstride` with `G4VK_DEBUG=checkrepack`: exit 0, every
+   checkrepack line with 0 mismatches. Hang risk: none known (native
+   stride of the temporary).
+
+After every step: `/sys/class/drm/card0/error` and `dmesg | grep 'GPU
+HANG'` (none expected except in step 3 `--direct`).

@@ -685,12 +685,25 @@ emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
           * G45 in a depth-only draw (measured; artifacts/m5a/hangs).
           */
          const struct g4vk_image *dsi = r->ds.image;
+         uint32_t ds_level = r->ds.level;
+         uint32_t ds_layer = r->ds.layer + r->layer_offset;
+         /* A depth layer redirected to its layer-0 temporary
+          * (ds_redirect_begin): the depth buffer is the temporary at level
+          * 0, element 0 (emit_framebuffer), and so is the null surface.
+          */
+         for (uint32_t d = 0; dsi != NULL && d < r->ds_redirect_count; d++) {
+            if (r->ds_redirect[d].layer == ds_layer) {
+               dsi = r->ds_redirect[d].temp;
+               ds_level = 0;
+               ds_layer = 0;
+               break;
+            }
+         }
          struct isl_surf face;
          uint64_t face_off;
          uint32_t fx, fy;
          if (dsi != NULL &&
-             face_image_surf(isl_dev, dsi, r->ds.level,
-                             r->ds.layer + r->layer_offset, &face,
+             face_image_surf(isl_dev, dsi, ds_level, ds_layer, &face,
                              &face_off, &fx, &fy)) {
             /* Depth on a cube face: a single-image 2D depth buffer at
              * the tile of the face, grown by the position of the face in
@@ -717,9 +730,8 @@ emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                                                 g4vk_rendering_scale(r),
                                                 MAX2(r->height, 1) *
                                                 g4vk_rendering_scale(r), 1),
-                                .levels = dsi ? r->ds.level : 0,
-                                .minimum_array_element = dsi ?
-                                   r->ds.layer + r->layer_offset : 0);
+                                .levels = dsi ? ds_level : 0,
+                                .minimum_array_element = dsi ? ds_layer : 0);
          }
          null_ss = ss_off[i];
          continue;
