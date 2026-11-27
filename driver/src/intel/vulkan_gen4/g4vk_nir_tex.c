@@ -35,6 +35,7 @@
 struct tex_emu {
    const struct elk_sampler_prog_key_data *key;
    const struct g4vk_tex_key *gk;
+   const struct g4vk_bind_map *map;   /* sampler_index -> key slot */
    bool vs;
    uint32_t default_samp;   /* sampler bits when the key has none */
    const char *error;
@@ -198,8 +199,8 @@ shadow_ref(nir_builder *b, const struct tex_emu *st, const nir_tex_instr *tex,
 static uint32_t
 sampler_bits(const struct tex_emu *st, const nir_tex_instr *tex)
 {
-   const uint32_t samp = tex->sampler_index < ELK_MAX_SAMPLERS ?
-                         st->gk->samp[tex->sampler_index] : 0;
+   const int slot = g4vk_sampler_key_slot(st->map, tex->sampler_index);
+   const uint32_t samp = slot >= 0 ? st->gk->samp[slot] : 0;
    return (samp & G4VK_TS_VALID) ? samp : st->default_samp;
 }
 
@@ -208,10 +209,10 @@ static const float *
 sampler_lod(const struct tex_emu *st, const nir_tex_instr *tex)
 {
    static const float defaults[3] = { 0.0f, -1000.0f, 1000.0f };
-   if (tex->sampler_index >= G4VK_MAX_STAGE_SAMPLERS ||
-       !(st->gk->samp[tex->sampler_index] & G4VK_TS_VALID))
+   const int slot = g4vk_sampler_key_slot(st->map, tex->sampler_index);
+   if (slot < 0 || !(st->gk->samp[slot] & G4VK_TS_VALID))
       return defaults;
-   return st->gk->lod[tex->sampler_index];
+   return st->gk->lod[slot];
 }
 
 static nir_def *
@@ -756,11 +757,13 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
 const char *
 g4vk_nir_lower_tex_emu(nir_shader *nir,
                        const struct elk_sampler_prog_key_data *key,
-                       const struct g4vk_tex_key *gk)
+                       const struct g4vk_tex_key *gk,
+                       const struct g4vk_bind_map *map)
 {
    struct tex_emu st = {
       .key = key,
       .gk = gk,
+      .map = map,
       .vs = nir->info.stage == MESA_SHADER_VERTEX,
    };
    bool progress = false;

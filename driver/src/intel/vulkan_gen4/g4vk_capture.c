@@ -480,7 +480,7 @@ emit_units(struct g4vk_cmd_buffer *cmd, struct util_dynarray *out, bool *oom,
       .urb_read_length = fs->num_varying_inputs * 2,
       .max_threads = devinfo->max_wm_threads,
       .binding_table_entries = MIN2(b->fs_bt_count, 255),
-      .sampler_count = DIV_ROUND_UP(ds->fs->bind.sampler_count, 4),
+      .sampler_count = DIV_ROUND_UP(MIN2(ds->fs->bind.sampler_count, 16), 4),
       .scratch_per_thread = p->fs->scratch_bo != NULL ?
                             p->fs->scratch_per_thread : 0,
       .ksp0_simd_width = ksp0,

@@ -1365,7 +1365,10 @@ emit_wm_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          wm.FloatingPointMode = FLOATING_POINT_MODE_Alternate;
       wm.BindingTableEntryCount = MIN2(b->fs_bt_count, 255);
       if (ds->fs->bind.sampler_count > 0) {
-         wm.SamplerCount = DIV_ROUND_UP(ds->fs->bind.sampler_count, 4);
+         /* A prefetch hint, [0,4] groups of 4; entries from 16 on are
+          * reached through the message header (driver/patches/0005).
+          */
+         wm.SamplerCount = DIV_ROUND_UP(MIN2(ds->fs->bind.sampler_count, 16), 4);
          wm.SamplerStatePointer = g4vk_state_addr(cmd, b->fs_samp);
       }
       wm.MaximumNumberofThreads = devinfo->max_wm_threads - 1;

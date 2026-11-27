@@ -311,11 +311,14 @@ image and the index of their sampler in the stage's SAMPLER_STATE array
 (one entry per (set, binding, element) and texture dimensionality class,
 cube, 1D or other, since M7a: the cube and 1D address-mode overrides of
 `emit_samplers` then apply only to the lookups of that class, so a sampler
-shared by a cube and a 2D lookup takes two entries; at most 16 entries,
-the sampler index is 4 bits, and a stage with more (sampler, class) pairs
-is refused at pipeline creation). Push constants are not in the binding table (CURBE). The VS gets a
+shared by a cube and a 2D lookup takes two entries; at most 64 entries:
+the descriptor's sampler index is 4 bits, and entries from 16 on are
+selected through the sampling message header's Sampler State Pointer,
+driver/patches/0005, gap-rest2 round; the entries of one sampler share a
+key slot, at most 16 samplers per stage as `maxPerStageDescriptorSamplers`). Push constants are not in the binding table (CURBE). The VS gets a
 SAMPLER_STATE pointer but `SamplerCount` 0 (crocus leaves it 0 on Gen4);
-the WM gets `SamplerCount` = ceil(n/4).
+the WM gets `SamplerCount` = ceil(min(n, 16)/4), a prefetch hint of at most
+four groups.
 
 Pre-packed state (performance package D): `vkCreateImageView` packs the
 SURFACE_STATE of the view as a sampled image (views with `SAMPLED` usage)
@@ -2703,7 +2706,8 @@ Not run on the X200s yet. Every item below is host-verified only.
 * Timeline semaphores: tried and withdrawn (crash under the shim with
   compute work in deferred submit mode); see the "Object" table.
 * Hidden gaps:
-  * (a) More than 16 (sampler, class) pairs in one stage: still refused.
+  * (a) More than 16 (sampler, class) pairs in one stage: still refused
+    (lifted in the gap-rest2 round).
     Lookups without a sampler (`texelFetch`, `textureSize`) take one
     internal SAMPLER_STATE, which the PRM does not need (Vol 4 s.4.8.1.1:
     Sampler Index is ignored for `ld` and `resinfo`); reusing entry 0
@@ -2795,6 +2799,32 @@ Not run on the X200s yet. Every item below is host-verified only.
   them were Fail before (the baseline entries, waiver W-H1). Expected on
   hardware: those 88 baseline entries become NotSupported; the compute
   `3d_image` cases that passed on the CPU path are NotSupported as well.
+* More than 16 (sampler, class) pairs per stage: implemented. Up to 64
+  SAMPLER_STATE entries per stage (16 samplers, each with the cube, 1D
+  and other classes, plus the internal entry of `texelFetch` /
+  `textureSize`: 49 in the worst case). The descriptor's Sampler Index is
+  4 bits; elk patch `driver/patches/0005` writes the message header
+  explicitly for a sample message with an index above 15 and adds
+  16 * (index / 16) entries to its Sampler State Pointer (M0.3 31:5,
+  copied from g0.3, which holds the unit's pointer: G45 PRM Vol 4
+  4.8.1.2, Vol 2 R0.3), as elk already did for Haswell; `ld` and
+  `resinfo` ignore the sampler state. The per-sampler parts of the
+  variant key (integer border colours, emulated texture state, LOD
+  range, unnormalized coordinates) are indexed by a key slot, one per
+  (set, binding, element), shared by the entries of its classes and
+  kept in bits 15:8 of the entry's flags. `SamplerCount` is clamped to 4
+  groups (a prefetch hint). `perfvfy samplers`: 16 samplers (filters,
+  LOD ranges, edge/border address modes and border colours differing
+  per sampler) with a 2D, a 1D and a cube image each, plus a texel fetch,
+  in one FS and in one VS: lavapipe 0 of 64 pixels wrong in both; under
+  the shim both pipelines build and submit (FS SIMD16, 470 instructions,
+  `add(1) m2.3 g0.3 0x100` before the lookups of entries 16..31 in the
+  disassembly). dEQP under the shim (`binding_model.*` 1/40,
+  `pipeline.monolithic.{sampler,image}.*` 1/16, `texture.*` 1/16, 24420
+  cases): no crash, no timeout, no sampler refusal. Unproven without
+  hardware: that the G45 sampler honours the header pointer (a wrong
+  pointer reads the wrong SAMPLER_STATE; no hang expected). g4val sees
+  only the first 16 entries of such a stage.
 
 ## g4sim (host EU simulator), tier 1
 

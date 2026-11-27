@@ -74,10 +74,17 @@ texture_key(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       key_tex->swizzles[index] = vkey->swizzle;
       gk->tex[index] |= emu ? vkey->tex_emu : vkey->tex;
    }
-   /* Samplers with unnormalized coordinates (see g4vk_shader.c). */
-   for (uint32_t i = 0; i < map->sampler_count && i < 32; i++) {
-      if (map->samplers[i].set == G4VK_BIND_SET_INTERNAL)
+   /* Per sampler, by key slot (the entries of one sampler for several
+    * dimensionality classes share it): unnormalized coordinates (see
+    * g4vk_shader.c), the emulation state and integer border colours.
+    */
+   uint32_t done = 0;
+   for (uint32_t i = 0; i < map->sampler_count; i++) {
+      const int slot = g4vk_sampler_key_slot(map, i);
+      if (map->samplers[i].set == G4VK_BIND_SET_INTERNAL || slot < 0 ||
+          (done & (1u << slot)))
          continue;
+      done |= 1u << slot;
       const struct g4vk_descriptor *d =
          lookup_descriptor(cmd, ds->desc, &map->samplers[i], NULL);
       if (d == NULL)
@@ -88,15 +95,13 @@ texture_key(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       struct g4vk_sampler_key tmp;
       const struct g4vk_sampler_key *sk = sampler_key(s, &tmp);
       if (sk->unnormalized)
-         key_tex->gather_channel_quirk_mask |= 1u << i;
-      if (emu && i < ELK_MAX_SAMPLERS) {
-         gk->samp[i] |= sk->ts;
-         if (i < G4VK_MAX_STAGE_SAMPLERS)
-            memcpy(gk->lod[i], sk->lod, sizeof(gk->lod[i]));
+         key_tex->gather_channel_quirk_mask |= 1u << slot;
+      if (emu) {
+         gk->samp[slot] |= sk->ts;
+         memcpy(gk->lod[slot], sk->lod, sizeof(gk->lod[slot]));
       }
       /* Integer border colours, substituted in the shader. */
-      if (sk->ib != 0 && i < ELK_MAX_SAMPLERS)
-         gk->samp[i] |= sk->ib;
+      gk->samp[slot] |= sk->ib;
    }
    return true;
 }
@@ -484,7 +489,7 @@ shader_reads_descriptors(const struct g4vk_shader *shader)
           map->surfaces[i].kind == G4VK_BIND_INPUT_ATTACHMENT)
          return true;
    }
-   for (uint32_t i = 0; i < map->sampler_count && i < 32; i++) {
+   for (uint32_t i = 0; i < map->sampler_count; i++) {
       if (map->samplers[i].set != G4VK_BIND_SET_INTERNAL)
          return true;
    }
@@ -535,9 +540,14 @@ desc_words(const struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          }
          w[(*n)++] = word;
       }
-      for (uint32_t i = 0; i < map->sampler_count && i < 32; i++) {
-         if (map->samplers[i].set == G4VK_BIND_SET_INTERNAL)
+      /* One word per sampler (its entries share the key slot). */
+      uint32_t done = 0;
+      for (uint32_t i = 0; i < map->sampler_count; i++) {
+         const int slot = g4vk_sampler_key_slot(map, i);
+         if (map->samplers[i].set == G4VK_BIND_SET_INTERNAL || slot < 0 ||
+             (done & (1u << slot)))
             continue;
+         done |= 1u << slot;
          const struct g4vk_descriptor *d =
             peek_descriptor(ds->desc, &map->samplers[i]);
          if (d == NULL || *n >= G4VK_PROG_DESC_WORDS)

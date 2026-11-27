@@ -118,7 +118,7 @@ map_add(struct lower_state *st, enum g4vk_bind_kind kind, uint32_t set,
 
    if (*n + count > max) {
       st->error = kind == G4VK_BIND_SAMPLER ?
-                  "more than 16 samplers in one stage" :
+                  "more SAMPLER_STATE entries than one stage supports" :
                   "more binding-table entries than one stage supports";
       return -1;
    }
@@ -136,6 +136,9 @@ map_add(struct lower_state *st, enum g4vk_bind_kind kind, uint32_t set,
          .set = set,
          .binding = binding,
          .element = element + c,
+         /* (Only the internal sampler comes through here: no key slot.) */
+         .flags = kind == G4VK_BIND_SAMPLER ?
+                  G4VK_SAMPLER_SLOT_NONE << G4VK_SAMPLER_SLOT_SHIFT : 0,
       };
    }
    return first;
@@ -682,7 +685,10 @@ lower_tex(nir_tex_instr *tex, struct lower_state *st)
        * and 1D address-mode overrides (genX_draw.c emit_samplers) apply
        * only to the lookups of that class, so a sampler shared by a cube
        * (or 1D) and a 2D lookup takes two entries.  Not map_add, which
-       * matches (set, binding, element) only.
+       * matches (set, binding, element) only.  The entries of one sampler
+       * share its key slot.  Entries from 16 on are selected through the
+       * message header (driver/patches/0005), so the 16 samplers of
+       * maxPerStageDescriptorSamplers fit with every class each.
        */
       const uint32_t used =
          tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? G4VK_SAMPLER_USED_CUBE :
@@ -690,19 +696,32 @@ lower_tex(nir_tex_instr *tex, struct lower_state *st)
                                                    G4VK_SAMPLER_USED_OTHER;
       struct g4vk_bind_map *map = st->map;
       int s = -1;
+      uint32_t slot = G4VK_SAMPLER_SLOT_NONE, slots = 0;
       for (uint32_t i = 0; i < map->sampler_count; i++) {
          const struct g4vk_bind_entry *e = &map->samplers[i];
-         if (e->kind == G4VK_BIND_SAMPLER && e->set == set &&
-             e->binding == binding && e->element == element &&
-             e->flags == used) {
-            s = i;
-            break;
+         if (e->kind != G4VK_BIND_SAMPLER || e->set == G4VK_BIND_SET_INTERNAL)
+            continue;
+         const uint32_t es = (e->flags >> G4VK_SAMPLER_SLOT_SHIFT) & 0xffu;
+         slots = MAX2(slots, es + 1);
+         if (e->set == set && e->binding == binding && e->element == element) {
+            slot = es;
+            if ((e->flags & G4VK_SAMPLER_USED_MASK) == used) {
+               s = i;
+               break;
+            }
          }
       }
       if (s < 0) {
+         if (slot == G4VK_SAMPLER_SLOT_NONE) {
+            if (slots >= G4VK_MAX_SAMPLER_SLOTS) {
+               st->error = "more than 16 samplers in one stage";
+               return false;
+            }
+            slot = slots;
+         }
          if (map->sampler_count >= G4VK_MAX_STAGE_SAMPLERS) {
-            st->error = "more than 16 (sampler, texture dimensionality) "
-                        "pairs in one stage";
+            st->error = "more (sampler, texture dimensionality) pairs in "
+                        "one stage than SAMPLER_STATE entries";
             return false;
          }
          s = map->sampler_count++;
@@ -711,7 +730,7 @@ lower_tex(nir_tex_instr *tex, struct lower_state *st)
             .set = set,
             .binding = binding,
             .element = element,
-            .flags = used,
+            .flags = used | slot << G4VK_SAMPLER_SLOT_SHIFT,
          };
       }
       tex->sampler_index = s;

@@ -226,7 +226,18 @@ struct g4vk_variant {
  * first and must stay below 32.
  */
 #define G4VK_MAX_STAGE_SURFACES  64
-#define G4VK_MAX_STAGE_SAMPLERS  16   /* 4-bit sampler index */
+/* SAMPLER_STATE entries of a stage: one per (sampler, dimensionality class)
+ * plus the internal one, at most 16 * 3 + 1 within the claimed
+ * maxPerStageDescriptorSamplers of 16.  The message's Sampler Index has 4
+ * bits; entries from 16 on are reached through the header's Sampler State
+ * Pointer (driver/patches/0005).
+ */
+#define G4VK_MAX_STAGE_SAMPLERS  64
+/* Samplers of the application in one stage (maxPerStageDescriptorSamplers):
+ * the slots of the per-sampler variant key (g4vk_tex_key samp/lod and the
+ * unnormalized mask), shared by the entries of one sampler.
+ */
+#define G4VK_MAX_SAMPLER_SLOTS   16
 
 enum g4vk_bind_kind {
    G4VK_BIND_TEXTURE,
@@ -259,6 +270,13 @@ enum g4vk_bind_kind {
 #define G4VK_SAMPLER_USED_CUBE   (1u << 0)
 #define G4VK_SAMPLER_USED_1D     (1u << 1)
 #define G4VK_SAMPLER_USED_OTHER  (1u << 2)
+#define G4VK_SAMPLER_USED_MASK   0x7u
+/* Bits 15:8 of a sampler entry's flags: its key slot (first-use order of
+ * the application's samplers, < G4VK_MAX_SAMPLER_SLOTS), or
+ * G4VK_SAMPLER_SLOT_NONE for the internal sampler.
+ */
+#define G4VK_SAMPLER_SLOT_SHIFT  8
+#define G4VK_SAMPLER_SLOT_NONE   0xffu
 
 struct g4vk_bind_entry {
    uint8_t kind;        /* enum g4vk_bind_kind */
@@ -286,6 +304,19 @@ struct g4vk_bind_map {
    uint32_t flags;
 };
 
+/* Key slot of SAMPLER_STATE entry @entry (a texture instruction's
+ * sampler_index), -1 for the internal sampler or an index out of range.
+ */
+static inline int
+g4vk_sampler_key_slot(const struct g4vk_bind_map *map, uint32_t entry)
+{
+   if (entry >= map->sampler_count)
+      return -1;
+   const uint32_t s = (map->samplers[entry].flags >> G4VK_SAMPLER_SLOT_SHIFT) &
+                      0xffu;
+   return s < G4VK_MAX_SAMPLER_SLOTS ? (int)s : -1;
+}
+
 /* g4vk_bind_map::flags: the pipeline enables sample shading (FS). */
 #define G4VK_SHADER_SAMPLE_SHADING (1u << 0)
 /* The shader has texture operations emulated per variant with the sampler
@@ -294,14 +325,15 @@ struct g4vk_bind_map {
 #define G4VK_SHADER_TEX_EMU        (1u << 1)
 
 /* Driver texture state of a variant key: G4VK_IB_SAMPLER_* and G4VK_TS_*
- * by sampler index, G4VK_IB_TEX_* and G4VK_TX_* by binding-table index.
- * (Not in elk's gfx6_gather_wa: that is a PACKED enum, one byte.)
+ * by sampler key slot (g4vk_sampler_key_slot), G4VK_IB_TEX_* and G4VK_TX_*
+ * by binding-table index.  (Not in elk's gfx6_gather_wa: that is a PACKED
+ * enum, one byte.)
  */
 struct g4vk_tex_key {
-   uint32_t samp[ELK_MAX_SAMPLERS];
+   uint32_t samp[G4VK_MAX_SAMPLER_SLOTS];
    uint32_t tex[ELK_MAX_SAMPLERS];
-   /* G4VK_SHADER_TEX_EMU: mipLodBias, minLod, maxLod by sampler index. */
-   float lod[G4VK_MAX_STAGE_SAMPLERS][3];
+   /* G4VK_SHADER_TEX_EMU: mipLodBias, minLod, maxLod by sampler key slot. */
+   float lod[G4VK_MAX_SAMPLER_SLOTS][3];
 };
 
 /* The draw-time VS variant key.  Hashed as bytes: memset it. */
@@ -344,7 +376,8 @@ const char *g4vk_nir_lower_ms_tex(nir_tex_instr *tex, bool *removed);
 /* g4vk_nir_tex.c: NULL, or what the sampler state does not allow. */
 const char *g4vk_nir_lower_tex_emu(nir_shader *nir,
                                    const struct elk_sampler_prog_key_data *key,
-                                   const struct g4vk_tex_key *gk);
+                                   const struct g4vk_tex_key *gk,
+                                   const struct g4vk_bind_map *map);
 
 /* g4vk_nir_msaa.c */
 bool g4vk_nir_lower_fs_msaa(nir_shader *nir, const struct g4vk_fs_key *key);
