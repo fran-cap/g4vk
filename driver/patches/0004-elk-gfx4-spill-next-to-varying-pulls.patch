@@ -1,0 +1,132 @@
+elk: Gfx4-5 FS register spilling next to varying pull loads
+
+On Gfx4-5 (ver < 6) spilling in the FS failed for every shader that also
+has a varying pull-constant load, and the failure was not noticed: the
+compile never ended.
+
+* lower_varying_pull_constant_logical_send() put the payload at
+  FIRST_PULL_LOAD_MRF (13): header m13, offsets m14-m15 (Gfx4 always
+  sends the SIMD16 ld).  Register spilling reserves the last
+  dispatch_width / 8 + 1 MRFs (m14-m15 in SIMD8, m13-m15 in SIMD16), so
+  spill_reg() found its MRFs in use and failed with "Register spilling
+  not supported with m14 used".  The payload now starts below the spill
+  MRFs (m11 in a SIMD8 program, m10 in a SIMD16 program on Gfx4-5;
+  Gfx6 is unchanged).
+* get_used_mrfs() counted the MRFs a message writes itself (its header,
+  the implied move of src0) as in use.  Those are written and sent by one
+  IR instruction, like the scratch messages of a spill, so no spill can
+  come between them; the uniform pull-constant load's header in m14 made
+  every SIMD8 spill fail.  Only MRFs written by separate instructions
+  count now, with their size from the instruction's own execution size
+  and the destination offset.
+* assign_regs() did not check for that failure: spilled_any_registers
+  stayed false, so every iteration rebuilt the interference graph with
+  the spill MRFs and chose the same register again, forever.  It now
+  returns false when spill_reg() failed.
+
+Applied by toolchain/build-mesa.sh after mesa-wiring.patch.
+
+Generated-by: LLM
+
+diff -ru a/src/intel/compiler/elk/elk_fs_reg_allocate.cpp b/src/intel/compiler/elk/elk_fs_reg_allocate.cpp
+--- a/src/intel/compiler/elk/elk_fs_reg_allocate.cpp	2026-11-27 15:50:51.080263700 -0500
++++ b/src/intel/compiler/elk/elk_fs_reg_allocate.cpp	2026-11-27 15:50:51.090783400 -0500
+@@ -398,28 +398,36 @@
+ static void
+ get_used_mrfs(const elk_fs_visitor *v, bool *mrf_used)
+ {
+-   int reg_width = v->dispatch_width / 8;
+-
+    memset(mrf_used, 0, ELK_MAX_MRF(v->devinfo->ver) * sizeof(bool));
+ 
+    foreach_block_and_inst(block, elk_fs_inst, inst, v->cfg) {
+       if (inst->dst.file == MRF) {
+-         int reg = inst->dst.nr & ~ELK_MRF_COMPR4;
+-         mrf_used[reg] = true;
+-         if (reg_width == 2) {
+-            if (inst->dst.nr & ELK_MRF_COMPR4) {
++         /* The registers this instruction writes, from its own execution
++          * size and the offset of the destination (a SIMD16 payload write
++          * in a SIMD8 program covers two MRFs, and byte_offset() of an MRF
++          * keeps the register number).
++          */
++         const unsigned reg = (inst->dst.nr & ~ELK_MRF_COMPR4) +
++                              inst->dst.offset / REG_SIZE;
++         const unsigned n = DIV_ROUND_UP(inst->dst.offset % REG_SIZE +
++                                         inst->size_written, REG_SIZE);
++         if (inst->dst.nr & ELK_MRF_COMPR4) {
++            mrf_used[reg] = true;
++            if (n > 1)
+                mrf_used[reg + 4] = true;
+-            } else {
+-               mrf_used[reg + 1] = true;
+-            }
++         } else {
++            for (unsigned i = 0; i < n; i++)
++               mrf_used[reg + i] = true;
+          }
+       }
+ 
+-      if (inst->mlen > 0) {
+-	 for (unsigned i = 0; i < inst->implied_mrf_writes(); i++) {
+-            mrf_used[inst->base_mrf + i] = true;
+-         }
+-      }
++      /* MRFs that a message instruction writes itself (its header, the
++       * implied move of src0, the second math operand) are written and sent
++       * by that one IR instruction, as the scratch messages of a spill are:
++       * no spill or fill can be placed between those writes and the send.
++       * Only MRFs written by other instructions (dst.file == MRF above) carry
++       * a value across instructions and can be overwritten by a spill.
++       */
+    }
+ }
+ 
+@@ -1148,6 +1156,14 @@
+          }
+ 
+          spill_reg(reg);
++
++         /* spill_reg() fails without spilling when the spill MRFs are in
++          * use; spilled_any_registers then stays false and retrying would
++          * rebuild the graph and pick the same register forever.
++          */
++         if (fs->failed)
++            return false;
++
+          spilled++;
+       }
+    }
+diff -ru a/src/intel/compiler/elk/elk_lower_logical_sends.cpp b/src/intel/compiler/elk/elk_lower_logical_sends.cpp
+--- a/src/intel/compiler/elk/elk_lower_logical_sends.cpp	2026-11-27 15:50:51.087264800 -0500
++++ b/src/intel/compiler/elk/elk_lower_logical_sends.cpp	2026-11-27 15:50:51.093307700 -0500
+@@ -1530,7 +1530,19 @@
+       elk_fs_reg offset = inst->src[PULL_VARYING_CONSTANT_SRC_OFFSET];
+       assert(inst->src[PULL_VARYING_CONSTANT_SRC_SURFACE_HANDLE].file == BAD_FILE);
+ 
+-      const elk_fs_reg payload(MRF, FIRST_PULL_LOAD_MRF(devinfo->ver),
++      /* The offsets are written by a separate instruction, so the payload
++       * must stay clear of the MRFs that register spilling reserves at the
++       * top of the file (spill_base_mrf() in elk_fs_reg_allocate.cpp: the
++       * last dispatch_width / 8 + 1 MRFs); otherwise any spill fails with
++       * "Register spilling not supported with m%d used".  On Gfx4-5
++       * FIRST_PULL_LOAD_MRF is 13 and the payload (header plus one or two
++       * offset registers) reached m15.
++       */
++      const unsigned mlen = 1 + inst->exec_size / 8;
++      const unsigned spill_base =
++         ELK_MAX_MRF(devinfo->ver) - bld.shader->dispatch_width / 8 - 1;
++      const elk_fs_reg payload(MRF, MIN2((unsigned)FIRST_PULL_LOAD_MRF(devinfo->ver),
++                                         spill_base - mlen),
+                            ELK_REGISTER_TYPE_UD);
+ 
+       if (bld.shader->compiler->gfx4_pull_offset_in_vec4s)
+@@ -1943,7 +1955,7 @@
+          assert(surface_handle.file == BAD_FILE);
+          /* Before register allocation, we didn't tell the scheduler about the
+           * MRF we use.  Register spill/unspill generates and uses its MRF
+-          * within a single IR instruction; on Gen4-6 this MRF is also the
++          * within a single IR instruction; on Gfx6 this MRF is also the
+           * first offset register of a varying pull, and compute_to_mrf()
+           * stops at this instruction so that no offset is written into it
+           * across the header.
