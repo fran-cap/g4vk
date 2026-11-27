@@ -44,6 +44,8 @@
  *                 distances, one clipping) + an FS reading all sixteen:
  *                 a 6-unit VUE
  *        vue6line the same with polygon mode LINE (adds the edge flag)
+ *        vue5     g15c.vert (fifteen outputs, eight clip distances): 20
+ *                 slots, the largest VUE of 5 units
  *        Compare with G4VK_DEBUG=nourbopt, novarylink, novaryflat,
  *        noubopush.
  *   g4bench compute <N> ssbo|img|imgrw [frames] [size]
@@ -186,6 +188,8 @@
 #include "fs_g8x8.h"
 #include "vs_g16c.h"
 #include "fs_g16.h"
+#include "vs_g15c.h"
+#include "fs_g15.h"
 #include "fs_uvcol.h"
 
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { \
@@ -3773,10 +3777,10 @@ run_uboedge(uint32_t nedge)
 /* Geometry: one draw of N small triangles per frame                   */
 
 enum { GM_UBO, GM_PC, GM_VAR8X1, GM_VAR8X8, GM_LIST, GM_INDEXED, GM_OFFSCREEN,
-       GM_PHONG, GM_VUE6, GM_VUE6LINE, GM_COUNT };
+       GM_PHONG, GM_VUE6, GM_VUE6LINE, GM_VUE5, GM_COUNT };
 static const char *const geom_names[GM_COUNT] = {
    "ubo", "pc", "var8x1", "var8x8", "list", "indexed", "offscreen", "phong", "vue6",
-   "vue6line" };
+   "vue6line", "vue5" };
 
 struct geom {
    struct gfx g;
@@ -3916,6 +3920,10 @@ run_geom(uint32_t n, const char *name, int frames)
                              module(fs_g16_spv, sizeof(fs_g16_spv)), 0);
       make_pipeline_polygon = VK_POLYGON_MODE_FILL;
       break;
+   case GM_VUE5:
+      m.pipe = make_pipeline(&m.g, module(vs_g15c_spv, sizeof(vs_g15c_spv)),
+                             module(fs_g15_spv, sizeof(fs_g15_spv)), 0);
+      break;
    case GM_LIST:
    case GM_INDEXED:
       m.pipe = make_pipeline(&m.g, vsm, flat, 0);
@@ -3997,7 +4005,7 @@ main(int argc, char **argv)
                     strcmp(argv[1], "uboedge") != 0)) {
       fprintf(stderr, "usage: g4bench draws N variant [frames]\n"
                       "       g4bench fill W H layers flat|tex|tex4 [frames] [uvscale]\n"
-                      "       g4bench geom N ubo|pc|var8x1|var8x8|list|indexed|offscreen|phong|vue6|vue6line [frames]\n"
+                      "       g4bench geom N ubo|pc|var8x1|var8x8|list|indexed|offscreen|phong|vue6|vue6line|vue5 [frames]\n"
                       "       g4bench compute N ssbo|img|imgrw [frames] [size]\n"
                       "       g4bench toggle class|all|progs [frames]\n"
                       "       g4bench uboedge N\n");
