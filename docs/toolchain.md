@@ -777,6 +777,19 @@ Default sets, as name=regex over `vk-main` (`--only` selects some):
 | `mipmap_cube` | `texture.mipmap.cube*` |
 | `image_view` | `pipeline.monolithic.image_view.*` and `api.image*view*` |
 | `query_lod` | `*texturequerylod*` |
+| `explicit_lod` | `texture.explicit_lod.*` (NPOT REPEAT) |
+
+Cases of features that g4vk does not claim are run by lavapipe but are
+listed as `not g4vk` and not counted. The list is `NOT_G4VK` in
+`texemu.sh`: `image_view_min_lod`, `sparse_*` (sparse residency),
+`texture*Clamp` (shaderResourceMinLod) and `non_seamless`
+(VK_EXT_non_seamless_cube_map). In this build g4vk reports every one of
+them NotSupported (shim-gate).
+
+The capture point is ahead of lavapipe's `lower_tg4_offsets`, so the
+harness lowers `textureGatherOffsets` with explicit offsets. In the driver,
+elk's preprocessing has already split those into four gathers with one
+offset each.
 
 Verdict PASS (exit 0) means that no case that passes on plain lavapipe
 fails, crashes or times out in a lowered mode. FAIL is exit 1, and a setup

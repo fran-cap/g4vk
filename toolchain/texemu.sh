@@ -284,6 +284,9 @@ PASSLIKE = {"Pass", "UnexpectedPass"}
 # counted against the lowering.
 NOT_G4VK = [
     (r"\.image_view_min_lod\.", "VK_EXT_image_view_min_lod (not claimed by g4vk; llvmpipe clamps the lowering's explicit LOD to the view minimum)"),
+    (r"\.sparse_", "sparse residency (g4vk: no sparse features)"),
+    (r"\.texture[a-z]*clamp", "shaderResourceMinLod (not claimed by g4vk)"),
+    (r"non_seamless", "VK_EXT_non_seamless_cube_map (not claimed by g4vk)"),
 ]
 
 def not_g4vk(name):
