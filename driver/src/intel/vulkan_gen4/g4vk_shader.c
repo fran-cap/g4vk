@@ -531,6 +531,11 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
       /* Varying linking: inputs with one value for the whole draw. */
       g4vk_nir_flat_fs_inputs(nir, (uint64_t)g4_key->flat_inputs <<
                                    VARYING_SLOT_VAR0);
+      if (!g4vk_nir_lower_fs_clip_discard(nir, g4_key->clip_discard)) {
+         mesa_loge("g4vk: fragment shader variant: clip distances by "
+                   "discard on lowered inputs");
+         break;
+      }
       g4vk_nir_lower_fs_msaa(nir, g4_key);
       g4vk_nir_zero_unwritten_inputs(nir, fs_key->input_slots_valid);
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));

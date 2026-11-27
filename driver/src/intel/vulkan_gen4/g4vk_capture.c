@@ -511,7 +511,7 @@ emit_units(struct g4vk_cmd_buffer *cmd, struct util_dynarray *out, bool *oom,
       .urb_entry_alloc_size = urb->vsize,
       .max_threads = urb->nr[URB_CLP] >= 10 ? 2 : 1,
       .clip_mode = p->clip_pd->clip_mode,
-      .userclip_enable_mask = vue->clip_distance_mask & 0xff,
+      .userclip_enable_mask = p->clip_test_mask,
       .nr_userclip = ck != NULL ? ck->nr_userclip : 0,
    };
    emit_unit(out, oom, &clip);

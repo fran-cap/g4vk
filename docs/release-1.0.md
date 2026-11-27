@@ -160,17 +160,25 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 
 - 4: unchanged, route documented (internal sampler of `texelFetch` /
   `textureSize` not needed by the PRM; more than 16 states need the header
-  Sampler State Pointer, an elk patch).
+  Sampler State Pointer, an elk patch). Lifted in gap-rest2 (host-verified
+  only): up to 64 entries per stage, entries from 16 on through the header
+  pointer (elk patch 0005).
 - 5: the CURBE bound is at most 19 of 32 units within the claimed limits
   (unreachable). The VUE bound was reachable (16 varyings, clip distances
   and the edge flag: 6 URB units against a maximum of 5). Raising the
   maximum to the PRM's 32 showed on the X200s (hw-int9) that elk's CLIP
   kernel for such VUEs needs more than 128 GRFs, already at 5 units with
   15 outputs and 8 clip distances; the maximum is 5 again and those draws
-  are refused (STATUS open item 20, open).
+  are refused (STATUS open item 20). Closed in gap-rest2 (host-verified
+  only): FS discard of the clip distances and a view-volume-only CLIP
+  kernel (patch 0008) when the kernel would exceed 128 GRFs; the limit is
+  32 again; 16 outputs, 8 clip distances and the edge flag take 118 GRFs.
 - 6: Vulkan 1.1 allows block-texel views of one level and layer only;
   input attachments of such views are accepted now; 3D views stay refused
-  (every graphics CTS case that makes one is in waiver W-H1).
+  (every graphics CTS case that makes one is in waiver W-H1). gap-rest2:
+  the format query no longer offers a 3D compressed image with the
+  block-texel-view flag, so the refusal is unreachable (the 88 W-H1
+  baseline entries become NotSupported).
 - 7: `maxFragmentDualSrcAttachments` is 1, so several attachments with
   dual-source blending are invalid usage. HOST_CACHED is optional.
 - Not audited items: both unreachable in valid usage (linear images are
@@ -184,12 +192,12 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 | W1: cube lookups with texel fetches across face edges in the shader (NPOT faces, gather, integer LOD in the VS, per-texel shadow compare; then base level) | rows A-E, 351 entries; STATUS 3, 9, 10, 11, 13 | driver | texture work (gap-tex) |
 | W2: timestamp queries | row I, 96 entries | driver (optional feature) | gap-rest: done, verified on the X200s (hw-int9): the 96 entries pass and are removed; `pipeline.monolithic.timestamp.*` 222 Pass |
 | W3: derivatives under the 4x emulation, or a ruling | row K, 66 | driver / ruling | gap-rest: done (logical-pixel derivatives), verified on the X200s (hw-int9): the 66 entries pass and are removed; Quake3e 4x unchanged |
-| W4: compile-time bound | row N, 7 | driver | gap-rest: profiled (elk FS register allocation, interference rebuild on a fully unrolled shader; over 100 s on the host), not fixed; routes need elk changes (STATUS "gap-rest round"); open |
+| W4: compile-time bound | row N, 7 | driver | gap-rest2: fixed, host-verified only. Cause: elk's Gen4 FS spill refused (spill MRFs counted as used), so register allocation never ended; patch 0004 (spilling next to varying pull loads), patch 0006 and `spilling_rate` 8 (batched spilling, no allocation attempts the register pressure rules out). Host 5 to 8 s per test (no-op shim), expected 45 to 65 s on the X200s against 120 s (STATUS "gap-rest2 round") |
 | STATUS 16 (computed depth into layer/level > 0) | row L | driver | open |
 | STATUS 17 (mask-stack depth) | row M, 7 | driver | open |
 | STATUS 7 and row O (cube-layout views, block-texel cube faces) | 2 entries plus hidden gap 2, 6 | driver | texture work |
 | STATUS 12 (stride 2048) | hidden gap 1 | driver, or a ruling | open |
-| Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | gap-rest: 4 documented, 5 CURBE part proved unreachable; the VUE part is open: a VS with clip distances and many outputs is refused (STATUS open item 20, hw-int9) |
+| Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | gap-rest: 4 documented, 5 CURBE part proved unreachable; the VUE part: open item 20 (hw-int9), closed in gap-rest2 (FS discard plus elk patch 0008, host-verified only). gap-rest2: 4 lifted (up to 64 SAMPLER_STATE entries per stage, elk patch 0005, host-verified only) |
 | Rows H, J | 382 | waiver with the source evidence above; CTS reports are the owner's to file | gap-rest: `driver/ci/g4vk-gm45-waivers.txt` (W-H1..W-H7, W-J); CTS reports owner |
 | Rows P, Q | 2 | waiver | gap-rest: W-P, W-Q (Q confirmed on the X200s with the bundled loader, hw-int9) |
 | Row Q | 1 | CTS run with the bundled loader | done (hw-int9): passes with `X200_BUNDLED_LOADER=1` |

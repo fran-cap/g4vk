@@ -187,6 +187,10 @@ struct draw_programs {
    const struct elk_sf_prog_data *sf_pd;
    uint32_t color_outputs;   /* render targets the FS variant writes */
    bool depth_test, depth_write, stencil_test, stencil_write;
+   /* CLIP_STATE UserClipDistanceClipTestEnableBitmask: the VS's
+    * gl_ClipDistance elements, or 0 when the FS clips them by discard.
+    */
+   uint8_t clip_test_mask;
 };
 
 /* Picks or compiles the VS and FS variants and the CLIP and SF kernels

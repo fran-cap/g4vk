@@ -368,6 +368,10 @@ struct g4vk_fs_key {
    uint32_t flat_inputs;
    /* UBO range push, as g4vk_vs_key::ubo_push. */
    uint8_t ubo_push;
+   /* gl_ClipDistance elements the FS clips by discard instead of the CLIP
+    * kernel (genX_draw_programs.c, a VUE too large for the kernel).
+    */
+   uint8_t clip_discard;
 };
 
 /* g4vk_nir_lower.c: texelFetch/textureSize/textureSamples of a 4-sample
@@ -1831,6 +1835,8 @@ bool g4vk_nir_zero_unwritten_inputs(struct nir_shader *nir,
 uint64_t g4vk_nir_vs_convergent_outputs(const struct nir_shader *nir);
 bool g4vk_nir_drop_vs_outputs(struct nir_shader *nir, uint64_t drop);
 bool g4vk_nir_flat_fs_inputs(struct nir_shader *nir, uint64_t flat);
+/* gl_ClipDistance elements clipped by FS discard (g4vk_nir_lower.c). */
+bool g4vk_nir_lower_fs_clip_discard(struct nir_shader *nir, uint8_t mask);
 bool g4vk_nir_defer_loop_demotes(struct nir_shader *nir);
 
 /* g4vk_nir_lower.c: returns NULL, or what the shader uses that is refused. */

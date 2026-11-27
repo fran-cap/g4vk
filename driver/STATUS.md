@@ -437,7 +437,7 @@ under-claims marked as such.
 | maxPerStageDescriptorStorageImages | 4 | implemented | compute: CPU (image shadows); VS/FS: read-only (`txf`) |
 | Compute limits (16 KiB shared, 128 invocations, 65535 groups), subgroup size 4, BASIC, COMPUTE stage only | 1.1 minimums | implemented | CPU (llvmpipe; the subgroup size is its SIMD width in 32-bit lanes, 4 with SSE on the Core 2, as lavapipe reports) |
 | maxMultiviewViewCount | 6 | implemented | per-view replay |
-| maxClipDistances, maxCombinedClipAndCullDistances | 8 | implemented, except with more than 13 generic VS outputs (open item 20) | CLIP kernel |
+| maxClipDistances, maxCombinedClipAndCullDistances | 8 | implemented (with up to 16 generic VS outputs since the gap-rest2 round, host-verified only; open item 20, closed) | CLIP kernel; FS discard for a VUE of more than 12 slots |
 | maxDrawIndirectCount | 65535 | implemented | CPU-patched draws |
 | maxVertexInputBindingStride | 2048 | claimed, not implemented (open item) | the spec minimum is 2048 but `VERTEX_BUFFER_STATE.BufferPitch` is U11 (max 2047). Strides up to 2047 work; 2048 is refused at draw time |
 | maxTexelBufferElements | 65536 | implemented (uniform texel buffers) | native (buffer surfaces) |
@@ -504,8 +504,8 @@ features and extensions under Features and Extensions) are all implemented:
 
 * features: 0
 * extensions: 0
-* limits: 2 (vertex stride 2048; clip distances with more than 13 generic
-  VS outputs, open item 20)
+* limits: 1 (vertex stride 2048; clip distances with many generic VS
+  outputs, open item 20, closed in the gap-rest2 round)
 * format classes: 0
 * memory types: 0
 
@@ -673,6 +673,12 @@ requirements), with the planned route. Closed items keep their number.
     measured (the CTS `clipping.*` cases, with few outputs, pass). Route:
     a CLIP kernel that keeps fewer vertices or only the clipped
     attributes in registers (elk change).
+    **Closed in the gap-rest2 round (host-verified only):** when the CLIP
+    kernel with the user planes would exceed 128 GRFs, the FS clips the
+    distances by discard and the kernel clips against the view volume
+    only (patch 0008); the VS/CLIP URB entry limit is the field range
+    (32) again. Measurements and the hardware list in the gap-rest2
+    section.
 
 ## Verification at M1
 
@@ -2809,7 +2815,8 @@ as written then, with (b) corrected.
     Corrected in hw-int9: the field range holds, but elk's CLIP kernel
     for such a VUE needs more than the 128 GRFs that the CLIP_STATE GRF
     Register Count can give, so the maximum is 5 again and such draws are
-    refused (open item 20).
+    refused (open item 20). Lifted in the gap-rest2 round (32 again, FS
+    discard for such VUEs).
   * (c) Block-texel views: Vulkan 1.1 restricts them to one level and one
     layer, so only the input-attachment use (accepted now) and 3D views
     remained. 3D sampled block-texel views in the VS/FS stay refused:
@@ -2957,6 +2964,48 @@ Not run on the X200s yet. Every item below is host-verified only.
   exits 0 with no driver message. Unproven without hardware: the
   deferred-mode paths with real kernel waits (expected as on every
   other Mesa driver using `vk_sync_timeline` over binary syncobjs).
+* Clip distances with many outputs (open item 20): closed. Why the CLIP
+  kernel is large: elk's Gen4 triangle clipper keeps each of the
+  3 + 6 + k vertices a triangle clipped against 6 view-volume and k user
+  planes can have as a full VUE copy in registers. Measured GRFs (no-op
+  shim, every draw's programs logged; the compiler output is the same
+  on the X200s, and hw-int9 saw 190 for `geom vue5` there):
+  1 + (6 + k + 1) / 2 + (9 + k) * ceil(slots / 2) + 12, 2 more with
+  polygon mode LINE/POINT; exact for every measured point (slots 5 and 6
+  with k 1..8 from `clipping.user_defined.*`: 47 to 71; 20 slots k 8:
+  190; 21: 207; 22 with the edge flag: 209). So before this round, with
+  8 clip distances, a VUE of at most 12 slots fitted: 7 generic vec4
+  outputs, 6 with polygon mode LINE/POINT (the old "13 outputs" in the
+  Limits table was not measured). Now, when the kernel with the user
+  planes exceeds 128 GRFs (`get_programs`): the FS variant reads the
+  interpolated CLIP_DIST slots and discards where any distance is
+  negative (`g4vk_nir_lower_fs_clip_discard`; the distances are linear in
+  clip space and interpolated perspective-correctly, so the kept
+  fragments are those of the clipped primitive), CLIP_STATE's
+  UserClipDistanceClipTestEnableBitmask is 0, and the CLIP kernel has
+  nr_userclip 1 (CURBE planes with the Vulkan near plane) and the new elk
+  key bit `view_volume_only` (patch 0008: ignores user clip outcodes and
+  allocates 3 + 6 vertices). Kernel sizes then (VS / CLIP / SF): `geom
+  vue5` 18 / 107 / 34, `vue6` 19 / 116 / 37, `vue6line` 20 / 118 / 37,
+  so 16 vec4 outputs, 8 clip distances and the edge flag together fit
+  (maxVertexOutputComponents 64, maxClipDistances 8 and
+  maxCombinedClipAndCullDistances 8 at once; no limit lowered). The
+  VS/CLIP URB entry limit is back at the field range, 32 units: g4vk's
+  largest VUE is 22 slots (6 units), and the GRF check in
+  `compute_layouts` stays. Draws that fit keep the CLIP-stage clipping
+  unchanged. Host results (g4vk-163746d39432): `geom 20 vue5|vue6|vue6line`
+  rc 0 (before: rc 2, refused by the GRF check or the URB layout),
+  var8x8/ubo unchanged; new g4sim test `clipdist-discard-vue6` (16
+  outputs, 8 clip distances, two clipping; the replay has no CLIP stage,
+  so only the discard can match lavapipe's geometric clipping): Pass in
+  SIMD16 and SIMD8, with checker allowances for the VS clip-flag code
+  elk has always emitted (documented in the test); `clipping.*`,
+  `pipeline.monolithic.max_varyings.*` and every 8th `draw.*` case
+  (3998): no crash, no timeout, no refusal (4 Pass, 162 Fail for lack of
+  pixels, 3832 NotSupported). Unproven without hardware: the
+  CLIP kernel with `view_volume_only`, the GRF Register Count field at
+  7 (113 to 128 GRFs) and the 6-unit VUEs on the X200s, and the pictures
+  of the discard path.
 
 ## g4sim (host EU simulator), tier 1
 

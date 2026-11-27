@@ -1515,6 +1515,91 @@ g4vk_nir_flat_fs_inputs(nir_shader *nir, uint64_t flat)
 }
 
 /* ------------------------------------------------------------------------
+ * Clip distances by discard (genX_draw_programs.c, "CLIP kernel key")
+ *
+ * For a VUE too large for a CLIP kernel with the user planes the
+ * gl_ClipDistance elements of @mask are not clipped by the CLIP stage: the
+ * FS reads them as interpolated inputs (the VS writes them as the vec4
+ * slots CLIP_DIST0/1, lower_clip_distance_vec4) and discards a fragment
+ * where any of them is negative.  The distances are linear in clip space
+ * and interpolated perspective-correctly, so the fragments kept are those
+ * of the clipped primitive (Vulkan 1.1 s.23.4: the distances interpolated
+ * at a fragment are non-negative inside the clip half-space).  A
+ * gl_ClipDistance input the FS declares itself (compact float[]) is read
+ * as it is, extended to the elements of @mask.  Returns false if the FS
+ * no longer has input variables (nothing lowers them before this).
+ * ------------------------------------------------------------------------ */
+
+bool
+g4vk_nir_lower_fs_clip_discard(nir_shader *nir, uint8_t mask)
+{
+   if (mask == 0)
+      return true;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_input:
+            case nir_intrinsic_load_interpolated_input:
+               return false;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   const unsigned n = util_last_bit(mask);
+   nir_variable *compact = NULL;
+   nir_variable *slot[2] = { NULL, NULL };
+   nir_foreach_shader_in_variable(var, nir) {
+      if (var->data.location == VARYING_SLOT_CLIP_DIST0 && var->data.compact)
+         compact = var;
+      else if (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
+               var->data.location == VARYING_SLOT_CLIP_DIST1)
+         slot[var->data.location - VARYING_SLOT_CLIP_DIST0] = var;
+   }
+   if (compact != NULL) {
+      if (glsl_get_length(compact->type) < n)
+         compact->type = glsl_array_type(glsl_float_type(), n, sizeof(float));
+   } else {
+      for (unsigned s = 0; s < DIV_ROUND_UP(n, 4); s++) {
+         if (slot[s] != NULL)
+            continue;
+         slot[s] = nir_variable_create(nir, nir_var_shader_in,
+                                       glsl_vec4_type(),
+                                       s ? "clip_distance1" : "clip_distance0");
+         slot[s]->data.location = VARYING_SLOT_CLIP_DIST0 + s;
+         slot[s]->data.interpolation = INTERP_MODE_SMOOTH;
+      }
+   }
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *vec[2] = { NULL, NULL };
+   nir_def *cond = NULL;
+   u_foreach_bit(i, mask) {
+      nir_def *d;
+      if (compact != NULL) {
+         d = nir_load_deref(&b, nir_build_deref_array_imm(
+                                   &b, nir_build_deref_var(&b, compact), i));
+      } else {
+         if (vec[i / 4] == NULL)
+            vec[i / 4] = nir_load_var(&b, slot[i / 4]);
+         d = nir_channel(&b, vec[i / 4], i % 4);
+      }
+      nir_def *out = nir_flt_imm(&b, d, 0.0);
+      cond = cond != NULL ? nir_ior(&b, cond, out) : out;
+   }
+   nir_discard_if(&b, cond);
+   nir->info.fs.uses_discard = true;
+   nir_progress(true, impl, nir_metadata_control_flow);
+   return true;
+}
+
+/* ------------------------------------------------------------------------
  * UBO range push candidates (genX_draw.c "UBO range push")
  *
  * elk pushes a load_ubo with a constant binding-table index and a constant
