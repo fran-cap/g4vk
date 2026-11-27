@@ -2299,7 +2299,9 @@ count 10 (all older) and the error state clear after every step.
   and completion. The small-frame gap to crocus is the clear (BLT or fast
   clears), not the prologue.
 * vkmark against glmark2-es2 on crocus (distro), on-screen 800x600, fps
-  (vkmark IMMEDIATE on e4ad3d0fc82d / 8fbc90a9face; glmark2-es2 with
+  (vkmark IMMEDIATE on e4ad3d0fc82d / 8fbc90a9face, but the second
+  column also ran e4ad3d0fc82d: the script reset LD_LIBRARY_PATH inside
+  the vkmark call, found in hw-int8; glmark2-es2 with
   `vblank_mode=0`; the scene pairs of `artifacts/perf/baseline/REPORT.md`;
   first-milestone g4vk value in brackets):
 
@@ -2345,7 +2347,7 @@ count 10 (all older) and the error state clear after every step.
   (`g4vk_cmd_buffer.c` cmd_buffer_add_batch_bo `batch`,
   g4vk_cmd_buffer_state_reserve `state`, through batch_bo_create).
 
-### UBO range push (perf-ubopush, host-verified only)
+### UBO range push (perf-ubopush; verified on the X200s, hw-int8)
 
 What changed: the VS and FS variants of application draws read the
 constant-offset UBO ranges they load from CURBE instead of pulling them
@@ -2496,16 +2498,125 @@ the worktree):
   `glsl.*` every 20th, 1352 cases. No crash, no timeout, no draw refusal,
   no assertion.
 
-Unproven without hardware: that the GPU reads the copied CURBE as the
-simulator does (the FS payload with pushed registers, the VS CURBE read
-length with ranges), the timing gain, the CPU cost of the copies on the
-Core 2 (many draws with a UBO each), the pulled draws of the ordering
-classes (not replayable in g4sim). Hardware to run: g4bench A/B against
-`noubopush` (`draws 1000` same/pc/ubo/one, `geom 10000 ubo|phong`);
-`run-toggle.sh` (the UBO classes compare every mode with noubopush);
-vkmark shading and `scripts/apps/q3-timedemo.sh` against crocus; dEQP
-`ubo.*`, a `binding_model.*` fraction, `robustness.*`, a `glsl.*`
-fraction; perfvfy.
+Left open by the host evidence, and settled on hardware below: that the
+GPU reads the copied CURBE as the simulator does (the FS payload with pushed
+registers, the VS CURBE read length with ranges), the timing gain, the CPU
+cost of the copies on the Core 2 (many draws with a UBO each), and the
+pulled draws of the ordering classes (not replayable in g4sim).
+
+#### Verification on the X200s (hw-int8, 2026-11-27)
+
+Build g4vk-3e4586bfe77d (main 0cd4418), zero warnings in vulkan_gen4,
+simtest PASS, g4val quick tier CLEAN (A/B DATA 5 EQUAL 283, A/N DATA 4
+EQUAL 284; glsl-2 UNSTABLE as above). Deployed as current; e4ad3d0fc82d
+(the build before the push) kept for A/B. dmesg GPU HANG count 0 (new boot)
+and the error state clear after every step; about 65 minutes of laptop time.
+
+* First contact, one process per step: vkcube; `geom 1000 ubo|phong`,
+  `draws 1000 ubo|one` and the eight UBO toggle classes, each with and
+  without `noubopush`: all rc 0, every image identical between the two.
+  The counters show the push in use (`geom phong` 16 ubo_pushes;
+  `ubolate` 768 pushes, each with one wait).
+* Ordering classes: `run-toggle.sh`, 54 classes, same in all five modes
+  (cache, nodirty, nocache, noshare, noubopush), uboupd, ubocopy, ubomap,
+  ubodyn, ubocomp, ubolate, ubosec and ubos among them; the 46 older
+  classes identical to e4ad3d0fc82d's images. The eight UBO classes
+  rendered by lavapipe on the laptop: largest difference 1 (the 0.1 clear
+  rounded the other way), no pixel off by more than 3. No image differs
+  from `noubopush`: no defect of the push found.
+* `run-bindcache.sh` 16 same, default and `noubopush` (32 images
+  identical). Draws: 49 images (run-perf G4B_SETS 2 and 16, extra cases,
+  `draws 4096 ubo`, every `geom` case incl. phong at 1000 and 100000)
+  identical default / `noubopush`, the 45 older ones identical to
+  e4ad3d0fc82d. `G4B_CHECK=1 g4bench uboedge 8` PASS (0 values read past
+  the buffer object) with and without the push. checkdirty over the 49
+  images, the 54 toggle classes and bindcache: identical images, no
+  message. perfvfy (ksweep x2, threads, multidev, heapfull, pingpong, wsi
+  64, views, depthfilter) default, checkdirty and `noubopush`: 0 failed.
+  vkcube and vkmark cube / texture / phong (IMMEDIATE, MAILBOX)
+  screenshots correct.
+* dEQP-VK against a fresh copy of the baseline, 0 unexpected: `ubo.*`
+  2141 Pass (11099 NotSupported); `robustness.*` 169; `binding_model.*`
+  (1/4) 3437 and 32 expected; `api.buffer*` 1256;
+  `api.copy_and_blit.*buffer*` 978; `memory.*mapping*` 2233; `draw.*`
+  948; `multiview.*` 214 and 128 expected; `glsl.*` (1/4) 3950 and 44
+  expected; `pipeline.*` (1/16) 3625 and 4 expected; `renderpasses.*`
+  (1/16) 1448 (`renderpass.*` has no case in CTS 1.4.7.1). Baseline
+  unchanged.
+* Quake3e: timedemo bench1 interleaved push / `noubopush` / crocus: 640x480
+  250.9 / 251.0 / 201.2 fps, 1440x900 windowed 69.6 / 69.8 / 55.9. Its
+  shaders read no pushable UBO range (no ubo_pushes in the counters), so
+  the push neither helps nor costs there; g4vk stays 25 % ahead. The
+  fullscreen demo screenshot at 20 s matches hw-app1's in content.
+
+Performance, median of five interleaved, ms per frame (push = the new
+default, `noubopush`, e4ad3d0fc82d; crocus same day: distro 23.2.1 / the
+deployed build's crocus, `gldraws`, `uni` = one uniform per draw):
+
+| benchmark | push | noubopush | e4ad | crocus sys / x200 | ahead |
+|---|---|---|---|---|---|
+| `draws 1000 same` | 0.427 | 0.422 | 0.425 | 0.455 / 0.496 | g4vk |
+| `draws 1000 one` | 0.305 | 0.307 | 0.306 | 0.276 / 0.297 | crocus (0.01-0.03) |
+| `draws 10 same` | 0.216 | 0.216 | 0.215 | 0.178 / 0.183 | crocus (0.03-0.04) |
+| `draws 1000 pc` | **1.747** | 1.280 | 1.276 | | push 37 % slower |
+| `draws 1000 ubo` | **2.369** | 1.249 | 1.266 | `uni` 1.871 / 1.725 | crocus with push, g4vk without |
+| `geom 10000 ubo` | 0.989 | 0.987 | 0.991 | | equal |
+| `geom 10000 phong` | 2.256 | 2.368 | 2.367 | | push 5 % faster (GPU wait 2.098 / 2.215) |
+| `geom 100000 ubo` | 7.125 | 7.127 | 7.122 | | equal (VS not the limit) |
+
+`one` stays 0.01-0.03 behind crocus: its VS is not where that frame's
+time goes (GPU wait 0.217 either way).
+
+vkmark IMMEDIATE 800x600 against glmark2-es2 on crocus (distro, the same
+hour, `vblank_mode=0`), fps:
+
+| vkmark scene | push | noubopush | glmark2-es2 crocus | ahead now | hw-int7 g4vk / crocus |
+|---|---|---|---|---|---|
+| vertex | 322 | 284 | 319 (build) | g4vk 1 % | 285 / 321 |
+| texture | 317 | 317 | 321 (texture linear) | crocus 1 % | 314 / 323 |
+| shading gouraud | 268 | 220 | 264 | g4vk 2 % | 220 / 265 |
+| shading blinn-phong | 231 | 207 | 233 | crocus 1 % | 206 / 233 |
+| shading phong | 191 | 169 | 196 | crocus 3 % | 169 / 196 |
+| shading cel | 184 | 163 | 188 | crocus 2 % | 163 / 189 |
+| effect2d edge | 201 | 200 | 172 | g4vk 17 % | 200 / 171 |
+| effect2d blur | 91 | 91 | 95 | crocus 4 % | 91 / 95 |
+| score | 276 | 261 | | | 261 |
+
+The push closes the vertex and shading gaps of hw-int7 (13-20 %) to
+within 3 % either way; texture and blur are unchanged (no VS UBO). In
+frame time the remaining gaps are 0.04 ms (texture), 0.04-0.14 ms
+(shading) and 0.46 ms (blur). The `noubopush` column reproduces hw-int7's
+e4ad3d0fc82d values exactly (hw-int7's "g4vk old" vkmark column and this
+session's first e4ad3d0fc82d vkmark run both measured the deployed build:
+the scripts reset LD_LIBRARY_PATH inside the vkmark call; vkcube and
+g4bench A/B were not affected). Clear-only frames (`fill W H 0 flat`,
+GPU wait) unchanged: 256x256 0.141, 512x512 0.383, 800x600 0.639 ms.
+
+Regression for a ruling: draws that each get their own pushed CURBE.
+Counters (`G4VK_PERF=1`, 55 frames of 1000 draws):
+
+* `draws 1000 ubo` (two descriptor sets alternating, 6 vertices per
+  draw): pulled, the CURBE does not change between draws (110 CURBE
+  emits in 55000 draws); pushed, every draw allocates a new CURBE (55055
+  emits, 10.6 MB of state instead of 57 KB) and records a copy. Per 1000
+  draws: record +0.75 ms, submit +0.26 ms (55000 copies of 32 bytes take
+  12.6 ms: 0.23 us each, a read through the write-combined map), GPU wait
+  +0.11 ms (a CURBE reload per draw).
+* `draws 1000 pc` (push constants change every draw, one UBO): the CURBE
+  changes every draw in both modes; the push adds one copy per draw:
+  record +0.16 ms, submit +0.41 ms (0.41 us per copy), GPU wait -0.05 ms.
+
+Candidate rules, not implemented: (1) at submit, read each distinct source
+range once per submission and copy it from there (removes most of the
+submit cost of `pc` and `ubo`); (2) keep a few recent CURBE contents per
+segment and reuse an equal one (removes the per-draw allocation and copy
+of `ubo`'s alternating sets; the per-draw CURBE reload on the GPU stays);
+(3) stop choosing push variants in a command buffer once its pushed CURBE
+allocations exceed a share of its draws. (1) and (2) keep the vkmark and
+`geom phong` gains; only (3) bounds the GPU-side reload as well. The push
+stays the default: it gains in vkmark (+6 % score, vertex and shading
+scenes +12-22 %) and costs only in these synthetic
+per-draw-UBO cases; Quake3e is unaffected.
 
 ## g4sim (host EU simulator), tier 1
 
@@ -2863,7 +2974,8 @@ the vertex stage: the VS reads its matrices with 12 dependent UBO pull
 loads per thread where crocus has them in push constants. The FS costs
 the same on both to within one send; g4vk's clear and present are already
 faster than crocus's. Next item: push the VS UBO range into the CURBE (the
-same work as the one-draw gap of the geometry round; done host-side, "UBO range push": VS 33 instructions / 3 sends, unmeasured on hardware).
+same work as the one-draw gap of the geometry round; done as "UBO range push": VS 33 instructions / 3 sends; on the X200s (hw-int8) shading
+gouraud 220 to 268 fps, phong 169 to 191, crocus 264 / 196).
 
 Counter caveat found on the way: with `G4VK_PERF=2` and command buffers
 recorded once and submitted many times (vkmark), `draw_ns` is folded in at
