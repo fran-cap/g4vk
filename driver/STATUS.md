@@ -262,14 +262,20 @@ supersampling:
 
 | Item | Status | Notes |
 |---|---|---|
-| Image types and views | implemented | 1D, 2D, 3D, cube, 1D/2D arrays; views with level and layer subsets (SURFACE_STATE Surface Min LOD/Minimum Array Element; see "Cube base level" below), and single faces of cube images (see Dynamic rendering). Cube views of images with the 2D-array layout (cube-compatible images with other than 6 layers, cube arrays) are sampled as 2D arrays with the face selected in the shader (`g4vk_nir_tex.c`, CLAMP address modes: not seamless across faces, and implicit derivatives jump at the face edges). View component mappings in the shader (`nir_lower_tex` swizzles from the variant key; Gen4 SURFACE_STATE has no channel select), composed with the format swizzle (Formats); alpha of formats without alpha reads as 1 (docs/research/07 D3). Refused: cube views of part of a 6-layer cube-layout image, and non-cube views of several layers or levels of a 6-layer cube image (the Gen4 cube layout cannot start at another layer) |
-| Samplers | implemented | SAMPLER_STATE + `SAMPLER_BORDER_COLOR_STATE` per sampler (crocus `crocus_upload_sampler_state`): nearest/linear/anisotropic (2:1 to 16:1), mipmap nearest/linear, LOD bias/min/max, all core address modes and border colours. Integer border colours: the G45 border path returns garbage on integer surfaces (measured), so for integer formats with a CLAMP_TO_BORDER axis the variant key carries the border and the shader selects it for coordinates outside [0, 1) (`apply_int_border`, after projection and offsets, swizzled like the texel; until M5b part 2 the key bits were stored in elk's one-byte `gfx6_gather_wa` enum, which dropped the texture bits, so this substitution never ran). 3D lookups with only R clamping to the border return wrong texels for 14 of 30 formats (measured): R clamps to the edge and the shader blends the border in by the filter footprint outside [0, 1); comparison (`PREFILTEROP` flipped as crocus). Cube samplers use TEXCOORDMODE_CUBE on all three coordinates (REPEAT on a cube hangs the GPU, measured) or CLAMP with a compare op; 1D textures wrap T. Unnormalized coordinates: the shader divides by the level-0 size (`apply_unnormalized`, Gen4 has no non-normalized mode, docs/research/07 D11) |
-| Texture functions | implemented | `texture`, `textureLod`, `textureGrad` (array gradients lowered to an explicit LOD: Gen4 `sample_d` has no form for an array coordinate, elk asserts on it), `textureOffset` variants, `textureProj`, `texelFetch`, `textureSize` (1D arrays: elk leaves the layer count in `.y` as 0 for one layer, clamped to 1 in NIR), `textureQueryLevels`; 2D shadow samplers. Emulated per variant with the sampler state in the key (`g4vk_nir_tex.c`): depth compares on cube and 1D/2D-array textures (sampled without the compare, compared in the shader; within a level LINEAR compares the filtered depth, and since M6 LINEAR mipmapping of an array texture blends the compare results of the two levels, each looked up at an explicit LOD computed in the shader; cube maps keep the hardware LOD and blend, see missing item 9); `textureGather` (four `ld` at the bilinear footprint with the address modes, offsets and depth compares; `shaderImageGatherExtended`); `textureQueryLod` (from the derivatives, with the sampler's bias, min/max LOD and mipmap mode; cube maps since M6 from the derivatives of the selected face's coordinates); integer `textureLod`/`textureGrad` in vertex shaders (level and texel computed in the shader, read with `ld`) |
+| Image types and views | implemented | 1D, 2D, 3D, cube, 1D/2D arrays; views with level and layer subsets (SURFACE_STATE Surface Min LOD/Minimum Array Element; see "Cube base level" below), and single faces of cube images (see Dynamic rendering). Cube layout per image (`g4vk_CreateImage`):
+
+- **Native Gen4 cube layout.** Used for cube-compatible images with six layers of square power-of-two faces, in a colour format that is not integer or compressed. Full cube views with base level 0 are sampled by the hardware, one message per lookup, as before.
+- **2D-array layout.** Used for every other cube-compatible image (NPOT faces, depth, integer, compressed, other layer counts). Cube views of it are sampled as 2D arrays of their faces, with the face, the face coordinates and the LOD computed in the shader (`lower_cube`): an explicit-LOD hardware lookup inside the face, and a seamless software bilinear filter where the footprint touches a face edge.
+- **Read by direction.** On the native layout, gathers and LINEAR lookups of views with base level > 0 read texels by direction (`lower_cube_native`: NEAREST `sample_l` at the texel centre's direction, through a fetch-class sampler entry).
+- **Debug switches.** `G4VK_DEBUG=nocubelayout` gives every image the 2D-array layout, and `G4VK_DEBUG=cubesoft` sends every filtered 2D-array cube lookup through the software path.
+- **Not verified on hardware.** The 2D-array path, the direction path and the per-image choice are host-verified only (see missing items 3, 7, 9-11 and 13). View component mappings in the shader (`nir_lower_tex` swizzles from the variant key; Gen4 SURFACE_STATE has no channel select), composed with the format swizzle (Formats); alpha of formats without alpha reads as 1 (docs/research/07 D3). Views of cube-compatible images with the 2D-array layout can cover any layer and level subset, cube or not (host-verified only). A non-cube view of a native cube-layout image covers one face at one level (a single-image surface); one with several faces or levels is refused (missing item 7) |
+| Samplers | implemented | SAMPLER_STATE + `SAMPLER_BORDER_COLOR_STATE` per sampler (crocus `crocus_upload_sampler_state`): nearest/linear/anisotropic (2:1 to 16:1), mipmap nearest/linear, LOD bias/min/max, all core address modes and border colours. Integer border colours: the G45 border path returns garbage on integer surfaces (measured), so for integer formats with a CLAMP_TO_BORDER axis the variant key carries the border and the shader selects it for coordinates outside [0, 1) (`apply_int_border`, after projection and offsets, swizzled like the texel; until M5b part 2 the key bits were stored in elk's one-byte `gfx6_gather_wa` enum, which dropped the texture bits, so this substitution never ran). 3D lookups with only R clamping to the border return wrong texels for 14 of 30 formats (measured): R clamps to the edge and the shader blends the border in by the filter footprint outside [0, 1); comparison (`PREFILTEROP` flipped as crocus). Cube samplers use TEXCOORDMODE_CUBE on all three coordinates for native cube views (REPEAT on a cube hangs the GPU, measured). They use CLAMP when a cube view with the 2D-array layout is bound to the shader (the face is a layer; the edges are filtered in the shader). A shader with both kinds bound at once therefore filters its native cubes without crossing faces. Samplers used only for the emulation's texel reads are programmed NEAREST, CLAMP, without anisotropy, compare function, LOD bias or LOD clamp (`G4VK_SAMPLER_USED_FETCH`). Those reads are gathers, array and cube compares, and direction reads on the native layout. 1D textures wrap T. Unnormalized coordinates: the shader divides by the level-0 size (`apply_unnormalized`, Gen4 has no non-normalized mode, docs/research/07 D11) |
+| Texture functions | implemented | `texture`, `textureLod`, `textureGrad` (array gradients lowered to an explicit LOD: Gen4 `sample_d` has no form for an array coordinate, elk asserts on it), `textureOffset` variants, `textureProj`, `texelFetch`, `textureSize` (1D arrays: elk leaves the layer count in `.y` as 0 for one layer, clamped to 1 in NIR), `textureQueryLevels`; 2D shadow samplers. Emulated per variant with the sampler state in the key (`g4vk_nir_tex.c`): cube lookups of the 2D-array layout (face selection, LOD from the derivatives of the face coordinates, seamless edges; missing items 3 and 13) and gathers and base-level views of the native one; depth compares on cube and 1D/2D-array textures, per texel (four `ld` per level, compared, then blended with the bilinear weights; two levels for LINEAR mipmapping; missing item 9); `textureGather` (four `ld` at the bilinear footprint with the address modes, offsets and depth compares; on cube maps across the face edges; `shaderImageGatherExtended`); `textureQueryLod` (from the derivatives, with the sampler's bias, min/max LOD and mipmap mode); integer `textureLod`/`textureGrad` in vertex shaders (level and texel computed in the shader, read with `ld`; on cube maps with the face as the layer). The cube, PCF and cube-gather paths are host-verified only (lowering-equivalence harness, `toolchain/texemu.sh`) |
 | Uniform texel buffers | implemented | buffer SURFACE_STATE, `texelFetch` and `textureSize` only; not on sRGB formats (sampled wrong on hardware, not claimed) |
-| Refused | | `textureGather` on cube maps, integer `textureLod`/`textureGrad` of cube maps in a vertex shader (the emulation would need texel fetches across the face edges of the cube surface layout). Rendering into a view of a block-compressed image; VS/FS sampling of an uncompressed (block-texel) view of a 3D image (see Extensions; views of several levels or layers are invalid usage in Vulkan 1.1, and since the gap-rest round such a view is accepted as an input attachment, host-verified only). Why the others are emulated: no gather4 on Gen4 and no LOD message in elk (both assert); `sample_c` on 1D/2D arrays is not supported before GT (ILK PRM Vol 4 Part 1) and cube compares hang the GPU (measured); the PRM excludes UINT/SINT from `sample_l`/`sample_g` and the VS's SIMD4x2 `sample_l` returns wrong texels at LOD > 0 (measured) |
-| Cube seams | hardware quirk | linear filtering across cube faces leaves visible errors at the face edges (about 10 pixels per face edge in the CTS comparisons); the ILK PRM notes for TEXCOORDMODE_CUBE that "some artifacts at cube corners may still be present" |
-| Cube base level | hardware quirk | docs/research/07 D8 ("MinLOD ... don't work properly for cube maps"). Measured: a cube view with a base level > 0 samples the right level, but linear filtering across the face edges blends over a band as wide as a much smaller level's texels (`texture.mipmap.cubemap.base_level.linear_*`, 6811 of 16384 pixels). Moving the base level to SAMPLER_STATE (Base Mip Level, Min/Max LOD offset by it, surface from level 0) is no substitute: measured, magnified pixels then sample level 0. Nearest filtering is unaffected |
-| NPOT + REPEAT + linear minification | hardware quirk | about 0.8% of the pixels of non-power-of-two REPEAT textures minified with linear filtering differ from the reference (10 cases of `texture.explicit_lod.2d.sizes`) |
+| Refused | | Rendering into a view of a block-compressed image; VS/FS sampling of an uncompressed (block-texel) view of several levels or layers, of a 3D image, or as an input attachment (see Extensions). Why the others are emulated: no gather4 on Gen4 and no LOD message in elk (both assert); `sample_c` on 1D/2D arrays is not supported before GT (ILK PRM Vol 4 Part 1) and cube compares hang the GPU (measured); the PRM excludes UINT/SINT from `sample_l`/`sample_g` and the VS's SIMD4x2 `sample_l` returns wrong texels at LOD > 0 (measured) |
+| Cube seams | emulated for NPOT faces (host-verified only) | the hardware cube mode left visible errors at the face edges of non-power-of-two faces only (every failing `texture.filtering.cube` case uses 63x63 or 7x7 faces; 8, 64 and 128 pass, and so does a 63x63 interior: docs/release-1.0.md row A; the ILK PRM notes for TEXCOORDMODE_CUBE that "some artifacts at cube corners may still be present"). NPOT cube images have the 2D-array layout. On it, a LINEAR lookup whose footprint, at either level used, reaches past the face edge (s x size < 0.5 or > size - 0.5) takes the software path inside an IF: the four (eight with LINEAR mipmapping) texels are fetched with `ld`, those outside the face are reprojected onto the neighbouring face, and the corner texel is the average of the other three (as the CTS reference, `tcuTexture.cpp` `getCubeLinearSamples`). Missing item 13 |
+| Cube base level | emulated (host-verified only) | docs/research/07 D8 ("MinLOD ... don't work properly for cube maps"); measured on the cube layout: linear filtering across the face edges of a view with a base level > 0 blended over a band as wide as a much smaller level's texels (`texture.mipmap.cubemap.base_level.linear_*`, 6811 of 16384 pixels). Native cube layout: LINEAR lookups of a view with base level > 0 are filtered in the shader from texels read by direction (NEAREST, which the measurement shows is unaffected). 2D-array layout: the 2D-array Surface Min LOD, with the edges filtered in the shader. Missing item 3 |
+| NPOT + REPEAT + linear minification | lowered (host-verified only) | measured: about 0.8% of the pixels of non-power-of-two REPEAT textures minified with linear filtering through `sample_l` differed from the reference (10 cases of `texture.explicit_lod.2d.sizes`). The same filters with implicit LOD pass. 2D `textureLod` (LOD not constant 0) and `textureGrad` of float textures with a LINEAR minification filter now wrap REPEAT coordinates into [0, 1) and MIRRORED_REPEAT into [0, 2) in the shader (`lower_2d_wrap`), so the sampler's wrap only places the filter footprint at the edge. The wrapped coordinate addresses the same texels, and the LOD and gradients are explicit. The cause is not confirmed: the probe in the hardware list below compares 31x55 against 32x64 |
 
 ## Depth convention
 
@@ -521,59 +527,64 @@ requirements), with the planned route. Closed items keep their number.
 2. (closed in M5b part 1: compute pipelines and dispatch, storage buffers,
    storage images, storage texel buffers and their mandatory formats and
    atomics, the memory model, occlusion queries.)
-3. Cube views with a base level > 0 and linear filtering (see "Cube base
-   level" under Textures): no workaround found.
+3. (closed, host-verified only: see "Cube maps as 2D arrays" below.)
+   Cube views with a base level > 0 and linear filtering. On the native
+   cube layout, such lookups are filtered in the shader (one or two levels
+   of four texels each, read by direction with NEAREST `sample_l` at the
+   view-relative LOD). On the 2D-array layout they use the 2D-array
+   Surface Min LOD, with the face edges filtered in the shader.
 4. (Pipeline statistics are optional and not claimed. Timestamps are
    implemented since the gap-rest round, verified on the X200s in hw-int9.)
 5. (closed in M6: device-side events, as CPU jobs.)
 6. (closed: secondary command buffers, replayed from a `vk_cmd_queue`;
    see the table above.)
-7. Cube views of part of a 6-layer cube-layout image, and
-   multi-layer/multi-level non-cube views of such images (the Gen4 cube
-   layout cannot start at another layer). Cube views of the 2D-array
-   layout (other layer counts, cube arrays) are emulated since M5b part 2.
+7. Partly closed (host-verified only: see "Cube maps as 2D arrays"
+   below). Images with the 2D-array layout (every cube-compatible image
+   but six layers of square power-of-two colour faces) take any view.
+   On the native cube layout, kept for its one-message seamless lookups
+   (performance), these two remain:
+   - a cube view of part of the image: impossible, since a cube view needs
+     its six layers;
+   - a non-cube view of several faces or several levels: refused by
+     `g4vk_image_view_fill_surface`. Single-face single-level views work.
+
+   `G4VK_DEBUG=nocubelayout` lifts that refusal by giving every image the
+   2D-array layout. A route without the switch would sample such views
+   through the cube surface by direction. That would mean keying every
+   2D and 2D-array lookup's shader on the view, so it is not done. No
+   baseline entry is known to reach the refusal.
 8. (closed in M5b part 2: rendering into 2D/2D-array views of 3D images.)
-9. Shadow compares on cube and array textures: emulated since M5b part 2.
-   Since M6 LINEAR mipmapping of a 2D array blends the compare results of
-   the two levels (lambda from the coordinate derivatives), so the 4
-   `texture.shadow.2d_array.linear_mipmap_linear.*` baseline cases pass.
-   Within a level the hardware filter still blends the depths before the
-   one compare, not each texel (PCF). Cube maps keep the hardware LOD and
-   blend: the same blend on cube face coordinates failed 36
-   `texture.shadow.cube.{nearest,linear}_mipmap_linear.*` cases that pass
-   with the hardware LOD, and the 12 `texture.shadow.cube.
-   linear_mipmap_linear.*` cases with LESS/GREATER compares on 24- and
-   32-bit depth still fail. Route: per-texel compares (four point samples
-   per level) with the cube LOD taken from the hardware (`textureQueryLod`
-   path). The emulated lookup samples the depth as R32_FLOAT or
-   R24_UNORM_X8_TYPELESS with the application's LINEAR min/mag/mip filters,
-   which the G45 surface format table does not list under "Sampling Engine
-   Filtering" (PRM Vol. 4: only NEAREST "unless using the sample_c message
-   type"; ISL: filtering from Ironlake on). The compare result stays 0 or 1
-   (or a blend of two such), which Vulkan allows for formats without
-   `SAMPLED_IMAGE_FILTER_LINEAR`, and the cases pass without a hang. The
-   validator reports the filter as M-06, waived in
-   `driver/ci/g4val-waivers.txt`. Measured on the X200s (`perfvfy
-   depthfilter`, an 8x8 0/1 column pattern in a 2D-array layer and in
-   every cube face, plain lookups at a texel boundary, at a 1-texel and a
-   0-texel centre and a quarter texel off): R24_UNORM_X8 with LINEAR is
-   filtered exactly (0.5, 1, 0, 0.75), so a D24 compare sees the bilinear
-   depth; R32_FLOAT with LINEAR is not filtered and not NEAREST either: it
-   returns the upper texel of the bilinear pair (0, 1, 0, 0 where NEAREST
-   gives 0, 1, 0, 1), so a D32 compare uses one texel of the footprint,
-   up to half a texel from the nearest one. Both 2D array and cube alike,
-   no hang. The per-texel route above removes the dependency.
-10. `textureGather` on cube maps (emulated for every other type since M5b
-    part 2): a gather on a cube needs the four texels across face edges,
-    which the face-coordinate emulation does not fetch. Refused at
-    pipeline creation. `textureQueryLod` on cube maps is emulated since M6
-    (face coordinates; the 20 `texturequerylod` cube cases pass).
-11. Integer `textureLod`/`textureGrad` of cube maps in vertex shaders
-    (other types emulated since M5b part 2): the emulation fetches texels
-    with `ld`, which on a cube needs the face selection and the face
-    coordinates mapped onto the cube surface layout. Refused at pipeline
-    creation. Route: the face-coordinate code of the cube
-    `textureQueryLod` emulation, then `ld` with the face as the layer.
+9. (closed, host-verified only: see "Cube maps as 2D arrays" below.)
+   Shadow compares on cube and array textures are per texel (PCF): each
+   level used is read with four `ld` at the bilinear footprint (one with
+   NEAREST filters), each texel is compared with the reference, and the
+   results are blended with the bilinear weights, then across the two
+   levels for LINEAR mipmapping. The level comes from the derivatives,
+   with the cube LOD from the face coordinates. 1D/2D arrays apply the
+   address modes and the border depth to the footprint. On cube maps the
+   footprint crosses the face edges like any cube lookup (item 13). Since
+   the depth is no longer filtered by the sampler, there is no LINEAR
+   filter on R32_FLOAT or R24_UNORM_X8 any more. Before this, the M6
+   blend-of-filtered-depth route depended on the sampler's filtering of
+   those formats, measured on the X200s with `perfvfy depthfilter`:
+   R24_UNORM_X8 was filtered bilinearly, and R32_FLOAT returned one texel
+   of the footprint. M-06 is no longer waived: the sampler of these
+   lookups has the fetch class (NEAREST, no compare function). Expected to
+   pass: the 12 `texture.shadow.cube.linear_mipmap_linear.*` baseline
+   cases.
+10. (closed, host-verified only: see "Cube maps as 2D arrays" below.)
+    `textureGather` on cube maps: four texel reads at the base-level
+    footprint of the selected face (`ld` on the 2D-array layout, NEAREST
+    `sample_l` by direction on the native one), the texels outside the
+    face reprojected onto the neighbouring face, the corner texel the average of the other three
+    (before the compare, for depth gathers; integer formats average with
+    an integer divide), returned in gather order. The refusal in
+    `g4vk_nir_lower.c` is gone. `textureQueryLod` on cube maps has been
+    emulated since M6.
+11. (closed, host-verified only: see "Cube maps as 2D arrays" below.)
+    Integer `textureLod`/`textureGrad` of cube maps in vertex shaders: the
+    face and face coordinates as for any cube lookup, the NEAREST level,
+    then `ld` with the layer face + 6 x cube index. The refusal is gone.
 12. (closed after the performance milestone, host-verified only:
     `maxVertexInputBindingStride` 2048, one byte above the U11
     `VERTEX_BUFFER_STATE.BufferPitch`.) A binding of stride 2048 that a
@@ -598,8 +609,13 @@ requirements), with the planned route. Closed items keep their number.
     with a per-instance stride-2048 binding and a first instance,
     indirect, indexed indirect, rebinding at an offset). Host evidence and
     hardware list: "Gap closure (gap-misc)" below.
-13. Cube-map edge filtering artefacts (suspected hardware limitation, see
-    Textures); not fixable by claim changes.
+13. (closed, host-verified only: see "Cube maps as 2D arrays" below.)
+    Cube-map edge filtering artefacts of the hardware cube mode, on
+    non-power-of-two faces (docs/release-1.0.md row A). Such images have
+    the 2D-array layout, and LINEAR lookups whose footprint leaves the
+    face are filtered in the shader across the edge (seamless; see "Cube
+    seams" under Textures). Power-of-two faces keep the hardware seamless
+    filter.
 14. Storage access from VS/FS is read-only; stores and atomics there are
     optional features (`vertexPipelineStoresAndAtomics`,
     `fragmentStoresAndAtomics`) and not claimed.
@@ -633,6 +649,9 @@ requirements), with the planned route. Closed items keep their number.
     computed depth at element 0 (clean) and the copies as internal depth
     writes (`draw:internal`); the direct form stays HANG-class
     (`g4val-rules`: "U-16 direct HANG, fallback clean").
+    Since cube-compatible depth images have the 2D-array layout (items 3,
+    7), faces 1-5 of such an image are layers other than 0 as well and
+    take the same fallback.
     History. Measured to hang (M6, `renderpass2.suballocation.low_resolution_z.
     fuzz.4`, GPU HANG ecode 4:1:fdfffffd, the 3DPRIMITIVE never retires):
     an application FS writing `gl_FragDepth` and a colour output, into
@@ -3058,6 +3077,251 @@ as written then, with (b) corrected.
   6175 Pass, 4564 Skip, no Fail (g4vk-181b19dbab71, so the new limits and
   properties are consistent).
 
+## Cube maps as 2D arrays (host-verified only)
+
+This closes missing items 3, 7 (partly), 9, 10, 11 and 13, and the "NPOT +
+REPEAT" quirk. The baseline rows it targets are docs/release-1.0.md rows
+A-G: 351 W1 entries, plus 10 (G) and 1 (F).
+
+Nothing here has run on the X200s. The evidence is the lowering-equivalence
+harness (`toolchain/texemu.sh`, docs/toolchain.md section 10), the build,
+simtest, the validator and shim-gate. The hardware list is at the end of
+this section.
+
+### Routes
+
+- **Cube layout per image.** The native Gen4 cube layout is kept for six
+  layers of square power-of-two faces in a colour format that is not
+  integer or compressed. Full cube views with base level 0 of such an
+  image keep the one-message seamless hardware lookup. The shader is
+  unchanged, only keyed (see "Cost" below).
+
+  Every other cube-compatible image has the 2D-array layout: NPOT faces,
+  depth, integer, compressed, other layer counts. Its cube views are
+  sampled as 2D arrays (`lower_cube`):
+  - the face, face coordinates and LOD are computed in the shader, with
+    the analytic derivative of the projection
+    (`ds = 0.5 (dsc ma - sc dma) / ma^2`);
+  - inside the face, `sample_l` on the face layer with CLAMP is used;
+  - a LINEAR lookup whose footprint (at the coarser level read, `d0 + 1`)
+    comes within half a texel of an edge takes the software path instead,
+    inside an IF: 4 `ld` (8 with LINEAR mipmapping), out-of-face texels
+    reprojected onto the neighbouring face, and the corner texel averaged
+    from the other three (`tcuTexture.cpp` `getCubeLinearSamples`).
+
+  Why the edge band is tested at `d0 + 1`: a sampler that rounds a
+  NEAREST mip level of k + 0.5 up reads level k + 1, which Vulkan does
+  not. Measured in the harness (`texture.mipmap.cubemap.min_lod.
+  linear_nearest`).
+
+  `G4VK_DEBUG=cubesoft` sends every filtered lookup through the software
+  path. `G4VK_DEBUG=nocubelayout` gives every image the 2D-array layout.
+- **Native layout, emulated lookups.** On the native layout, gathers and
+  LINEAR lookups of a view with base level > 0 read texels by direction
+  (`lower_cube_native`). Each read is NEAREST `sample_l` at the direction
+  of the texel's centre, at the view-relative level, through the
+  lookup's fetch-class sampler entry (NEAREST, CLAMP, no bias or LOD
+  clamp, no compare). The hardware then selects the texel's face. The
+  footprint and corner are as on the 2D-array path.
+
+  Filtered cube lookups take a second, fetch-class sampler entry for this
+  (`tex->backend_flags`). With no free entry among the 16, such a view
+  keeps the hardware filter.
+- **PCF.** Depth compares of cube and 1D/2D-array textures are per texel:
+  four `ld` per level, compared, then bilinearly weighted, with two levels
+  for LINEAR mipmapping. NEAREST filters weight the nearest texel; a
+  NEAREST-only sampler reads one texel. Arrays apply the address modes
+  and the border depth.
+- **Cube gather.** Four texels at the base-level footprint, across the
+  face edges, with the corner averaged before the compare (integer
+  formats average with an integer divide). Returned in gather order.
+- **VS integer cube lookups.** The NEAREST level, then `ld` at layer
+  face + 6 x cube.
+- **NPOT 2D REPEAT.** `textureLod` (LOD not constant 0) and `textureGrad`
+  on 2D float textures, with LINEAR minification, wrap REPEAT and
+  MIRRORED_REPEAT coordinates in the shader (`lower_2d_wrap`).
+- **Sampler classes.** `G4VK_SAMPLER_USED_FETCH` covers gathers,
+  array/cube compares and direction reads. It has NEAREST filters, no
+  anisotropy, no ShadowFunction and no LOD bias or clamp, so validator
+  rule M-06 no longer fires and its waivers are gone. Cube samplers use
+  CUBE mode for native views and CLAMP when a 2D-array cube view is bound
+  to the shader.
+
+### NPOT and POT cubes under one shader
+
+The view key carries `G4VK_TX_CUBE_ARRAY` (2D-array layout) or nothing, or
+`G4VK_TX_CUBE_BASE` (native layout with a base level > 0). So the FS has
+one variant per kind, each compiled once and found in the program
+signature cache afterwards. Alternating draws switch the program and
+repack the sampler array (CUBE against CLAMP). After the first draw of
+each kind there is no recompile.
+
+A shader with a native and a 2D-array cube bound in the same draw gets
+CLAMP for all its cube samplers. Its native cube then filters without
+crossing face edges. That is a known limit; no CTS case does it.
+
+### Cost (elk, SIMD16 FS, from `INTEL_DEBUG=fs` under the shim; whole CTS shaders)
+
+Native POT cube: not lowered, so the code is the same as before. The only
+difference is that the shader is keyed (`G4VK_SHADER_TEX_EMU`).
+
+Measured on g4vk-764ed370a2c1 (`INTEL_DEBUG=vs,fs` under the no-op shim).
+
+| Lookup | FS instructions | sends |
+|---|---|---|
+| native POT cube, `filtering.cube.formats.r8g8b8a8_unorm.linear.seamless` (one hardware `sample`) | 36 | 5 |
+| native POT cube, `filtering.cube.sizes.64x64.linear.seamless` | 36 | 5 |
+| NPOT cube (2D array), `sizes.63x63.linear.seamless`: whole shader, interior and edge paths | 698 | 20 |
+| NPOT cube (2D array), `sizes.63x63.linear_mipmap_linear.seamless` | 1198 | 29 |
+| shadow cube, `linear_mipmap_linear`, D24 (PCF, 2 x 4 `ld`) | 1038 | 29 |
+| shadow 2D array, `linear_mipmap_linear`, D24 (PCF) | 435 | 20 |
+| gather, cube rgba8 (native, 4 `sample_l` by direction) | 596 | 15 |
+| gather, cube depth32f (2D array, 4 `ld`) | 485 | 14 |
+| `textureQueryLod`, cube | 155 | 9 |
+| VS: `textureLod` isamplerCube (NEAREST level, `ld`) | 104 (VS) | 9 |
+
+The NPOT shader runs one of two paths per pixel. Interior pixels run one
+`sample_l` on the face layer plus the face, coordinate and LOD arithmetic.
+Pixels whose footprint touches an edge skip that `sample_l` and run the IF
+branch instead: 4 `ld` per level and the remap. The static counts above
+include both paths. The sends of the FS program, counted per branch in the
+disassembly:
+
+| Case | every pixel | interior branch | edge branch (with its nested IF) |
+|---|---|---|---|
+| `63x63.linear` | 10 | 1 | 9 (4 + 5) |
+| `63x63.linear_mipmap_linear` | 10 | 1 | 18 (8 + 10) |
+
+"Every pixel" includes the size and level queries and the framebuffer
+write. Static counts do not give per-path cycles; those need the X200s.
+
+The PCF, gather and NPOT shaders compile without spills. The deepest IF nesting
+the lowering adds is 2: the edge branch, plus the out-of-face remap inside
+the footprint.
+
+### Host evidence
+
+Baseline entries (`texemu.sh --baseline`: the 364 entries of rows A-G and
+O), `/out/texemu/base-3`, harness sources 97619ace5e47, in four slices:
+
+| Mode | Pass | Other |
+|---|---|---|
+| plain lavapipe | 362 | 2 NotSupported (row O) |
+| `emu` | 362 | 2 NotSupported; lost 0 |
+| `soft` | 362 | 2 NotSupported; lost 0 |
+
+Every targeted entry that lavapipe passes also passes lowered. An earlier
+run with one large slice had 3-4 crashes or flakes per lowered mode. Those
+cases passed when rerun alone: they were resource limits of two harness
+jobs under the 4 GiB cap.
+
+Expected to turn into Pass on the X200s (the baseline entries stay until
+then):
+
+| Row | Entries |
+|---|---|
+| A: `texture.filtering.cube` (NPOT) | 235 |
+| B: `glsl.texture_gather.graphics.basic.cube` | 98 |
+| C: `glsl.texture_functions.texture{lod,grad}.{i,u}samplercube_vertex` | 4 |
+| D: `texture.shadow.cube.linear_mipmap_linear` | 12 |
+| E: `texture.mipmap.cubemap.base_level` | 2 |
+| F: `texture.mipmap.cubemap.max_level.linear_nearest` | 1 |
+| G: `texture.explicit_lod.2d.sizes.*_repeat` | 10 |
+| Total | 362 |
+
+Row O (`image.sample_texture.*two_samplers_cubemap`, 2) is not closed. A
+block-texel cube view of a compressed image has 6 layers, and the
+block-texel surface path takes one. Route: one surface per face, or the
+CPU-decoded copy that BC6H/BC7 use.
+
+Default sets of the harness (`/out/texemu/full-3`, harness sources
+97619ace5e47, sampled as in `texemu.sh`), cases that lavapipe passes and
+what the lowered modes did with them:
+
+| Set | plain Pass | emu | soft |
+|---|---|---|---|
+| `shadow` (cube, 2D/1D array) | 134 | 134, lost 0 | 134, lost 0 |
+| `gather` | 189 | 189, lost 0 | not run |
+| `functions` (cube, shadow) | 187 | 187, lost 0 | not run |
+| `filtering_cube` | 179 | 179, lost 0 | 179, lost 0 |
+| `mipmap_cube` | 97 | 97, lost 0 | 97, lost 0 |
+| `image_view` (cube views) | 38 | 38, lost 0 | not run |
+| `query_lod` | 190 | 190, lost 0 | not run |
+| `explicit_lod` (NPOT REPEAT) | 103 | 103, lost 0 | not run |
+
+The "emu" and "soft" cells count the passing cases, plus the ones that fail
+only because they are `not g4vk` (listed, not counted): 55 non-seamless
+cube cases, 20 non-seamless shadow cube cases, 74 sparse gathers, 15
+sparse or `*Clamp` texture functions and 1 `image_view_min_lod` case.
+g4vk reports all of those NotSupported. `soft` runs only on the sets with
+a filtered cube path.
+
+The first full run found one real error. `textureGatherOffsets` with
+explicit offsets added the footprint corner on top of the offset. In the
+driver that code is not reached: elk splits explicit offsets first. It is
+fixed anyway, and every `graphics.offsets` case now passes.
+
+The same gates found a second error, in the driver. The texture lowering
+emitted flrp after flrp had been lowered, and the Gen4 vec4 backend
+asserts on LRP. This hit vertex shaders with a filtered cube lookup:
+binding_model `*.vertex*.cube*`, 16 cases, which crashed in the validate
+tier. It is fixed by lowering flrp after the pass.
+
+Gates on g4vk-764ed370a2c1, each built in the same container run, with
+the driver hash checked:
+- zero warnings in `vulkan_gen4`;
+- validate quick tier, in three chunks: CLEAN, no crashes, differential
+  DATA only;
+- simtest: PASS;
+- shim-gate (`texture.shadow`, `texture.filtering.cube`,
+  `texture.mipmap.cubemap`, `texture.explicit_lod`,
+  `glsl.texture_gather`, `glsl.texture_functions`,
+  `pipeline.monolithic.image_view`, `binding_model.shader_access`,
+  fraction 8): PASS.
+
+### Not proven without hardware
+
+- `sample_l` LOD semantics on the 2D-array and native cube surfaces: the
+  bias and min/max clamp of SAMPLER_STATE, and the round-half direction.
+- `ld` of sRGB formats.
+- TCM_CLAMP on SURFTYPE_CUBE for the fetch class. Measured before without
+  a compare, no hang.
+- The 63x63 diagnosis: the hardware 2D-array LINEAR filter inside an NPOT
+  face is assumed right.
+- The NPOT REPEAT cause (row G).
+- elk code generation of these shaders, and their run time.
+
+### Hardware list
+
+Under an hour; `hw-group.sh` groups with `BASELINE=` the current baseline:
+
+| Group | Regex | Expected |
+|---|---|---|
+| `cubefilt` | `dEQP-VK\.texture\.filtering\.cube\..*` | the 235 row-A entries Pass, no new failure |
+| `cubeprobe` | `dEQP-VK\.texture\.filtering\.cube\.sizes\.(63x63\|64x64)\..*` | all Pass. Rerun with `G4VK_DEBUG=cubesoft`: all Pass, no new failure. Rerun with `G4VK_DEBUG=nocubelayout`: 64x64 then takes the 2D-array path, all Pass |
+| `gather` | `dEQP-VK\.glsl\.texture_gather\.graphics\.basic\.cube\..*` | 98 baseline entries Pass |
+| `shadowcube` | `dEQP-VK\.texture\.shadow\.(cube\|2d_array\|1d_array)\..*` | 12 Pass, no new failure |
+| `mipcube` | `dEQP-VK\.texture\.mipmap\.cubemap\..*` | 3 Pass |
+| `vsint` | `dEQP-VK\.glsl\.texture_functions\.texture(lod\|grad)\..*samplercube.*` | 4 Pass |
+| `npot2d` | `dEQP-VK\.texture\.explicit_lod\.2d\..*` | 10 Pass |
+| `querylod` | `dEQP-VK\.glsl\.texture_functions\.query\.texturequerylod\..*` | no new failure |
+| `cubeviews` | `dEQP-VK\.pipeline\.monolithic\.image_view\.view_type\.cube.*@10` | no new failure |
+| `bindvscube` | `dEQP-VK\.binding_model\.shader_access\.primary_cmd_buf\..*vertex.*\.cube.*` | no new failure (VS cube lookups after the flrp lowering) |
+
+Hang risks and fences:
+
+- **Cube compares hang.** Fence: no sample_c on cubes; the fetch class has
+  no ShadowFunction.
+- **REPEAT on a cube hangs.** Fence: cube and fetch-class samplers on
+  cubes are CUBE or CLAMP only.
+- **Depth through LINEAR.** Fence: depth is read with `ld`, sampler
+  NEAREST.
+- **Mask stack.** The lowering adds at most 2 IF levels, so a shader
+  near the 16-level limit can be refused by the existing check, never
+  hung.
+
+After each group, check `/sys/class/drm/card0/error` and dmesg for
+`GPU HANG`.
 ## g4sim (host EU simulator), tier 1
 
 `g4sim` (`src/intel/vulkan_gen4/sim/`, design `docs/design/eu-simulator.md`)

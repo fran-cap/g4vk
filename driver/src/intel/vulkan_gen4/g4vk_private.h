@@ -47,6 +47,7 @@
 #include "compiler/elk/elk_compiler.h"
 
 #include "g4vk_bo.h"
+#include "g4vk_nir_tex.h"
 #include "g4vk_stats.h"
 
 struct pipe_context;
@@ -272,6 +273,10 @@ enum g4vk_bind_kind {
 #define G4VK_SAMPLER_USED_CUBE   (1u << 0)
 #define G4VK_SAMPLER_USED_1D     (1u << 1)
 #define G4VK_SAMPLER_USED_OTHER  (1u << 2)
+/* Read with ld only by the emulation (gathers, depth compares of cube and
+ * array textures): NEAREST filters (pack_sampler).
+ */
+#define G4VK_SAMPLER_USED_FETCH  (1u << 3)
 
 struct g4vk_bind_entry {
    uint8_t kind;        /* enum g4vk_bind_kind */
@@ -306,16 +311,12 @@ struct g4vk_bind_map {
  */
 #define G4VK_SHADER_TEX_EMU        (1u << 1)
 
-/* Driver texture state of a variant key: G4VK_IB_SAMPLER_* and G4VK_TS_*
- * by sampler index, G4VK_IB_TEX_* and G4VK_TX_* by binding-table index.
- * (Not in elk's gfx6_gather_wa: that is a PACKED enum, one byte.)
+/* struct g4vk_tex_key and its G4VK_IB_* / G4VK_TS_* / G4VK_TX_* bits are in
+ * g4vk_nir_tex.h (shared with the lowering-equivalence harness).
  */
-struct g4vk_tex_key {
-   uint32_t samp[ELK_MAX_SAMPLERS];
-   uint32_t tex[ELK_MAX_SAMPLERS];
-   /* G4VK_SHADER_TEX_EMU: mipLodBias, minLod, maxLod by sampler index. */
-   float lod[G4VK_MAX_STAGE_SAMPLERS][3];
-};
+static_assert(G4VK_TEX_KEY_SLOTS == ELK_MAX_SAMPLERS, "texture key slots");
+static_assert(G4VK_TEX_KEY_LOD_SLOTS == G4VK_MAX_STAGE_SAMPLERS,
+              "texture key LOD slots");
 
 /* The draw-time VS variant key.  Hashed as bytes: memset it. */
 struct g4vk_vs_key {
@@ -353,11 +354,6 @@ struct g4vk_fs_key {
  * image on its 2W x 2H surface.
  */
 const char *g4vk_nir_lower_ms_tex(nir_tex_instr *tex, bool *removed);
-
-/* g4vk_nir_tex.c: NULL, or what the sampler state does not allow. */
-const char *g4vk_nir_lower_tex_emu(nir_shader *nir,
-                                   const struct elk_sampler_prog_key_data *key,
-                                   const struct g4vk_tex_key *gk);
 
 /* g4vk_nir_msaa.c */
 bool g4vk_nir_lower_fs_msaa(nir_shader *nir, const struct g4vk_fs_key *key);
@@ -702,13 +698,14 @@ struct g4vk_image_view {
 VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_image_view, vk.base, VkImageView,
                                VK_OBJECT_TYPE_IMAGE_VIEW)
 
-/* Gen4 cube-compatible images have the 3D-like layout (isl GFX4_3D; G45
- * PRM Vol. 1a 6.17.4.1: "stored in the same way as 3D surfaces ... the
- * depth is ... not reduced for each MIP"), so Minimum Array Element of a 2D
- * render target or depth buffer does not address their faces.  A face is
- * rendered through a single-image surface at its tile plus intra-tile X/Y
- * offsets, as crocus does for Gen4 cube render targets (crocus_state.c
- * emit_surface_state, adjust_surf).  Returns false for other images.
+/* The Gen4 cube layout (isl GFX4_3D for a 2D image with
+ * ISL_SURF_USAGE_CUBE_BIT; G45 PRM Vol. 1a 6.17.4.1: "stored in the same
+ * way as 3D surfaces ... the depth is ... not reduced for each MIP") cannot
+ * be addressed by Minimum Array Element: a face is rendered through a
+ * single-image surface at its tile plus intra-tile X/Y offsets, as crocus
+ * does for Gen4 cube render targets (crocus_state.c emit_surface_state,
+ * adjust_surf).  Only images that g4vk_image_native_cube() names have
+ * that layout.
  */
 static inline bool
 face_image_surf(const struct isl_device *isl_dev,
@@ -724,9 +721,19 @@ face_image_surf(const struct isl_device *isl_dev,
    return true;
 }
 
-/* A cube view of an image with the 2D-array layout (not a 6-layer
- * cube-compatible one): sampled as a 2D array with the face selected in
- * the shader (g4vk_nir_tex.c, G4VK_TX_CUBE_ARRAY).
+/* Whether @image has the native Gen4 cube layout: cube-compatible, six
+ * layers of square power-of-two faces, a colour format neither integer
+ * nor compressed (g4vk_CreateImage).
+ */
+static inline bool
+g4vk_image_native_cube(const struct g4vk_image *image)
+{
+   return image->surf.usage & ISL_SURF_USAGE_CUBE_BIT;
+}
+
+/* A cube view of an image with the 2D-array layout (every cube-compatible
+ * image but the native ones): sampled as a 2D array with the face selected
+ * in the shader (g4vk_nir_tex.c, G4VK_TX_CUBE_ARRAY).
  */
 static inline bool
 cube_view_as_array(const struct g4vk_image_view *view)
@@ -735,7 +742,7 @@ cube_view_as_array(const struct g4vk_image_view *view)
       container_of(view->vk.image, struct g4vk_image, vk);
    return (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
            view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) &&
-          !(image->surf.usage & ISL_SURF_USAGE_CUBE_BIT);
+          !g4vk_image_native_cube(image);
 }
 
 /* g4vk_image.c: the SURFACE_STATE of @view sampled or, @input_attachment,
@@ -1906,34 +1913,6 @@ enum isl_format g4vk_get_bc_emulated_format(VkFormat format);
 void g4vk_cmd_buffer_decode_bc(struct g4vk_cmd_buffer *cmd,
                                struct g4vk_image *image, uint32_t level,
                                uint32_t layer, uint32_t count);
-/* Integer border colours in the shader (genX_draw.c texture_key,
- * g4vk_shader.c apply_int_border), carried in struct g4vk_tex_key (until
- * M5b part 2 in elk's gfx6_gather_wa[], a one-byte PACKED enum that
- * dropped the texture bits, so the substitution never ran).  Per sampler
- * index: the
- * CLAMP_TO_BORDER axes and the border colour; per texture (binding-table)
- * index: integer format and channel count.
- */
-#define G4VK_IB_SAMPLER_AXES      0x7       /* bit c: axis c clamps to border */
-#define G4VK_IB_SAMPLER_KIND_SHIFT 3        /* 0 transparent black, 1 opaque
-                                             * black, 2 opaque white */
-#define G4VK_IB_SAMPLER_VALID     (1u << 5)
-#define G4VK_IB_TEX_CHANNELS_SHIFT 16       /* 1-4 */
-#define G4VK_IB_TEX_INT           (1u << 20)
-/* For shaders with G4VK_SHADER_TEX_EMU (g4vk_nir_tex.c), per sampler index:
- * compare op, address modes (3 bits per axis); per texture index: a
- * UNORM depth format (Dref clamped), and the channel count above for
- * every format.
- */
-#define G4VK_TS_CMP_OP_SHIFT      6         /* VkCompareOp */
-#define G4VK_TS_MAG_LINEAR        (1u << 10)  /* magFilter LINEAR */
-#define G4VK_TS_MIP_LINEAR        (1u << 12)  /* mipmapMode LINEAR */
-#define G4VK_TS_VALID             (1u << 13)
-#define G4VK_TX_DEPTH_UNORM       (1u << 19)
-#define G4VK_TS_WRAP_SHIFT        21        /* VkSamplerAddressMode u, v, w */
-#define G4VK_TX_CUBE_ARRAY        (1u << 30)  /* cube view sampled as 2D array */
-#define G4VK_TX_DEPTH             (1u << 31)  /* depth/stencil view: (D, 0, 0, 1) */
-
 /* The sampling swizzle of a format (see g4vk_formats.c), NULL if none. */
 const uint8_t *g4vk_format_swizzle(VkFormat vk_format);
 /* The format sampling/rendering uses for one aspect of @format. */

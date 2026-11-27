@@ -19,6 +19,16 @@
 # Removed 2026-11-27 (hw-int9, g4vk-7a2785a5ba71, gap-rest round): the 96
 # multiview *queries* / non_precise_queries* entries (timestamps) and the
 # 66 glsl.derivate.*.msaa4.* entries (logical-pixel derivatives under 4x).
+# Expected to pass after the cube/PCF lowering (STATUS.md "Cube maps as 2D
+# arrays", host-verified only; kept here until the X200s run): 362 entries,
+# docs/release-1.0.md rows A-G. These are texture.filtering.cube.* (235),
+# glsl.texture_gather.graphics.basic.cube.* (98),
+# glsl.texture_functions.texture{lod,grad}.{i,u}samplercube_vertex (4),
+# texture.shadow.cube.linear_mipmap_linear.* (12),
+# texture.mipmap.cubemap.{base_level,max_level.linear_nearest} (3) and
+# texture.explicit_lod.2d.sizes.*_repeat (10). The list is
+# toolchain/texemu.sh --baseline. Row O (image.sample_texture.*cubemap, 2)
+# is not expected to change.
 # Format: <test>,<Fail|Crash|Timeout>
 dEQP-VK.api.driver_properties.conformance_version,Fail
 dEQP-VK.api.get_device_proc_addr.non_enabled,Fail

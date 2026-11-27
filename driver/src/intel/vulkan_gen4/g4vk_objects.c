@@ -33,6 +33,7 @@ g4vk_sampler_compute_key(const struct g4vk_sampler *s,
       (s->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR ?
        G4VK_TS_MIP_LINEAR : 0) |
       (s->mag_filter == VK_FILTER_LINEAR ? G4VK_TS_MAG_LINEAR : 0) |
+      (s->min_filter == VK_FILTER_LINEAR ? G4VK_TS_MIN_LINEAR : 0) |
       (s->compare_enable ? (uint32_t)s->compare_op :
                            VK_COMPARE_OP_ALWAYS) << G4VK_TS_CMP_OP_SHIFT |
       (uint32_t)s->vk.address_mode_u << G4VK_TS_WRAP_SHIFT |

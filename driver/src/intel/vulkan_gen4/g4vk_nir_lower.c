@@ -39,9 +39,9 @@
  * genX_draw.c builds the binding table and samplers from it per draw.
  * Refused: storage writes and atomics, storage cube images, multisampled
  * images, dynamically indexed image/sampler arrays (the matching features
- * are not claimed), textureGather, textureQueryLod, shadow compares on cube
- * or array textures, and integer textureLod/Grad in the VS (hardware
- * limits, see lower_tex).
+ * are not claimed).  textureGather, textureQueryLod, cube lookups, shadow
+ * compares on cube or array textures and integer textureLod/Grad in the VS
+ * are emulated per variant (g4vk_nir_tex.c; see lower_tex).
  */
 
 #include "g4vk_private.h"
@@ -497,6 +497,41 @@ g4vk_nir_lower_ms_tex(nir_tex_instr *tex, bool *removed)
    }
 }
 
+/* The SAMPLER_STATE entry of the sampler at (@set, @binding, @element) for
+ * the lookup class @used, added if new.  One SAMPLER_STATE per (sampler,
+ * class): the cube and 1D address-mode overrides and the fetch class
+ * (genX_draw_bindings.c pack_sampler) apply only to the lookups of that
+ * class, so a sampler shared by a cube (or 1D) and a 2D lookup takes two
+ * entries.  Not map_add, which matches (set, binding, element) only.
+ * -1 when the stage has no free entry (with st->error if @required).
+ */
+static int
+sampler_entry(struct lower_state *st, uint32_t set, uint32_t binding,
+              uint32_t element, uint32_t used, bool required)
+{
+   struct g4vk_bind_map *map = st->map;
+   for (uint32_t i = 0; i < map->sampler_count; i++) {
+      const struct g4vk_bind_entry *e = &map->samplers[i];
+      if (e->kind == G4VK_BIND_SAMPLER && e->set == set &&
+          e->binding == binding && e->element == element && e->flags == used)
+         return i;
+   }
+   if (map->sampler_count >= G4VK_MAX_STAGE_SAMPLERS) {
+      if (required)
+         st->error = "more than 16 (sampler, texture dimensionality) "
+                     "pairs in one stage";
+      return -1;
+   }
+   const int s = map->sampler_count++;
+   map->samplers[s] = (struct g4vk_bind_entry) {
+      .kind = G4VK_BIND_SAMPLER,
+      .set = set,
+      .binding = binding,
+      .element = element,
+      .flags = used,
+   };
+   return s;
+}
 static bool
 lower_tex(nir_tex_instr *tex, struct lower_state *st)
 {
@@ -571,32 +606,43 @@ lower_tex(nir_tex_instr *tex, struct lower_state *st)
     *   wrong texels for integer surfaces at a non-zero LOD
     *   (dEQP-VK.glsl.texture_functions.texturelod.[iu]sampler*_vertex),
     *   while LOD 0 and the FS's SIMD16 messages are correct.
-    * LOD queries of cube maps use the derivatives of the face coordinates
-    * (g4vk_nir_tex.c lower_query_lod).  Gathers of cube maps would need
-    * texel fetches across the face edges (seamless filtering): refused.
+    * - every cube lookup: cube-compatible images have the 2D-array layout
+    *   (g4vk_image.c), the face is selected and edges are filtered in the
+    *   shader (seamless).
+    * - 2D textureLod (LOD not constant 0) and textureGrad of float
+    *   textures: REPEAT/MIRRORED_REPEAT coordinates are wrapped in the
+    *   shader when the sampler minifies LINEAR (g4vk_nir_tex.c
+    *   lower_2d_wrap; non-power-of-two REPEAT textures through sample_l
+    *   differed from the reference, STATUS Textures).
     */
    const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
-   if (tex->op == nir_texop_tg4 && cube) {
-      st->error = "textureGather on cube maps";
-      return false;
-   }
    const int lod_src = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   const bool lod_zero = lod_src >= 0 && nir_src_is_const(tex->src[lod_src].src) &&
+                         nir_src_as_float(tex->src[lod_src].src) == 0.0f;
+   const bool wrap_2d = tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+      !tex->is_array && !tex->is_shadow &&
+      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
+      ((tex->op == nir_texop_txl && !lod_zero) || tex->op == nir_texop_txd);
    const bool vs_int_lod = st->info->stage == MESA_SHADER_VERTEX &&
       nir_alu_type_get_base_type(tex->dest_type) != nir_type_float &&
       (tex->op == nir_texop_txd ||
        (tex->op == nir_texop_txl &&
         !(lod_src >= 0 && nir_src_is_const(tex->src[lod_src].src) &&
           nir_src_as_float(tex->src[lod_src].src) == 0.0f)));
-   if (vs_int_lod && cube) {
-      st->error = "integer textureLod/textureGrad of cube maps in a vertex "
-                  "shader";
-      return false;
-   }
-   /* (Every cube lookup: the view may be emulated on a 2D array.) */
    if (tex->op == nir_texop_tg4 || tex->op == nir_texop_lod || vs_int_lod ||
-       cube || tex->sampler_dim == GLSL_SAMPLER_DIM_3D ||
+       cube || wrap_2d || tex->sampler_dim == GLSL_SAMPLER_DIM_3D ||
        (tex->is_shadow && tex->is_array))
       st->map->flags |= G4VK_SHADER_TEX_EMU;
+   /* Lookups the emulation reads only with ld (texel fetches): gathers and
+    * depth compares of cube and array textures.  Their SAMPLER_STATE gets
+    * NEAREST filters (genX_draw_bindings.c pack_sampler): ld ignores them,
+    * and no LINEAR filter is programmed for the 24/32-bit depth formats
+    * the G45 cannot filter (validator rule M-06).
+    */
+   const bool fetch_only = tex->op == nir_texop_tg4 ||
+      (tex->is_shadow && (tex->is_array || cube) &&
+       (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+        tex->op == nir_texop_txl || tex->op == nir_texop_txd));
 
    uint32_t set, binding, element;
    if (!deref_binding(nir_src_as_deref(tex->src[tex_src].src), &set,
@@ -678,43 +724,33 @@ lower_tex(nir_tex_instr *tex, struct lower_state *st)
          st->error = "a sampler that is not in the pipeline layout";
          return false;
       }
-      /* One SAMPLER_STATE per (sampler, dimensionality class): the cube
-       * and 1D address-mode overrides (genX_draw.c emit_samplers) apply
-       * only to the lookups of that class, so a sampler shared by a cube
-       * (or 1D) and a 2D lookup takes two entries.  Not map_add, which
-       * matches (set, binding, element) only.
-       */
+      /* One SAMPLER_STATE per (sampler, class): sampler_entry. */
       const uint32_t used =
-         tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? G4VK_SAMPLER_USED_CUBE :
+         fetch_only ? G4VK_SAMPLER_USED_FETCH | (cube ? G4VK_SAMPLER_USED_CUBE : 0) :
+         cube ? G4VK_SAMPLER_USED_CUBE :
          tex->sampler_dim == GLSL_SAMPLER_DIM_1D ? G4VK_SAMPLER_USED_1D :
                                                    G4VK_SAMPLER_USED_OTHER;
-      struct g4vk_bind_map *map = st->map;
-      int s = -1;
-      for (uint32_t i = 0; i < map->sampler_count; i++) {
-         const struct g4vk_bind_entry *e = &map->samplers[i];
-         if (e->kind == G4VK_BIND_SAMPLER && e->set == set &&
-             e->binding == binding && e->element == element &&
-             e->flags == used) {
-            s = i;
-            break;
-         }
-      }
-      if (s < 0) {
-         if (map->sampler_count >= G4VK_MAX_STAGE_SAMPLERS) {
-            st->error = "more than 16 (sampler, texture dimensionality) "
-                        "pairs in one stage";
-            return false;
-         }
-         s = map->sampler_count++;
-         map->samplers[s] = (struct g4vk_bind_entry) {
-            .kind = G4VK_BIND_SAMPLER,
-            .set = set,
-            .binding = binding,
-            .element = element,
-            .flags = used,
-         };
-      }
+      const int s = sampler_entry(st, set, binding, element, used, true);
+      if (s < 0)
+         return false;
       tex->sampler_index = s;
+      /* Filtered float lookups of a cube: also the fetch-class entry of the
+       * sampler, which the emulation reads texels through when the view
+       * has the native cube layout and a base level > 0 (g4vk_nir_tex.c
+       * lower_cube_native), in backend_flags (+ 1).  Without a free entry
+       * such a view keeps the hardware filter.
+       */
+      tex->backend_flags = 0;
+      if (cube && !fetch_only && !tex->is_shadow &&
+          nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
+          (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+           tex->op == nir_texop_txl || tex->op == nir_texop_txd)) {
+         const int f = sampler_entry(st, set, binding, element,
+                                     G4VK_SAMPLER_USED_FETCH |
+                                        G4VK_SAMPLER_USED_CUBE, false);
+         if (f >= 0)
+            tex->backend_flags = f + 1;
+      }
    }
 
    /* Remove the higher index first so the lower one stays valid. */
