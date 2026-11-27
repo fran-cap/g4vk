@@ -46,6 +46,7 @@ version above 2.35.
 | `toolchain/build-vulkan-tools.sh` | `vkcube`, `vkcubepp`, `vulkaninfo` (+ a newer Vulkan loader, optional) |
 | `toolchain/simtest.sh` | g4sim routine step: unit tests, generated corpus, corpus run (section 9) |
 | `toolchain/shim-gate.sh` | Gate B: vulkaninfo and dEQP-VK on the no-op drm-shim, compared with a reference run (section 9) |
+| `toolchain/texemu.sh` | Lowering-equivalence harness: g4vk's texture lowering run inside a separate lavapipe build and judged by dEQP-VK (section 10) |
 | `toolchain/run.ps1` | Windows entry point (Docker Desktop) |
 | `toolchain/run-wsl.sh` | Alternative entry point inside WSL (chroot, docker-in-WSL, native) |
 | `scripts/deploy-to-x200.ps1` | Copy artifacts to the laptop and unpack into a private prefix |
@@ -692,3 +693,103 @@ for the open findings listed in its `summary.txt`.
   `g4vk_patches=SKIPPED` in `X200-BUILD-INFO.txt`, and names the artifact
   `x200-mesa-<version>-<sha>-g4vk-<hash>-EXPERIMENT-nopatches-<march>.tar.zst`.
   The next normal build re-applies the patches to the shared source tree.
+
+## 10. Lowering-equivalence harness: `texemu` (`toolchain/texemu.sh`)
+
+Checks g4vk's per-variant texture lowering (`g4vk_nir_tex.c`) without the
+laptop. A separate lavapipe build runs that lowering at draw time and dEQP-VK
+judges the result:
+
+- Its own source copy (`/work/src/mesa-texemu`, a clean checkout of the
+  pinned commit that shares the objects of `/work/src/mesa`) and build
+  directory (`/work/build/lvp-texemu`).
+- The test-only patch `driver/src/intel/vulkan_gen4/sim/texemu/lavapipe-texemu.patch`
+  is applied to that copy, and `g4vk_nir_tex.[ch]` and `sim/texemu/lvp_texemu.c`
+  are copied into `src/gallium/frontends/lavapipe/texemu/`.
+- Nothing of this reaches the normal Mesa build or the driver. The driver
+  hash leaves `sim/` out.
+
+```
+.\toolchain\run.ps1 -Action texemu -Memory 4g -Jobs 2                       # build + all sets, 3 modes
+.\toolchain\run.ps1 -Action texemu -Memory 4g -Jobs 2 -ScriptArgs '--build-only'
+.\toolchain\run.ps1 -Action texemu -Memory 4g -Jobs 2 -ScriptArgs '--no-build','--only','shadow,gather'
+.\toolchain\run.ps1 -Action texemu -Memory 4g -Jobs 2 -ScriptArgs '--no-build','--sets','cube=dEQP-VK\.texture\.filtering\.cube\.linear.*','--modes','plain,emu'
+```
+
+Long runs go in chunks, one short build-lock hold each. `--slice K/N` runs
+the K-th of N interleaved slices of every set, `--out DIR` adds the results
+to one directory, and `--compare-only --out DIR` compares what DIR holds.
+Every result's `summary.txt` names the hash of the harness sources (patch,
+hook, `g4vk_nir_tex.[ch]`). The build directory carries the same hash as a
+stamp. A `--no-build` run whose stamp differs from the mounted tree builds
+first, and a run never reports against a stale build. The harness's source
+copy and build directory are its own, so other agents' Mesa builds in the
+shared volume do not affect it.
+
+```
+.\toolchain\run.ps1 -Action texemu -Memory 4g -Jobs 2 -ScriptArgs '--no-build','--only','shadow','--modes','emu','--slice','1/2','--out','/out/texemu/run1'
+.\toolchain\run.ps1 -Action texemu -Memory 4g -Jobs 2 -ScriptArgs '--no-build','--compare-only','--out','/out/texemu/run1'
+.\toolchain\run.ps1 -Action texemu -Memory 4g -Jobs 2 -ScriptArgs '--baseline'    # the targeted baseline entries
+```
+
+Cost: plain lavapipe takes about 0.2 s per case. The lowered modes take
+2-3 s, mostly LLVM compiles of the variants (measured on the
+364-case `--baseline` set: 68, 813 and 1139 s). Two jobs under the 4 GiB cap
+occasionally crash or flake a case. Such a case is listed as `flaky` or
+`lost`, and is rerun alone before it counts.
+
+In the harness, the native-layout direction reads (gathers, base-level
+views) go through the application's sampler, because lavapipe has no
+fetch-class entry. The cases' default LOD parameters make that
+equivalent.
+
+What the hook does when `G4VK_TEXEMU` is set (`lvp_texemu.c`):
+
+- When a VS or FS is created, it clones the deref-form NIR of every shader
+  with a lookup that g4vk emulates. That is the point in `lvp_shader_lower`
+  before the descriptor lowering. The emulated lookups are cube maps,
+  `textureGather`, array shadow compares, `textureQueryLod`, and integer
+  VS `textureLod`/`textureGrad`.
+- It gives each texture/sampler pair a slot, the way the g4vk binding table
+  does.
+- At each draw it reads the bound descriptors and builds the
+  `g4vk_tex_key` that g4vk would compute, mirroring
+  `g4vk_sampler_compute_key` and `g4vk_image_view_compute_key`. It then
+  runs `g4vk_nir_lower_tex_emu` on a copy, re-attaches the texture
+  derefs, runs the rest of lavapipe's lowering, and caches the compiled
+  variant per key.
+- Cube views are created as 2D arrays of their faces, as g4vk samples them.
+
+Modes: `plain` is unpatched behaviour, `emu` is `G4VK_TEXEMU=1`, and
+`soft` is `G4VK_TEXEMU=soft`. In `soft`, every filtered cube lookup takes
+the software edge path, as `G4VK_DEBUG=cubesoft` does in the driver.
+`G4VK_TEXEMU_LOG=1` names what was lowered or skipped, and
+`G4VK_TEXEMU_PRINT=1` prints the lowered NIR.
+
+Default sets, as name=regex over `vk-main` (`--only` selects some):
+
+| Set | Regex |
+|---|---|
+| `shadow` | `texture.shadow.*` |
+| `gather` | `glsl.texture_gather.*` |
+| `functions` | `glsl.texture_functions.*` cube and shadow cases |
+| `filtering_cube` | `texture.filtering.cube.*` |
+| `mipmap_cube` | `texture.mipmap.cube*` |
+| `image_view` | `pipeline.monolithic.image_view.*` and `api.image*view*` |
+| `query_lod` | `*texturequerylod*` |
+
+Verdict PASS (exit 0) means that no case that passes on plain lavapipe
+fails, crashes or times out in a lowered mode. FAIL is exit 1, and a setup
+error is exit 2. Results go to `artifacts\texemu\<UTC time>\`:
+`summary.txt` (status counts per set and mode, and the "lost" and "gained"
+cases), `VERDICT`, and `<set>\<mode>\results.csv`.
+
+What it shows and what it does not:
+
+- It shows that the lowering's arithmetic agrees with the CTS reference
+  wherever lavapipe does: face selection, cube LOD, the seamless edge
+  path, per-texel compares, gathers, and level selection.
+- The hardware stand-ins are llvmpipe's `txf`, `txs`, `query_levels` and
+  explicit-LOD 2D-array lookups. So elk code generation, the Gen4
+  sampler's `sample_l` and `ld` behaviour, TCM_CLAMP, the 16-level mask
+  stack and GPU hangs are not covered. Those still need the X200s.

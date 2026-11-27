@@ -1,0 +1,150 @@
+g4vk lowering-equivalence harness: run g4vk's texture lowering (g4vk_nir_tex.c)
+inside lavapipe at draw time (G4VK_TEXEMU). Test build only (toolchain/texemu.sh);
+never applied to the normal Mesa build.
+
+Generated-by: LLM
+
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -2805,6 +2805,7 @@ lvp_sampler_init(struct lvp_device *device, struct lp_sampler_descriptor *desc,
+    struct lp_texture_handle *texture_handle = llvmpipe_create_texture_handle(device->drv_pscreen, NULL, &state);
+    desc->sampler_index = texture_handle->sampler_index;
+    llvmpipe_delete_texture_handle(device->drv_pscreen, texture_handle);
++   lvp_texemu_note_sampler(desc->sampler_index, vk_state);
+ 
+    lp_jit_sampler_from_pipe(&desc->jit, &state);
+ }
+diff --git a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -549,6 +549,23 @@ static void emit_state(struct rendering_state *state)
+ {
+    emit_advanced_blend_fs(state);
+ 
++   /* g4vk texture-lowering harness: the variant for the bound views and
++    * samplers (texemu/lvp_texemu.c).
++    */
++   if (state->shaders[MESA_SHADER_VERTEX] && state->shaders[MESA_SHADER_VERTEX]->texemu) {
++      void *cso = lvp_texemu_variant(state->device, state->shaders[MESA_SHADER_VERTEX],
++                                     state->desc_sets[LVP_PIPELINE_GRAPHICS]);
++      if (cso)
++         state->pctx->bind_vs_state(state->pctx, cso);
++   }
++   if (state->shaders[MESA_SHADER_FRAGMENT] && state->shaders[MESA_SHADER_FRAGMENT]->texemu) {
++      void *cso = lvp_texemu_variant(state->device, state->shaders[MESA_SHADER_FRAGMENT],
++                                     state->desc_sets[LVP_PIPELINE_GRAPHICS]);
++      if (cso) {
++         state->pctx->bind_fs_state(state->pctx, cso);
++         state->noop_fs_bound = false;
++      }
++   }
+    if (!state->shaders[MESA_SHADER_FRAGMENT] && !state->noop_fs_bound) {
+       state->pctx->bind_fs_state(state->pctx, state->device->noop_fs);
+       state->noop_fs_bound = true;
+diff --git a/src/gallium/frontends/lavapipe/lvp_image.c b/src/gallium/frontends/lavapipe/lvp_image.c
+--- a/src/gallium/frontends/lavapipe/lvp_image.c
++++ b/src/gallium/frontends/lavapipe/lvp_image.c
+@@ -371,6 +371,13 @@ lvp_create_samplerview(struct lvp_image_view *iv, enum pipe_format pformat,
+       templ.target = PIPE_TEXTURE_CUBE;
+    if (iv->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+       templ.target = PIPE_TEXTURE_CUBE_ARRAY;
++   /* g4vk texture-lowering harness: cube views of images without g4vk's
++    * native cube layout are 2D arrays of their faces, as g4vk samples them
++    * (texemu/lvp_texemu.c).
++    */
++   if (lvp_texemu_enabled() && !lvp_texemu_native_cube(iv->vk.image) &&
++       (templ.target == PIPE_TEXTURE_CUBE || templ.target == PIPE_TEXTURE_CUBE_ARRAY))
++      templ.target = PIPE_TEXTURE_2D_ARRAY;
+    templ.u.tex.first_layer = iv->vk.base_array_layer;
+    templ.u.tex.last_layer = iv->vk.base_array_layer + iv->vk.layer_count - 1;
+    templ.u.tex.first_level = iv->vk.base_mip_level;
+@@ -524,6 +531,7 @@ lvp_CreateImageView(VkDevice _device,
+          view->planes[view_plane].sv =
+             lvp_create_samplerview(view, plane_format, image_plane, is_emulated);
+          view->planes[view_plane].texture_handle = llvmpipe_create_texture_handle(device->drv_pscreen, &view->planes[view_plane].sv, NULL);
++         lvp_texemu_note_view(view->planes[view_plane].texture_handle->functions, &view->vk);
+       }
+    }
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_pipeline.c b/src/gallium/frontends/lavapipe/lvp_pipeline.c
+--- a/src/gallium/frontends/lavapipe/lvp_pipeline.c
++++ b/src/gallium/frontends/lavapipe/lvp_pipeline.c
+@@ -534,6 +534,18 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_shader
+    optimize(nir);
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
++   lvp_texemu_capture(pdevice, nir, shader, robustness);
++   lvp_shader_lower_tail(pdevice, nir, shader, robustness, mapping);
++}
++
++/* The part of lvp_shader_lower after the point the g4vk texture-lowering
++ * harness clones the shader (lvp_texemu_capture), run on its variants too.
++ */
++void
++lvp_shader_lower_tail(struct lvp_device *pdevice, nir_shader *nir, struct lvp_shader *shader,
++                      struct vk_pipeline_robustness_state *robustness,
++                      const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping)
++{
+    struct vk_sampler_state_array embedded_samplers;
+    if (shader->heaps) {
+       vk_nir_lower_descriptor_heaps_options heaps_options = {
+diff --git a/src/gallium/frontends/lavapipe/lvp_private.h b/src/gallium/frontends/lavapipe/lvp_private.h
+--- a/src/gallium/frontends/lavapipe/lvp_private.h
++++ b/src/gallium/frontends/lavapipe/lvp_private.h
+@@ -492,6 +492,8 @@ struct lvp_shader {
+    struct blob blob; //preserved for GetShaderBinaryDataEXT
+    uint32_t push_constant_size;
+    bool heaps;
++   /* g4vk texture-lowering harness (texemu/lvp_texemu.c), NULL when off. */
++   void *texemu;
+ };
+ 
+ enum lvp_pipeline_type {
+@@ -893,6 +895,22 @@ lvp_shader_optimize(nir_shader *nir);
+ void *
+ lvp_shader_compile(struct lvp_device *device, struct lvp_shader *shader, nir_shader *nir);
+ 
++void
++lvp_shader_lower_tail(struct lvp_device *pdevice, nir_shader *nir, struct lvp_shader *shader,
++                      struct vk_pipeline_robustness_state *robustness,
++                      const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping);
++
++/* texemu/lvp_texemu.c (G4VK_TEXEMU). */
++bool lvp_texemu_enabled(void);
++bool lvp_texemu_native_cube(const struct vk_image *image);
++void lvp_texemu_note_view(const void *functions, const struct vk_image_view *view);
++void lvp_texemu_note_sampler(uint32_t sampler_index, const struct vk_sampler_state *s);
++void lvp_texemu_capture(struct lvp_device *device, nir_shader *nir, struct lvp_shader *shader,
++                        const struct vk_pipeline_robustness_state *robustness);
++struct lvp_descriptor_set;
++void *lvp_texemu_variant(struct lvp_device *device, struct lvp_shader *shader,
++                         struct lvp_descriptor_set **sets);
++
+ enum vk_cmd_type
+ lvp_nv_dgc_token_to_cmd_type(const VkIndirectCommandsLayoutTokenNV *token);
+ 
+diff --git a/src/gallium/frontends/lavapipe/meson.build b/src/gallium/frontends/lavapipe/meson.build
+--- a/src/gallium/frontends/lavapipe/meson.build
++++ b/src/gallium/frontends/lavapipe/meson.build
+@@ -49,7 +49,9 @@ liblvp_files = files(
+     'lvp_pipeline_cache.c',
+     'lvp_query.c',
+     'lvp_ray_tracing_pipeline.c',
+-    'lvp_wsi.c')
++    'lvp_wsi.c',
++    'texemu/lvp_texemu.c',
++    'texemu/g4vk_nir_tex.c')
+ 
+ if with_platform_android
+   liblvp_files += 'lvp_android.c'
+@@ -71,7 +73,8 @@ liblavapipe_st = static_library(
+   [liblvp_files, lvp_entrypoints, lvp_drirc, sha1_h],
+   c_args : [ c_msvc_compat_args, lvp_flags, soong_compat_c_args],
+   gnu_symbol_visibility : 'hidden',
+-  include_directories : [ inc_include, inc_src, inc_util, inc_gallium, inc_gallium_aux, inc_llvmpipe ],
++  include_directories : [ inc_include, inc_src, inc_util, inc_gallium, inc_gallium_aux, inc_llvmpipe,
++                          include_directories('texemu') ],
+   dependencies : [ dep_llvm, idep_nir, idep_mesautil, idep_vulkan_util, idep_vulkan_wsi,
+                    idep_vulkan_runtime, lvp_deps ]
+ )
