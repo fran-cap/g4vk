@@ -135,6 +135,13 @@ void genX(cmd_buffer_query_write)(struct g4vk_cmd_buffer *cmd,
                                   struct g4vk_bo *bo, uint32_t offset,
                                   bool depth_count, uint64_t imm);
 
+/* A PIPE_CONTROL post-sync write of the 64-bit TIMESTAMP register to @bo
+ * at @offset, after an MI_FLUSH if @flush (g4vk_query.c).
+ */
+void genX(cmd_buffer_query_timestamp)(struct g4vk_cmd_buffer *cmd,
+                                      struct g4vk_bo *bo, uint32_t offset,
+                                      bool flush);
+
 /* genX_blt.c: copies on the BLT commands of the render ring. */
 void genX(cmd_buffer_copy_buffer)(struct g4vk_cmd_buffer *cmd,
                                   struct g4vk_bo *src, uint64_t src_offset,

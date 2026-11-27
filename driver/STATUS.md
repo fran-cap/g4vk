@@ -42,8 +42,9 @@ M6 claims `textureCompressionBC` (BC1-BC5 sampled natively, BC6H/BC7
 decoded on the CPU after every write; see Formats) and adds
 `VK_KHR_create_renderpass2` and other extensions the common runtime and
 the existing code provide (see Extensions), and implements the device-side
-event commands as CPU jobs. Pipeline statistics and timestamp queries are
-still a refusal with a logged reason or a generated stub; both put the command
+event commands as CPU jobs. Pipeline statistics queries are
+still a refusal with a logged reason or a generated stub (timestamps are
+implemented since the gap-rest round, host-verified only); it puts the command
 buffer into the error state, so `vkEndCommandBuffer` returns
 `VK_ERROR_FEATURE_NOT_PRESENT` and the work is never submitted. Nothing
 reports success for work that was not done.
@@ -58,7 +59,7 @@ reports success for work that was not done.
 | Device and pipeline-cache UUIDs | implemented | `intel_uuid_compute_*`, blake3 of build-id + PCI id |
 | Format / image-format / sparse / external-buffer queries | implemented | from ISL predicates for this devinfo (see Formats) |
 | Memory properties | implemented | 1 heap = min(3/4 GTT, 3/4 RAM); see Memory |
-| Queue family properties | implemented | 1 family, 1 queue, GRAPHICS, COMPUTE and TRANSFER, timestampValidBits 0 |
+| Queue family properties | implemented | 1 family, 1 queue, GRAPHICS, COMPUTE and TRANSFER, timestampValidBits 44 (gap-rest round, host-verified only; see "Timestamps") |
 | WSI surface queries | implemented | common WSI, syncobj-based |
 | vkCreateDevice / DestroyDevice / GetDeviceQueue(2) | implemented | own render-node fd, one GEM context per device |
 | vkCreateImage / DestroyImage / GetImageMemoryRequirements(2) | implemented | ISL layout; 1 or 4 samples (a 4-sample image is a single-sample surface of 2W x 2H, see "Multisampling"); colour linear or X-tiled, depth Y-tiled; 24-bit depth always laid out as D24_UNORM_S8_UINT (docs/research/07 D5); WSI scanout images (`wsi_legacy_scanout`) X-tiled when the physical-device probe finds `I915_GEM_SET_TILING(X)` honoured (returned mode and stride checked, then `GET_TILING`), linear otherwise or with `G4VK_DEBUG=linearscanout`, and they report `requiresDedicatedAllocation` (run on the X200s, see Swapchains); images bound to swapchain memory through `wsi_common_create_swapchain_image`. A cube-compatible image gets the Gen4 cube layout (isl `GFX4_3D`: faces are not reduced per mip, G45 PRM Vol 1a 6.17.4.1) only with exactly 6 layers (ISL asserts it); with more layers it is a 2D array. Since M7a an image larger than one allocation (1 GiB, `maxMemoryAllocationSize`; for emulated BC6H/BC7 including the decoded shadow) fails with `VK_ERROR_OUT_OF_DEVICE_MEMORY` (`maxResourceSize` stays 2^31, the spec minimum), and sparse and protected create flags are refused with `VK_ERROR_FEATURE_NOT_PRESENT` |
@@ -70,7 +71,7 @@ reports success for work that was not done.
 | Shader modules, pipeline layouts, pipeline caches, render passes, framebuffers, descriptor update templates | implemented (objects) | common runtime |
 | Descriptor set layouts, pools, sets, updates and copies | implemented | 1024 descriptors per layout; read at draw time (see Descriptors) |
 | Events | implemented | state in host memory: `vkSetEvent`/`vkResetEvent`/`vkGetEventStatus` on the host; since M6 `vkCmdSetEvent`/`vkCmdResetEvent`/`vkCmdWaitEvents` (1 and 2) are CPU jobs (see "Compute on the CPU", Dispatch) on the same state: set and reset run once everything recorded before them has executed; a wait polls the state (20 us sleeps), then emits the full barrier. Gen4 has no command that waits on memory. Inside a render pass a wait is only the barrier (only events set by earlier device commands may be waited on there, and the jobs' order satisfies them). A wait on an event that is never set (for example one the submitting thread would set after `vkQueueSubmit` returns, which it cannot do while the submission blocks it) fails the submission with `VK_ERROR_DEVICE_LOST` after 10 s |
-| Query pools | implemented (occlusion) | at most 2^20 queries per pool (`VK_ERROR_OUT_OF_DEVICE_MEMORY` above; slot offsets in 64 bits); see "Occlusion queries" under Graphics. Pipeline-statistics and timestamp pools are objects only: `vkCmdBeginQuery`, `vkCmdWriteTimestamp(2)`, resets and copies on them put the command buffer into the error state (`pipelineStatisticsQuery` false, `timestampValidBits` 0). `vkResetQueryPool` (`VK_EXT_host_query_reset`) clears the slots on the CPU |
+| Query pools | implemented (occlusion, timestamp) | at most 2^20 queries per pool (`VK_ERROR_OUT_OF_DEVICE_MEMORY` above; slot offsets in 64 bits); see "Occlusion queries" under Graphics and "Timestamps" (gap-rest round, host-verified only). Pipeline-statistics pools are objects only: `vkCmdBeginQuery`, resets and copies on them put the command buffer into the error state (`pipelineStatisticsQuery` false). `vkResetQueryPool` (`VK_EXT_host_query_reset`) clears the slots on the CPU |
 | Graphics pipelines | implemented | see Graphics |
 | Compute pipelines, `vkCmdDispatch`, `vkCmdDispatchBase`, `vkCmdDispatchIndirect` | implemented (CPU) | see "Compute on the CPU" |
 | Command pools, command buffers (primary), begin/end/reset | implemented | batches emitted into WC-mapped GEM objects, chained with `MI_BATCH_BUFFER_START` (32 KiB first BO, doubling to 1 MiB; 8 KiB for each later segment); 256 KiB state BOs; split into segments around host operations (indirect draws, CPU jobs; see Indirect draws); temporaries of transfers live until reset. Batch, state and temporary BOs come from a device-level BO cache (size buckets, at most 16 MiB, entries idle for over 1 s freed, `GEM_BUSY` checked before reuse) and keep their WC map and presumed offset |
@@ -440,7 +441,8 @@ under-claims marked as such.
 | Image extents: maxImageDimension2D 4096 (images that can be multisampled; see Multisampling), 8192 for 1D, cube and the 2D images that cannot; 2048 (3D), 512 layers | as listed | implemented | native |
 | Gather offsets | -32 .. 31 | implemented (emulated) | added in the shader (`g4vk_nir_tex.c`) |
 | Interpolation offsets | -0.5 .. 0.4375, 4 bits | implemented (emulated) | extrapolated in the shader (`g4vk_nir_msaa.c`) |
-| Tessellation, geometry, cull distance, wide lines, large points, timestamps, depth bounds, depth clamp | 0 / 1.0 | not claimed | |
+| Tessellation, geometry, cull distance, wide lines, large points, depth bounds, depth clamp | 0 / 1.0 | not claimed | |
+| timestampValidBits, timestampPeriod, timestampComputeAndGraphics | 44, 0.25 ns, true | implemented (gap-rest round, host-verified only) | see "Timestamps" |
 
 ## Formats
 
@@ -518,7 +520,8 @@ requirements), with the planned route. Closed items keep their number.
    atomics, the memory model, occlusion queries.)
 3. Cube views with a base level > 0 and linear filtering (see "Cube base
    level" under Textures): no workaround found.
-4. (Pipeline statistics and timestamps are optional and not claimed.)
+4. (Pipeline statistics are optional and not claimed. Timestamps are
+   implemented since the gap-rest round, host-verified only.)
 5. (closed in M6: device-side events, as CPU jobs.)
 6. (closed: secondary command buffers, replayed from a `vk_cmd_queue`;
    see the table above.)
