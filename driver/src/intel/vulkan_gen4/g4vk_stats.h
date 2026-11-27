@@ -240,36 +240,37 @@ enum g4vk_stat {
 #define G4VK_STAT_CMD_COUNT G4VK_STAT_cmd_submits
 
 /* G4VK_PERF (0: off) and G4VK_DEBUG (G4VK_DEBUG_*), read at device
- * creation.
+ * creation.  64 bits since bits 0-31 were all assigned or reserved; the
+ * draw capture header (g4sim_capture_format.h) records bits 0-31 only.
  */
 extern int g4vk_perf;
-extern uint32_t g4vk_debug;
+extern uint64_t g4vk_debug;
 
-#define G4VK_DEBUG_NOSTATECACHE (1u << 0)
-#define G4VK_DEBUG_NOPROGCACHE  (1u << 1)
-#define G4VK_DEBUG_FORCERELOC   (1u << 2)
-#define G4VK_DEBUG_NOBINDCACHE  (1u << 3)
-#define G4VK_DEBUG_LINEARSCANOUT (1u << 8)
-#define G4VK_DEBUG_CAPTURE      (1u << 9)
-#define G4VK_DEBUG_NOIDIVLOWER  (1u << 10)
-#define G4VK_DEBUG_NOFPOWLOWER  (1u << 11)
+#define G4VK_DEBUG_NOSTATECACHE (1ull << 0)
+#define G4VK_DEBUG_NOPROGCACHE  (1ull << 1)
+#define G4VK_DEBUG_FORCERELOC   (1ull << 2)
+#define G4VK_DEBUG_NOBINDCACHE  (1ull << 3)
+#define G4VK_DEBUG_LINEARSCANOUT (1ull << 8)
+#define G4VK_DEBUG_CAPTURE      (1ull << 9)
+#define G4VK_DEBUG_NOIDIVLOWER  (1ull << 10)
+#define G4VK_DEBUG_NOFPOWLOWER  (1ull << 11)
 /* (12 to 18 are reserved.) */
-#define G4VK_DEBUG_NODIRTY      (1u << 19)
-#define G4VK_DEBUG_CHECKDIRTY   (1u << 20)
-#define G4VK_DEBUG_NOSAMPLERSHARE (1u << 21)
-#define G4VK_DEBUG_NODYNSKIP    (1u << 22)
+#define G4VK_DEBUG_NODIRTY      (1ull << 19)
+#define G4VK_DEBUG_CHECKDIRTY   (1ull << 20)
+#define G4VK_DEBUG_NOSAMPLERSHARE (1ull << 21)
+#define G4VK_DEBUG_NODYNSKIP    (1ull << 22)
 /* Experiment switches (see above), off by default. */
-#define G4VK_DEBUG_XFLUSHDEDUP  (1u << 23)
-#define G4VK_DEBUG_XFBFLUSH     (1u << 24)
-#define G4VK_DEBUG_XSPLITFLUSH  (1u << 25)
-#define G4VK_DEBUG_XTAILFLUSH   (1u << 26)
-#define G4VK_DEBUG_XSBATEXINV   (1u << 27)
+#define G4VK_DEBUG_XFLUSHDEDUP  (1ull << 23)
+#define G4VK_DEBUG_XFBFLUSH     (1ull << 24)
+#define G4VK_DEBUG_XSPLITFLUSH  (1ull << 25)
+#define G4VK_DEBUG_XTAILFLUSH   (1ull << 26)
+#define G4VK_DEBUG_XSBATEXINV   (1ull << 27)
 /* The geometry round's A/B switches (see above). */
-#define G4VK_DEBUG_NOURBOPT     (1u << 28)
-#define G4VK_DEBUG_NOVARYLINK   (1u << 29)
-#define G4VK_DEBUG_NOVARYFLAT   (1u << 30)
+#define G4VK_DEBUG_NOURBOPT     (1ull << 28)
+#define G4VK_DEBUG_NOVARYLINK   (1ull << 29)
+#define G4VK_DEBUG_NOVARYFLAT   (1ull << 30)
 /* UBO range push A/B (see above). */
-#define G4VK_DEBUG_NOUBOPUSH    (1u << 31)
+#define G4VK_DEBUG_NOUBOPUSH    (1ull << 31)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 

@@ -1109,7 +1109,7 @@ genX(capture_draw)(struct g4vk_cmd_buffer *cmd, const struct draw_capture *dc)
       .format_minor = G4C_FORMAT_MINOR,
       .pci_id = devinfo->pci_device_id,
       .verx10 = devinfo->verx10,
-      .g4vk_debug = g4vk_debug,
+      .g4vk_debug = (uint32_t)g4vk_debug,   /* bits 0-31 */
       .draw_flags = (internal ? G4C_DRAW_INTERNAL : 0) |
                     (capture_env.shim ? G4C_DRAW_SHIM : 0),
       .view = r->view_mask ? r->layer_offset : 0,

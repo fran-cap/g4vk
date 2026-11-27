@@ -15,7 +15,7 @@
 #include "util/u_debug.h"
 
 int g4vk_perf;
-uint32_t g4vk_debug;
+uint64_t g4vk_debug;
 
 static const char *const stat_names[G4VK_STAT_COUNT] = {
 #define G4VK_STAT_NAME(name) #name,
@@ -49,15 +49,14 @@ static const struct debug_control debug_control[] = {
    { NULL, 0 },
 };
 
-static uint32_t
+static uint64_t
 parse_debug(void)
 {
-   return (uint32_t)parse_debug_string(os_get_option("G4VK_DEBUG"),
-                                       debug_control);
+   return parse_debug_string(os_get_option("G4VK_DEBUG"), debug_control);
 }
 
 /* The lowering switches of the first parse (g4vk_stats.h). */
-static uint32_t lowering_bits;
+static uint64_t lowering_bits;
 
 static void
 latch_lowering(void)
