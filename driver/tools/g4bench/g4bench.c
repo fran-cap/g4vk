@@ -40,6 +40,10 @@
  *        phong    the vkmark shading=phong shaders (shaders/phong.*): a VS
  *                 with twelve constant-offset UBO vec4 loads, an FS with
  *                 one and a pow
+ *        vue6     g16c.vert (sixteen vec4 outputs and eight clip
+ *                 distances, one clipping) + an FS reading all sixteen:
+ *                 a 6-unit VUE
+ *        vue6line the same with polygon mode LINE (adds the edge flag)
  *        Compare with G4VK_DEBUG=nourbopt, novarylink, novaryflat,
  *        noubopush.
  *   g4bench compute <N> ssbo|img|imgrw [frames] [size]
@@ -180,6 +184,8 @@
 #include "vs_g8.h"
 #include "fs_g8x1.h"
 #include "fs_g8x8.h"
+#include "vs_g16c.h"
+#include "fs_g16.h"
 #include "fs_uvcol.h"
 
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { \
@@ -243,6 +249,8 @@ init(void)
    enabled_features.depthBiasClamp = have.depthBiasClamp;
    /* Polygon modes LINE and POINT for the toggle program classes. */
    enabled_features.fillModeNonSolid = have.fillModeNonSolid;
+   /* gl_ClipDistance for geom vue6. */
+   enabled_features.shaderClipDistance = have.shaderClipDistance;
    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
    dci.queueCreateInfoCount = 1;
    dci.pQueueCreateInfos = &qci;
@@ -543,6 +551,9 @@ static const char *const variant_names[V_COUNT] = {
 
 struct vertex { float x, y, u, v; };
 
+/* Polygon mode of the next make_pipeline (geom vue6line). */
+static VkPolygonMode make_pipeline_polygon = VK_POLYGON_MODE_FILL;
+
 static VkPipeline
 make_pipeline(struct gfx *g, VkShaderModule vsm, VkShaderModule fsm, int blend)
 {
@@ -581,7 +592,7 @@ make_pipeline(struct gfx *g, VkShaderModule vsm, VkShaderModule fsm, int blend)
    vps.pScissors = &sc;
    VkPipelineRasterizationStateCreateInfo rs = {
       VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
-   rs.polygonMode = VK_POLYGON_MODE_FILL;
+   rs.polygonMode = make_pipeline_polygon;
    rs.cullMode = VK_CULL_MODE_NONE;
    rs.lineWidth = 1.0f;
    VkPipelineMultisampleStateCreateInfo ms = {
@@ -3762,9 +3773,10 @@ run_uboedge(uint32_t nedge)
 /* Geometry: one draw of N small triangles per frame                   */
 
 enum { GM_UBO, GM_PC, GM_VAR8X1, GM_VAR8X8, GM_LIST, GM_INDEXED, GM_OFFSCREEN,
-       GM_PHONG, GM_COUNT };
+       GM_PHONG, GM_VUE6, GM_VUE6LINE, GM_COUNT };
 static const char *const geom_names[GM_COUNT] = {
-   "ubo", "pc", "var8x1", "var8x8", "list", "indexed", "offscreen", "phong" };
+   "ubo", "pc", "var8x1", "var8x8", "list", "indexed", "offscreen", "phong", "vue6",
+   "vue6line" };
 
 struct geom {
    struct gfx g;
@@ -3893,6 +3905,17 @@ run_geom(uint32_t n, const char *name, int frames)
          make_pipeline(&m.g, g8, module(fs_g8x8_spv, sizeof(fs_g8x8_spv)), 0);
       break;
    }
+   case GM_VUE6:
+   case GM_VUE6LINE:
+      /* 16 vec4 outputs + 8 clip distances (+ the LINE edge flag): a VUE
+       * of 6 URB units (STATUS gap-rest round, hidden gap (b)).
+       */
+      if (m.kind == GM_VUE6LINE)
+         make_pipeline_polygon = VK_POLYGON_MODE_LINE;
+      m.pipe = make_pipeline(&m.g, module(vs_g16c_spv, sizeof(vs_g16c_spv)),
+                             module(fs_g16_spv, sizeof(fs_g16_spv)), 0);
+      make_pipeline_polygon = VK_POLYGON_MODE_FILL;
+      break;
    case GM_LIST:
    case GM_INDEXED:
       m.pipe = make_pipeline(&m.g, vsm, flat, 0);
@@ -3974,7 +3997,7 @@ main(int argc, char **argv)
                     strcmp(argv[1], "uboedge") != 0)) {
       fprintf(stderr, "usage: g4bench draws N variant [frames]\n"
                       "       g4bench fill W H layers flat|tex|tex4 [frames] [uvscale]\n"
-                      "       g4bench geom N ubo|pc|var8x1|var8x8|list|indexed|offscreen [frames]\n"
+                      "       g4bench geom N ubo|pc|var8x1|var8x8|list|indexed|offscreen|phong|vue6|vue6line [frames]\n"
                       "       g4bench compute N ssbo|img|imgrw [frames] [size]\n"
                       "       g4bench toggle class|all|progs [frames]\n"
                       "       g4bench uboedge N\n");
