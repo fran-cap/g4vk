@@ -1,0 +1,411 @@
+drm-shim: model binary syncobjs (opt-in, DRM_SHIM_SYNCOBJ)
+
+drm-shim gives every syncobj handle 1 and lets every syncobj ioctl
+succeed, so a wait returns at once even on a syncobj nothing will
+signal.  A driver that defers submissions (the Vulkan runtime's emulated
+timeline semaphores) cannot be tested on it: vkWaitForFences returns
+before the deferred submission reached the kernel, the application tears
+down, and the deferred submission later touches freed objects.
+
+With DRM_SHIM_SYNCOBJ=1 in the environment binary syncobjs are
+modelled: unique handles, create (signalled or not), destroy, reset,
+signal, and wait as the kernel does it (EINVAL for a syncobj without a
+fence unless WAIT_FOR_SUBMIT, which blocks until another thread signals
+or the absolute CLOCK_MONOTONIC timeout passes, ETIME; WAIT_ALL and
+first_signaled), sync-file export of a syncobj that has a fence, and
+import (every fd stands for a signalled fence: a sync file signals the
+syncobj, an opaque fd becomes a new signalled syncobj).  Nothing
+executes, so a fence attached by a submission is signalled at once: the
+i915 noop shim's execbuffer2 checks the I915_EXEC_FENCE_ARRAY waits
+(EINVAL without a fence, as i915) and signals the signal entries.
+Timeline points and transfer are not modelled.  Without the variable
+nothing changes.
+
+Applied by toolchain/build-mesa.sh after mesa-wiring.patch.  Test
+infrastructure for the host only; the driver does not use it.  The
+modelling shim libg4vk_val_drm_shim.so includes intel_noop_drm_shim.c and
+calls the execbuffer2 handler after its own checks.
+
+Generated-by: LLM
+
+diff -ru a/src/drm-shim/device.c b/src/drm-shim/device.c
+--- a/src/drm-shim/device.c	2026-11-27 16:56:13.375072400 -0500
++++ b/src/drm-shim/device.c	2026-11-27 17:02:01.961753800 -0500
+@@ -29,6 +29,7 @@
+ 
+ #include <c11/threads.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <linux/memfd.h>
+ #include <stdbool.h>
+ #include <stdio.h>
+@@ -36,10 +37,12 @@
+ #include <string.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <time.h>
+ #include <unistd.h>
+ #include "drm-uapi/drm.h"
+ #include "drm_shim.h"
+ #include "util/hash_table.h"
++#include "util/macros.h"
+ #include "util/u_atomic.h"
+ 
+ #define SHIM_MEM_SIZE (4ull * 1024 * 1024 * 1024)
+@@ -267,13 +270,115 @@
+    return 0;
+ }
+ 
++/* Binary syncobjs, modelled when DRM_SHIM_SYNCOBJ is set in the
++ * environment.  Nothing executes, so a fence attached by a submission is
++ * signalled at once: a syncobj is either without a fence (created
++ * unsignalled, or reset) or signalled.  Waits follow the kernel: without
++ * DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT a syncobj without a fence fails
++ * with EINVAL, with it the wait blocks until another thread signals the
++ * syncobj or the absolute CLOCK_MONOTONIC timeout passes (ETIME).
++ * Timeline points are not modelled.  Without the variable every syncobj
++ * is handle 1 and every wait succeeds at once, as before.
++ */
++enum shim_syncobj_state {
++   SHIM_SYNCOBJ_NONE = 0,     /* never created or destroyed */
++   SHIM_SYNCOBJ_UNSIGNALED,
++   SHIM_SYNCOBJ_SIGNALED,
++};
++
++static struct {
++   once_flag once;
++   bool enabled;
++   mtx_t lock;
++   uint8_t *state;
++   uint32_t count, alloc;
++} shim_syncobj = { .once = ONCE_FLAG_INIT };
++
++static void
++shim_syncobj_init(void)
++{
++   const char *env = getenv("DRM_SHIM_SYNCOBJ");
++   shim_syncobj.enabled = env != NULL && env[0] != '\0' && env[0] != '0';
++   mtx_init(&shim_syncobj.lock, mtx_plain);
++   shim_syncobj.count = 1; /* 0 is invalid */
++}
++
++bool
++drm_shim_syncobj_modelled(void)
++{
++   call_once(&shim_syncobj.once, shim_syncobj_init);
++   return shim_syncobj.enabled;
++}
++
++static enum shim_syncobj_state
++shim_syncobj_get_locked(uint32_t handle)
++{
++   return handle < shim_syncobj.count ? shim_syncobj.state[handle]
++                                      : SHIM_SYNCOBJ_NONE;
++}
++
++static bool
++shim_syncobj_set_locked(uint32_t handle, enum shim_syncobj_state s)
++{
++   if (handle == 0 || shim_syncobj_get_locked(handle) == SHIM_SYNCOBJ_NONE)
++      return false;
++   shim_syncobj.state[handle] = s;
++   return true;
++}
++
++/* -1: no such syncobj, 0: no fence, 1: signalled. */
++int
++drm_shim_syncobj_query(uint32_t handle)
++{
++   mtx_lock(&shim_syncobj.lock);
++   const enum shim_syncobj_state s = shim_syncobj_get_locked(handle);
++   mtx_unlock(&shim_syncobj.lock);
++   return s == SHIM_SYNCOBJ_NONE ? -1 : s == SHIM_SYNCOBJ_SIGNALED;
++}
++
++bool
++drm_shim_syncobj_signal(uint32_t handle)
++{
++   mtx_lock(&shim_syncobj.lock);
++   const bool ok = shim_syncobj_set_locked(handle, SHIM_SYNCOBJ_SIGNALED);
++   mtx_unlock(&shim_syncobj.lock);
++   return ok;
++}
++
++static int
++shim_errno(int err)
++{
++   errno = err;
++   return -1;
++}
++
+ static int
+ drm_shim_ioctl_syncobj_create(int fd, unsigned long request, void *arg)
+ {
+    struct drm_syncobj_create *create = arg;
+ 
+-   create->handle = 1; /* 0 is invalid */
++   if (!drm_shim_syncobj_modelled()) {
++      create->handle = 1; /* 0 is invalid */
++      return 0;
++   }
+ 
++   mtx_lock(&shim_syncobj.lock);
++   if (shim_syncobj.count >= shim_syncobj.alloc) {
++      const uint32_t alloc = MAX2(64, shim_syncobj.alloc * 2);
++      uint8_t *state = realloc(shim_syncobj.state, alloc);
++      if (state == NULL) {
++         mtx_unlock(&shim_syncobj.lock);
++         return shim_errno(ENOMEM);
++      }
++      memset(state + shim_syncobj.alloc, 0, alloc - shim_syncobj.alloc);
++      shim_syncobj.state = state;
++      shim_syncobj.alloc = alloc;
++   }
++   create->handle = shim_syncobj.count++;
++   shim_syncobj.state[create->handle] =
++      (create->flags & DRM_SYNCOBJ_CREATE_SIGNALED) ? SHIM_SYNCOBJ_SIGNALED
++                                                    : SHIM_SYNCOBJ_UNSIGNALED;
++   mtx_unlock(&shim_syncobj.lock);
+    return 0;
+ }
+ 
+@@ -283,18 +388,164 @@
+    return 0;
+ }
+ 
++static int
++drm_shim_ioctl_syncobj_destroy(int fd, unsigned long request, void *arg)
++{
++   struct drm_syncobj_destroy *d = arg;
++
++   if (!drm_shim_syncobj_modelled())
++      return 0;
++
++   mtx_lock(&shim_syncobj.lock);
++   const bool ok = shim_syncobj_set_locked(d->handle, SHIM_SYNCOBJ_NONE);
++   mtx_unlock(&shim_syncobj.lock);
++   return ok ? 0 : shim_errno(EINVAL);
++}
++
++/* RESET and SIGNAL: an array of handles. */
++static int
++shim_syncobj_set_array(const struct drm_syncobj_array *a,
++                       enum shim_syncobj_state s)
++{
++   const uint32_t *handles = (const uint32_t *)(uintptr_t)a->handles;
++   bool ok = true;
++
++   mtx_lock(&shim_syncobj.lock);
++   for (uint32_t i = 0; i < a->count_handles; i++) {
++      if (shim_syncobj_get_locked(handles[i]) == SHIM_SYNCOBJ_NONE)
++         ok = false;
++   }
++   for (uint32_t i = 0; ok && i < a->count_handles; i++)
++      shim_syncobj_set_locked(handles[i], s);
++   mtx_unlock(&shim_syncobj.lock);
++   return ok ? 0 : shim_errno(ENOENT);
++}
++
++static int
++drm_shim_ioctl_syncobj_reset(int fd, unsigned long request, void *arg)
++{
++   if (!drm_shim_syncobj_modelled())
++      return 0;
++   return shim_syncobj_set_array(arg, SHIM_SYNCOBJ_UNSIGNALED);
++}
++
++static int
++drm_shim_ioctl_syncobj_signal(int fd, unsigned long request, void *arg)
++{
++   if (!drm_shim_syncobj_modelled()) {
++      /* Not handled before the model existed. */
++      fprintf(stderr, "DRM_SHIM: unhandled core DRM ioctl 0x%X (0x%08lx)\n",
++              (unsigned)_IOC_NR(request), request);
++      return -EINVAL;
++   }
++   return shim_syncobj_set_array(arg, SHIM_SYNCOBJ_SIGNALED);
++}
++
++static int
++drm_shim_ioctl_syncobj_wait(int fd, unsigned long request, void *arg)
++{
++   struct drm_syncobj_wait *w = arg;
++   const uint32_t *handles = (const uint32_t *)(uintptr_t)w->handles;
++   const bool all = w->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
++   const bool for_submit = w->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
++
++   if (!drm_shim_syncobj_modelled())
++      return 0;
++   if (w->count_handles == 0)
++      return shim_errno(EINVAL);
++
++   while (true) {
++      uint32_t signaled = 0, first = UINT32_MAX;
++      mtx_lock(&shim_syncobj.lock);
++      for (uint32_t i = 0; i < w->count_handles; i++) {
++         const enum shim_syncobj_state s = shim_syncobj_get_locked(handles[i]);
++         if (s == SHIM_SYNCOBJ_NONE) {
++            mtx_unlock(&shim_syncobj.lock);
++            return shim_errno(ENOENT);
++         }
++         if (s == SHIM_SYNCOBJ_UNSIGNALED && !for_submit) {
++            mtx_unlock(&shim_syncobj.lock);
++            return shim_errno(EINVAL);
++         }
++         if (s == SHIM_SYNCOBJ_SIGNALED) {
++            signaled++;
++            first = MIN2(first, i);
++         }
++      }
++      mtx_unlock(&shim_syncobj.lock);
++
++      if (all ? signaled == w->count_handles : signaled > 0) {
++         w->first_signaled = all ? 0 : first;
++         return 0;
++      }
++
++      struct timespec now;
++      clock_gettime(CLOCK_MONOTONIC, &now);
++      const int64_t now_ns = (int64_t)now.tv_sec * 1000000000ll + now.tv_nsec;
++      if (now_ns >= w->timeout_nsec)
++         return shim_errno(ETIME);
++      const struct timespec nap = { 0, 200000 }; /* 0.2 ms */
++      nanosleep(&nap, NULL);
++   }
++}
++
++/* Export as a sync file: succeeds once the syncobj has a fence (the
++ * runtime's spin for WAIT_PENDING on binary syncobjs); the fd stands for
++ * a signalled fence.  Opaque-fd export and import stay stubs.
++ */
++static int
++drm_shim_ioctl_syncobj_handle_to_fd(int fd, unsigned long request, void *arg)
++{
++   struct drm_syncobj_handle *h = arg;
++
++   if (!drm_shim_syncobj_modelled() ||
++       !(h->flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE))
++      return 0;
++
++   const int s = drm_shim_syncobj_query(h->handle);
++   if (s < 0)
++      return shim_errno(ENOENT);
++   if (s == 0)
++      return shim_errno(EINVAL);
++   h->fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
++   return h->fd < 0 ? -1 : 0;
++}
++
++/* Import: every fd stands for a signalled fence.  A sync file signals the
++ * given syncobj, an opaque fd becomes a new signalled syncobj.
++ */
++static int
++drm_shim_ioctl_syncobj_fd_to_handle(int fd, unsigned long request, void *arg)
++{
++   struct drm_syncobj_handle *h = arg;
++
++   if (!drm_shim_syncobj_modelled())
++      return 0;
++
++   if (h->flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE)
++      return drm_shim_syncobj_signal(h->handle) ? 0 : shim_errno(ENOENT);
++
++   struct drm_syncobj_create create = {
++      .flags = DRM_SYNCOBJ_CREATE_SIGNALED,
++   };
++   const int ret = drm_shim_ioctl_syncobj_create(fd, request, &create);
++   h->handle = create.handle;
++   return ret;
++}
++
+ ioctl_fn_t core_ioctls[] = {
+    [_IOC_NR(DRM_IOCTL_VERSION)] = drm_shim_ioctl_version,
+    [_IOC_NR(DRM_IOCTL_GET_UNIQUE)] = drm_shim_ioctl_get_unique,
+    [_IOC_NR(DRM_IOCTL_GET_CAP)] = drm_shim_ioctl_get_cap,
+    [_IOC_NR(DRM_IOCTL_GEM_CLOSE)] = drm_shim_ioctl_gem_close,
+    [_IOC_NR(DRM_IOCTL_SYNCOBJ_CREATE)] = drm_shim_ioctl_syncobj_create,
+-   [_IOC_NR(DRM_IOCTL_SYNCOBJ_DESTROY)] = drm_shim_ioctl_stub,
+-   [_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)] = drm_shim_ioctl_stub,
+-   [_IOC_NR(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE)] = drm_shim_ioctl_stub,
+-   [_IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)] = drm_shim_ioctl_stub,
++   [_IOC_NR(DRM_IOCTL_SYNCOBJ_DESTROY)] = drm_shim_ioctl_syncobj_destroy,
++   [_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)] = drm_shim_ioctl_syncobj_handle_to_fd,
++   [_IOC_NR(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE)] = drm_shim_ioctl_syncobj_fd_to_handle,
++   [_IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)] = drm_shim_ioctl_syncobj_wait,
+    [_IOC_NR(DRM_IOCTL_SYNCOBJ_TRANSFER)] = drm_shim_ioctl_stub,
+-   [_IOC_NR(DRM_IOCTL_SYNCOBJ_RESET)] = drm_shim_ioctl_stub,
++   [_IOC_NR(DRM_IOCTL_SYNCOBJ_RESET)] = drm_shim_ioctl_syncobj_reset,
++   [_IOC_NR(DRM_IOCTL_SYNCOBJ_SIGNAL)] = drm_shim_ioctl_syncobj_signal,
+    [_IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL)] = drm_shim_ioctl_stub,
+    [_IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT)] = drm_shim_ioctl_stub,
+    [_IOC_NR(DRM_IOCTL_SYNCOBJ_QUERY)] = drm_shim_ioctl_stub,
+diff -ru a/src/drm-shim/drm_shim.h b/src/drm-shim/drm_shim.h
+--- a/src/drm-shim/drm_shim.h	2026-11-27 16:56:13.376072700 -0500
++++ b/src/drm-shim/drm_shim.h	2026-11-27 16:57:04.179360500 -0500
+@@ -106,6 +106,11 @@
+ void drm_shim_fd_unregister(int fd);
+ struct shim_fd *drm_shim_fd_lookup(int fd);
+ int drm_shim_ioctl(int fd, unsigned long request, void *arg);
++
++/* Binary syncobj model (DRM_SHIM_SYNCOBJ=1, device.c). */
++bool drm_shim_syncobj_modelled(void);
++int drm_shim_syncobj_query(uint32_t handle);
++bool drm_shim_syncobj_signal(uint32_t handle);
+ void *drm_shim_mmap(struct shim_fd *shim_fd, size_t length, int prot, int flags,
+                     int fd, off64_t offset);
+ 
+diff -ru a/src/intel/tools/intel_noop_drm_shim.c b/src/intel/tools/intel_noop_drm_shim.c
+--- a/src/intel/tools/intel_noop_drm_shim.c	2026-11-27 16:56:13.377073200 -0500
++++ b/src/intel/tools/intel_noop_drm_shim.c	2026-11-27 16:57:15.983715600 -0500
+@@ -21,6 +21,7 @@
+  * DEALINGS IN THE SOFTWARE.
+  */
+ 
++#include <errno.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <unistd.h>
+@@ -54,6 +55,34 @@
+ static struct i915_device i915 = {};
+ static bool i915_device_from_json = false;
+ 
++/* With the drm-shim syncobj model the fence array behaves as on i915: a
++ * wait on a syncobj without a fence fails with EINVAL, and the batch,
++ * which never runs, signals its syncobjs at once.
++ */
++static int
++i915_ioctl_gem_execbuffer2(int fd, unsigned long request, void *arg)
++{
++   struct drm_i915_gem_execbuffer2 *eb = arg;
++
++   if (!drm_shim_syncobj_modelled() || !(eb->flags & I915_EXEC_FENCE_ARRAY))
++      return 0;
++
++   const struct drm_i915_gem_exec_fence *fences =
++      (const struct drm_i915_gem_exec_fence *)(uintptr_t)eb->cliprects_ptr;
++   for (uint32_t i = 0; i < eb->num_cliprects; i++) {
++      const int s = drm_shim_syncobj_query(fences[i].handle);
++      if (s < 0 || ((fences[i].flags & I915_EXEC_FENCE_WAIT) && s == 0)) {
++         errno = s < 0 ? ENOENT : EINVAL;
++         return -1;
++      }
++   }
++   for (uint32_t i = 0; i < eb->num_cliprects; i++) {
++      if (fences[i].flags & I915_EXEC_FENCE_SIGNAL)
++         drm_shim_syncobj_signal(fences[i].handle);
++   }
++   return 0;
++}
++
+ static int
+ i915_ioctl_noop(int fd, unsigned long request, void *arg)
+ {
+@@ -543,7 +572,7 @@
+    [DRM_I915_GEM_CONTEXT_DESTROY] = i915_ioctl_noop,
+    [DRM_I915_GEM_CONTEXT_GETPARAM] = i915_ioctl_gem_context_getparam,
+    [DRM_I915_GEM_CONTEXT_SETPARAM] = i915_ioctl_noop,
+-   [DRM_I915_GEM_EXECBUFFER2] = i915_ioctl_noop,
++   [DRM_I915_GEM_EXECBUFFER2] = i915_ioctl_gem_execbuffer2,
+    /* [DRM_I915_GEM_EXECBUFFER2_WR] = i915_ioctl_noop,
+        same value as DRM_I915_GEM_EXECBUFFER2. */
+ 

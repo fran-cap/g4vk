@@ -194,7 +194,7 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 | Rows P, Q | 2 | waiver | gap-rest: W-P, W-Q (Q confirmed on the X200s with the bundled loader, hw-int9) |
 | Row Q | 1 | CTS run with the bundled loader | done (hw-int9): passes with `X200_BUNDLED_LOADER=1` |
 | Rows F, G | 11 | probe on hardware | hardware session |
-| `VK_KHR_timeline_semaphore` | mpv (secondary application) | driver: emulated timeline over the binary syncobj type | gap-rest: tried and withdrawn (SIGSEGV under the shim in `timeline_semaphore.device_host.*` with compute work, deferred submit mode; STATUS "Timeline semaphores"); open |
+| `VK_KHR_timeline_semaphore` | mpv (secondary application) | driver: emulated timeline over the binary syncobj type | gap-rest2: enabled; the gap-rest crash was the no-op shim (waits that succeeded at once), fixed in the shim (patch 0007 syncobj model); host: the crashing case passes, `synchronization.*` sample 16030 cases without crash or timeout, mpv runs under apps-shim with the extension (host-verified only; STATUS "Timeline semaphores") |
 
 ## 4. Application plan
 
@@ -212,14 +212,16 @@ windowed and fullscreen up to 1440x900, and with `r_fbo 1`, 4x, bloom,
 HDR and 16x anisotropy; pictures equivalent to crocus, no driver message,
 no GPU hang. Timedemo against the same engine on crocus: +25 % at
 640x480, +24 % at 1440x900 fullscreen, +33 % with FBO, bloom and HDR
-(STATUS "Applications"). Still open for applications: mpv (timeline
-semaphores); the vkQuake fallback and PPSSPP are not built.
+(STATUS "Applications"). Still open for applications: mpv on the X200s
+(timeline semaphores enabled in gap-rest2; on the host mpv 0.34.1 plays
+120 frames under apps-shim and exits 0); the vkQuake fallback and PPSSPP
+are not built.
 
 ## 5. Remaining hardware sessions
 
 1. Applications: Quake3e/OpenArena done 2026-11-26 (hw-app1: picture,
    error state, `dmesg`, timedemo against crocus, `r_fbo 1` with 4x,
-   bloom, HDR). Left: mpv after the timeline-semaphore change; the
+   bloom, HDR). Left: mpv (timeline semaphores on since gap-rest2; the command line of `toolchain/apps-shim.sh`); the
    Quake3e timedemo once more on the release build
    (`scripts/apps/q3-timedemo.sh`).
 2. NPOT probe for rows A and G (cube 63 against 64, 2D 31x55 REPEAT), and

@@ -169,7 +169,7 @@ if [ "$NODEQP" = "0" ]; then
   WRAP="$RAW/deqp-vk-shim.sh"
   cat > "$WRAP" <<EOF
 #!/bin/sh
-export LD_PRELOAD="$SHIM" INTEL_STUB_GPU_PLATFORM=g4x
+export LD_PRELOAD="$SHIM" INTEL_STUB_GPU_PLATFORM=g4x DRM_SHIM_SYNCOBJ=1
 export VK_DRIVER_FILES="$ICD" VK_ICD_FILENAMES="$ICD" LD_LIBRARY_PATH="$LIB"
 export MESA_DEBUG=silent
 exec "$DEQP_VK" "\$@"

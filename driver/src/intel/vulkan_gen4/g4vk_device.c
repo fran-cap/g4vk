@@ -224,6 +224,10 @@ get_device_extensions(const struct g4vk_physical_device *pdevice,
        */
       .KHR_shader_terminate_invocation   = true,
       .KHR_shader_non_semantic_info      = true,
+      /* Emulated over binary syncobjs by the common runtime
+       * (vk_sync_timeline, see g4vk_physical_device_try_create).
+       */
+      .KHR_timeline_semaphore            = true,
       /* vk_common_GetPhysicalDeviceToolProperties (no tools). */
       .EXT_tooling_info                  = true,
       /* FAIL_ON_PIPELINE_COMPILE_REQUIRED / EARLY_RETURN and externally
@@ -332,6 +336,7 @@ get_features(const struct g4vk_physical_device *pdevice,
       .indexTypeUint8 = true,
       .shaderTerminateInvocation = true,
       .pipelineCreationCacheControl = true,
+      .timelineSemaphore = true,
    };
 }
 
@@ -558,6 +563,9 @@ get_properties(const struct g4vk_physical_device *pdevice,
       .protectedNoFault = false,
       .maxPerSetDescriptors = 1024,
       .maxMemoryAllocationSize = 1ull << 30,
+
+      /* VK_KHR_timeline_semaphore (emulated, vk_sync_timeline). */
+      .maxTimelineSemaphoreValueDifference = UINT64_MAX,
 
       /* VK_KHR_driver_properties.  This driver is not conformant and must
        * never claim to be.
@@ -831,14 +839,19 @@ g4vk_physical_device_try_create(struct vk_instance *vk_instance,
                          "kernel lacks DRM syncobj CPU wait");
       goto fail_base;
    }
-   /* Binary syncobjs only: I915_EXEC_FENCE_ARRAY carries no timeline
-    * points, and timelineSemaphore is not a Vulkan 1.1 feature.  Without
-    * the TIMELINE feature the runtime submits immediately (no submit
-    * thread) and only ever hands g4vk_queue_submit binary waits/signals.
+   /* Binary syncobjs for the kernel: I915_EXEC_FENCE_ARRAY carries no
+    * timeline points.  Timeline semaphores (VK_KHR_timeline_semaphore,
+    * not a Vulkan 1.1 requirement; mpv/libplacebo needs it) are the
+    * common runtime's emulation over binary syncobj points
+    * (vk_sync_timeline): the device then submits in DEFERRED mode, and
+    * g4vk_queue_submit still only ever sees binary waits and signals.
     */
    pdevice->sync_syncobj_type.features &= ~VK_SYNC_FEATURE_TIMELINE;
+   pdevice->sync_timeline_type =
+      vk_sync_timeline_get_type(&pdevice->sync_syncobj_type);
    pdevice->sync_types[0] = &pdevice->sync_syncobj_type;
-   pdevice->sync_types[1] = NULL;
+   pdevice->sync_types[1] = &pdevice->sync_timeline_type.sync;
+   pdevice->sync_types[2] = NULL;
    pdevice->vk.supported_sync_types = pdevice->sync_types;
 
    get_device_extensions(pdevice, &pdevice->vk.supported_extensions);

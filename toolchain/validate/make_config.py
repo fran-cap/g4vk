@@ -95,6 +95,7 @@ def main():
         "waivers": a.waivers, "crashes": a.crashes,
         "jobs": a.jobs, "timeout": a.timeout, "keep_work": bool(a.keep),
         "env": {"LD_PRELOAD": a.shim, "INTEL_STUB_GPU_PLATFORM": "g4x",
+                "DRM_SHIM_SYNCOBJ": "1",
                 "VK_DRIVER_FILES": a.icd, "VK_ICD_FILENAMES": a.icd,
                 "LD_LIBRARY_PATH": a.lib, "MESA_DEBUG": "silent",
                 "G4VAL_CAPTURE_MAXBO": "4096"},
