@@ -4209,7 +4209,7 @@ genX(cmd_buffer_draw)(struct g4vk_cmd_buffer *cmd,
       return;
 
    struct app_draw *a = app_draw(cmd);
-   const uint32_t g = prepare_app_draw(cmd, a, (uint64_t)draw->vertex_count *
+   uint32_t g = prepare_app_draw(cmd, a, (uint64_t)draw->vertex_count *
                                                draw->instance_count);
    if (g == ~0u)
       return;
@@ -4273,7 +4273,7 @@ genX(cmd_buffer_draw_indirect)(struct g4vk_cmd_buffer *cmd,
 
    struct app_draw *a = app_draw(cmd);
    /* Counts unknown at record time: big ("Adaptive UBO push"). */
-   const uint32_t g = prepare_app_draw(cmd, a, UINT64_MAX);
+   uint32_t g = prepare_app_draw(cmd, a, UINT64_MAX);
    if (g == ~0u)
       return;
 
