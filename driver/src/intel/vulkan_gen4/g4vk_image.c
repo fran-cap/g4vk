@@ -535,8 +535,14 @@ g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
     * as a single-image surface in the view format at the level's tile and
     * X/Y Offset (isl_surf_get_uncompressed_surf; dEQP-VK.api.
     * copy_and_blit.reinterpret.2d.copy_bc*_sample_*).  One level and layer
-    * per view; SURFACE_STATE X/Y offsets need a tiled surface and 4/2-texel
-    * alignment.
+    * per view (Vulkan 1.1, VkImageViewCreateInfo: "If image was created
+    * with the VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT flag, the
+    * levelCount and layerCount members of subresourceRange must both be
+    * 1"), so an input attachment of such a view is that same surface:
+    * the multiview layer offset can only be 0.  SURFACE_STATE X/Y offsets
+    * need a tiled surface and 4/2-texel alignment.  3D views: see
+    * driver/STATUS.md (later revisions of the specification forbade them,
+    * VUID-VkImageViewCreateInfo-image-04739, before dropping the rule).
     */
    if (vk_format_is_block_compressed(image->vk.format) &&
        !vk_format_is_block_compressed(view->vk.view_format)) {
@@ -557,7 +563,7 @@ g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
       uint64_t uoff = 0;
       uint32_t ux = 0, uy = 0;
       if (view->vk.level_count != 1 || view->vk.layer_count != 1 ||
-          is_3d_view || input_attachment ||
+          is_3d_view || (input_attachment && layer != 0) ||
           isl_format_get_layout(format)->bpb !=
              isl_format_get_layout(phys.surf.format)->bpb ||
           !isl_surf_get_uncompressed_surf(isl_dev, &phys.surf, &bview, &usurf,
