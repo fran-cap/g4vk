@@ -547,9 +547,10 @@ g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
     * levelCount and layerCount members of subresourceRange must both be
     * 1"), so an input attachment of such a view is that same surface:
     * the multiview layer offset can only be 0.  SURFACE_STATE X/Y offsets
-    * need a tiled surface and 4/2-texel alignment.  3D views: see
-    * driver/STATUS.md (later revisions of the specification forbade them,
-    * VUID-VkImageViewCreateInfo-image-04739, before dropping the rule).
+    * need a tiled surface and 4/2-texel alignment.  3D views cannot occur
+    * in valid usage: a 3D compressed image cannot be created with
+    * VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT (g4vk_formats.c
+    * get_image_format_properties); the check below stays as a guard.
     */
    if (vk_format_is_block_compressed(image->vk.format) &&
        !vk_format_is_block_compressed(view->vk.view_format)) {

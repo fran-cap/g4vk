@@ -533,6 +533,20 @@ get_image_format_properties(struct g4vk_physical_device *pdevice,
    case VK_IMAGE_TYPE_3D:
       if (vk_format_is_depth_or_stencil(info->format))
          goto unsupported;
+      /* Uncompressed (block-texel) views of a 3D compressed image: not
+       * supported.  The view of one level would be a 3D surface of that
+       * level's blocks, but the Gen4 3D layout places the slices of a
+       * level after level 0 side by side (ISL_DIM_LAYOUT_GFX4_3D), which
+       * no single-level SURFACE_STATE describes, so the VS and FS could
+       * not sample it.  Vulkan 1.1 makes the combination of format, type,
+       * tiling, usage and flags the query's to support or not (33.1
+       * "Image Format Properties"; the mandatory BC support for 3D images
+       * is a format-feature requirement, met without this flag), and a
+       * superset of flags may be more restricted.
+       */
+      if (compressed &&
+          (info->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))
+         goto unsupported;
       max_extent = (VkExtent3D) { 2048, 2048, 2048 };
       max_mips = 12;
       max_layers = 1;

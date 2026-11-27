@@ -405,7 +405,7 @@ at the same offset).
 | KHR_shader_draw_parameters, KHR_multiview | implemented |
 | KHR_driver_properties, KHR_format_feature_flags2 | implemented |
 | KHR_get_memory_requirements2, KHR_dedicated_allocation, KHR_bind_memory2, KHR_descriptor_update_template, KHR_maintenance3, KHR_relaxed_block_layout, KHR_external_fence/memory/semaphore (no handle types) | implemented (dedicated allocations are required and preferred only for WSI scanout images, for their kernel tiling) |
-| KHR_device_group, KHR_maintenance1, KHR_maintenance2, KHR_storage_buffer_storage_class | implemented (1.1-promoted). Uncompressed views of block-compressed images (`BLOCK_TEXEL_VIEW_COMPATIBLE`, maintenance2) in compute shaders: the image shadow of such a view is the view's level only, one texel per block, in the view's format (`g4vk_compute.c`); views of several levels, or block-texel and compressed views of one image, in one dispatch are refused. In VS/FS (since M6) a block-texel view of one level and layer is sampled as a single-image surface in the view format at the level's tile plus SURFACE_STATE X/Y Offset (`isl_surf_get_uncompressed_surf`), over the stored blocks (the block store of BC6H/BC7) Rendering to 2D/2D-array views of 3D images (maintenance1): see "Dynamic rendering, render passes" |
+| KHR_device_group, KHR_maintenance1, KHR_maintenance2, KHR_storage_buffer_storage_class | implemented (1.1-promoted). Uncompressed views of block-compressed images (`BLOCK_TEXEL_VIEW_COMPATIBLE`, maintenance2) in compute shaders: the image shadow of such a view is the view's level only, one texel per block, in the view's format (`g4vk_compute.c`); views of several levels, or block-texel and compressed views of one image, in one dispatch are refused. In VS/FS (since M6) a block-texel view of one level and layer is sampled as a single-image surface in the view format at the level's tile plus SURFACE_STATE X/Y Offset (`isl_surf_get_uncompressed_surf`), over the stored blocks (the block store of BC6H/BC7). 3D compressed images cannot be created block-texel compatible (the format query refuses the flag for them, gap-rest2 round). Rendering to 2D/2D-array views of 3D images (maintenance1): see "Dynamic rendering, render passes" |
 | KHR_create_renderpass2 | implemented: the common `vk_render_pass` code over the driver's dynamic rendering, as for the 1.0 render passes. No depth/stencil resolve (`VK_KHR_depth_stencil_resolve` not exposed) |
 | KHR_image_format_list | implemented (informational) |
 | KHR_imageless_framebuffer | implemented (common `vk_common_CmdBeginRenderPass2`) |
@@ -2734,7 +2734,8 @@ Not run on the X200s yet. Every item below is host-verified only.
     remained. 3D sampled block-texel views in the VS/FS stay refused:
     every CTS case that creates them (`texel_view_compatible.graphic.
     *3d_image*`) also stores from the FS and is waived (W-H1); the compute
-    variants pass on the CPU path.
+    variants pass on the CPU path. Superseded by the gap-rest2 round: the
+    image format query no longer offers the combination.
   * (d) `dualSrcBlend` with several attachments: `maxFragmentDualSrcAttachments`
     is 1 (the minimum), so more is invalid usage. HOST_CACHED: no type
     offers it; it is optional (at least one HOST_VISIBLE | HOST_COHERENT
@@ -2767,6 +2768,33 @@ Not run on the X200s yet. Every item below is host-verified only.
   waits, the rest Fail or Skip; `api.{info,feature_info,device_init}.*`
   6175 Pass, 4564 Skip, no Fail (g4vk-181b19dbab71, so the new limits and
   properties are consistent).
+
+### gap-rest2 round (host-verified only)
+
+Not run on the X200s yet. Every item below is host-verified only.
+
+* Block-texel views of 3D compressed images: the format query
+  (`g4vk_formats.c` `get_image_format_properties`) reports a 3D image of
+  a compressed format with `VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT`
+  as unsupported, so `vkCreateImage` cannot make one in valid usage and
+  the VS/FS refusal in `g4vk_image_view_fill_surface` is unreachable.
+  Spec basis (Vulkan 1.1, chapter 33 "Image Format Properties"):
+  the combination of format, type, tiling, usage and flags is the
+  implementation's to support, a superset of flags may be more
+  restricted, and the mandatory BC support for 3D images
+  (`textureCompressionBC`) is a format-feature requirement that holds
+  without the flag (`api.info.image_format_properties*` and
+  `api.info.format_properties*` 2597 Pass under the no-op shim). Why not
+  implemented: a view of one level would be a 3D surface of that level's
+  blocks, but the Gen4 3D layout (`ISL_DIM_LAYOUT_GFX4_3D`) places the
+  slices of every level after level 0 side by side in rows that depend on
+  the whole chain, which no single-level SURFACE_STATE describes. Under
+  the shim `image.texel_view_compatible.*`, `image.sample_texture.*` and
+  `image.compression_translation*`: 11245 cases, no crash; every
+  `3d_image` case (2160, graphics and compute) is NotSupported now, 88 of
+  them were Fail before (the baseline entries, waiver W-H1). Expected on
+  hardware: those 88 baseline entries become NotSupported; the compute
+  `3d_image` cases that passed on the CPU path are NotSupported as well.
 
 ## g4sim (host EU simulator), tier 1
 
