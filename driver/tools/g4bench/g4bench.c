@@ -42,6 +42,13 @@
  *                 one and a pow
  *        Compare with G4VK_DEBUG=nourbopt, novarylink, novaryflat,
  *        noubopush.
+ *   g4bench mix <N> [frames]
+ *        Big draws with a pushable UBO between many small draws with a UBO
+ *        each: per frame the phong draw of all N triangles, N/2 flat
+ *        one-triangle draws cycling through G4B_SETS sets (default 16 here),
+ *        the phong draw again and the other N/2.  For g4vk's adaptive UBO
+ *        push (the big draws push, the small ones pull); compare with
+ *        G4VK_DEBUG=noubopushadapt and noubopush.
  *   g4bench compute <N> ssbo|img|imgrw [frames] [size]
  *        N dispatches per submit.  ssbo: <size> uints (default 4096) updated
  *        in place; img: imageStore to a <size>x<size> rgba8 image (default
@@ -3860,6 +3867,52 @@ geom_grid(struct geom *m, uint32_t ntri)
    m->count = 6 * quads;
 }
 
+/* The vkmark phong shaders over a 208-byte block (identity matrices, a
+ * diffuse colour) in a set of their own: geom phong and mix.
+ */
+static void
+phong_setup(struct gfx *g, VkPipeline *pipe, VkDescriptorSet *set)
+{
+   *pipe = make_pipeline(g, module(vs_phong_spv, sizeof(vs_phong_spv)),
+                         module(fs_phong_spv, sizeof(fs_phong_spv)), 0);
+   void *map;
+   VkBuffer ub = host_buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &map);
+   float *u = map;
+   memset(u, 0, 256);
+   for (uint32_t mat = 0; mat < 3; mat++) {
+      float *d = u + (mat < 2 ? 16 * mat : 36);
+      for (uint32_t i = 0; i < 4; i++)
+         d[5 * i] = 1.0f;
+   }
+   const float diffuse[4] = { 0.4f, 0.6f, 1.0f, 1.0f };
+   memcpy(u + 32, diffuse, sizeof(diffuse));
+   /* The gfx set layout: the UBO and four combined image samplers (left
+    * unwritten: the phong shaders read none).
+    */
+   const VkDescriptorPoolSize ps[2] = {
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
+      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 },
+   };
+   VkDescriptorPoolCreateInfo dpi = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+   dpi.maxSets = 1;
+   dpi.poolSizeCount = 2;
+   dpi.pPoolSizes = ps;
+   VkDescriptorPool dp;
+   CHECK(vkCreateDescriptorPool(dev, &dpi, NULL, &dp));
+   VkDescriptorSetAllocateInfo dai = {
+      VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, dp, 1, &g->dsl };
+   CHECK(vkAllocateDescriptorSets(dev, &dai, set));
+   const VkDescriptorBufferInfo bi = { ub, 0, 208 };
+   VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+   wr.dstSet = *set;
+   wr.dstBinding = 0;
+   wr.descriptorCount = 1;
+   wr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+   wr.pBufferInfo = &bi;
+   vkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
+}
+
 static int
 run_geom(uint32_t n, const char *name, int frames)
 {
@@ -3905,55 +3958,69 @@ run_geom(uint32_t n, const char *name, int frames)
       m.pipe = m.g.flat;
       m.pc[2] = 4.0f;
       break;
-   case GM_PHONG: {
-      /* The vkmark phong shaders over a 208-byte block: identity
-       * matrices, a diffuse colour.
-       */
-      m.pipe = make_pipeline(&m.g, module(vs_phong_spv, sizeof(vs_phong_spv)),
-                             module(fs_phong_spv, sizeof(fs_phong_spv)), 0);
-      void *map;
-      VkBuffer ub = host_buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &map);
-      float *u = map;
-      memset(u, 0, 256);
-      for (uint32_t mat = 0; mat < 3; mat++) {
-         float *d = u + (mat < 2 ? 16 * mat : 36);
-         for (uint32_t i = 0; i < 4; i++)
-            d[5 * i] = 1.0f;
-      }
-      const float diffuse[4] = { 0.4f, 0.6f, 1.0f, 1.0f };
-      memcpy(u + 32, diffuse, sizeof(diffuse));
-      /* The gfx set layout: the UBO and four combined image samplers
-       * (left unwritten: the phong shaders read none).
-       */
-      const VkDescriptorPoolSize ps[2] = {
-         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
-         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 },
-      };
-      VkDescriptorPoolCreateInfo dpi = {
-         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-      dpi.maxSets = 1;
-      dpi.poolSizeCount = 2;
-      dpi.pPoolSizes = ps;
-      VkDescriptorPool dp;
-      CHECK(vkCreateDescriptorPool(dev, &dpi, NULL, &dp));
-      VkDescriptorSetAllocateInfo dai = {
-         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, dp, 1,
-         &m.g.dsl };
-      CHECK(vkAllocateDescriptorSets(dev, &dai, &m.set));
-      const VkDescriptorBufferInfo bi = { ub, 0, 208 };
-      VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-      wr.dstSet = m.set;
-      wr.dstBinding = 0;
-      wr.descriptorCount = 1;
-      wr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-      wr.pBufferInfo = &bi;
-      vkUpdateDescriptorSets(dev, 1, &wr, 0, NULL);
+   case GM_PHONG:
+      phong_setup(&m.g, &m.pipe, &m.set);
       break;
-   }
    }
    char label[96];
    snprintf(label, sizeof(label), "geom %s n=%u", name, n);
    run_frames(label, frames, record_geom, &m, n, "tri");
+   checksum(&m.g);
+   return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Mix: big pushed draws between many small draws with a UBO each      */
+
+struct mix {
+   struct gfx g;
+   VkPipeline phong;
+   VkDescriptorSet pset;
+};
+
+/* Per frame: a phong draw of all N triangles, N/2 flat draws of one
+ * triangle each cycling through the G4B_SETS sets (16 unless set: more
+ * than the four CURBEs g4vk keeps, so each small draw has a new UBO
+ * source), the phong draw again, the other N/2 small draws.
+ */
+static void
+record_mix(VkCommandBuffer cmd, void *ctx)
+{
+   struct mix *m = ctx;
+   struct gfx *g = &m->g;
+   const VkDeviceSize zero = 0;
+   const float pc[8] = { 1, 1, 0, 0, 1, 1, 1, 1 };
+   begin_pass(g, cmd);
+   vkCmdPushConstants(cmd, g->layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pc);
+   vkCmdBindVertexBuffers(cmd, 0, 1, &g->vb[0], &zero);
+   for (uint32_t half = 0; half < 2; half++) {
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m->phong);
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->layout,
+                              0, 1, &m->pset, 0, NULL);
+      vkCmdDraw(cmd, 3 * g->n, 1, 0, 0);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->flat);
+      for (uint32_t i = half * (g->n / 2); i < (half + 1) * (g->n / 2); i++) {
+         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                 g->layout, 0, 1, &g->sets[i % g->nsets], 0,
+                                 NULL);
+         vkCmdDraw(cmd, 3, 1, 3 * i, 0);
+      }
+   }
+   vkCmdEndRenderPass(cmd);
+}
+
+static int
+run_mix(uint32_t n, int frames)
+{
+   struct mix m;
+   memset(&m, 0, sizeof(m));
+   setenv("G4B_SETS", "16", 0);
+   gfx_init(&m.g, 256, 256, n, 1);
+   m.g.n = n;
+   phong_setup(&m.g, &m.phong, &m.pset);
+   char label[96];
+   snprintf(label, sizeof(label), "mix n=%u sets=%u", n, m.g.nsets);
+   run_frames(label, frames, record_mix, &m, n, "draw");
    checksum(&m.g);
    return 0;
 }
@@ -3971,10 +4038,12 @@ int
 main(int argc, char **argv)
 {
    if (argc < 3 || (argc < 4 && strcmp(argv[1], "toggle") != 0 &&
+                    strcmp(argv[1], "mix") != 0 &&
                     strcmp(argv[1], "uboedge") != 0)) {
       fprintf(stderr, "usage: g4bench draws N variant [frames]\n"
                       "       g4bench fill W H layers flat|tex|tex4 [frames] [uvscale]\n"
                       "       g4bench geom N ubo|pc|var8x1|var8x8|list|indexed|offscreen [frames]\n"
+                      "       g4bench mix N [frames]\n"
                       "       g4bench compute N ssbo|img|imgrw [frames] [size]\n"
                       "       g4bench toggle class|all|progs [frames]\n"
                       "       g4bench uboedge N\n");
@@ -4030,6 +4099,11 @@ main(int argc, char **argv)
    } else if (strcmp(argv[1], "geom") == 0) {
       const int rc = run_geom((uint32_t)atoi(argv[2]), argv[3],
                               argc > 4 ? atoi(argv[4]) : 100);
+      if (rc != 0)
+         return rc;
+   } else if (strcmp(argv[1], "mix") == 0) {
+      const int rc = run_mix((uint32_t)atoi(argv[2]),
+                             argc > 3 ? atoi(argv[3]) : 100);
       if (rc != 0)
          return rc;
    } else if (strcmp(argv[1], "compute") == 0) {
