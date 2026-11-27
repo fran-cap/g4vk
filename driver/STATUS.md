@@ -44,7 +44,7 @@ decoded on the CPU after every write; see Formats) and adds
 the existing code provide (see Extensions), and implements the device-side
 event commands as CPU jobs. Pipeline statistics queries are
 still a refusal with a logged reason or a generated stub (timestamps are
-implemented since the gap-rest round, host-verified only); it puts the command
+implemented since the gap-rest round, verified on the X200s in hw-int9); it puts the command
 buffer into the error state, so `vkEndCommandBuffer` returns
 `VK_ERROR_FEATURE_NOT_PRESENT` and the work is never submitted. Nothing
 reports success for work that was not done.
@@ -59,7 +59,7 @@ reports success for work that was not done.
 | Device and pipeline-cache UUIDs | implemented | `intel_uuid_compute_*`, blake3 of build-id + PCI id |
 | Format / image-format / sparse / external-buffer queries | implemented | from ISL predicates for this devinfo (see Formats) |
 | Memory properties | implemented | 1 heap = min(3/4 GTT, 3/4 RAM); see Memory |
-| Queue family properties | implemented | 1 family, 1 queue, GRAPHICS, COMPUTE and TRANSFER, timestampValidBits 44 (gap-rest round, host-verified only; see "Timestamps") |
+| Queue family properties | implemented | 1 family, 1 queue, GRAPHICS, COMPUTE and TRANSFER, timestampValidBits 44 (gap-rest round, verified on the X200s in hw-int9; see "Timestamps") |
 | WSI surface queries | implemented | common WSI, syncobj-based |
 | vkCreateDevice / DestroyDevice / GetDeviceQueue(2) | implemented | own render-node fd, one GEM context per device |
 | vkCreateImage / DestroyImage / GetImageMemoryRequirements(2) | implemented | ISL layout; 1 or 4 samples (a 4-sample image is a single-sample surface of 2W x 2H, see "Multisampling"); colour linear or X-tiled, depth Y-tiled; 24-bit depth always laid out as D24_UNORM_S8_UINT (docs/research/07 D5); WSI scanout images (`wsi_legacy_scanout`) X-tiled when the physical-device probe finds `I915_GEM_SET_TILING(X)` honoured (returned mode and stride checked, then `GET_TILING`), linear otherwise or with `G4VK_DEBUG=linearscanout`, and they report `requiresDedicatedAllocation` (run on the X200s, see Swapchains); images bound to swapchain memory through `wsi_common_create_swapchain_image`. A cube-compatible image gets the Gen4 cube layout (isl `GFX4_3D`: faces are not reduced per mip, G45 PRM Vol 1a 6.17.4.1) only with exactly 6 layers (ISL asserts it); with more layers it is a 2D array. Since M7a an image larger than one allocation (1 GiB, `maxMemoryAllocationSize`; for emulated BC6H/BC7 including the decoded shadow) fails with `VK_ERROR_OUT_OF_DEVICE_MEMORY` (`maxResourceSize` stays 2^31, the spec minimum), and sparse and protected create flags are refused with `VK_ERROR_FEATURE_NOT_PRESENT` |
@@ -71,7 +71,7 @@ reports success for work that was not done.
 | Shader modules, pipeline layouts, pipeline caches, render passes, framebuffers, descriptor update templates | implemented (objects) | common runtime |
 | Descriptor set layouts, pools, sets, updates and copies | implemented | 1024 descriptors per layout; read at draw time (see Descriptors) |
 | Events | implemented | state in host memory: `vkSetEvent`/`vkResetEvent`/`vkGetEventStatus` on the host; since M6 `vkCmdSetEvent`/`vkCmdResetEvent`/`vkCmdWaitEvents` (1 and 2) are CPU jobs (see "Compute on the CPU", Dispatch) on the same state: set and reset run once everything recorded before them has executed; a wait polls the state (20 us sleeps), then emits the full barrier. Gen4 has no command that waits on memory. Inside a render pass a wait is only the barrier (only events set by earlier device commands may be waited on there, and the jobs' order satisfies them). A wait on an event that is never set (for example one the submitting thread would set after `vkQueueSubmit` returns, which it cannot do while the submission blocks it) fails the submission with `VK_ERROR_DEVICE_LOST` after 10 s |
-| Query pools | implemented (occlusion, timestamp) | at most 2^20 queries per pool (`VK_ERROR_OUT_OF_DEVICE_MEMORY` above; slot offsets in 64 bits); see "Occlusion queries" under Graphics and "Timestamps" (gap-rest round, host-verified only). Pipeline-statistics pools are objects only: `vkCmdBeginQuery`, resets and copies on them put the command buffer into the error state (`pipelineStatisticsQuery` false). `vkResetQueryPool` (`VK_EXT_host_query_reset`) clears the slots on the CPU |
+| Query pools | implemented (occlusion, timestamp) | at most 2^20 queries per pool (`VK_ERROR_OUT_OF_DEVICE_MEMORY` above; slot offsets in 64 bits); see "Occlusion queries" under Graphics and "Timestamps" (gap-rest round, verified on the X200s in hw-int9). Pipeline-statistics pools are objects only: `vkCmdBeginQuery`, resets and copies on them put the command buffer into the error state (`pipelineStatisticsQuery` false). `vkResetQueryPool` (`VK_EXT_host_query_reset`) clears the slots on the CPU |
 | Graphics pipelines | implemented | see Graphics |
 | Compute pipelines, `vkCmdDispatch`, `vkCmdDispatchBase`, `vkCmdDispatchIndirect` | implemented (CPU) | see "Compute on the CPU" |
 | Command pools, command buffers (primary), begin/end/reset | implemented | batches emitted into WC-mapped GEM objects, chained with `MI_BATCH_BUFFER_START` (32 KiB first BO, doubling to 1 MiB; 8 KiB for each later segment); 256 KiB state BOs; split into segments around host operations (indirect draws, CPU jobs; see Indirect draws); temporaries of transfers live until reset. Batch, state and temporary BOs come from a device-level BO cache (size buckets, at most 16 MiB, entries idle for over 1 s freed, `GEM_BUSY` checked before reuse) and keep their WC map and presumed offset |
@@ -248,7 +248,7 @@ supersampling:
 | Sample counts | 1 and 4 | framebuffer colour/depth/stencil/no-attachment and sampled colour/integer/depth/stencil; image formats: optimal 2D non-cube images of attachment formats without STORAGE usage; storage images single-sample (`storageImageSampleCounts` 1, `shaderStorageImageMultisample` false) |
 | Sample positions | ordered grid | (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75): `standardSampleLocations` false |
 | Draw state | implemented | a 4-sample pass is drawn at twice the size: drawing rectangle, viewport, scissor, guardband, line width, point size and depth-bias slope scaled (`genX_draw.c` emit_draw); rendering without attachments takes the pipeline's `rasterizationSamples` |
-| Fragment shader | implemented (per variant, `g4vk_nir_msaa.c`) | every physical pixel is one sample, so the FS runs per sample. `gl_FragCoord.xy` = floor(P / 2) + 0.5, or the sample position under sample shading; `gl_SampleID` from the parity of the physical position; `gl_SampleMaskIn` = 1 << id; derivatives doubled and implicit-LOD lookups biased +1 (a physical pixel is half a logical one) where the operand is smooth (interpolated inputs through arithmetic); where it is not (values of `gl_FragCoord`, `gl_SampleID`, texture results, `floor` and other non-smooth arithmetic) the derivative is taken at the logical pixel by re-evaluating the operand's expression at the neighbouring logical pixel, and an implicit-LOD lookup with such a coordinate becomes `textureGrad` with those gradients (since the gap-rest round, host-verified only; see "Derivatives at the logical pixel"); sample/centroid qualifiers dropped, `interpolateAtSample/AtOffset` extrapolated with the derivatives |
+| Fragment shader | implemented (per variant, `g4vk_nir_msaa.c`) | every physical pixel is one sample, so the FS runs per sample. `gl_FragCoord.xy` = floor(P / 2) + 0.5, or the sample position under sample shading; `gl_SampleID` from the parity of the physical position; `gl_SampleMaskIn` = 1 << id; derivatives doubled and implicit-LOD lookups biased +1 (a physical pixel is half a logical one) where the operand is smooth (interpolated inputs through arithmetic); where it is not (values of `gl_FragCoord`, `gl_SampleID`, texture results, `floor` and other non-smooth arithmetic) the derivative is taken at the logical pixel by re-evaluating the operand's expression at the neighbouring logical pixel, and an implicit-LOD lookup with such a coordinate becomes `textureGrad` with those gradients (since the gap-rest round, verified on the X200s in hw-int9; see "Derivatives at the logical pixel"); sample/centroid qualifiers dropped, `interpolateAtSample/AtOffset` extrapolated with the derivatives |
 | `sampleRateShading` | implemented | the FS already runs per sample; sample shading only moves `gl_FragCoord` to the sample position (`G4VK_SHADER_SAMPLE_SHADING` from the pipeline state). Interpolation offsets [-0.5, 0.4375], 4 bits |
 | `gl_SampleMask`, `pSampleMask`, alpha-to-coverage | implemented (discard) | the sample (the invocation) is discarded when its bit is clear; alpha-to-coverage covers about alpha x N samples (sample of dither rank r covered when alpha x N > r + 0.5; at one sample, alpha > 0.5). `alphaToOne` is not claimed and refused at draw time |
 | Multisampled textures | implemented | `texelFetch(sampler2DMS*)` and `subpassLoad(subpassInputMS, s)` are 2D fetches at the sample's texel (the input attachment's pixel is floor(raw FragCoord + 0.5), which holds for the pixel corner and for the sample position under sample shading); `textureSize` halves, `textureSamples` is 4; also in compute (the image shadow is the 2W x 2H surface) |
@@ -437,7 +437,7 @@ under-claims marked as such.
 | maxPerStageDescriptorStorageImages | 4 | implemented | compute: CPU (image shadows); VS/FS: read-only (`txf`) |
 | Compute limits (16 KiB shared, 128 invocations, 65535 groups), subgroup size 4, BASIC, COMPUTE stage only | 1.1 minimums | implemented | CPU (llvmpipe; the subgroup size is its SIMD width in 32-bit lanes, 4 with SSE on the Core 2, as lavapipe reports) |
 | maxMultiviewViewCount | 6 | implemented | per-view replay |
-| maxClipDistances, maxCombinedClipAndCullDistances | 8 | implemented | CLIP kernel |
+| maxClipDistances, maxCombinedClipAndCullDistances | 8 | implemented, except with more than 13 generic VS outputs (open item 20) | CLIP kernel |
 | maxDrawIndirectCount | 65535 | implemented | CPU-patched draws |
 | maxVertexInputBindingStride | 2048 | claimed, not implemented (open item) | the spec minimum is 2048 but `VERTEX_BUFFER_STATE.BufferPitch` is U11 (max 2047). Strides up to 2047 work; 2048 is refused at draw time |
 | maxTexelBufferElements | 65536 | implemented (uniform texel buffers) | native (buffer surfaces) |
@@ -446,7 +446,7 @@ under-claims marked as such.
 | Gather offsets | -32 .. 31 | implemented (emulated) | added in the shader (`g4vk_nir_tex.c`) |
 | Interpolation offsets | -0.5 .. 0.4375, 4 bits | implemented (emulated) | extrapolated in the shader (`g4vk_nir_msaa.c`) |
 | Tessellation, geometry, cull distance, wide lines, large points, depth bounds, depth clamp | 0 / 1.0 | not claimed | |
-| timestampValidBits, timestampPeriod, timestampComputeAndGraphics | 44, 0.25 ns, true | implemented (gap-rest round, host-verified only) | see "Timestamps" |
+| timestampValidBits, timestampPeriod, timestampComputeAndGraphics | 44, 0.25 ns, true | implemented (gap-rest round, verified on the X200s in hw-int9) | see "Timestamps" |
 
 ## Formats
 
@@ -504,7 +504,8 @@ features and extensions under Features and Extensions) are all implemented:
 
 * features: 0
 * extensions: 0
-* limits: 1 (vertex stride 2048)
+* limits: 2 (vertex stride 2048; clip distances with more than 13 generic
+  VS outputs, open item 20)
 * format classes: 0
 * memory types: 0
 
@@ -525,7 +526,7 @@ requirements), with the planned route. Closed items keep their number.
 3. Cube views with a base level > 0 and linear filtering (see "Cube base
    level" under Textures): no workaround found.
 4. (Pipeline statistics are optional and not claimed. Timestamps are
-   implemented since the gap-rest round, host-verified only.)
+   implemented since the gap-rest round, verified on the X200s in hw-int9.)
 5. (closed in M6: device-side events, as CPU jobs.)
 6. (closed: secondary command buffers, replayed from a `vk_cmd_queue`;
    see the table above.)
@@ -652,6 +653,26 @@ requirements), with the planned route. Closed items keep their number.
     addresses entries (`driver/patches/0003`, `gfx4_pull_offset_in_vec4s`):
     every message stops at the range rounded up to 16 bytes, inside the
     BO and the memory bound to the buffer.
+20. A VS that writes `gl_ClipDistance` together with many generic
+    outputs (all within `maxVertexOutputComponents` 64 and
+    `maxClipDistances` 8) is refused at draw time. elk's Gen4 CLIP kernel
+    keeps every VUE slot of each vertex it clips in registers, and the
+    3-bit GRF Register Count of CLIP_STATE (and VS_STATE, SF_STATE) takes
+    at most 128 GRFs. Measured on the X200s (hw-int9, g4bench `geom
+    vue5`): 15 vec4 outputs and 8 clip distances (a 20-slot VUE, 5 URB
+    units) give a CLIP kernel of 190 GRFs. Before hw-int9 the field
+    wrapped silently in builds without asserts (and aborted with them):
+    `compute_layouts` now refuses such a draw ("a CLIP or SF kernel needs
+    more than 128 registers"). Larger VUEs (16 outputs and clip
+    distances: 21 or 22 slots, 6 units) are refused by the URB layout as
+    before the gap-rest round: that round raised the VS/CLIP entry limit
+    to the PRM field range (32), and on the X200s the 6-unit draw then
+    reached the same GRF overflow (`geom vue6`/`vue6line`), so the limit
+    is back at i965's 5 units (`genX_draw.c` `urb_limits`). The exact
+    number of outputs that still fits with 8 clip distances is not
+    measured (the CTS `clipping.*` cases, with few outputs, pass). Route:
+    a CLIP kernel that keeps fewer vertices or only the clipped
+    attributes in registers (elk change).
 
 ## Verification at M1
 
@@ -2624,9 +2645,64 @@ stays the default: it gains in vkmark (+6 % score, vertex and shading
 scenes +12-22 %) and costs only in these synthetic
 per-draw-UBO cases; Quake3e is unaffected.
 
-### gap-rest round: release 1.0 gaps (host-verified only)
+### gap-rest round: release 1.0 gaps (verified on the X200s, hw-int9, with one correction)
 
-Not run on the X200s yet. Every item below is host-verified only.
+Verified on the X200s on 2026-11-27 (hw-int9; merged tree
+g4vk-7a2785a5ba71, final build g4vk-bb9d7ca5a13c with the correction
+below), CTS 1.4.7.1 against a fresh copy of the baseline, one process at
+a time under the lockup watchdog, error state and GPU HANG count after
+every step: no GPU hang, no error state, no unexpected failure.
+
+* Expected fixes: `multiview.*` 310 Pass + 96 UnexpectedImprovement (all
+  96 `queries` / `non_precise_queries*` baseline entries) + 32
+  ExpectedFail (`multisample*.no_queries`, W-J), 400 Skip;
+  `pipeline.monolithic.timestamp.*` 222 Pass, 56 Skip (none ran
+  before); `query_pool.*` 402 Pass, 18874 Skip; `glsl.derivate.*` 1086
+  Pass + 66 UnexpectedImprovement (all 66 `msaa4` baseline entries), 522
+  Skip; `renderpasses.*input_attachment*` 2 Pass + 2 ExpectedFail (W-H),
+  93 Skip; `pipeline.monolithic.multisample.*` at 1/4 21 Pass + 1
+  ExpectedFail (W-H), 2608 Skip. The 162 entries are removed from the
+  baseline (763 remain). Every waiver entry that the groups reached
+  failed as expected (35, all ExpectedFail) and none passed.
+* Timestamps by hand (`artifacts/hw-int9/ts.c`): timestamps of separate
+  submissions 10, 100 and 500 ms apart differ by 0.980, 0.998 and 0.998
+  times the CPU interval (`timestampPeriod` 0.25), and 32 writes in one
+  command buffer (TOP/BOTTOM alternating) are monotonic over 18.9 us.
+* URB limit: `clipping.*` 56 Pass / 252 Skip and
+  `pipeline.monolithic.max_varyings.*` 1 Pass / 5 Skip as in hw-int7, but
+  no CTS case reaches a VUE above 5 units. g4bench `geom vue6` (16 vec4
+  outputs, 8 clip distances, 21 slots) and `vue6line` (22 slots) aborted
+  on the GRF Register Count assertion (12 and 13 for a 3-bit field): the
+  limit is back at 5 units, and a draw whose CLIP/SF kernel exceeds 128
+  GRFs is refused, which `geom vue5` (15 outputs, 8 clip distances, 5
+  units, CLIP 190 GRFs) showed to be needed also before this round. See
+  open item 20.
+* Regression guard (g4vk-7a2785a5ba71): run-toggle.sh 54/54 and
+  run-bindcache.sh 16/16 identical across the modes, the toggle cache
+  images equal to hw-int8's; perfvfy 9 modes x (default, checkdirty,
+  noubopush) 0 failed; g4bench geom 1000 images equal to hw-int8's;
+  `draw.*` 948 Pass; `glsl.*` 1/8 1981 Pass + 9 ExpectedFail (+ 9 msaa4
+  derivate improvements); `pipeline.*` 1/16 3640 Pass + 4 ExpectedFail;
+  `texture.*` 1/8 623 Pass + 21 ExpectedFail. vkcube and vkmark pictures
+  correct, vkmark fps as hw-int8 (phong IMMEDIATE 192, was 193).
+* Quake3e heavy configuration with 4x (`r_fbo 1`, bloom, HDR, 16x
+  anisotropy, 640x480): timedemo 30.8 / 30.8 fps, the build before the
+  round (g4vk-3e4586bfe77d) 30.8 / 30.9, crocus 76.0 / 76.1 (1x). The
+  oa_dm1 view looks the same before and after (edge energy of floor and
+  walls within the view-to-view noise): Quake3e's texture coordinates are
+  smooth operands, so the doubling path, unchanged, applies, and the LOD
+  is chosen at the logical pixel as crocus chooses it per pixel. g4vk's
+  picture is softer than crocus's (edge energy about 25 % lower) because
+  of the 2x2 box resolve of the supersampled image, not the LOD.
+* `api.get_device_proc_addr.non_enabled` passes with
+  `X200_BUNDLED_LOADER=1` and fails with the distribution loader: W-Q
+  confirmed.
+* Host checks of the final tree: zero warnings in vulkan_gen4; simtest
+  PASS (g4vk-7a2785a5ba71, and g4vk-f43809f463a5 with the limit back at
+  5); g4val quick CLEAN (g4vk-8d769d81231c; glsl-2 UNSTABLE as before).
+
+Before hw-int9 every item below was host-verified only; the text is kept
+as written then, with (b) corrected.
 
 * Derivatives at the logical pixel (`g4vk_nir_msaa.c`). Vulkan 1.1
   s.15.5 and s.15.6.2 define dFdx/dFdy over the 2x2 neighbourhood of
@@ -2728,11 +2804,11 @@ Not run on the X200s yet. Every item below is host-verified only.
     plus the edge flag of polygon modes LINE/POINT and the 3-slot Gen4
     header are 22 slots, 6 URB units, and the VS/CLIP maximum was 5
     (i965's table); the VS_STATE/CLIP_STATE field allows [1,32]
-    (PRM Vol 2 p.119, p.168), so the maximum is now 32. With 6-unit VUEs
-    the minimum partition (16 VS, 5 CLIP, an SF entry of at most 32 and
-    a CURBE of at most 19 units) takes 177 of 384 rows. No CTS case is known to
-    need it; hang risk if the PRM range is wrong: VS/CLIP with VUEs of 6
-    units (`clipping.user_defined.*` with many varyings).
+    (PRM Vol 2 p.119, p.168), so the maximum was raised to 32.
+    Corrected in hw-int9: the field range holds, but elk's CLIP kernel
+    for such a VUE needs more than the 128 GRFs that the CLIP_STATE GRF
+    Register Count can give, so the maximum is 5 again and such draws are
+    refused (open item 20).
   * (c) Block-texel views: Vulkan 1.1 restricts them to one level and one
     layer, so only the input-attachment use (accepted now) and 3D views
     remained. 3D sampled block-texel views in the VS/FS stay refused:

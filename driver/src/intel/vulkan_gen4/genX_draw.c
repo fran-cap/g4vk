@@ -221,23 +221,22 @@ static const struct {
    uint32_t min_entry_size;
    uint32_t max_entry_size;
 } urb_limits[URB_CS + 1] = {
-   /* VS and CLIP (their entries are VUEs): the U5 URB Entry Allocation
-    * Size field of VS_STATE / CLIP_STATE, [1,32] 512-bit units (PRM G45
-    * Vol 2, VS_STATE p.119, CLIP_STATE p.168).  i965's table said 5 (four
+   /* VS and CLIP (their entries are VUEs): i965's limit of 5 units (four
     * VUE slots per unit: the 3-slot Gen4 header and 17 slots, all GL 2.1
-    * on Gen4 can write).  Vulkan here can write 16 generic outputs
-    * (maxVertexOutputComponents 64) plus gl_ClipDistance (2 slots) plus the
-    * edge flag of polygon modes LINE/POINT: 22 slots, 6 units, which the
-    * limit 5 refused.  The VS inputs need at most 18 slots (16 attributes
-    * and the two system-value elements).  With 6-unit VUEs the minimum
-    * partition (16 VS, 5 CLIP, 1 SF of at most 32 units, 1 CS of at most
-    * 19, the CURBE bound) takes 177 of the 384 units, so every draw within
-    * the claimed limits has a layout (STATUS, gap-rest round, hidden gap
-    * (b)).
+    * on Gen4 can write).  The URB Entry Allocation Size field of VS_STATE /
+    * CLIP_STATE takes [1,32] (PRM G45 Vol 2, VS_STATE p.119, CLIP_STATE
+    * p.168), but a VUE above 5 units always carries gl_ClipDistance (16
+    * generic outputs, the header and the edge flag are at most 20 slots),
+    * and elk's CLIP kernel for such a VUE with its user planes needs more
+    * than the 128 GRFs: on the X200s a 21-slot VUE (16 outputs and 8 clip
+    * distances) gave a CLIP/SF GRF Register Count of 12 (13 with polygon
+    * mode LINE) for a 3-bit field whose maximum is 7 (hw-int9, g4bench
+    * geom vue6).  Such draws stay refused below ("the VUE or the
+    * constants do not fit in the URB").
     */
-   { 16, 32, 1, 32 },  /* vs */
+   { 16, 32, 1, 5 },   /* vs */
    {  4,  8, 1, 5 },   /* gs (no GS entries, see compute_urb_layout) */
-   {  5, 10, 1, 32 },  /* clp */
+   {  5, 10, 1, 5 },   /* clp */
    /* SF: up to the 5-bit URB Entry Allocation Size field (gen45.xml
     * SF_STATE).  i965's table says 12, which crocus does not enforce
     * either; elk asks for 16 with 15 vec4 varyings (nr_setup_regs * 2,
@@ -811,6 +810,20 @@ compute_layouts(struct g4vk_cmd_buffer *cmd, const struct draw_programs *p,
                 p->vs_pd->base.urb_entry_size, p->sf_pd->urb_entry_size,
                 curbe->total);
       refuse(cmd, "the VUE or the constants do not fit in the URB");
+      return false;
+   }
+   /* The GRF Register Count of VS_STATE, CLIP_STATE and SF_STATE is 3 bits
+    * of 16-register blocks: at most 128 GRFs.  elk's Gen4 CLIP and SF
+    * kernels for a VUE of 20 or more slots with user clip distances need
+    * more (on the X200s 15 generic outputs and 8 clip distances gave 12
+    * blocks, open item 20); the field would wrap.
+    */
+   if (p->vs_pd->base.total_grf > 128 || p->clip_pd->total_grf > 128 ||
+       p->sf_pd->total_grf > 128) {
+      mesa_loge("g4vk: GRFs: VS %u, CLIP %u, SF %u",
+                p->vs_pd->base.total_grf, p->clip_pd->total_grf,
+                p->sf_pd->total_grf);
+      refuse(cmd, "a CLIP or SF kernel needs more than 128 registers");
       return false;
    }
    return true;
