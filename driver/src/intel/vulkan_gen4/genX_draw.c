@@ -1671,8 +1671,8 @@ record_ubo_push(struct g4vk_cmd_buffer *cmd, uint32_t curbe_off,
 {
    struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
    for (uint32_t i = 0; i < n; i++) {
-      /* Read at submit time through the CPU map (as indirect draws). */
-      VkResult result = g4vk_bo_map(device, src[i].bo);
+      /* Read at submit time through the CPU-cached map (g4vk_queue.c). */
+      VkResult result = g4vk_bo_map_wb(device, src[i].bo);
       const struct g4vk_ubo_push op = {
          .state = cmd->state_bo,
          .dst_offset = curbe_off + 4 * src[i].dw,

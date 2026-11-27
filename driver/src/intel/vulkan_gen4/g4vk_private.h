@@ -160,6 +160,19 @@ struct g4vk_queue {
     */
    struct g4vk_execbuf exec;
    struct util_dynarray units;     /* one per execbuf, g4vk_queue.c */
+
+   /* UBO range push (g4vk_queue.c run_ubo_pushes): the source ranges whose
+    * cache lines the copies of the current segment have flushed already,
+    * by a hash of (BO, offset, size); an entry counts only while its stamp
+    * is ubo_flush_stamp, which every segment's copies advance.
+    */
+   struct {
+      const struct g4vk_bo *bo;
+      uint64_t offset;
+      uint32_t copy;
+      uint32_t stamp;
+   } ubo_flushed[64];
+   uint32_t ubo_flush_stamp;
 };
 
 /* ------------------------------------------------------------------------

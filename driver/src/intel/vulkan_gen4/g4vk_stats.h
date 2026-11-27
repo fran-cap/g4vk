@@ -213,6 +213,9 @@
  *                       CURBE at submit time: bytes copied, waits for the
  *                       memory to go idle (a device-writable alias bound
  *                       after the draw was recorded), time
+ *   ubo_push_flushes    source ranges whose cache lines those copies flushed
+ *                       (each distinct range once per segment; the copies of
+ *                       the other ranges read lines already fetched)
  */
 #define G4VK_DEV_STATS(X)                                                   \
    X(cmd_submits) X(cmd_resubmits)                                          \
@@ -223,7 +226,7 @@
    X(exec_presumed_mismatch) X(exec_no_reloc) X(exec_no_reloc_refused)      \
    X(exec_moved) X(exec_no_reloc_moved)                                     \
    X(execbuf_ns) X(gem_waits) X(gem_wait_ns) X(cpu_job_ns)                 \
-   X(ubo_push_bytes) X(ubo_push_waits) X(ubo_push_ns)
+   X(ubo_push_bytes) X(ubo_push_waits) X(ubo_push_ns) X(ubo_push_flushes)
 
 /* One index space: the command-buffer counters first, at the same index in
  * the device totals.
