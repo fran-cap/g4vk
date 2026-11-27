@@ -118,6 +118,10 @@ struct draw_state {
 
    uint32_t attribs_valid;       /* by location */
    uint32_t bindings_used;       /* by binding, application VBs */
+   /* By binding: stride above the VERTEX_BUFFER_STATE pitch field (set with
+    * the strides; vb_repack looks no further when no used binding has one).
+    */
+   uint32_t big_strides;
    struct draw_ve ve[MESA_VK_MAX_VERTEX_ATTRIBUTES];
    struct draw_vb vb[MESA_VK_MAX_VERTEX_BINDINGS];
 };

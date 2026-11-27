@@ -590,7 +590,10 @@ requirements), with the planned route. Closed items keep their number.
     runs every dirty group (the batch holds the temporary's state).
     `G4VK_DEBUG=checkrepack` compares every fetched attribute of the
     temporary with the source on the CPU and logs the counts. Cost: one
-    batch split and one CPU copy per such draw. No dEQP-VK case of the
+    batch split and one CPU copy per such draw; other draws pay one mask
+    test (`big_strides`, set with the strides; hw-int10 measured the
+    attribute walk per draw that it replaces at about 2.7 % of
+    `draws 1000 same`). Verified on the X200s (hw-int10, `perfvfy vbstride`). No dEQP-VK case of the
     vk-main list reaches a stride above 2047 with the extensions exposed
     (the only one, `pipeline.*.extended_dynamic_state.*large_stride*`,
     needs VK_EXT_extended_dynamic_state); covered by `perfvfy vbstride`
@@ -2749,7 +2752,11 @@ always-push choice of the first round for A/B runs; `noubopush` stays.
    last four CURBEs written in the same epoch (one state BO and one segment:
    `g4vk_cmd_buffer_invalidate_gfx` bumps the epoch at every split, state
    BO switch and render context) are compared, and CONSTANT_BUFFER points
-   at an equal one. Counter `curbe_mru_hits`.
+   at an equal one. Counter `curbe_mru_hits`. Only CURBEs with pushed
+   ranges are kept and compared (hw-int10 correction: for CURBEs of plain
+   parameters the four compares and the extra copy per new CURBE cost
+   `draws 1000 pc` 0.17 ms per frame under `noubopush` on the X200s and
+   saved nothing but state space).
 3. Adaptive choice (genX_draw.c "Adaptive UBO push"). A draw of at least
    277 vertices x instances always pushes; indirect draws (counts unknown
    at record time) count as big, since each starts a segment of its own
