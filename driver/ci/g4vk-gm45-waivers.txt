@@ -1,0 +1,464 @@
+# Waivers for g4vk on the GM45: baseline entries that are test-suite or
+# environment issues, not driver gaps (docs/release-1.0.md section 1, the
+# owner's rule: a CTS defect is closed by a waiver that cites the CTS source
+# lines, CTS 1.4.7.1). Same format as g4vk-gm45-fails.txt
+# (deqp-runner --baseline, <test>,<Status>). Until the release sweep
+# regenerates the baseline every entry here is also in g4vk-gm45-fails.txt,
+# so BASELINE= that file alone stays complete; afterwards the release
+# baseline is the regenerated fails file plus this one
+# (cat g4vk-gm45-fails.txt g4vk-gm45-waivers.txt > baseline).
+#
+# W-H*: the shader writes storage memory from the VS or FS while the test
+# does not require vertexPipelineStoresAndAtomics / fragmentStoresAndAtomics.
+# Both are optional in Vulkan 1.1 and false here; without them storage
+# variables of those stages "must be decorated with the NonWritable
+# decoration" (vkspec 1.1 chapter 30, Features, both feature descriptions),
+# so the pipelines are invalid on this device
+# and g4vk refuses them at creation (STATUS "Shader stages").
+
+# W-H1 (176 entries)
+#   FS imageStore into a storage image, no fragmentStoresAndAtomics check:
+#   external/vulkancts/modules/vulkan/image/vktImageCompressionTranscodingSupport.cpp:3427-3436 (shader),
+#   :3523 TexelViewCompatibleCase::checkSupport (no feature check).
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgba_srgb_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgba_srgb_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgba_srgb_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgba_srgb_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgba_unorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgba_unorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgba_unorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgba_unorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgb_srgb_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgb_srgb_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgb_srgb_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgb_srgb_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgb_unorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgb_unorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgb_unorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc1_rgb_unorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc2_srgb_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc2_srgb_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc2_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc2_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc3_srgb_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc3_srgb_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc3_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc3_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc4_snorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc4_snorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc4_snorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc4_snorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc4_unorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc4_unorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc4_unorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc4_unorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc5_snorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc5_snorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc5_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc5_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc6h_sfloat_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc6h_sfloat_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc6h_ufloat_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc6h_ufloat_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc7_srgb_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc7_srgb_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc7_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.2d_image.texture_read.bc7_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgba_srgb_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgba_srgb_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgba_srgb_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgba_srgb_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgba_unorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgba_unorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgba_unorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgba_unorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgb_srgb_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgb_srgb_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgb_srgb_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgb_srgb_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgb_unorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgb_unorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgb_unorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc1_rgb_unorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc2_srgb_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc2_srgb_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc2_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc2_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc3_srgb_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc3_srgb_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc3_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc3_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc4_snorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc4_snorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc4_snorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc4_snorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc4_unorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc4_unorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc4_unorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc4_unorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc5_snorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc5_snorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc5_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc5_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc6h_sfloat_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc6h_sfloat_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc6h_ufloat_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc6h_ufloat_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc7_srgb_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc7_srgb_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc7_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.basic.3d_image.texture_read.bc7_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgba_srgb_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgba_srgb_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgba_srgb_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgba_srgb_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgba_unorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgba_unorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgba_unorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgba_unorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgb_srgb_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgb_srgb_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgb_srgb_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgb_srgb_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgb_unorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgb_unorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgb_unorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc1_rgb_unorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc2_srgb_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc2_srgb_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc2_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc2_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc3_srgb_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc3_srgb_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc3_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc3_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc4_snorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc4_snorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc4_snorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc4_snorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc4_unorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc4_unorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc4_unorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc4_unorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc5_snorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc5_snorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc5_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc5_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc6h_sfloat_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc6h_sfloat_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc6h_ufloat_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc6h_ufloat_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc7_srgb_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc7_srgb_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc7_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.2d_image.texture_read.bc7_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgba_srgb_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgba_srgb_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgba_srgb_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgba_srgb_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgba_unorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgba_unorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgba_unorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgba_unorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgb_srgb_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgb_srgb_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgb_srgb_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgb_srgb_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgb_unorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgb_unorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgb_unorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc1_rgb_unorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc2_srgb_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc2_srgb_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc2_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc2_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc3_srgb_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc3_srgb_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc3_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc3_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc4_snorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc4_snorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc4_snorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc4_snorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc4_unorm_block.r16g16b16a16_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc4_unorm_block.r16g16b16a16_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc4_unorm_block.r32g32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc4_unorm_block.r32g32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc5_snorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc5_snorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc5_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc5_unorm_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc6h_sfloat_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc6h_sfloat_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc6h_ufloat_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc6h_ufloat_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc7_srgb_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc7_srgb_block.r32g32b32a32_uint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc7_unorm_block.r32g32b32a32_sint,Fail
+dEQP-VK.image.texel_view_compatible.graphic.extended.3d_image.texture_read.bc7_unorm_block.r32g32b32a32_uint,Fail
+
+# W-H2 (124 entries)
+#   FS stores into storage buffers/images; checkSupport tests only
+#   vertexPipelineStoresAndAtomics for vertex-pipeline stages:
+#   external/vulkancts/modules/vulkan/binding_model/vktBindingDescriptorSetRandomTests.cpp:373-376.
+#   Unchanged on VK-GL-CTS main (checked 2026-11-26).
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.1,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.2,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.3,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.4,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.5,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.6,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.7,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.8,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.9,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.1,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.2,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.3,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.4,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.5,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.6,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.7,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.8,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.9,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.1,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.2,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.3,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.4,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.5,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.6,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.7,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.8,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.9,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.1,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.2,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.3,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.4,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.5,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.6,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.7,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.8,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.9,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.1,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.2,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.3,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.4,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.5,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.6,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.7,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.8,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.9,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.1,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.2,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.3,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.4,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.5,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.6,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.7,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.8,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.constant.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.9,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.outimgonly.noiub.nouab.frag.noia.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.dynindexed.noubo.nosbo.nosampledimg.outimgonly.noiub.uab.frag.noia.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.1,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.2,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.3,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.4,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.5,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.6,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.7,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.8,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.nouab.frag.ialimitlow.9,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.1,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.2,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.3,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.4,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.5,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.6,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.7,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.8,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgonly.noiub.uab.frag.ialimitlow.9,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.1,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.2,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.3,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.4,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.5,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.6,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.7,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.8,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.ialimitlow.9,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.1,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.2,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.3,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.4,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.5,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.6,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.7,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.8,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.nouab.frag.noia.9,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.1,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.2,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.3,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.4,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.5,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.6,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.7,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.8,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.ialimitlow.9,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.1,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.2,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.3,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.4,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.5,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.6,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.7,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.8,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.noarray.ubolimitlow.sbolimitlow.sampledimglow.outimgtexlow.noiub.uab.frag.noia.9,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.noubo.nosbo.nosampledimg.outimgonly.noiub.nouab.frag.noia.0,Fail
+dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.noubo.nosbo.nosampledimg.outimgonly.noiub.uab.frag.noia.0,Fail
+
+# W-H3 (18 entries)
+#   FS SSBO store, no feature check:
+#   external/vulkancts/modules/vulkan/pipeline/vktPipelineBindPointTests.cpp:189-240 (checkSupport).
+#   Unchanged on VK-GL-CTS main (checked 2026-11-26).
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_cs_gp_gs.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_cs_gp_gs.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gp_gs_cs.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gp_gs_cs.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gs_cs_gp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gs_cs_gp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gs_gp_cs.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_cp_gs_gp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_cp_gs_gp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_gp_gs_cp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_gp_gs_cp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_gs_gp_cp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_gs_gp_cp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_cs_cp_gs.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_gs_cs_cp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_gs_cs_cp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_cp_cs_gp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_gp_cp_cs.cmd_dispatch_draw,Fail
+
+# W-H4 (16 entries)
+#   FS imageStore of every output descriptor, no feature check:
+#   external/vulkancts/modules/vulkan/image/vktImageDepthStencilDescriptorTests.cpp:457 (checkSupport), :575 (shader).
+#   Unchanged on VK-GL-CTS main (checked 2026-11-26).
+dEQP-VK.image.depth_stencil_descriptor.depth_attachment_stencil_read_only_optimal.d24_unorm_s8_uint.depth_rw_stencil_att_sampled,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_attachment_stencil_read_only_optimal.d24_unorm_s8_uint.depth_rw_stencil_sampled,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.d16_unorm.depth_att_sampled_stencil_none,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.d16_unorm.depth_ia_sampled_stencil_none,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.d16_unorm.depth_ia_stencil_none,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.d16_unorm.depth_sampled_stencil_none,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.d32_sfloat.depth_att_sampled_stencil_none,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.d32_sfloat.depth_ia_sampled_stencil_none,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.d32_sfloat.depth_ia_stencil_none,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.d32_sfloat.depth_sampled_stencil_none,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.x8_d24_unorm_pack32.depth_att_sampled_stencil_none,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.x8_d24_unorm_pack32.depth_ia_sampled_stencil_none,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.x8_d24_unorm_pack32.depth_ia_stencil_none,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.x8_d24_unorm_pack32.depth_sampled_stencil_none,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_stencil_attachment_optimal.d24_unorm_s8_uint.depth_att_sampled_stencil_rw,Fail
+dEQP-VK.image.depth_stencil_descriptor.depth_read_only_stencil_attachment_optimal.d24_unorm_s8_uint.depth_sampled_stencil_rw,Fail
+
+# W-H5 (7 entries)
+#   FS storage writes/atomics, no feature check:
+#   external/vulkancts/modules/vulkan/renderpass/vktRenderPassUnusedAttachmentSparseFillingTests.cpp:340,351;
+#   external/vulkancts/modules/vulkan/renderpass/vktRenderPassLowResolutionZTests.cpp:1615,1785-1805.
+dEQP-VK.renderpasses.renderpass1.suballocation.attachment_sparse_filling.input_attachment_1,Fail
+dEQP-VK.renderpasses.renderpass1.suballocation.low_resolution_z.fragment_shader.atomics,Fail
+dEQP-VK.renderpasses.renderpass1.suballocation.low_resolution_z.fragment_shader.image_store,Fail
+dEQP-VK.renderpasses.renderpass1.suballocation.low_resolution_z.fuzz.15,Fail
+dEQP-VK.renderpasses.renderpass2.suballocation.attachment_sparse_filling.input_attachment_1,Fail
+dEQP-VK.renderpasses.renderpass2.suballocation.low_resolution_z.fragment_shader.atomics,Fail
+dEQP-VK.renderpasses.renderpass2.suballocation.low_resolution_z.fragment_shader.image_store,Fail
+
+# W-H6 (7 entries)
+#   FS storage writes, no feature check:
+#   external/vulkancts/modules/vulkan/pipeline/vktPipelineMultisampleTests.cpp:5688;
+#   external/vulkancts/modules/vulkan/pipeline/vktPipelineMultisampleShaderBuiltInTests.cpp:1687,1762;
+#   external/vulkancts/modules/vulkan/pipeline/vktPipelinePushConstantTests.cpp:3007,3030.
+dEQP-VK.pipeline.monolithic.multisample.mixed_count.1_4,Fail
+dEQP-VK.pipeline.monolithic.multisample.mixed_count.1_4_unused,Fail
+dEQP-VK.pipeline.monolithic.multisample.mixed_count.4_1,Fail
+dEQP-VK.pipeline.monolithic.multisample.mixed_count.4_1_unused,Fail
+dEQP-VK.pipeline.monolithic.multisample_shader_builtin.write_sample_mask.1_samples,Fail
+dEQP-VK.pipeline.monolithic.multisample_shader_builtin.write_sample_mask.4_samples,Fail
+dEQP-VK.pipeline.monolithic.push_constant.graphics_pipeline.overwrite,Fail
+
+# W-H7 (2 entries)
+#   Amber scripts write an SSBO from the VS/FS and check it with EXPECT, no
+#   DEVICE_FEATURE line: external/vulkancts/data/vulkan/amber/crash_test/divbyzero_vert.amber,
+#   external/vulkancts/data/vulkan/amber/logical_copy/initialized_struct.amber.
+dEQP-VK.glsl.crash_test.divbyzero_vert,Fail
+dEQP-VK.glsl.logical_copy.initialized_struct,Fail
+
+# W-J (32 entries)
+#   The reference gives the pixels on a triangle diagonal exactly half the
+#   colour (fillTriangle, multisampledColor = color * 0.5,
+#   external/vulkancts/modules/vulkan/multiview/vktMultiViewRenderTests.cpp:1461-1477; vertices :2808-2831;
+#   4 samples :2754; threshold 0.01 :1322-1323), which holds for the standard
+#   4x locations (two samples on each side of the diagonal). The test never
+#   reads standardSampleLocations (checkSupport :4632-4680). g4vk reports it
+#   false (ordered 2x2 grid): two samples lie on the diagonal and the fill
+#   rule puts both on one side, coverage 1/4 or 3/4. vkspec 1.1 chapter 31
+#   (standardSampleLocations): "If set to VK_FALSE, the implementation may use different sample locations."
+dEQP-VK.multiview.multisample.no_queries.1_2_4_8_16_32,Fail
+dEQP-VK.multiview.multisample.no_queries.1_2_4_8,Fail
+dEQP-VK.multiview.multisample.no_queries.15_15_15_15,Fail
+dEQP-VK.multiview.multisample.no_queries.15,Fail
+dEQP-VK.multiview.multisample.no_queries.5_10_5_10,Fail
+dEQP-VK.multiview.multisample.no_queries.8_1_1_8,Fail
+dEQP-VK.multiview.multisample.no_queries.8,Fail
+dEQP-VK.multiview.multisample.no_queries.max_multi_view_view_count,Fail
+dEQP-VK.multiview.multisample_resolve.no_queries.1_2_4_8_16_32,Fail
+dEQP-VK.multiview.multisample_resolve.no_queries.1_2_4_8,Fail
+dEQP-VK.multiview.multisample_resolve.no_queries.15_15_15_15,Fail
+dEQP-VK.multiview.multisample_resolve.no_queries.15,Fail
+dEQP-VK.multiview.multisample_resolve.no_queries.5_10_5_10,Fail
+dEQP-VK.multiview.multisample_resolve.no_queries.8_1_1_8,Fail
+dEQP-VK.multiview.multisample_resolve.no_queries.8,Fail
+dEQP-VK.multiview.multisample_resolve.no_queries.max_multi_view_view_count,Fail
+dEQP-VK.multiview.renderpass2.multisample.no_queries.1_2_4_8_16_32,Fail
+dEQP-VK.multiview.renderpass2.multisample.no_queries.1_2_4_8,Fail
+dEQP-VK.multiview.renderpass2.multisample.no_queries.15_15_15_15,Fail
+dEQP-VK.multiview.renderpass2.multisample.no_queries.15,Fail
+dEQP-VK.multiview.renderpass2.multisample.no_queries.5_10_5_10,Fail
+dEQP-VK.multiview.renderpass2.multisample.no_queries.8_1_1_8,Fail
+dEQP-VK.multiview.renderpass2.multisample.no_queries.8,Fail
+dEQP-VK.multiview.renderpass2.multisample.no_queries.max_multi_view_view_count,Fail
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.1_2_4_8_16_32,Fail
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.1_2_4_8,Fail
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.15_15_15_15,Fail
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.15,Fail
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.5_10_5_10,Fail
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.8_1_1_8,Fail
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.8,Fail
+dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.max_multi_view_view_count,Fail
+
+# W-P (1 entries)
+#   conformanceVersion is 0.0.0.0: the driver has no Khronos conformance
+#   submission and must not claim one. The test requires a known released
+#   version: external/vulkancts/modules/vulkan/api/vktApiDriverPropertiesTests.cpp:103-113. Permanent
+#   until a submission.
+dEQP-VK.api.driver_properties.conformance_version,Fail
+
+# W-Q (1 entries)
+#   Loader, not driver: the test creates a device without extensions and
+#   requires vkGetDeviceProcAddr to return NULL for every extension command
+#   (external/vulkancts/framework/vulkan/generated/vulkan/vkGetDeviceProcAddr.inl:
+#   24-53, 1104-1112). The jammy loader (1.3.204) returns its trampolines;
+#   with the 1.4.363 loader of -Action vulkan-tools the case passes on g4vk
+#   under the shim and on lavapipe. To be confirmed on the X200s with
+#   X200_BUNDLED_LOADER=1, then the entry goes.
+dEQP-VK.api.get_device_proc_addr.non_enabled,Fail

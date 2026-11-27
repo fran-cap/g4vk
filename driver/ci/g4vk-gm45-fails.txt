@@ -13,6 +13,9 @@
 # 1_4_unused,4_1}, multisample_shader_builtin.write_sample_mask.4_samples).
 # Removed after acceptance: glsl.struct.uniform.
 # struct_array_dynamic_index_fragment (fixed by the elk patch, 50/50).
+# Waived entries (test-suite and loader issues, with CTS source lines) are
+# also listed in g4vk-gm45-waivers.txt; they stay here until the release
+# sweep regenerates this file (see the header there).
 # Format: <test>,<Fail|Crash|Timeout>
 dEQP-VK.api.driver_properties.conformance_version,Fail
 dEQP-VK.api.get_device_proc_addr.non_enabled,Fail
