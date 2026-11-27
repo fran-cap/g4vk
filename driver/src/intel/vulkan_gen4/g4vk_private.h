@@ -35,6 +35,7 @@
 #include "vk_image.h"
 #include "vk_instance.h"
 #include "vk_log.h"
+#include "vk_sync_timeline.h"
 #include "vk_physical_device.h"
 #include "vk_query_pool.h"
 #include "vk_queue.h"
@@ -127,7 +128,8 @@ struct g4vk_physical_device {
    uint8_t device_uuid[VK_UUID_SIZE];
 
    struct vk_sync_type sync_syncobj_type;
-   const struct vk_sync_type *sync_types[2];
+   struct vk_sync_timeline_type sync_timeline_type;
+   const struct vk_sync_type *sync_types[3];
 
    struct wsi_device wsi_device;
 
