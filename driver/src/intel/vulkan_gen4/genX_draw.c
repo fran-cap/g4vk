@@ -837,6 +837,20 @@ compute_layouts(struct g4vk_cmd_buffer *cmd, const struct draw_programs *p,
       refuse(cmd, "the VUE or the constants do not fit in the URB");
       return false;
    }
+   /* The GRF Register Count of VS_STATE, CLIP_STATE and SF_STATE is 3 bits
+    * of 16-register blocks: at most 128 GRFs.  elk's Gen4 CLIP and SF
+    * kernels for a VUE of 20 or more slots with user clip distances need
+    * more (on the X200s 15 generic outputs and 8 clip distances gave 12
+    * blocks, open item 20); the field would wrap.
+    */
+   if (p->vs_pd->base.total_grf > 128 || p->clip_pd->total_grf > 128 ||
+       p->sf_pd->total_grf > 128) {
+      mesa_loge("g4vk: GRFs: VS %u, CLIP %u, SF %u",
+                p->vs_pd->base.total_grf, p->clip_pd->total_grf,
+                p->sf_pd->total_grf);
+      refuse(cmd, "a CLIP or SF kernel needs more than 128 registers");
+      return false;
+   }
    return true;
 }
 

@@ -726,20 +726,26 @@ requirements), with the planned route. Closed items keep their number.
     addresses entries (`driver/patches/0003`, `gfx4_pull_offset_in_vec4s`):
     every message stops at the range rounded up to 16 bytes, inside the
     BO and the memory bound to the buffer.
-20. A VS that writes `gl_ClipDistance` together with more than 13
-    generic outputs (14 to 16, all within `maxVertexOutputComponents` 64
-    and `maxClipDistances` 8) is refused at draw time ("the VUE or the
-    constants do not fit in the URB"). Its VUE is 21 or 22 slots, 6 URB
-    units; i965's VS/CLIP limit is 5. The gap-rest round raised the limit
-    to the PRM field range (32); on the X200s (hw-int9, g4bench `geom
-    vue6`/`vue6line`) the draw then reached CLIP/SF state with a GRF
-    Register Count of 12 and 13 for a 3-bit field (at most 7, i.e. 128
-    GRFs): elk's Gen4 CLIP or SF kernel for such a VUE does not fit the
-    register file. With asserts the packer aborts; without them the
-    field would wrap and the kernel would run with too few registers. The
-    limit is back at 5 units (`genX_draw.c` `urb_limits`). Route: a CLIP
-    kernel that carries only the attributes it interpolates per vertex
-    (elk change), or fewer vertices in flight per thread.
+20. A VS that writes `gl_ClipDistance` together with many generic
+    outputs (all within `maxVertexOutputComponents` 64 and
+    `maxClipDistances` 8) is refused at draw time. elk's Gen4 CLIP kernel
+    keeps every VUE slot of each vertex it clips in registers, and the
+    3-bit GRF Register Count of CLIP_STATE (and VS_STATE, SF_STATE) takes
+    at most 128 GRFs. Measured on the X200s (hw-int9, g4bench `geom
+    vue5`): 15 vec4 outputs and 8 clip distances (a 20-slot VUE, 5 URB
+    units) give a CLIP kernel of 190 GRFs. Before hw-int9 the field
+    wrapped silently in builds without asserts (and aborted with them):
+    `compute_layouts` now refuses such a draw ("a CLIP or SF kernel needs
+    more than 128 registers"). Larger VUEs (16 outputs and clip
+    distances: 21 or 22 slots, 6 units) are refused by the URB layout as
+    before the gap-rest round: that round raised the VS/CLIP entry limit
+    to the PRM field range (32), and on the X200s the 6-unit draw then
+    reached the same GRF overflow (`geom vue6`/`vue6line`), so the limit
+    is back at i965's 5 units (`genX_draw.c` `urb_limits`). The exact
+    number of outputs that still fits with 8 clip distances is not
+    measured (the CTS `clipping.*` cases, with few outputs, pass). Route:
+    a CLIP kernel that keeps fewer vertices or only the clipped
+    attributes in registers (elk change).
 
 ## Verification at M1
 
@@ -2850,9 +2856,64 @@ before); `noubopushadapt` and `noubopush`: 0 rule findings above WARN, 0
 crashes, 0 STRUCTURE; their A/B and A/N DIFFs are only the variant
 components (CURBE, kernels, VS/WM/CLIP_STATE read lengths), since the
 debug mode applies to run A only. Not yet run on the X200s.
-### gap-rest round: release 1.0 gaps (host-verified only)
+### gap-rest round: release 1.0 gaps (verified on the X200s, hw-int9, with one correction)
 
-Not run on the X200s yet. Every item below is host-verified only.
+Verified on the X200s on 2026-11-27 (hw-int9; merged tree
+g4vk-7a2785a5ba71, final build g4vk-bb9d7ca5a13c with the correction
+below), CTS 1.4.7.1 against a fresh copy of the baseline, one process at
+a time under the lockup watchdog, error state and GPU HANG count after
+every step: no GPU hang, no error state, no unexpected failure.
+
+* Expected fixes: `multiview.*` 310 Pass + 96 UnexpectedImprovement (all
+  96 `queries` / `non_precise_queries*` baseline entries) + 32
+  ExpectedFail (`multisample*.no_queries`, W-J), 400 Skip;
+  `pipeline.monolithic.timestamp.*` 222 Pass, 56 Skip (none ran
+  before); `query_pool.*` 402 Pass, 18874 Skip; `glsl.derivate.*` 1086
+  Pass + 66 UnexpectedImprovement (all 66 `msaa4` baseline entries), 522
+  Skip; `renderpasses.*input_attachment*` 2 Pass + 2 ExpectedFail (W-H),
+  93 Skip; `pipeline.monolithic.multisample.*` at 1/4 21 Pass + 1
+  ExpectedFail (W-H), 2608 Skip. The 162 entries are removed from the
+  baseline (763 remain). Every waiver entry that the groups reached
+  failed as expected (35, all ExpectedFail) and none passed.
+* Timestamps by hand (`artifacts/hw-int9/ts.c`): timestamps of separate
+  submissions 10, 100 and 500 ms apart differ by 0.980, 0.998 and 0.998
+  times the CPU interval (`timestampPeriod` 0.25), and 32 writes in one
+  command buffer (TOP/BOTTOM alternating) are monotonic over 18.9 us.
+* URB limit: `clipping.*` 56 Pass / 252 Skip and
+  `pipeline.monolithic.max_varyings.*` 1 Pass / 5 Skip as in hw-int7, but
+  no CTS case reaches a VUE above 5 units. g4bench `geom vue6` (16 vec4
+  outputs, 8 clip distances, 21 slots) and `vue6line` (22 slots) aborted
+  on the GRF Register Count assertion (12 and 13 for a 3-bit field): the
+  limit is back at 5 units, and a draw whose CLIP/SF kernel exceeds 128
+  GRFs is refused, which `geom vue5` (15 outputs, 8 clip distances, 5
+  units, CLIP 190 GRFs) showed to be needed also before this round. See
+  open item 20.
+* Regression guard (g4vk-7a2785a5ba71): run-toggle.sh 54/54 and
+  run-bindcache.sh 16/16 identical across the modes, the toggle cache
+  images equal to hw-int8's; perfvfy 9 modes x (default, checkdirty,
+  noubopush) 0 failed; g4bench geom 1000 images equal to hw-int8's;
+  `draw.*` 948 Pass; `glsl.*` 1/8 1981 Pass + 9 ExpectedFail (+ 9 msaa4
+  derivate improvements); `pipeline.*` 1/16 3640 Pass + 4 ExpectedFail;
+  `texture.*` 1/8 623 Pass + 21 ExpectedFail. vkcube and vkmark pictures
+  correct, vkmark fps as hw-int8 (phong IMMEDIATE 192, was 193).
+* Quake3e heavy configuration with 4x (`r_fbo 1`, bloom, HDR, 16x
+  anisotropy, 640x480): timedemo 30.8 / 30.8 fps, the build before the
+  round (g4vk-3e4586bfe77d) 30.8 / 30.9, crocus 76.0 / 76.1 (1x). The
+  oa_dm1 view looks the same before and after (edge energy of floor and
+  walls within the view-to-view noise): Quake3e's texture coordinates are
+  smooth operands, so the doubling path, unchanged, applies, and the LOD
+  is chosen at the logical pixel as crocus chooses it per pixel. g4vk's
+  picture is softer than crocus's (edge energy about 25 % lower) because
+  of the 2x2 box resolve of the supersampled image, not the LOD.
+* `api.get_device_proc_addr.non_enabled` passes with
+  `X200_BUNDLED_LOADER=1` and fails with the distribution loader: W-Q
+  confirmed.
+* Host checks of the final tree: zero warnings in vulkan_gen4; simtest
+  PASS (g4vk-7a2785a5ba71, and g4vk-f43809f463a5 with the limit back at
+  5); g4val quick CLEAN (g4vk-8d769d81231c; glsl-2 UNSTABLE as before).
+
+Before hw-int9 every item below was host-verified only; the text is kept
+as written then, with (b) corrected.
 
 * Derivatives at the logical pixel (`g4vk_nir_msaa.c`). Vulkan 1.1
   s.15.5 and s.15.6.2 define dFdx/dFdy over the 2x2 neighbourhood of
@@ -2953,11 +3014,11 @@ Not run on the X200s yet. Every item below is host-verified only.
     plus the edge flag of polygon modes LINE/POINT and the 3-slot Gen4
     header are 22 slots, 6 URB units, and the VS/CLIP maximum was 5
     (i965's table); the VS_STATE/CLIP_STATE field allows [1,32]
-    (PRM Vol 2 p.119, p.168), so the maximum is now 32. With 6-unit VUEs
-    the minimum partition (16 VS, 5 CLIP, an SF entry of at most 32 and
-    a CURBE of at most 19 units) takes 177 of 384 rows. No CTS case is known to
-    need it; hang risk if the PRM range is wrong: VS/CLIP with VUEs of 6
-    units (`clipping.user_defined.*` with many varyings).
+    (PRM Vol 2 p.119, p.168), so the maximum was raised to 32.
+    Corrected in hw-int9: the field range holds, but elk's CLIP kernel
+    for such a VUE needs more than the 128 GRFs that the CLIP_STATE GRF
+    Register Count can give, so the maximum is 5 again and such draws are
+    refused (open item 20).
   * (c) Block-texel views: Vulkan 1.1 restricts them to one level and one
     layer, so only the input-attachment use (accepted now) and 3D views
     remained. 3D sampled block-texel views in the VS/FS stay refused:
