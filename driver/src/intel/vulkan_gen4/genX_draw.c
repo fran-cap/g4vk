@@ -1578,6 +1578,18 @@ struct ubo_push_src {
    uint32_t gen;
 };
 
+/* The pushed ranges of the programs and bindings in force (struct
+ * draw_ctx): valid from the G_CURBE that filled them until G_PROG or G_BIND
+ * runs again.  Descriptor binds, dynamic offsets and a moved alias
+ * generation all reach G_BIND (G4VK_DIRTY_DESC, "Dirty tracking"), so a draw
+ * that changes only push constants does not walk the descriptors again.
+ */
+struct ubo_push_cache {
+   bool valid;
+   uint32_t n;
+   struct ubo_push_src src[8];
+};
+
 /* The tag of @s at its place in @curbe_map: what makes two CURBEs with a
  * pushed range equal for the draw state cache (the copy is the same bytes
  * when the source and sizes are, "UBO range push").
@@ -1707,12 +1719,14 @@ record_ubo_push(struct g4vk_cmd_buffer *cmd, uint32_t curbe_off,
 /* CURBE: FS parameters, clip planes, VS parameters.  Filled on the stack
  * and compared with the last committed contents; equal, the same offset
  * is used again (u->curbe_changed false).  No relocations: plain data.
- * Pushed UBO ranges are tags here, copied at submit ("UBO range push").
+ * Pushed UBO ranges are tags here, copied at submit ("UBO range push"),
+ * their sources from @pcache when it is valid (NULL: always looked up).
  */
 static bool
 emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
            const struct draw_programs *p, const struct curbe_layout *curbe,
-           const struct draw_bindings *b, struct draw_units *u)
+           const struct draw_bindings *b, struct draw_units *u,
+           struct ubo_push_cache *pcache)
 {
    const struct g4vk_rendering *r = &cmd->state.rendering;
    struct g4vk_gfx_emitted *e = &cmd->state.emitted;
@@ -1737,10 +1751,23 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    struct ubo_push_src push[8];
    uint32_t npush = 0;
    if (unlikely(p->fs->ubo_push_count | p->vs->ubo_push_count)) {
-      fill_ubo_push(ds, ds->fs, &p->fs_pd->base, curbe_map,
-                    curbe->wm_start * 16, curbe->clip_start * 16, push, &npush);
-      fill_ubo_push(ds, ds->vs, &p->vs_pd->base.base, curbe_map,
-                    curbe->vs_start * 16, ndw, push, &npush);
+      if (pcache != NULL && pcache->valid) {
+         npush = pcache->n;
+         memcpy(push, pcache->src, npush * sizeof(push[0]));
+         for (uint32_t i = 0; i < npush; i++)
+            write_ubo_tag(curbe_map, &push[i]);
+      } else {
+         fill_ubo_push(ds, ds->fs, &p->fs_pd->base, curbe_map,
+                       curbe->wm_start * 16, curbe->clip_start * 16, push,
+                       &npush);
+         fill_ubo_push(ds, ds->vs, &p->vs_pd->base.base, curbe_map,
+                       curbe->vs_start * 16, ndw, push, &npush);
+         if (pcache != NULL) {
+            pcache->n = npush;
+            memcpy(pcache->src, push, npush * sizeof(push[0]));
+            pcache->valid = true;
+         }
+      }
    }
 
    if ((e->valid & G4VK_EMIT_CURBE) && e->curbe_len == curbe->total &&
@@ -2453,6 +2480,7 @@ struct draw_ctx {
    struct draw_bindings b;
    struct draw_derived d;
    struct draw_units u;
+   struct ubo_push_cache push;   /* emit_curbe */
    uint32_t used_bindings;   /* emit_vertex_elements */
    /* The index buffer in the batch is the bound one with this draw's
     * primitive restart (G_IB ran for an indexed draw since it last
@@ -2565,10 +2593,13 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
 
    if (g & (G_UNITS | G_CLAMP))
       compute_derived(ds, &c->p, &c->d);
-
+   /* The pushed ranges' sources follow the programs and the bindings. */
+   if (g & (G_PROG | G_BIND))
+      c->push.valid = false;
    if (((g & G_UNITS) &&
         !emit_units(cmd, ds, &c->p, &c->urb, &c->curbe, &c->b, &c->d, u)) ||
-       ((g & G_CURBE) && !emit_curbe(cmd, ds, &c->p, &c->curbe, &c->b, u)) ||
+       ((g & G_CURBE) &&
+        !emit_curbe(cmd, ds, &c->p, &c->curbe, &c->b, u, &c->push)) ||
        !alloc_draw_params(cmd, draw, &c->p, u))
       return;
 
@@ -3337,7 +3368,7 @@ check_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a,
        u.cc_vp != a->c.u.cc_vp)
       dirty_check_failed("viewport offsets");
    emit_units(cmd, ds, &p, &urb, &curbe, &a->c.b, &d, &u);
-   emit_curbe(cmd, ds, &p, &curbe, &a->c.b, &u);
+   emit_curbe(cmd, ds, &p, &curbe, &a->c.b, &u, NULL);
    emit_pointers(cmd, &urb, &curbe, &a->c.b, &u);
    emit_constant_color(cmd, ds);
    emit_depth_offset_clamp(cmd, ds, &d);

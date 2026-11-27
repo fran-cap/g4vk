@@ -1427,7 +1427,7 @@ struct g4vk_bind_cache {
 /* Storage of the application draw context (genX_draw.c struct app_draw;
  * the size is checked there).
  */
-#define G4VK_DRAW_CTX_QWORDS 512
+#define G4VK_DRAW_CTX_QWORDS 640
 
 /* The pipeline dynamic state in force (g4vk_shader.c
  * g4vk_cmd_set_dynamic_graphics_state).  A pipeline bind copies the
