@@ -3914,12 +3914,18 @@ run_geom(uint32_t n, const char *name, int frames)
       }
       const float diffuse[4] = { 0.4f, 0.6f, 1.0f, 1.0f };
       memcpy(u + 32, diffuse, sizeof(diffuse));
-      const VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 };
+      /* The gfx set layout: the UBO and four combined image samplers
+       * (left unwritten: the phong shaders read none).
+       */
+      const VkDescriptorPoolSize ps[2] = {
+         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
+         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 },
+      };
       VkDescriptorPoolCreateInfo dpi = {
          VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
       dpi.maxSets = 1;
-      dpi.poolSizeCount = 1;
-      dpi.pPoolSizes = &ps;
+      dpi.poolSizeCount = 2;
+      dpi.pPoolSizes = ps;
       VkDescriptorPool dp;
       CHECK(vkCreateDescriptorPool(dev, &dpi, NULL, &dp));
       VkDescriptorSetAllocateInfo dai = {
