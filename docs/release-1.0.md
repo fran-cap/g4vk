@@ -163,8 +163,11 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
   Sampler State Pointer, an elk patch).
 - 5: the CURBE bound is at most 19 of 32 units within the claimed limits
   (unreachable). The VUE bound was reachable (16 varyings, clip distances
-  and the edge flag: 6 URB units against a maximum of 5); the maximum is
-  now the PRM's 32.
+  and the edge flag: 6 URB units against a maximum of 5). Raising the
+  maximum to the PRM's 32 showed on the X200s (hw-int9) that elk's CLIP
+  kernel for such VUEs needs more than 128 GRFs, already at 5 units with
+  15 outputs and 8 clip distances; the maximum is 5 again and those draws
+  are refused (STATUS open item 20, open).
 - 6: Vulkan 1.1 allows block-texel views of one level and layer only;
   input attachments of such views are accepted now; 3D views stay refused
   (every graphics CTS case that makes one is in waiver W-H1).
@@ -179,17 +182,17 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 | Item | Closes | Kind | Owner |
 |---|---|---|---|
 | W1: cube lookups with texel fetches across face edges in the shader (NPOT faces, gather, integer LOD in the VS, per-texel shadow compare; then base level) | rows A-E, 351 entries; STATUS 3, 9, 10, 11, 13 | driver | texture work (gap-tex) |
-| W2: timestamp queries | row I, 96 entries | driver (optional feature) | gap-rest: implemented, host-verified only |
-| W3: derivatives under the 4x emulation, or a ruling | row K, 66 | driver / ruling | gap-rest: implemented (logical-pixel derivatives), host-verified only |
+| W2: timestamp queries | row I, 96 entries | driver (optional feature) | gap-rest: done, verified on the X200s (hw-int9): the 96 entries pass and are removed; `pipeline.monolithic.timestamp.*` 222 Pass |
+| W3: derivatives under the 4x emulation, or a ruling | row K, 66 | driver / ruling | gap-rest: done (logical-pixel derivatives), verified on the X200s (hw-int9): the 66 entries pass and are removed; Quake3e 4x unchanged |
 | W4: compile-time bound | row N, 7 | driver | gap-rest: profiled (elk FS register allocation, interference rebuild on a fully unrolled shader; over 100 s on the host), not fixed; routes need elk changes (STATUS "gap-rest round"); open |
 | STATUS 16 (computed depth into layer/level > 0) | row L | driver | open |
 | STATUS 17 (mask-stack depth) | row M, 7 | driver | open |
 | STATUS 7 and row O (cube-layout views, block-texel cube faces) | 2 entries plus hidden gap 2, 6 | driver | texture work |
 | STATUS 12 (stride 2048) | hidden gap 1 | driver, or a ruling | open |
-| Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | gap-rest: 5 proved and the VUE maximum lifted, 4 documented (section 2) |
+| Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | gap-rest: 4 documented, 5 CURBE part proved unreachable; the VUE part is open: a VS with clip distances and many outputs is refused (STATUS open item 20, hw-int9) |
 | Rows H, J | 382 | waiver with the source evidence above; CTS reports are the owner's to file | gap-rest: `driver/ci/g4vk-gm45-waivers.txt` (W-H1..W-H7, W-J); CTS reports owner |
-| Rows P, Q | 2 | waiver | gap-rest: W-P, W-Q (Q to be confirmed with the bundled loader) |
-| Row Q | 1 | CTS run with the bundled loader | hardware session |
+| Rows P, Q | 2 | waiver | gap-rest: W-P, W-Q (Q confirmed on the X200s with the bundled loader, hw-int9) |
+| Row Q | 1 | CTS run with the bundled loader | done (hw-int9): passes with `X200_BUNDLED_LOADER=1` |
 | Rows F, G | 11 | probe on hardware | hardware session |
 | `VK_KHR_timeline_semaphore` | mpv (secondary application) | driver: emulated timeline over the binary syncobj type | gap-rest: tried and withdrawn (SIGSEGV under the shim in `timeline_semaphore.device_host.*` with compute work, deferred submit mode; STATUS "Timeline semaphores"); open |
 
@@ -221,12 +224,14 @@ semaphores); the vkQuake fallback and PPSSPP are not built.
    (`scripts/apps/q3-timedemo.sh`).
 2. NPOT probe for rows A and G (cube 63 against 64, 2D 31x55 REPEAT), and
    `texture.mipmap.cubemap.max_level.linear_nearest` alone (row F).
-3. `api.get_device_proc_addr.non_enabled` with `X200_BUNDLED_LOADER=1`.
+3. (done in hw-int9) `api.get_device_proc_addr.non_enabled` with
+   `X200_BUNDLED_LOADER=1`: Pass.
 4. The other half of `pipeline.*` (about 2 h at the measured rate), which
    also settles the four baseline entries kept from M5b part 2.
 5. After each of W1-W4: the groups it reaches, then the full sweep that
    regenerates the baseline for the release.
-6. gap-rest round (W2, W3, URB, block-texel), well under an hour, with
+6. (done in hw-int9, 2026-11-27; results in STATUS "gap-rest round")
+   gap-rest round (W2, W3, URB, block-texel), well under an hour, with
    `BASELINE=` the current fails file; error state and `dmesg` after each:
    - `name=dEQP-VK\.multiview\..*queries.*`: the 96 `queries` /
      `non_precise_queries*` baseline entries expected to pass, the 32
