@@ -1539,5 +1539,14 @@ g4vk_nir_lower_tex_emu(nir_shader *nir, const uint16_t *swizzles,
       const nir_lower_idiv_options idiv_opts = { 0 };
       NIR_PASS(_, nir, nir_lower_idiv, &idiv_opts);
    }
+   /* The filters and the border blend emit flrp after flrp was lowered
+    * (info.flrp_lowered: neither elk nor nir_lower_flrp lowers it again),
+    * and elk's Gen4 vec4 backend has no LRP (vec4_visitor::LRP asserts
+    * ver >= 6; the vertex stage of binding_model cube cases).
+    */
+   if (progress && st.error == NULL) {
+      nir->info.flrp_lowered = false;
+      NIR_PASS(_, nir, nir_lower_flrp, 16 | 32 | 64, false);
+   }
    return st.error;
 }
