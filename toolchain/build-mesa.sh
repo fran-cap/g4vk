@@ -266,13 +266,18 @@ else
   MESON_ARGS+=(-Db_lto=false)
 fi
 
-if [ "$CLEAN" = "1" ]; then log "removing $BUILD"; rm -rf "$BUILD"; fi
+# Removes a tree's contents. In a slot (run.ps1 -Slot) the stage tree and the
+# shared build trees are mount points, which rm -rf cannot remove.
+remove_tree() {
+  if [ -d "$1" ]; then find "$1" -mindepth 1 -delete; rmdir "$1" 2>/dev/null || true; fi
+}
+if [ "$CLEAN" = "1" ]; then log "removing $BUILD"; remove_tree "$BUILD"; fi
 # meson --reconfigure validates -D values against the option choices cached
 # in the build dir, so a build dir configured without the overlay cannot take
 # -Dvulkan-drivers=...,intel_gen4 (and vice versa): start it fresh instead.
 if [ -f "$BUILD/build.ninja" ] && [ "$(cat "$BUILD/x200-overlay-state" 2>/dev/null || echo 0)" != "$OVERLAY" ]; then
   log "overlay state changed since $BUILD was configured: removing it"
-  rm -rf "$BUILD"
+  remove_tree "$BUILD"
 fi
 
 log "meson setup ($MESA_VERSION @ $MESA_SHORT, march=$MARCH, jobs=$JOBS)"
@@ -308,7 +313,7 @@ fi
 
 log "install to staging"
 STAGE="$X200_STAGE_ROOT/mesa-$MARCH$EXPERIMENT"
-rm -rf "$STAGE"
+remove_tree "$STAGE"
 DESTDIR="$STAGE" meson install -C "$BUILD" --no-rebuild >"$BUILD/meson-logs/x200-install.log"
 ROOT="$STAGE$PREFIX"
 [ -d "$ROOT/lib" ] || die "expected $ROOT/lib after install"
