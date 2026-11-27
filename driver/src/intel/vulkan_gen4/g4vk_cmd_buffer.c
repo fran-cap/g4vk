@@ -179,8 +179,9 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
     * buffer); the rest describes this recording.
     */
    cmd->state.ubo_adapt.active = false;
-   cmd->state.ubo_adapt.cur_pull = false;
+   cmd->state.ubo_adapt.cur_pull = cmd->state.ubo_adapt.pull;
    cmd->state.ubo_adapt.last_big = false;
+   cmd->state.ubo_adapt.have_sig = false;
    cmd->state.ubo_adapt.sig = 0;
    memset(cmd->state.ubo_adapt.recent, 0, sizeof(cmd->state.ubo_adapt.recent));
    cmd->state.ubo_adapt.switches = 0;

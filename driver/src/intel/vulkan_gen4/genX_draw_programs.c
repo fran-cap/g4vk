@@ -510,13 +510,13 @@ shader_push_reads_descriptors(const struct g4vk_shader *shader)
    return shader->ubo_cand_count > 0 && !(g4vk_debug & G4VK_DEBUG_NOUBOPUSH);
 }
 
-/* texture_key() or ubo_push_mask() reads descriptors of @shader (when the
- * draw has no internal texture).
+/* texture_key() or, with @push, ubo_push_mask() reads descriptors of
+ * @shader (when the draw has no internal texture).
  */
 static bool
-shader_reads_descriptors(const struct g4vk_shader *shader)
+shader_reads_descriptors(const struct g4vk_shader *shader, bool push)
 {
-   if (shader_push_reads_descriptors(shader))
+   if (push && shader_push_reads_descriptors(shader))
       return true;
    const struct g4vk_bind_map *map = &shader->bind;
    for (uint32_t i = 0; i < map->surface_count; i++) {
@@ -532,10 +532,11 @@ shader_reads_descriptors(const struct g4vk_shader *shader)
 }
 
 bool
-genX(draw_programs_read_descriptors)(const struct draw_state *ds)
+genX(draw_programs_read_descriptors)(const struct draw_state *ds, bool push)
 {
    return ds->internal_tex_ss == 0 &&
-          (shader_reads_descriptors(ds->vs) || shader_reads_descriptors(ds->fs));
+          (shader_reads_descriptors(ds->vs, push) ||
+           shader_reads_descriptors(ds->fs, push));
 }
 
 /* What texture_key() reads from descriptors for both stages, as @n words
@@ -634,8 +635,8 @@ get_programs_serial(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       return false;
 
    const bool reads_desc = !sig->internal_tex &&
-                           (shader_reads_descriptors(ds->vs) ||
-                            shader_reads_descriptors(ds->fs));
+                           (shader_reads_descriptors(ds->vs, true) ||
+                            shader_reads_descriptors(ds->fs, true));
    if (reads_desc && !app_desc)
       return true;
    /* memcpy, not an assignment: the padding is compared too. */

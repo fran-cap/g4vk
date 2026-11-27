@@ -1138,6 +1138,10 @@ struct g4vk_ubo_adapt {
    bool cur_pull;
    /* The previous candidate draw was big (class changes cost a switch). */
    bool last_big;
+   /* sig holds a source of this recording (the first one costs nothing:
+    * a recording's first draw writes a CURBE in either variant).
+    */
+   bool have_sig;
    /* Source signature of the last small draw after a descriptor change,
     * and the last few distinct ones (a source seen again costs a CURBE
     * reload, not a new CURBE: emit_curbe's MRU).
@@ -1449,6 +1453,8 @@ struct g4vk_bind_cache {
 #define G4VK_DIRTY_STATS     (1u << 5)   /* state.occlusion_active != 0 */
 #define G4VK_DIRTY_BATCH     (1u << 6)
 #define G4VK_DIRTY_ALL       (1u << 7)
+/* The adaptive UBO push choice changed (genX_draw.c \"Adaptive UBO push\"). */
+#define G4VK_DIRTY_UBO_CHOICE (1u << 8)
 
 /* Storage of the application draw context (genX_draw.c struct app_draw;
  * the size is checked there).

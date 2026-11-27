@@ -2815,9 +2815,14 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
  *                                                         while programs push:
  *                                                         G4VK_DIRTY_DESC
  *  adaptive UBO push choice  the draw's size, the        ubo_adapt_draw
- *  (ubo_adapt.cur_pull, read prepare_app_draw estimate   (prepare_app_draw) sets
- *  by ubo_push_mask)         ("Adaptive UBO push")       G4VK_DIRTY_DESC when it
- *                                                         changes
+ *  (ubo_adapt.cur_pull, read prepare_app_draw estimate   (prepare_app_draw):
+ *  by ubo_push_mask)         ("Adaptive UBO push")       G4VK_DIRTY_UBO_CHOICE
+ *                                                         when it changes:
+ *                                                         G_PROG, G_CURBE; while
+ *                                                         it pulls, a descriptor
+ *                                                         bind runs G_PROG only
+ *                                                         if texture_key reads
+ *                                                         descriptors
  *  push constants            vkCmdPushConstants          G4VK_DIRTY_PUSH
  *                                                         (memcmp): G_CURBE
  *  vertex buffers            vkCmdBindVertexBuffers      G4VK_DIRTY_VB: F_VB;
@@ -2881,8 +2886,11 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
 struct app_draw {
    struct draw_state ds;      /* unscaled, from the dynamic state */
    struct draw_ctx c;
-   /* The shaders' variant keys read descriptors (texture_key). */
+   /* The shaders' variant keys read descriptors (texture_key,
+    * ubo_push_mask), and without the UBO push masks (texture_key only).
+    */
    bool prog_reads_desc;
+   bool prog_reads_tex;
    /* checkdirty: the inputs of the bindings when G_BIND last ran. */
    struct g4vk_descriptor_state desc;
    uint64_t desc_set_serial[G4VK_MAX_SETS];
@@ -3140,13 +3148,24 @@ dirty_groups(struct g4vk_cmd_buffer *cmd, uint32_t *fills)
    }
 
    if (d & G4VK_DIRTY_DESC) {
-      g |= G_BIND | (app_draw(cmd)->prog_reads_desc ? G_PROG : 0);
+      /* Pulled by the adaptive choice, the variant keys read no UBO
+       * descriptors (ubo_push_mask is 0).
+       */
+      const struct app_draw *ad = app_draw(cmd);
+      const bool reads = cmd->state.ubo_adapt.cur_pull ? ad->prog_reads_tex :
+                                                         ad->prog_reads_desc;
+      g |= G_BIND | (reads ? G_PROG : 0);
       /* Pushed UBO ranges come from the bound buffers at their offsets. */
       if (cmd->state.ubo_push_in_force)
          g |= G_CURBE;
    }
    if (d & G4VK_DIRTY_PUSH)
       g |= G_CURBE;
+   /* The other variants ("Adaptive UBO push"); a different variant adds
+    * its readers, G_CURBE among them.
+    */
+   if (d & G4VK_DIRTY_UBO_CHOICE)
+      g |= G_PROG | G_CURBE;
    if (d & G4VK_DIRTY_VB) {
       f |= F_VB;
       g |= G_VB;
@@ -3440,9 +3459,11 @@ draw_views(const struct g4vk_cmd_buffer *cmd)
  * Small draws follow one mode per command buffer, kept across recordings,
  * from three decayed estimates (each step: x = x - x/8 + new), updated at
  * every small draw with a descriptor change (G4VK_DIRTY_DESC, the only way
- * a source can change) from the bound sources' signature
- * (genX(draw_ubo_push_sources)): push_ns adds RELOAD (a source seen among
- * the last four) or NEW + RELOAD (a new one) when the signature changed;
+ * a source can change) and after every 64 small-draw vertices without one:
+ * push_ns adds RELOAD (a source seen among the last four) or NEW + RELOAD
+ * (a new one) when the bound sources' signature changed
+ * (genX(draw_ubo_push_sources); the first source of a recording costs
+ * nothing, its CURBE is written in either variant);
  * pull_ns adds VERT per small-draw vertex since the last step (draws
  * without a change included); switch_ns adds SWITCH per change between a
  * big and a small draw since the last step (pulling small draws would
@@ -3452,9 +3473,11 @@ draw_views(const struct g4vk_cmd_buffer *cmd)
  *
  * The choice of a draw (cur_pull = small and mode pull) is read by
  * ubo_push_mask (genX_draw_programs.c), which the program signature's
- * descriptor words include; a change sets G4VK_DIRTY_DESC, so G_PROG
- * chooses the variants again (shaders with candidates read descriptors),
- * with G_BIND and G_CURBE ("Dirty tracking").  G4VK_DEBUG=noubopushadapt
+ * descriptor words include; a change sets G4VK_DIRTY_UBO_CHOICE, so G_PROG
+ * chooses the variants again, with G_CURBE ("Dirty tracking").  While a
+ * draw pulls by this choice its variant keys read no UBO descriptors, so a
+ * descriptor bind then runs G_PROG only for texture key bits (as with
+ * noubopush).  G4VK_DEBUG=noubopushadapt
  * always pushes (the behaviour before), noubopush never.
  * ------------------------------------------------------------------------ */
 
@@ -3465,14 +3488,24 @@ draw_views(const struct g4vk_cmd_buffer *cmd)
 #define UBO_ADAPT_BIG_VERTS                                                  \
    ((UBO_ADAPT_NEW_NS + UBO_ADAPT_RELOAD_NS) / UBO_ADAPT_VERT_NS)
 
-/* One estimate step at a small draw with a descriptor change. */
+/* One estimate step at a small draw: with a descriptor change (@desc), or
+ * after UBO_ADAPT_STEP_VERTS small-draw vertices without one (so that the
+ * pull cost of unchanging draws also reaches the mode).
+ */
+#define UBO_ADAPT_STEP_VERTS 64
+
 static void ATTRIBUTE_NOINLINE
-ubo_adapt_step(struct g4vk_cmd_buffer *cmd)
+ubo_adapt_step(struct g4vk_cmd_buffer *cmd, bool desc)
 {
    struct g4vk_ubo_adapt *a = &cmd->state.ubo_adapt;
-   const uint64_t sig = genX(draw_ubo_push_sources)(cmd);
+   const uint64_t sig = desc ? genX(draw_ubo_push_sources)(cmd) : a->sig;
    uint64_t push = 0;
-   if (sig != a->sig) {
+   if (!a->have_sig) {
+      /* The recording's first source: a CURBE in either variant. */
+      a->have_sig = true;
+      a->sig = sig;
+      a->recent[a->recent_next++ % ARRAY_SIZE(a->recent)] = sig;
+   } else if (sig != a->sig) {
       bool seen = false;
       for (uint32_t i = 0; i < ARRAY_SIZE(a->recent); i++)
          seen |= a->recent[i] == sig;
@@ -3522,13 +3555,14 @@ ubo_adapt_draw(struct g4vk_cmd_buffer *cmd, uint64_t verts)
    }
    if (!big) {
       a->pend_verts += verts;
-      if (cmd->state.dirty & G4VK_DIRTY_DESC)
-         ubo_adapt_step(cmd);
+      const bool desc = cmd->state.dirty & G4VK_DIRTY_DESC;
+      if (desc || a->pend_verts >= UBO_ADAPT_STEP_VERTS)
+         ubo_adapt_step(cmd, desc);
    }
    const bool pull = !big && a->pull;
    if (pull != a->cur_pull) {
       a->cur_pull = pull;
-      cmd->state.dirty |= G4VK_DIRTY_DESC;
+      cmd->state.dirty |= G4VK_DIRTY_UBO_CHOICE;
       g4vk_stat_cmd(cmd, ubo_adapt_switches, 1);
    }
    if (pull)
@@ -3559,8 +3593,10 @@ prepare_app_draw_groups(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
       }
       g = G_ALL;
    }
-   if (fills & F_SHADERS)
-      a->prog_reads_desc = genX(draw_programs_read_descriptors)(&a->ds);
+   if (fills & F_SHADERS) {
+      a->prog_reads_desc = genX(draw_programs_read_descriptors)(&a->ds, true);
+      a->prog_reads_tex = genX(draw_programs_read_descriptors)(&a->ds, false);
+   }
    return g;
 }
 
