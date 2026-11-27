@@ -185,10 +185,10 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 | W2: timestamp queries | row I, 96 entries | driver (optional feature) | gap-rest: done, verified on the X200s (hw-int9): the 96 entries pass and are removed; `pipeline.monolithic.timestamp.*` 222 Pass |
 | W3: derivatives under the 4x emulation, or a ruling | row K, 66 | driver / ruling | gap-rest: done (logical-pixel derivatives), verified on the X200s (hw-int9): the 66 entries pass and are removed; Quake3e 4x unchanged |
 | W4: compile-time bound | row N, 7 | driver | gap-rest: profiled (elk FS register allocation, interference rebuild on a fully unrolled shader; over 100 s on the host), not fixed; routes need elk changes (STATUS "gap-rest round"); open |
-| STATUS 16 (computed depth into layer/level > 0) | row L | driver | open |
-| STATUS 17 (mask-stack depth) | row M, 7 | driver | open |
+| STATUS 16 (computed depth into layer/level > 0) | row L | driver | gap-misc: done (layer-0 temporary), verified on the X200s (hw-int10): `low_resolution_z.fuzz.4` passes and is removed; `depthlayer` fallback 14/14 without a hang; the direct form hangs exactly with a colour attachment bound (9 of 14 cases) |
+| STATUS 17 (mask-stack depth) | row M, 7 | driver | gap-misc: done (control-flow flattening), verified on the X200s (hw-int10): the 7 entries pass and are removed |
 | STATUS 7 and row O (cube-layout views, block-texel cube faces) | 2 entries plus hidden gap 2, 6 | driver | texture work |
-| STATUS 12 (stride 2048) | hidden gap 1 | driver, or a ruling | open |
+| STATUS 12 (stride 2048) | hidden gap 1 | driver, or a ruling | gap-misc: done (CPU repack), verified on the X200s (hw-int10, `perfvfy vbstride` with `checkrepack`: 0 mismatches, 0 wrong pixels) |
 | Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | gap-rest: 4 documented, 5 CURBE part proved unreachable; the VUE part is open: a VS with clip distances and many outputs is refused (STATUS open item 20, hw-int9) |
 | Rows H, J | 382 | waiver with the source evidence above; CTS reports are the owner's to file | gap-rest: `driver/ci/g4vk-gm45-waivers.txt` (W-H1..W-H7, W-J); CTS reports owner |
 | Rows P, Q | 2 | waiver | gap-rest: W-P, W-Q (Q confirmed on the X200s with the bundled loader, hw-int9) |
@@ -251,3 +251,9 @@ semaphores); the vkQuake fallback and PPSSPP are not built.
      URB entry limit was raised from 5 to 32 units. Hang risk: medium if
      the PRM range is wrong for VUEs larger than 5 units; no known case
      produces one.
+7. (done in hw-int10, 2026-11-27; results in STATUS "Gap closure
+   (gap-misc)" and "UBO range push, second round") gap-misc (items 12,
+   16, 17) and the second UBO push round: the 8 expected baseline entries
+   pass and are removed; the direct form of item 16 hangs exactly with a
+   colour attachment bound; one performance correction (CURBE reuse) and
+   one open performance item (STATUS 21).
