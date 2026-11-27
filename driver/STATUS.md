@@ -443,7 +443,7 @@ under-claims marked as such.
 | maxMultiviewViewCount | 6 | implemented | per-view replay |
 | maxClipDistances, maxCombinedClipAndCullDistances | 8 | implemented, except with more than 13 generic VS outputs (open item 20) | CLIP kernel |
 | maxDrawIndirectCount | 65535 | implemented | CPU-patched draws |
-| maxVertexInputBindingStride | 2048 | implemented (emulated, host-verified only) | `VERTEX_BUFFER_STATE.BufferPitch` is U11 (max 2047): strides up to 2047 native; a stride-2048 binding is repacked per draw on the CPU into a temporary of a legal stride (open item 12) |
+| maxVertexInputBindingStride | 2048 | implemented (emulated, verified on the X200s in hw-int10) | `VERTEX_BUFFER_STATE.BufferPitch` is U11 (max 2047): strides up to 2047 native; a stride-2048 binding is repacked per draw on the CPU into a temporary of a legal stride (open item 12) |
 | maxTexelBufferElements | 65536 | implemented (uniform texel buffers) | native (buffer surfaces) |
 | maxViewportDimensions, maxFramebufferWidth/Height, attachment maxExtent | 4096 | implemented (reporting) | native; capped by the (-8192, 8191) viewport bounds range |
 | Image extents: maxImageDimension2D 4096 (images that can be multisampled; see Multisampling), 8192 for 1D, cube and the 2D images that cannot; 2048 (3D), 512 layers | as listed | implemented | native |
@@ -585,7 +585,7 @@ requirements), with the planned route. Closed items keep their number.
     Integer `textureLod`/`textureGrad` of cube maps in vertex shaders: the
     face and face coordinates as for any cube lookup, the NEAREST level,
     then `ld` with the layer face + 6 x cube index. The refusal is gone.
-12. (closed after the performance milestone, host-verified only:
+12. (closed after the performance milestone, verified on the X200s in hw-int10:
     `maxVertexInputBindingStride` 2048, one byte above the U11
     `VERTEX_BUFFER_STATE.BufferPitch`.) A binding of stride 2048 that a
     draw reads is repacked per draw by a CPU job into a temporary buffer
@@ -601,8 +601,11 @@ requirements), with the planned route. Closed items keep their number.
     runs every dirty group (the batch holds the temporary's state).
     `G4VK_DEBUG=checkrepack` compares every fetched attribute of the
     temporary with the source on the CPU and logs the counts. Cost: one
-    batch split and one CPU copy per such draw. No dEQP-VK case of the
-    vk-main list reaches a stride above 2047 with the extensions exposed
+    batch split and one CPU copy per such draw; other draws pay one mask
+    test (`big_strides`, set with the strides; hw-int10 measured the
+    attribute walk per draw that it replaces at about 2.7 % of
+    `draws 1000 same`). Verified on the X200s (hw-int10, `perfvfy
+    vbstride`). No dEQP-VK case of the vk-main list reaches a stride above 2047 with the extensions exposed
     (the only one, `pipeline.*.extended_dynamic_state.*large_stride*`,
     needs VK_EXT_extended_dynamic_state); covered by `perfvfy vbstride`
     (non-indexed, indexed with first index and vertex offset, instanced
@@ -620,8 +623,8 @@ requirements), with the planned route. Closed items keep their number.
     optional features (`vertexPipelineStoresAndAtomics`,
     `fragmentStoresAndAtomics`) and not claimed.
 15. (closed in M6: `textureCompressionBC`, BC6H/BC7 decoded on the CPU.)
-16. (closed after the performance milestone, host-verified only: the
-    fallback below.) An application pixel shader computing depth into a
+16. (closed after the performance milestone by the fallback below,
+    verified on the X200s in hw-int10.) An application pixel shader computing depth into a
     depth array layer or mip level other than 0 renders into a layer-0
     temporary instead (`ds_redirect_begin`, genX_draw.c): at the first such
     draw of a rendering, the attachment's level and layer (per view in
@@ -669,14 +672,26 @@ requirements), with the planned route. Closed items keep their number.
     (`api.image_clearing.*clear_depth_stencil_image.*multiple_layers*`, 70
     cases passed in the M7 sweep) and at LOD 1-6 (`texture.shadow.*mipmap*`
     uploads, 372 passed, 12 expected failures of the compare filter), which
-    run in every hardware sweep without a GPU hang. Open question: which difference
-    between the two makes one hang. The sources record several (a colour
-    target bound with the depth buffer, the image size, the application's
-    render-area and attachment geometry) and no measurement that separates
-    them. Validator: rule U-16 reports both; the internal path is waived
+    run in every hardware sweep without a GPU hang. Which difference
+    between the two makes one hang was open until the depthlayer
+    experiment below ran on the X200s (hw-int10, `run.sh --direct`, one
+    case per process): the direct form hangs exactly when a colour
+    attachment is bound together with the depth view at layer or level
+    > 0 and the FS computes depth. 9 of 14 cases hang (hang-ref,
+    color-nofsout, small, area, layer2, d32, d16, lod1, less; every one
+    GPU HANG ecode 4:1:fdfffffd, IPEHR 0x02000002, INSTDONE 0xffffffff,
+    context reset); the 5 without a colour attachment or at layer 0 pass
+    with every texel right (layer0, nocolor, nocolor-fsout,
+    small-nocolor, lod1-nocolor). An FS without colour output still hangs
+    with a target bound; an FS colour output without a target does not.
+    Image size, render area, depth format, compare op, layer 1, layer 2
+    and level 1 make no difference. So the fallback could be limited to
+    renderings with a colour attachment (depth-only passes at layer > 0
+    worked directly); not done: the fallback is correct for both, and
+    only computed-depth draws pay for it. Validator: rule U-16 reports both; the internal path is waived
     by test case in `driver/ci/g4val-waivers.txt` until the driver hooks
-    (P6) annotate internal draws (`draw:internal`). Experiment to isolate
-    the difference (not yet run on the X200s): `driver/tools/depthlayer`
+    (P6) annotate internal draws (`draw:internal`). The experiment (run on
+    the X200s in hw-int10, result above): `driver/tools/depthlayer`
     (`run.sh --direct`, one case per process under the watchdog sysctls,
     about 10 minutes for both passes): the hang reference (D24S8 1024^2 x
     3, layer 1, colour target, FS colour + depth), layer 0, without a
@@ -684,7 +699,8 @@ requirements), with the planned route. Closed items keep their number.
     FS colour output without a target, 64x64, a 256x192 render area, layer
     2, D32_SFLOAT, D16_UNORM, LOD 1 with and without a colour target, and
     depth compare LESS.
-17. (closed after the performance milestone, host-verified only.) VS/FS
+17. (closed after the performance milestone, verified on the X200s in
+    hw-int10.) VS/FS
     whose generated code nests IF deeper than 16 or loops deeper than 8
     (the EU mask stacks; deeper nesting needs an overflow system routine,
     PRM G45 Vol. 4, and hung the GPU) are compiled again with their control
@@ -765,6 +781,18 @@ requirements), with the planned route. Closed items keep their number.
     measured (the CTS `clipping.*` cases, with few outputs, pass). Route:
     a CLIP kernel that keeps fewer vertices or only the clipped
     attributes in registers (elk change).
+21. Performance, not correctness: under the adaptive UBO push (default)
+    a stream of small draws that change only push constants and also
+    read a pushable UBO range (g4bench `draws 1000 pc`) keeps pushing,
+    and costs 0.25 ms per 1000 draws more than `noubopush` on the X200s
+    (hw-int10: 1.525 against 1.279 ms; the first round's always-push was
+    1.757). Each such draw needs a new CURBE anyway, and with it a new
+    copy of the pushed range: 55000 copies per 55 frames, about 72 ns
+    each at submit plus about 220 ns of recording per draw. The model
+    ("Adaptive UBO push") prices a push only when the bound sources
+    change, so these draws cost it nothing. Route: count every new CURBE
+    of a draw with pushed ranges as a push cost (one copy), so that such
+    streams pull.
 
 ## Verification at M1
 
@@ -2737,7 +2765,7 @@ stays the default: it gains in vkmark (+6 % score, vertex and shading
 scenes +12-22 %) and costs only in these synthetic
 per-draw-UBO cases; Quake3e is unaffected.
 
-### UBO range push, second round (perf-ubopush2; host-verified only)
+### UBO range push, second round (perf-ubopush2; verified on the X200s, hw-int10, with one correction)
 
 The three candidate rules above, implemented, plus the push-constant case.
 Goal: keep the vkmark gains and bring `draws 1000 ubo` and `pc` back to
@@ -2768,7 +2796,11 @@ always-push choice of the first round for A/B runs; `noubopush` stays.
    last four CURBEs written in the same epoch (one state BO and one segment:
    `g4vk_cmd_buffer_invalidate_gfx` bumps the epoch at every split, state
    BO switch and render context) are compared, and CONSTANT_BUFFER points
-   at an equal one. Counter `curbe_mru_hits`.
+   at an equal one. Counter `curbe_mru_hits`. Only CURBEs with pushed
+   ranges are kept and compared (hw-int10 correction: for CURBEs of plain
+   parameters the four compares and the extra copy per new CURBE cost
+   `draws 1000 pc` 0.17 ms per frame under `noubopush` on the X200s and
+   saved nothing but state space).
 3. Adaptive choice (genX_draw.c "Adaptive UBO push"). A draw of at least
    277 vertices x instances always pushes; indirect draws (counts unknown
    at record time) count as big, since each starts a segment of its own
@@ -2874,7 +2906,86 @@ CLEAN (A/B DATA 5 EQUAL 283, A/N DATA 4 EQUAL 284, glsl-2 unstable as
 before); `noubopushadapt` and `noubopush`: 0 rule findings above WARN, 0
 crashes, 0 STRUCTURE; their A/B and A/N DIFFs are only the variant
 components (CURBE, kernels, VS/WM/CLIP_STATE read lengths), since the
-debug mode applies to run A only. Not yet run on the X200s.
+debug mode applies to run A only. Run on the X200s in hw-int10 (below).
+
+#### Verification on the X200s (hw-int10, 2026-11-27)
+
+Builds: g4vk-eaab11965050 (main e50e1da: gap-misc + this round), then
+g4vk-637f1328c18b (the correction of rule 2 above and the vb_repack mask
+test, item 12); both 0 warnings in `vulkan_gen4`. g4bench ms per frame,
+median of 5 interleaved runs of 100 frames (1000 for `draws 10`),
+counters off, on g4vk-637f1328c18b:
+
+| case | default | noubopushadapt | noubopush | hw-int8 first round push / noubopush | crocus (hw-int8 gldraws, sys / x200 build) |
+|---|---|---|---|---|---|
+| draws 1000 same | 0.438 | 0.438 | 0.431 | 0.427 / 0.422 | 0.455 / 0.496 |
+| draws 1000 pc | 1.525 | 1.515 | 1.279 | 1.747 / 1.280 | - |
+| draws 1000 ubo | 1.324 | 1.997 | 1.265 | 2.369 / 1.249 | 1.871 / 1.725 (uni) |
+| draws 1000 one | 0.308 | 0.307 | 0.308 | 0.305 / 0.307 | 0.276 / 0.297 |
+| draws 1000 tex | 1.622 | 2.155 | 1.539 | - | - |
+| draws 10 same | 0.216 | 0.216 | 0.216 | 0.216 / 0.216 | 0.178 / 0.183 |
+| geom 1000 phong | 0.451 | 0.452 | 0.477 | - | - |
+| geom 10000 ubo | 0.988 | 0.987 | 0.990 | 0.989 / 0.987 | - |
+| geom 10000 phong | 2.256 | 2.257 | 2.369 | 2.256 / 2.368 | - |
+| mix 1000 | 1.806 | 2.461 | 1.730 | - | - |
+
+Against crocus: `ubo` is now ahead of crocus (1.32 against 1.73-1.87;
+the first round was behind at 2.37); `same` is level (0.438 against
+0.455-0.496); `one` (0.308 against 0.276-0.297) and `draws 10 same`
+(0.216 against 0.178-0.183) stay behind, unchanged by this round. Rule 3
+brings `ubo` to within 0.06 ms of `noubopush` (from +1.12) and `tex`,
+`mix` within 0.08; the big draws keep the push gain (`geom 10000 phong`
+-0.11 ms, `geom 1000 phong` -0.03). `pc` stays 0.25 ms behind
+`noubopush`: open item 21. Counters (`G4VK_PERF`, 55 frames): `draws
+1000 ubo` default 111 CURBEs, 1 push, 54999 draws pulled, 1 switch, 1
+flip; `noubopushadapt` 165 CURBEs, 110 copies, 54890 MRU hits; `pc`
+55055 CURBEs and 55000 copies (default and noubopushadapt); `mix 1000`
+default 2255 draws pushed, 52855 pulled, 219 switches, 2090 MRU hits.
+The images of all ten cases are equal in the three modes.
+
+The correction (rule 2): on g4vk-eaab11965050 the same runs gave `draws
+1000 pc` 1.542 / 1.533 / 1.461 and `same` 0.462 / 0.449 / 0.448, against
+1.286 (noubopush) and 0.425 on the hw-int9 build with the same g4bench
+binary; perf record located it in the MRU compares and copies for CURBEs
+without pushed ranges and in the vb_repack attribute walk (commit message
+of the fix). After the fix `pc` noubopush 1.274 and `same` 0.431 (hw-int9
+build in the same session 1.282 and 0.428).
+
+vkmark (IMMEDIATE, one run each, fps) default / noubopush: vertex 320 /
+283, texture 318 / 315, gouraud 266 / 220, blinn-phong 231 / 207, phong
+192 / 169, cel 184 / 163, edge 202 / 201, blur 92 / 91; score 276 / 261.
+The gains of the first round are kept (hw-int8: 322, 317, 268, 231, 191,
+184, 201, 91; score 276).
+
+Correctness (both builds; the write-back source map was checked first):
+`run-toggle.sh` (54 classes, each with its nodirty, nocache, noshare and
+noubopush modes) with the caller in default, `noubopushadapt` and
+`checkdirty`: 54/54 same in each, the cache images of the three runs
+equal to each other, to the run's `noubopush` images and to hw-int9's (54
+images, 0 differ), 0 checkdirty messages. No image differs between default
+and `noubopush` anywhere, so the WB map read the bytes the application
+wrote through its WC map right before submit in every case measured
+(`ubomap`, `ubolate`, `uboupd` classes included). `run-bindcache.sh`
+16/16 in default, `noubopushadapt` and `noubopush`, 32 images equal across
+the modes. `uboedge` PASS in default, `noubopushadapt`, `noubopush` and
+`checkdirty`. perfvfy (ksweep x2, threads, multidev, heapfull, pingpong,
+wsi, views, depthfilter, vbstride) x (default, checkdirty,
+noubopushadapt, noubopush): 40/40 exit 0, 0 failed (g4vk-eaab11965050;
+ksweep and vbstride again on g4vk-637f1328c18b). GPU HANG count unchanged
+and error state clear after every step.
+
+Quake3e timedemo (g4vk-637f1328c18b, fps) default / noubopush: 640x480
+windowed 250.2, 250.8, 250.4 / 251.3, 250.5, 250.7; 1440x900 windowed
+69.9, 69.8 / 69.9, 69.7 (hw-int8: 250.9 / 251.0 and 69.6 / 69.8); no
+driver message.
+
+CTS (g4vk-637f1328c18b, fresh baseline copy, deqp-runner exit 0 for each
+group, 0 unexpected results): `ubo.*` 1/2 1059 Pass / 5501 Skip;
+`robustness.*` 1/2 80 Pass / 49222 Skip; `binding_model.*` 1/8 1663
+Pass + 11 ExpectedFail (`descriptorset_random.sets4.*frag*`, baseline) /
+17086 Skip; `pipeline.monolithic.push_constant.*` 25 Pass + 1
+ExpectedFail (`graphics_pipeline.overwrite`, baseline) / 39 Skip. GPU HANG
+count unchanged, error state clear.
 ### gap-rest round: release 1.0 gaps (verified on the X200s, hw-int9, with one correction)
 
 Verified on the X200s on 2026-11-27 (hw-int9; merged tree
@@ -3691,9 +3802,9 @@ recorded once and submitted many times (vkmark), `draw_ns` is folded in at
 every submission and includes the first-draw variant compiles (vkmark
 phong: 3.8 ms "per draw", the 11 ms of compiles over three command
 buffers), so it does not measure per-frame work there.
-## Gap closure (gap-misc): open items 12, 16, 17 (host-verified only)
+## Gap closure (gap-misc): open items 12, 16, 17 (verified on the X200s, hw-int10)
 
-Not run on the X200s yet. Commits: 701a422 (item 17), f9ff5ec (item 12),
+Verified on the X200s in hw-int10 (results at the end of this section). Commits: 701a422 (item 17), f9ff5ec (item 12),
 2f344ac (item 16), 75c4abb (validator tiers), 67cf41a (`cfnote`), and
 5892405 (the simulator tests below), the fix of the null render target of
 a redirected draw (S-11, below). The two intermediate commits 701a422 and
@@ -3764,9 +3875,8 @@ Host evidence:
   low_resolution_z group of renderpass2, `perfvfy vbstride`, 7
   `depthlayer` cases): CLEAN (296 workloads, 32349 dEQP cases, 102662 draws per mode; 0 findings above WARN outside the waivers, 19360 waived of which 36 the two new U-16 lines; A/B DATA 6 EQUAL 290, A/N DATA 5 EQUAL 291, every new workload EQUAL; 0 crashes). The first run found S-11 HANG in `depthlayer-nocolor`: the null render target of a redirected draw kept element 1 of the real attachment; fixed (genX_draw_bindings.c), then CLEAN. Mode A with `checkdirty`: CLEAN (0 findings above WARN, 0 crashes).
 
-Expected to pass on the X200s (host-verified only; the baseline
-`driver/ci/g4vk-gm45-fails.txt` still lists them and is to be edited
-after the hardware run): `dEQP-VK.graphicsfuzz.` +
+Expected to pass on the X200s (confirmed in hw-int10 and removed from
+`driver/ci/g4vk-gm45-fails.txt`): `dEQP-VK.graphicsfuzz.` +
 `cov-dfdx-dfdy-after-nested-loops`,
 `cov-nested-loops-global-loop-counter-do-while-accumulate-float`,
 `cov-nested-loops-set-struct-data-verify-in-function`,
@@ -3775,10 +3885,8 @@ after the hardware run): `dEQP-VK.graphicsfuzz.` +
 `cov-value-tracking-selection-dag-negation-clamp-loop`, and
 `dEQP-VK.renderpasses.renderpass2.suballocation.low_resolution_z.fuzz.4`.
 
-Not proven: everything on the GPU (the flattened code's timing, the
-redirected depth path, the repack on real memory); the cause of the
-direct-form hang of item 16 (the experiment separates the candidates).
-The cf corpus is simulator-only.
+Before hw-int10 nothing of this had run on the GPU; the cf corpus is
+still simulator-only.
 
 Hardware list (about 30 minutes; `BASELINE=` a copy of the baseline):
 
@@ -3801,3 +3909,51 @@ Hardware list (about 30 minutes; `BASELINE=` a copy of the baseline):
 
 After every step: `/sys/class/drm/card0/error` and `dmesg | grep 'GPU
 HANG'` (none expected except in step 3 `--direct`).
+
+### Verification on the X200s (hw-int10, 2026-11-27)
+
+Steps 1-4 on g4vk-eaab11965050 (main e50e1da), one process per step under
+the watchdog sysctls, fresh baseline copies; first contact before them
+(vkcube, g4bench `draws 1000 same|ubo|pc|one`, `geom 1000` all eleven
+cases, `mix 1000`): every run exit 0 except `geom vue5|vue6|vue6line`,
+refused as on the hw-int9 build (exit 2); the eight drawable `geom` images
+identical to hw-int9's; no hang, error state clear.
+
+1. cfdeep: the 7 cases UnexpectedImprovement(Pass) (and
+   `cov-optimize-phis-for-for-do-while-if-if`, matched by the regex,
+   Pass); `cov-dfdx-dfdy-after-nested-loops` 16.9 s and
+   `cov-nested-loops-set-struct-data-verify-in-function` 18.9 s per case,
+   the others under 0.5 s. With `cfnote`, one process per case: 7 Pass,
+   one flattening line each, the same as the host table above (fragment
+   shaders; `dfdx` if 10 / loops 36 -> level 2, 2 / 8; ... ;
+   `value-tracking` 17 / 1 -> level 1, 15 / 1). No hang.
+2. lowresz: 60 Pass, `fuzz.4` UnexpectedImprovement(Pass), 2
+   ExpectedFail (`fragment_shader.atomics`, `image_store`), 3 Skip. No
+   hang.
+3. depthlayer fallback: 14/14 exit 0, every drawn texel right (1048576,
+   4096, 49152 or 262144 per case), no hang. Direct
+   (`xdepthlayer`): 9 of 14 hang, the finding recorded under item 16
+   (colour attachment bound + depth view at layer or level > 0 + FS
+   computing depth); every hang GPU HANG ecode 4:1:fdfffffd, IPEHR
+   0x02000002 (MI_FLUSH after the draw), INSTDONE 0xffffffff, INSTPS
+   0x8011e025, the context reset by the kernel. After the pass vkcube
+   and the fallback cases ran clean (the GPU recovered).
+4. `perfvfy vbstride` with `checkrepack`: exit 0, 86 checkrepack lines,
+   every one 0 attribute mismatches and 0 nonzero tail bytes; 0 of 4096
+   pixels wrong; with `checkrepack,checkdirty` exit 0 and no message.
+
+Guard for the flattening and the depth redirect in every compile and draw
+path (g4vk-637f1328c18b, which differs only by the CURBE-reuse correction
+and the vb_repack mask test; fresh copy of the old baseline, so the 8
+entries show as UnexpectedImprovement; no other unexpected result):
+`graphicsfuzz.*` 735 Pass + the 7 UnexpectedImprovement(Pass) + 7
+ExpectedFail (the 7 compile Timeout entries, open item W4) / 8 Skip;
+`draw.*` 1/4 239 Pass; `pipeline.monolithic.vertex_input.*` 1/4 779
+Pass; `pipeline.monolithic.*depth*` 1/2 1117 Pass; `renderpasses.*` 1/8
+2919 Pass + `low_resolution_z.fuzz.4` UnexpectedImprovement(Pass);
+`glsl.*` 1/8 1990 Pass + 9 ExpectedFail (cube `texture_gather` entries
+of the baseline). GPU HANG count unchanged after the direct pass (9, all
+from it), error state clear after every group.
+
+Baseline: the 7 graphicsfuzz entries and `low_resolution_z.fuzz.4`
+removed (755 entries remain).

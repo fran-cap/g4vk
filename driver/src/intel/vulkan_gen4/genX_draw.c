@@ -1841,10 +1841,15 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
     * and clip planes are its bytes, and pushed ranges are equal tags, i.e.
     * the same source bytes copied once at this segment's submit (the epoch
     * is one segment and one state BO, so that copy precedes this draw's
-    * execution as the first draw's own did; "UBO range push").
+    * execution as the first draw's own did; "UBO range push").  Only
+    * CURBEs with pushed ranges are kept and looked up: a hit there saves
+    * the copy at submit, while for plain parameters (push constants change
+    * per draw) the four compares and the extra copy cost more than the
+    * state space they save (X200s, hw-int10: draws 1000 pc +0.17 ms per
+    * frame under noubopush).  A CURBE without tags never equals one with.
     */
    const uint64_t epoch = cmd->state.bind_cache.epoch;
-   for (uint32_t i = 0; ndw > 0 && i < G4VK_CURBE_MRU; i++) {
+   for (uint32_t i = 0; npush > 0 && ndw > 0 && i < G4VK_CURBE_MRU; i++) {
       if (e->curbe_mru[i].epoch == epoch &&
           e->curbe_mru[i].len == curbe->total &&
           memcmp(e->curbe_mru[i].data, curbe_map, ndw * 4) == 0) {
@@ -1871,6 +1876,8 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    e->valid |= G4VK_EMIT_CURBE;
    u->curbe_changed = true;
    g4vk_stat_cmd(cmd, emit_curbe, 1);
+   if (npush == 0)
+      return true;
    /* The allocation may have switched the state BO (a new epoch). */
    const uint32_t slot = e->curbe_mru_next++ % G4VK_CURBE_MRU;
    e->curbe_mru[slot].epoch = cmd->state.bind_cache.epoch;
@@ -2986,6 +2993,9 @@ static const struct draw_state *
 vb_repack(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
           const struct g4vk_draw *draw, struct draw_state *out)
 {
+   /* The per-draw cost when nothing is repacked: one test. */
+   if (likely((ds->big_strides & ds->bindings_used) == 0))
+      return ds;
    uint32_t todo = 0;
    u_foreach_bit(a, ds->attribs_valid) {
       const uint32_t b = ds->ve[a].binding;
@@ -3624,6 +3634,7 @@ fill_app_state(struct g4vk_cmd_buffer *cmd, struct draw_state *ds, uint32_t f)
       const struct vk_vertex_input_state *vi = dyn->vi;
       ds->attribs_valid = vi->attributes_valid;
       ds->bindings_used = 0;
+      ds->big_strides = 0;
       if (f != F_ALL) {
          memset(ds->ve, 0, sizeof(ds->ve));
          memset(ds->vb, 0, sizeof(ds->vb));
@@ -3646,6 +3657,8 @@ fill_app_state(struct g4vk_cmd_buffer *cmd, struct draw_state *ds, uint32_t f)
             return false;
          }
          ds->vb[b].stride = dyn->vi_binding_strides[b];
+         if (ds->vb[b].stride > VB_PITCH_MAX)
+            ds->big_strides |= BITFIELD_BIT(b);
          ds->vb[b].per_instance =
             vi->bindings[b].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
       }

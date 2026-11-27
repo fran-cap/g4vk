@@ -11,7 +11,9 @@ if [ -z "$LIB" ]; then
   if gcc -print-file-name=libvulkan.so | grep -q /; then
     LIB=-lvulkan
   else
-    LIB=$(ldconfig -p | awk '/libvulkan\.so\.1 /{print $NF; exit}')
+    # No early exit in awk: under pipefail, ldconfig dying of SIGPIPE
+    # would end the script with status 141.
+    LIB=$(ldconfig -p | awk '/libvulkan\.so\.1 / && !l {l=$NF} END {print l}')
   fi
 fi
 [ -n "$LIB" ] || { echo "no Vulkan loader found (set VK_LIB)" >&2; exit 1; }

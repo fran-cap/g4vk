@@ -29,6 +29,10 @@
 # texture.explicit_lod.2d.sizes.*_repeat (10). The list is
 # toolchain/texemu.sh --baseline. Row O (image.sample_texture.*cubemap, 2)
 # is not expected to change.
+# Removed 2026-11-27 (hw-int10, g4vk-eaab11965050, gap-misc round): 7
+# graphicsfuzz.cov-* entries (control-flow flattening, STATUS item 17) and
+# renderpasses.renderpass2.suballocation.low_resolution_z.fuzz.4 (layer-0
+# depth temporary, item 16).
 # Format: <test>,<Fail|Crash|Timeout>
 dEQP-VK.api.driver_properties.conformance_version,Fail
 dEQP-VK.api.get_device_proc_addr.non_enabled,Fail
@@ -260,14 +264,7 @@ dEQP-VK.glsl.texture_gather.graphics.basic.cube.rgba8ui.texture_swizzle.green_bl
 dEQP-VK.glsl.texture_gather.graphics.basic.cube.rgba8ui.texture_swizzle.one_red_green_blue,Fail
 dEQP-VK.glsl.texture_gather.graphics.basic.cube.rgba8ui.texture_swizzle.red_green_blue_alpha,Fail
 dEQP-VK.glsl.texture_gather.graphics.basic.cube.rgba8ui.texture_swizzle.zero_one_red_green,Fail
-dEQP-VK.graphicsfuzz.cov-dfdx-dfdy-after-nested-loops,Fail
 dEQP-VK.graphicsfuzz.cov-global-loop-counter-accumulate-integer-condition-large-array-elements,Timeout
-dEQP-VK.graphicsfuzz.cov-nested-loops-global-loop-counter-do-while-accumulate-float,Fail
-dEQP-VK.graphicsfuzz.cov-nested-loops-set-struct-data-verify-in-function,Fail
-dEQP-VK.graphicsfuzz.cov-optimize-phis-for,Fail
-dEQP-VK.graphicsfuzz.cov-scaled-number-nested-loops-array-access,Fail
-dEQP-VK.graphicsfuzz.cov-scaled-number-nested-loops,Fail
-dEQP-VK.graphicsfuzz.cov-value-tracking-selection-dag-negation-clamp-loop,Fail
 dEQP-VK.graphicsfuzz.spv-access-chains,Timeout
 dEQP-VK.graphicsfuzz.spv-copy-object,Timeout
 dEQP-VK.graphicsfuzz.spv-dead-break-and-unroll,Timeout
@@ -532,7 +529,6 @@ dEQP-VK.renderpasses.renderpass1.suballocation.low_resolution_z.fuzz.15,Fail
 dEQP-VK.renderpasses.renderpass2.suballocation.attachment_sparse_filling.input_attachment_1,Fail
 dEQP-VK.renderpasses.renderpass2.suballocation.low_resolution_z.fragment_shader.atomics,Fail
 dEQP-VK.renderpasses.renderpass2.suballocation.low_resolution_z.fragment_shader.image_store,Fail
-dEQP-VK.renderpasses.renderpass2.suballocation.low_resolution_z.fuzz.4,Fail
 dEQP-VK.texture.explicit_lod.2d.sizes.31x55_linear_linear_mipmap_linear_repeat,Fail
 dEQP-VK.texture.explicit_lod.2d.sizes.31x55_linear_linear_mipmap_nearest_repeat,Fail
 dEQP-VK.texture.explicit_lod.2d.sizes.31x55_nearest_linear_mipmap_linear_repeat,Fail
