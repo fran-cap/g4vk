@@ -261,3 +261,32 @@ are not built.
      URB entry limit was raised from 5 to 32 units. Hang risk: medium if
      the PRM range is wrong for VUEs larger than 5 units; no known case
      produces one.
+7. gap-rest2 round (W4, sampler pairs, block-texel 3D, timeline
+   semaphores, open item 20; STATUS "gap-rest2 round"), with `BASELINE=`
+   the current fails file; error state and `dmesg` after each:
+   - `name=dEQP-VK\.graphicsfuzz\.(spv-access-chains|spv-copy-object|spv-dead-break-and-unroll|spv-stable-maze-O-dead-code|spv-stable-maze-O-memory-accesses|spv-stable-maze-flatten-copy-composite|cov-global-loop-counter-accumulate-integer-condition-large-array-elements)`:
+     the 7 Timeout entries expected to finish (about 45 to 65 s each)
+     and pass; then `name=dEQP-VK\.graphicsfuzz\..*` for regressions.
+     Hang risk: low (spill and fill code, scratch as before).
+   - `driver/tools/perfvfy samplers` (expected: 0 pixels wrong in the FS
+     and the VS), `name=dEQP-VK\.binding_model\..*@1/8`,
+     `name=dEQP-VK\.pipeline\.monolithic\.sampler\..*@1/4`,
+     `name=dEQP-VK\.texture\..*@1/8`: no new failures. Risk: a wrong
+     SAMPLER_STATE for entries 16 and above (wrong pixels), no hang
+     expected.
+   - `name=dEQP-VK\.image\.texel_view_compatible\..*3d_image.*`: the 88
+     baseline Fail entries (W-H1) become NotSupported.
+   - `name=dEQP-VK\.synchronization2?\..*timeline.*@1/4` (about 13700
+     cases; the external-semaphore, multi-queue and tessellation/geometry
+     variants stay NotSupported, 74 run under the shim at this
+     fraction, none ran before): expected Pass.
+     Then mpv as in `toolchain/apps-shim.sh` (`--vo=gpu --gpu-api=vulkan`,
+     a test picture, 120 frames) on the X200s. Hang risk: low; a failed
+     wait would show as device lost or a timeout.
+   - g4bench `geom 1000 vue5`, `vue6`, `vue6line` (rc 2 before, now
+     expected rc 0, with the clipped left quarter visible as in the
+     other geom pictures), then `name=dEQP-VK\.clipping\..*` and
+     `name=dEQP-VK\.pipeline\.monolithic\.max_varyings\..*` (56 Pass and
+     1 Pass as in hw-int9). Hang risk: medium: the view-volume-only CLIP
+     kernel (patch 0008), a CLIP GRF Register Count of 7 (113 to 128
+     GRFs) and 6-unit VUE entries have not run on hardware.

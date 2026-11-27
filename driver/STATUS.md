@@ -2957,8 +2957,9 @@ Not run on the X200s yet. Every item below is host-verified only.
   Pass, also under gdb; every 4th `synchronization.*timeline*` case and
   every 40th other `synchronization.*` case (16030 cases): 56 Pass, 66
   Fail (data compares, nothing executes), 15908 NotSupported, no crash,
-  no timeout; the `timeline_semaphore.{device_host,wait,one_to_n,
-  wait_before_signal}` cases that run, 41 Pass, 13 Fail (data). mpv
+  no timeout; of the timeline cases, 74 run (the external-semaphore,
+  multi-queue, tessellation/geometry and vertex-store variants are
+  NotSupported): 43 Pass, 31 Fail (data). mpv
   (apps-shim, jammy mpv 0.34.1 / libplacebo 4.192.1, 120 frames of a
   test picture) creates its device with `VK_KHR_timeline_semaphore` and
   exits 0 with no driver message. Unproven without hardware: the
@@ -3006,6 +3007,14 @@ Not run on the X200s yet. Every item below is host-verified only.
   CLIP kernel with `view_volume_only`, the GRF Register Count field at
   7 (113 to 128 GRFs) and the 6-unit VUEs on the X200s, and the pictures
   of the discard path.
+* Host checks of the final tree (g4vk-163746d39432, patches 0002-0008):
+  zero warnings in vulkan_gen4; simtest PASS, 877 tests, 920 of 920
+  results (918 plus the two of `clipdist-discard-vue6`); g4val quick tier
+  CLEAN in modes A/B/E/N (292 workloads, 32524 dEQP cases, no crash or
+  timeout, `glsl-2` reported A/A2 unstable, which the tool does not count); the timeline
+  sample above repeated with the same counts. Baseline entries unchanged:
+  the expected changes on hardware are in `docs/release-1.0.md` section 5
+  item 7.
 
 ## g4sim (host EU simulator), tier 1
 
