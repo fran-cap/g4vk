@@ -1124,6 +1124,32 @@ struct g4vk_ubo_push {
    uint32_t alias_gen;
 };
 
+/* Adaptive UBO push (genX_draw.c "Adaptive UBO push"), per command buffer,
+ * reset at every recording.  Costs in ns.
+ */
+struct g4vk_ubo_adapt {
+   /* The shaders bound have UBO push candidates and the choice is on. */
+   bool active;
+   /* Mode for small draws: pull.  Big draws always push. */
+   bool pull;
+   /* The draw being prepared uses the pull variants by this choice (read by
+    * ubo_push_mask; changing it sets G4VK_DIRTY_DESC).
+    */
+   bool cur_pull;
+   /* The previous candidate draw was big (class changes cost a switch). */
+   bool last_big;
+   /* Source signature of the last small draw after a descriptor change,
+    * and the last few distinct ones (a source seen again costs a CURBE
+    * reload, not a new CURBE: emit_curbe's MRU).
+    */
+   uint64_t sig;
+   uint64_t recent[4];
+   uint32_t recent_next;
+   uint32_t switches;          /* class changes since the last fold */
+   uint64_t pend_verts;        /* small-draw vertices since the last fold */
+   uint64_t push_ns, pull_ns, switch_ns;   /* decayed estimates */
+};
+
 /* The 3D state the last draw left in the batch, for the draw state cache
  * (genX_draw.c): the offsets in the current state BO of the last emitted
  * copy of each group and, for the compare, the packed bytes and relocation
@@ -1566,6 +1592,10 @@ struct g4vk_cmd_buffer {
        */
       bool ubo_push_in_force;
       uint32_t ubo_alias_gen;
+      /* The adaptive choice between the push and the pull variants of
+       * application draws (genX_draw.c "Adaptive UBO push").
+       */
+      struct g4vk_ubo_adapt ubo_adapt;
       /* G4VK_DEBUG=checkdirty: the draw-state groups compare against what
        * is in force instead of emitting (genX_draw.c check_draw).
        */

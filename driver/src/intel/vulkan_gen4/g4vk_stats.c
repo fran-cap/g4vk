@@ -46,6 +46,7 @@ static const struct debug_control debug_control[] = {
    { "novarylink", G4VK_DEBUG_NOVARYLINK },
    { "novaryflat", G4VK_DEBUG_NOVARYFLAT },
    { "noubopush", G4VK_DEBUG_NOUBOPUSH },
+   { "noubopushadapt", G4VK_DEBUG_NOUBOPUSHADAPT },
    { NULL, 0 },
 };
 

@@ -122,14 +122,15 @@ peek_descriptor(const struct g4vk_descriptor_state *desc,
 /* UBO range push (genX_draw.c "UBO range push"): the candidates of
  * @shader whose bound buffer no device command can write
  * (g4vk_buffer_ubo_pushable), as g4vk_vs_key::ubo_push.  Application
- * draws only; 0 with G4VK_DEBUG=noubopush.
+ * draws only; 0 with G4VK_DEBUG=noubopush and for a draw the adaptive
+ * choice pulls (genX_draw.c "Adaptive UBO push").
  */
 static uint8_t
 ubo_push_mask(const struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
               const struct g4vk_shader *shader)
 {
    if (shader->ubo_cand_count == 0 || ds->desc != &cmd->state.desc ||
-       (g4vk_debug & G4VK_DEBUG_NOUBOPUSH))
+       (g4vk_debug & G4VK_DEBUG_NOUBOPUSH) || cmd->state.ubo_adapt.cur_pull)
       return 0;
    const struct g4vk_bind_map *map = &shader->bind;
    uint8_t mask = 0;
@@ -147,6 +148,45 @@ ubo_push_mask(const struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
          mask |= 1u << i;
    }
    return mask;
+}
+
+/* Adaptive UBO push: a signature of the buffers and offsets the UBO push
+ * candidates of the bound shaders read (0 for none), from the bound
+ * descriptors.  Equal signatures push the same source ranges.
+ */
+uint64_t
+genX(draw_ubo_push_sources)(const struct g4vk_cmd_buffer *cmd)
+{
+   const struct g4vk_shader *stages[2] = { cmd->state.vs, cmd->state.fs };
+   const struct g4vk_descriptor_state *desc = &cmd->state.desc;
+   uint64_t sig = 0;
+   for (uint32_t s = 0; s < 2; s++) {
+      const struct g4vk_shader *shader = stages[s];
+      if (shader == NULL)
+         continue;
+      const struct g4vk_bind_map *map = &shader->bind;
+      for (uint32_t i = 0; i < shader->ubo_cand_count; i++) {
+         const uint32_t slot = shader->ubo_cand[i].block - map->surface_start;
+         if (slot >= map->surface_count)
+            continue;
+         const struct g4vk_bind_entry *e = &map->surfaces[slot];
+         const struct g4vk_descriptor *d = peek_descriptor(desc, e);
+         if (d == NULL || d->buffer.buffer == NULL)
+            continue;
+         uint64_t offset = d->buffer.offset;
+         const struct g4vk_descriptor_set_binding_layout *bl =
+            &desc->sets[e->set]->layout->bindings[e->binding];
+         if (bl->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+            const uint32_t dyn = bl->dynamic_index + e->element;
+            if (dyn < G4VK_MAX_DYNAMIC_BUFFERS)
+               offset += desc->dynamic_offsets[e->set][dyn];
+         }
+         sig = (sig ^ (uint64_t)(uintptr_t)d->buffer.buffer) *
+               0x100000001b3ull;
+         sig = (sig ^ offset) * 0x100000001b3ull;
+      }
+   }
+   return sig;
 }
 
 static bool

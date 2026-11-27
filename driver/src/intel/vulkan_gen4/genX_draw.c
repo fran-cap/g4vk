@@ -2814,6 +2814,10 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
  *  memory (g4vk_memory.c)    ImageMemory2                checked by every draw
  *                                                         while programs push:
  *                                                         G4VK_DIRTY_DESC
+ *  adaptive UBO push choice  the draw's size, the        ubo_adapt_draw
+ *  (ubo_adapt.cur_pull, read prepare_app_draw estimate   (prepare_app_draw) sets
+ *  by ubo_push_mask)         ("Adaptive UBO push")       G4VK_DIRTY_DESC when it
+ *                                                         changes
  *  push constants            vkCmdPushConstants          G4VK_DIRTY_PUSH
  *                                                         (memcmp): G_CURBE
  *  vertex buffers            vkCmdBindVertexBuffers      G4VK_DIRTY_VB: F_VB;
@@ -3399,6 +3403,140 @@ draw_views(const struct g4vk_cmd_buffer *cmd)
    return cmd->state.rendering.view_mask ? cmd->state.rendering.view_mask : 1;
 }
 
+/* ------------------------------------------------------------------------
+ * Adaptive UBO push
+ *
+ * A pushed UBO range costs per CURBE, a pulled one per vertex.  When a
+ * draw's UBO source differs from the last draw's, the push needs another
+ * CURBE: a CONSTANT_BUFFER reload on the GPU, and, unless an equal CURBE
+ * of the segment is reused (emit_curbe's MRU), a new allocation and a copy
+ * at submit.  Pulling instead costs the VS's (and FS's) data-port reads of
+ * every vertex (pixel).  So for many small draws that each change the
+ * source the pull is cheaper, and for big draws the push.
+ *
+ * Costs (X200s, hw-int8 and hw-app1 measurements):
+ *   UBO_ADAPT_RELOAD_NS 110  GPU CURBE reload per draw (draws 1000 ubo,
+ *                            push vs pull: +0.11 ms wait per 1000 draws)
+ *   UBO_ADAPT_NEW_NS   1000  a new CURBE and its copy (+0.75 ms record,
+ *                            +0.26 ms submit per 1000 draws before the
+ *                            copy dedup and the CURBE MRU; an upper bound)
+ *   UBO_ADAPT_VERT_NS     4  the pulls per vertex: geom 10000 phong (30000
+ *                            vertices, the vkmark phong VS with 12 pulls)
+ *                            0.112 ms slower pulled; vkmark's phong model
+ *                            draw (43044 vertices) gained 0.68 ms pushed,
+ *                            16 ns per vertex.  The lower value is taken, so
+ *                            that a draw is called big only when the push
+ *                            wins even at the cheapest measured pull.
+ *   UBO_ADAPT_SWITCH_NS 2200 switching between the push and pull variants
+ *                            reloads the unit states (pipeline-switch cost,
+ *                            hw-int6 draws 1000 pipe: about 2.2 us per draw)
+ * A draw of at least UBO_ADAPT_BIG_VERTS = (NEW + RELOAD) / VERT = 277
+ * vertices x instances always pushes: its pulls cost more than a new CURBE
+ * even when every such draw needs one.  Indirect draws (counts unknown at
+ * record time) count as big: each starts a segment of its own and writes
+ * its CURBE anyway.  vkmark's model draws (43044) and geom 1000 (3000) are
+ * big; g4bench draws (3 vertices) and toggle cells (6) are small.
+ *
+ * Small draws follow one mode per command buffer, kept across recordings,
+ * from three decayed estimates (each step: x = x - x/8 + new), updated at
+ * every small draw with a descriptor change (G4VK_DIRTY_DESC, the only way
+ * a source can change) from the bound sources' signature
+ * (genX(draw_ubo_push_sources)): push_ns adds RELOAD (a source seen among
+ * the last four) or NEW + RELOAD (a new one) when the signature changed;
+ * pull_ns adds VERT per small-draw vertex since the last step (draws
+ * without a change included); switch_ns adds SWITCH per change between a
+ * big and a small draw since the last step (pulling small draws would
+ * switch variants there).  Hysteresis: the mode becomes pull when push_ns >
+ * 2 (pull_ns + switch_ns) and push again when 2 push_ns < pull_ns +
+ * switch_ns, so alternating patterns settle on one variant.
+ *
+ * The choice of a draw (cur_pull = small and mode pull) is read by
+ * ubo_push_mask (genX_draw_programs.c), which the program signature's
+ * descriptor words include; a change sets G4VK_DIRTY_DESC, so G_PROG
+ * chooses the variants again (shaders with candidates read descriptors),
+ * with G_BIND and G_CURBE ("Dirty tracking").  G4VK_DEBUG=noubopushadapt
+ * always pushes (the behaviour before), noubopush never.
+ * ------------------------------------------------------------------------ */
+
+#define UBO_ADAPT_RELOAD_NS 110
+#define UBO_ADAPT_NEW_NS    1000
+#define UBO_ADAPT_VERT_NS   4
+#define UBO_ADAPT_SWITCH_NS 2200
+#define UBO_ADAPT_BIG_VERTS                                                  \
+   ((UBO_ADAPT_NEW_NS + UBO_ADAPT_RELOAD_NS) / UBO_ADAPT_VERT_NS)
+
+/* One estimate step at a small draw with a descriptor change. */
+static void ATTRIBUTE_NOINLINE
+ubo_adapt_step(struct g4vk_cmd_buffer *cmd)
+{
+   struct g4vk_ubo_adapt *a = &cmd->state.ubo_adapt;
+   const uint64_t sig = genX(draw_ubo_push_sources)(cmd);
+   uint64_t push = 0;
+   if (sig != a->sig) {
+      bool seen = false;
+      for (uint32_t i = 0; i < ARRAY_SIZE(a->recent); i++)
+         seen |= a->recent[i] == sig;
+      if (!seen)
+         a->recent[a->recent_next++ % ARRAY_SIZE(a->recent)] = sig;
+      push = seen ? UBO_ADAPT_RELOAD_NS :
+                    UBO_ADAPT_NEW_NS + UBO_ADAPT_RELOAD_NS;
+      a->sig = sig;
+   }
+   a->push_ns = a->push_ns - (a->push_ns >> 3) + push;
+   a->pull_ns = a->pull_ns - (a->pull_ns >> 3) +
+                a->pend_verts * UBO_ADAPT_VERT_NS;
+   a->switch_ns = a->switch_ns - (a->switch_ns >> 3) +
+                  (uint64_t)a->switches * UBO_ADAPT_SWITCH_NS;
+   a->pend_verts = 0;
+   a->switches = 0;
+   const uint64_t keep = a->pull_ns + a->switch_ns;
+   if (!a->pull && a->push_ns > 2 * keep) {
+      a->pull = true;
+      g4vk_stat_cmd(cmd, ubo_adapt_flips, 1);
+   } else if (a->pull && 2 * a->push_ns < keep) {
+      a->pull = false;
+      g4vk_stat_cmd(cmd, ubo_adapt_flips, 1);
+   }
+}
+
+/* The push/pull choice of an application draw of @verts vertices x
+ * instances (UINT64_MAX: unknown, an indirect draw).
+ */
+static ALWAYS_INLINE void
+ubo_adapt_draw(struct g4vk_cmd_buffer *cmd, uint64_t verts)
+{
+   struct g4vk_ubo_adapt *a = &cmd->state.ubo_adapt;
+   if (unlikely(cmd->state.dirty & (G4VK_DIRTY_SHADERS | G4VK_DIRTY_ALL))) {
+      const struct g4vk_shader *vs = cmd->state.vs, *fs = cmd->state.fs;
+      a->active = !(g4vk_debug & (G4VK_DEBUG_NOUBOPUSH |
+                                  G4VK_DEBUG_NOUBOPUSHADAPT)) &&
+                  ((vs != NULL && vs->ubo_cand_count > 0) ||
+                   (fs != NULL && fs->ubo_cand_count > 0));
+   }
+   if (likely(!a->active))
+      return;
+   const bool big = verts >= UBO_ADAPT_BIG_VERTS;
+   if (big != a->last_big) {
+      a->switches++;
+      a->last_big = big;
+   }
+   if (!big) {
+      a->pend_verts += verts;
+      if (cmd->state.dirty & G4VK_DIRTY_DESC)
+         ubo_adapt_step(cmd);
+   }
+   const bool pull = !big && a->pull;
+   if (pull != a->cur_pull) {
+      a->cur_pull = pull;
+      cmd->state.dirty |= G4VK_DIRTY_DESC;
+      g4vk_stat_cmd(cmd, ubo_adapt_switches, 1);
+   }
+   if (pull)
+      g4vk_stat_cmd(cmd, ubo_adapt_pull, 1);
+   else
+      g4vk_stat_cmd(cmd, ubo_adapt_push, 1);
+}
+
 /* prepare_app_draw for a draw with something dirty (not inlined: the
  * draws that change nothing stay a short path in the draw entry points).
  */
@@ -3430,8 +3568,11 @@ prepare_app_draw_groups(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
  * the draw is refused.
  */
 static ALWAYS_INLINE uint32_t
-prepare_app_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a)
+prepare_app_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a,
+                 uint64_t verts)
 {
+   /* Push or pull the UBO ranges ("Adaptive UBO push"). */
+   ubo_adapt_draw(cmd, verts);
    /* UBO range push: a device-writable alias bound over memory of a
     * pushable UBO since the programs in force were chosen ("UBO range
     * push" (a)): choose the variants and the CURBE again.
@@ -3490,7 +3631,8 @@ genX(cmd_buffer_draw)(struct g4vk_cmd_buffer *cmd,
       return;
 
    struct app_draw *a = app_draw(cmd);
-   const uint32_t g = prepare_app_draw(cmd, a);
+   const uint32_t g = prepare_app_draw(cmd, a, (uint64_t)draw->vertex_count *
+                                               draw->instance_count);
    if (g == ~0u)
       return;
 
@@ -3540,7 +3682,8 @@ genX(cmd_buffer_draw_indirect)(struct g4vk_cmd_buffer *cmd,
    }
 
    struct app_draw *a = app_draw(cmd);
-   const uint32_t g = prepare_app_draw(cmd, a);
+   /* Counts unknown at record time: big ("Adaptive UBO push"). */
+   const uint32_t g = prepare_app_draw(cmd, a, UINT64_MAX);
    if (g == ~0u)
       return;
 

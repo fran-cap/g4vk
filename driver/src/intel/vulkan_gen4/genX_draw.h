@@ -202,6 +202,11 @@ bool genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
  */
 bool genX(draw_programs_read_descriptors)(const struct draw_state *ds);
 
+/* Adaptive UBO push (genX_draw.c): a signature of the source buffers and
+ * offsets of the bound shaders' UBO push candidates.
+ */
+uint64_t genX(draw_ubo_push_sources)(const struct g4vk_cmd_buffer *cmd);
+
 /* The binding tables and sampler arrays of a draw, by offset in the state
  * BO, with each stage's buffer sizes by surface slot (CURBE parameters
  * G4VK_PARAM_BUFFER_SIZE).

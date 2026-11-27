@@ -74,6 +74,9 @@
  *   noubopush     no UBO range push: every UBO read of the VS and FS is a
  *                 pull through the buffer's SURFACE_STATE, as before
  *                 (genX_draw.c "UBO range push").
+ *   noubopushadapt  no adaptive choice: every draw whose UBO is pushable
+ *                 takes the push variant, as before (genX_draw.c "Adaptive
+ *                 UBO push"), for A/B runs.
  *
  * Experiment switches for the per-frame fixed cost, off by default; each
  * leaves out one flush that the kernel's flushes around every batch
@@ -160,6 +163,12 @@
  *   curbe_mru_hits      CURBEs not written because an earlier copy of the
  *                       same epoch has the same contents (emit_curbe; counted
  *                       in neither emit_curbe nor skip_curbe)
+ *   ubo_adapt_push, ubo_adapt_pull   application draws with UBO push
+ *                       candidates that the adaptive choice let push, and
+ *                       that it made pull (genX_draw.c "Adaptive UBO push")
+ *   ubo_adapt_switches  draws at which that choice changed (a variant
+ *                       switch); ubo_adapt_flips: changes of the small-draw
+ *                       mode
  */
 #define G4VK_CMD_STATS(X)                                                   \
    X(draws) X(internal_draws) X(state_bytes) X(batch_bytes) X(relocs)       \
@@ -180,6 +189,7 @@
    X(get_programs) X(signature_hits)                                        \
    X(dyn_full) X(dyn_delta) X(dyn_skip)                                     \
    X(ubo_pushes) X(curbe_mru_hits)                                          \
+   X(ubo_adapt_push) X(ubo_adapt_pull) X(ubo_adapt_switches) X(ubo_adapt_flips) \
    X(draw_ns)
 
 /* Per device:
@@ -277,6 +287,7 @@ extern uint64_t g4vk_debug;
 #define G4VK_DEBUG_NOVARYFLAT   (1ull << 30)
 /* UBO range push A/B (see above). */
 #define G4VK_DEBUG_NOUBOPUSH    (1ull << 31)
+#define G4VK_DEBUG_NOUBOPUSHADAPT (1ull << 32)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
 
