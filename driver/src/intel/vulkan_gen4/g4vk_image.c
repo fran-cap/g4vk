@@ -26,6 +26,7 @@
 #include "drm-uapi/i915_drm.h"
 #include "util/format/u_format.h"
 #include "util/macros.h"
+#include "util/u_math.h"
 #include "util/streaming-load-memcpy.h"
 #include "vk_enum_to_str.h"
 #include "vk_format.h"
@@ -142,25 +143,34 @@ g4vk_CreateImage(VkDevice _device,
                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                 VK_IMAGE_USAGE_STORAGE_BIT))
       isl_usage |= ISL_SURF_USAGE_TEXTURE_BIT;
-   /* Gen4 stores a cube map like a 3D surface of depth 6 (docs/research/07
-    * D8; isl_gfx4 asserts array_len == 6), so only a cube-compatible image
-    * with exactly six layers gets that layout.  One with more layers is laid
-    * out as a 2D array; a cube view of it cannot be sampled as such and
-    * needs a copy (M3+, see STATUS.md).
-    */
-   /* Compressed images keep the 2D-array layout: faces of a compressed
-    * cube-layout surface are not addressable through the SURFACE_STATE
-    * X/Y offsets (measured: a face view of a 6-layer BC1 cube image read
-    * the wrong rows past the first tile row,
-    * dEQP-VK.image.sample_texture.64_bit_compressed_format_cubemap), and
-    * cube views of the 2D-array layout are emulated (cube_view_as_array).
+   /* The Gen4 cube layout (ISL_SURF_USAGE_CUBE_BIT, a 3D-like surface of
+    * depth 6, docs/research/07 D8; isl_gfx4 asserts array_len == 6) only
+    * where the hardware cube sampler is known to be right: six layers of
+    * square power-of-two faces (the failing seamless filtering of
+    * dEQP-VK.texture.filtering.cube.* is all on 63x63 and 7x7 faces), in a
+    * colour format that is neither integer (VS lookups read texels with ld)
+    * nor compressed (faces of a compressed cube-layout surface are not
+    * addressable through the SURFACE_STATE X/Y offsets, measured:
+    * dEQP-VK.image.sample_texture.64_bit_compressed_format_cubemap) and not
+    * depth (a compare on it hangs the G45, artifacts/m5a/hangs/
+    * shadow-cube-d24s8; depth compares are per texel with ld).  Full cube
+    * views of it take one sampler message per lookup.  Every other
+    * cube-compatible image has the 2D-array layout and its cube views are
+    * sampled as 2D arrays with the face selected and the face edges
+    * filtered in the shader (cube_view_as_array, g4vk_nir_tex.c); there any
+    * layer and level range is a view.  G4VK_DEBUG=nocubelayout gives every
+    * image the 2D-array layout.
     */
    if ((image->vk.create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
-       image->vk.array_layers == 6 && !isl_format_is_compressed(format) &&
+       image->vk.array_layers == 6 && !is_ds &&
+       image->vk.extent.width == image->vk.extent.height &&
+       util_is_power_of_two_nonzero(image->vk.extent.width) &&
+       !isl_format_is_compressed(format) &&
+       !isl_format_has_int_channel(format) &&
        g4vk_get_bc_emulated_format(pCreateInfo->format) ==
-          ISL_FORMAT_UNSUPPORTED)
+          ISL_FORMAT_UNSUPPORTED &&
+       !(g4vk_debug & G4VK_DEBUG_NOCUBELAYOUT))
       isl_usage |= ISL_SURF_USAGE_CUBE_BIT;
-
    /* BC6H/BC7: the decoded surface is linear, written by the CPU decode
     * (g4vk_cmd_buffer_decode_bc), never rendered to; the blocks get their
     * own linear surface after it.
@@ -515,6 +525,10 @@ g4vk_image_view_compute_key(const struct g4vk_image_view *view,
    }
    if (cube_view_as_array(view))
       key->tex_emu |= G4VK_TX_CUBE_ARRAY;
+   else if ((view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+             view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) &&
+            view->vk.base_mip_level > 0)
+      key->tex_emu |= G4VK_TX_CUBE_BASE;
 }
 
 const char *
@@ -577,32 +591,26 @@ g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
       return NULL;
    }
 
-   /* An input attachment is read with a 2D fetch of one layer
-    * (lower_tex_binding), and Vulkan allows only 2D and 2D array views
-    * there (SubpassData).  A cube view reaching this path (invalid usage)
-    * is packed as the 2D surface of its base face, never as a cube: one
-    * layer of a SURFTYPE_CUBE has no Depth encoding (array_len / 6 - 1).
+   /* Cube views of the native cube layout (g4vk_CreateImage) are
+    * SURFTYPE_CUBE; a base level is the Surface Min LOD, whose linear
+    * filtering across the face edges is wrong (docs/research/07 D8,
+    * dEQP-VK.texture.mipmap.cubemap.base_level.linear_*), so the shader
+    * filters those lookups itself (G4VK_TX_CUBE_BASE, g4vk_nir_tex.c
+    * lower_cube_native).  Cube views of the 2D-array layout are 2D arrays
+    * of their faces (cube_view_as_array), with any base level and layer
+    * range.  An input attachment is read with a 2D fetch of one layer
+    * (lower_tex_binding; Vulkan allows only 2D and 2D array views there,
+    * SubpassData); a cube view reaching this path (invalid usage) is packed
+    * as the 2D surface of its base face, never as a cube: one layer of a
+    * SURFTYPE_CUBE has no Depth encoding (array_len / 6 - 1).
     */
    isl_surf_usage_flags_t usage = ISL_SURF_USAGE_TEXTURE_BIT;
-   if (!input_attachment &&
+   if (!input_attachment && g4vk_image_native_cube(image) &&
        (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
         view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)) {
-      /* docs/research/07 D8: Gen4 cube maps are a 6-deep 3D-like layout
-       * and MinimumArrayElement does not work for them.  Surface Min LOD
-       * (a base mip level) selects the right level, but linear filtering
-       * across the cube edges then uses a much smaller level's texel grid
-       * (dEQP-VK.texture.mipmap.cubemap.base_level.linear_*).  Moving the
-       * base level to SAMPLER_STATE (Base Mip Level, Min/Max LOD + base,
-       * surface from level 0) is no substitute: measured, magnified pixels
-       * then sample level 0.
-       */
-      if (cube_view_as_array(view)) {
-         /* A 2D array: see cube_view_as_array. */
-      } else if (view->vk.base_array_layer != 0 || view->vk.layer_count != 6) {
-         return "a cube view of part of a 6-layer cube-compatible image";
-      } else {
-         usage |= ISL_SURF_USAGE_CUBE_BIT;
-      }
+      /* (The image has six layers, a cube view all of them.) */
+      assert(view->vk.base_array_layer == 0 && view->vk.layer_count == 6);
+      usage |= ISL_SURF_USAGE_CUBE_BIT;
    }
 
    /* For SURFTYPE_3D isl writes array_len - 1 into Render Target View
@@ -626,9 +634,11 @@ g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
       iview.base_array_layer += layer;
       iview.array_len = 1;
    }
-   /* A non-cube view of a cube-layout image (face_image_surf): one face at
-    * one level is a single-image surface with X/Y Offset ([DevCTG+], tiled
-    * surfaces only).
+   /* A non-cube view of a native cube-layout image (face_image_surf): one
+    * face at one level is a single-image surface with X/Y Offset
+    * ([DevCTG+], tiled surfaces only).  Several faces or levels have no
+    * surface on that layout (G4VK_DEBUG=nocubelayout gives the image the
+    * 2D-array layout instead; STATUS missing item 7).
     */
    struct isl_surf face;
    uint64_t offset_B = 0;
@@ -641,7 +651,8 @@ g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
       if (is_face && (iview.levels != 1 || iview.array_len != 1 ||
                       ((x_sa != 0 || y_sa != 0) &&
                        face.tiling == ISL_TILING_LINEAR)))
-         return "this non-cube view of a cube-compatible image";
+         return "a non-cube view of several faces or levels of a "
+                "power-of-two cube image (G4VK_DEBUG=nocubelayout)";
       if (is_face) {
          iview.base_level = 0;
          iview.base_array_layer = 0;

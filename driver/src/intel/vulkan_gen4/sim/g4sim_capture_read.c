@@ -439,6 +439,7 @@ static const char *const unit_flag_names[] = {
 static const char *const debug_names[] = {
    "nostatecache", "noprogcache", "forcereloc", "nobindcache", NULL, NULL,
    NULL, NULL, "linearscanout", "capture", "noidivlower", "nofpowlower",
+   "cubesoft", "nocubelayout",
 };
 
 static void

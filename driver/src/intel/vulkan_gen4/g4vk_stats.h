@@ -232,7 +232,15 @@ extern uint32_t g4vk_debug;
 #define G4VK_DEBUG_CAPTURE      (1u << 9)
 #define G4VK_DEBUG_NOIDIVLOWER  (1u << 10)
 #define G4VK_DEBUG_NOFPOWLOWER  (1u << 11)
-/* (12 to 18 are reserved.) */
+/* Filtered cube lookups always take the software (ld) path of
+ * g4vk_nir_tex.c instead of the hardware filter inside a face.
+ */
+#define G4VK_DEBUG_CUBESOFT     (1u << 12)
+/* Every image gets the 2D-array layout, never the Gen4 cube layout
+ * (g4vk_CreateImage): all cube views take the emulated path.
+ */
+#define G4VK_DEBUG_NOCUBELAYOUT (1u << 13)
+/* (14 to 18 are reserved.) */
 #define G4VK_DEBUG_NODIRTY      (1u << 19)
 #define G4VK_DEBUG_CHECKDIRTY   (1u << 20)
 #define G4VK_DEBUG_NOSAMPLERSHARE (1u << 21)
@@ -244,7 +252,8 @@ extern uint32_t g4vk_debug;
 #define G4VK_DEBUG_XTAILFLUSH   (1u << 26)
 #define G4VK_DEBUG_XSBATEXINV   (1u << 27)
 /* The bits fixed at the first parse (see above). */
-#define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER)
+#define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
+                                  G4VK_DEBUG_CUBESOFT)
 
 struct g4vk_cmd_stats {
    uint64_t v[G4VK_STAT_CMD_COUNT];

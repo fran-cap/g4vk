@@ -33,6 +33,8 @@ static const struct debug_control debug_control[] = {
    { "capture", G4VK_DEBUG_CAPTURE },
    { "noidivlower", G4VK_DEBUG_NOIDIVLOWER },
    { "nofpowlower", G4VK_DEBUG_NOFPOWLOWER },
+   { "cubesoft", G4VK_DEBUG_CUBESOFT },
+   { "nocubelayout", G4VK_DEBUG_NOCUBELAYOUT },
    { "nodirty", G4VK_DEBUG_NODIRTY },
    { "checkdirty", G4VK_DEBUG_CHECKDIRTY },
    { "nosamplershare", G4VK_DEBUG_NOSAMPLERSHARE },

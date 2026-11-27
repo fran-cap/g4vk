@@ -402,6 +402,20 @@ apply_unnormalized(nir_shader *nir, const struct elk_sampler_prog_key_data *tex)
    }
 }
 
+/* g4vk_nir_lower_tex_emu() flags from G4VK_DEBUG (wrap() and the cube-array
+ * layer count create imod and udiv after g4vk_preprocess_nir ran
+ * nir_lower_idiv, so they are lowered the same way, and skipped the same
+ * way with G4VK_DEBUG=noidivlower).
+ */
+static uint32_t
+tex_emu_flags(void)
+{
+   return (likely(!(g4vk_debug & G4VK_DEBUG_NOIDIVLOWER)) ?
+           G4VK_TEX_EMU_LOWER_IDIV : 0) |
+          (unlikely(g4vk_debug & G4VK_DEBUG_CUBESOFT) ?
+           G4VK_TEX_EMU_CUBE_SOFT : 0);
+}
+
 static const unsigned *
 variant_compile(struct g4vk_device *device, const struct variant_job *job,
                 void *mem_ctx, void **prog_data_out, size_t *prog_data_size,
@@ -420,8 +434,10 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
       const struct g4vk_vs_key *g4_vs_key = job->key;
       const struct elk_vs_prog_key *vs_key = &g4_vs_key->elk;
       if (job->shader->bind.flags & G4VK_SHADER_TEX_EMU) {
-         const char *emu = g4vk_nir_lower_tex_emu(nir, &vs_key->base.tex,
-                                                  &g4_vs_key->tex);
+         const char *emu = g4vk_nir_lower_tex_emu(nir,
+                                                  vs_key->base.tex.swizzles,
+                                                  &g4_vs_key->tex,
+                                                  tex_emu_flags());
          if (emu != NULL) {
             mesa_loge("g4vk: vertex shader variant uses %s", emu);
             break;
@@ -475,8 +491,10 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
       const struct g4vk_fs_key *g4_key = job->key;
       const struct elk_fs_prog_key *fs_key = &g4_key->elk;
       if (job->shader->bind.flags & G4VK_SHADER_TEX_EMU) {
-         const char *emu = g4vk_nir_lower_tex_emu(nir, &fs_key->base.tex,
-                                                  &g4_key->tex);
+         const char *emu = g4vk_nir_lower_tex_emu(nir,
+                                                  fs_key->base.tex.swizzles,
+                                                  &g4_key->tex,
+                                                  tex_emu_flags());
          if (emu != NULL) {
             mesa_loge("g4vk: fragment shader variant uses %s", emu);
             break;
