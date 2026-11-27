@@ -52,6 +52,7 @@
 /* Uses GFX_VER: after gen_macros.h. */
 #include "common/intel_guardband.h"
 #include "util/log.h"
+#include "vk_command_pool.h"
 
 
 /* Upper bound of the indirect state one draw allocates (emit_draw), not
@@ -577,6 +578,19 @@ emit_urb_fence(struct g4vk_cmd_buffer *cmd, const struct urb_layout *l)
    }
 }
 
+/* The layer-0 temporary that @layer (attachment layer plus layer offset) of
+ * the depth attachment is redirected to, or NULL.
+ */
+static struct g4vk_image *
+ds_redirect_temp(const struct g4vk_rendering *r, uint32_t layer)
+{
+   for (uint32_t i = 0; i < r->ds_redirect_count; i++) {
+      if (r->ds_redirect[i].layer == layer)
+         return r->ds_redirect[i].temp;
+   }
+   return NULL;
+}
+
 /* 3DSTATE_DEPTH_BUFFER (through isl, which uses the 6-dword gfx5 layout
  * G4X shares, isl_priv.h) and 3DSTATE_DRAWING_RECTANGLE, once per render
  * pass.  Both are non-pipelined; the render cache is flushed first so a
@@ -598,14 +612,24 @@ emit_framebuffer(struct g4vk_cmd_buffer *cmd, bool after_context)
 
    if (r->ds.image != NULL) {
       struct g4vk_image *image = r->ds.image;
+      uint32_t level = r->ds.level, layer = r->ds.layer + r->layer_offset;
+      /* A layer redirected to its layer-0 temporary (computed depth into a
+       * layer or level other than 0, ds_redirect_begin).
+       */
+      struct g4vk_image *temp = ds_redirect_temp(r, layer);
+      if (temp != NULL) {
+         image = temp;
+         level = 0;
+         layer = 0;
+      }
       uint32_t *dw = g4vk_cmd_buffer_emit_dwords(cmd, isl_dev->ds.size / 4);
       if (dw == NULL)
          return;
       struct isl_view view = {
          .format = image->surf.format,
-         .base_level = r->ds.level,
+         .base_level = level,
          .levels = 1,
-         .base_array_layer = r->ds.layer + r->layer_offset,
+         .base_array_layer = layer,
          .array_len = 1,
          .swizzle = ISL_SWIZZLE_IDENTITY,
          .usage = ISL_SURF_USAGE_DEPTH_BIT,
@@ -1301,13 +1325,18 @@ emit_wm_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
     * through Depth Coordinate Offset instead hung the internal depth upload
     * (dEQP-VK.api.image_clearing.dedicated_allocation.
     * clear_depth_stencil_image.2d.multiple_layers.
-    * d24_unorm_s8_uint_separate_layouts_depth_64x11).  So computed depth
-    * is refused there; the internal depth upload (ds_write) keeps Minimum
-    * Array Element, as the copy tests have run it.  Root cause unknown.
+    * d24_unorm_s8_uint_separate_layouts_depth_64x11).  Root cause unknown
+    * (driver/tools/depthlayer separates the differences).  Application
+    * draws of such shaders render into a layer-0 temporary of the layer
+    * instead (ds_redirect_begin); the internal depth write (ds_write)
+    * keeps Minimum Array Element, as the copy tests have run it.  This
+    * refusal is the safety net for a draw that was not redirected;
+    * G4VK_DEBUG=xdepthlayer (the experiment) draws directly.
     */
    if (d->writes_depth && cmd->state.rendering.ds_native_select &&
        cmd->state.rendering.has_depth &&
-       ds->fs != g4vk_cmd_buffer_device(cmd)->copy.depth_fs) {
+       ds->fs != g4vk_cmd_buffer_device(cmd)->copy.depth_fs &&
+       likely(!(g4vk_debug & G4VK_DEBUG_XDEPTHLAYER))) {
       refuse(cmd, "a pixel shader computing depth into a depth array "
                   "layer or mip level other than 0 (hangs the G45)");
       return false;
@@ -2461,6 +2490,8 @@ genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
 
 #define VB_PITCH_MAX 2047
 
+static void set_layer_offset(struct g4vk_cmd_buffer *cmd, uint32_t offset);
+
 enum vb_repack_rows {
    VB_ROWS_RANGE,      /* [first, first + count) */
    VB_ROWS_INDICES,    /* the indices of the index buffer range */
@@ -2736,6 +2767,199 @@ vb_repack(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    return out;
 }
 
+/* ------------------------------------------------------------------------
+ * Computed depth into a layer or level other than 0 (STATUS open item 16)
+ *
+ * An application pixel shader computing depth into a depth surface at
+ * Minimum Array Element or LOD other than 0 hung the G45 (measured, see
+ * emit_wm_unit); at layer 0 of level 0 it does not, and neither does the
+ * driver's internal depth write (ds_write) at layers 1-15 and LODs 1-6.  So
+ * before the first such draw of a rendering, the attachment's layer (per
+ * view in multiview) is copied into a single-level, single-layer
+ * temporary of the level's size (render area only; depth, and stencil when
+ * the rendering has a stencil attachment) through the depth/stencil copy
+ * path (ds_read + ds_write and the stencil passes, genX_blt.c), and every
+ * later draw and clear of that layer in the rendering goes to the
+ * temporary (emit_framebuffer).  The rendering's end or suspension copies
+ * it back the same way (genX(cmd_buffer_ds_redirect_end)); a resumed
+ * rendering redirects again at its first such draw.  Cost: two copies per
+ * rendering and layer that has such draws.  Load-op clears happened in the
+ * real layer before the copy in; vkCmdClearAttachments after it clear the
+ * temporary.  4-sample attachments: the temporary is a 4-sample image
+ * (its 2W x 2H surface).  Input attachments read the real layer, which
+ * equals the temporary while depth writes are off (the only way a pass may
+ * read the depth attachment it renders to).
+ * ------------------------------------------------------------------------ */
+
+/* A single-level, single-layer depth/stencil image like level @level of
+ * @real, on a temporary BO of @cmd.
+ */
+static struct g4vk_image *
+ds_temp_create(struct g4vk_cmd_buffer *cmd, const struct g4vk_image *real,
+               uint32_t level)
+{
+   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
+   struct g4vk_image *t = vk_zalloc(&cmd->vk.pool->alloc, sizeof(*t), 8,
+                                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (t == NULL ||
+       !g4vk_dynarray_push(&cmd->temp_images, struct g4vk_image *, t)) {
+      if (t != NULL)
+         vk_free(&cmd->vk.pool->alloc, t);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return NULL;
+   }
+   const struct isl_surf_init_info info = {
+      .dim = ISL_SURF_DIM_2D,
+      .format = real->surf.format,
+      .width = u_minify(real->surf.logical_level0_px.width, level),
+      .height = u_minify(real->surf.logical_level0_px.height, level),
+      .depth = 1,
+      .levels = 1,
+      .array_len = 1,
+      .samples = 1,
+      .usage = real->surf.usage,
+      .tiling_flags = 1u << real->surf.tiling,
+   };
+   if (!isl_surf_init_s(&device->physical->isl_dev, &t->surf, &info)) {
+      refuse(cmd, "a depth/stencil temporary ISL cannot lay out");
+      return NULL;
+   }
+   t->bo = g4vk_cmd_buffer_temp_bo(cmd, t->surf.size_B);
+   if (t->bo == NULL)
+      return NULL;
+   t->offset = 0;
+   t->vk.image_type = VK_IMAGE_TYPE_2D;
+   t->vk.format = real->vk.format;
+   t->vk.aspects = real->vk.aspects;
+   t->vk.usage = real->vk.usage;
+   t->vk.samples = real->vk.samples;
+   t->vk.extent = vk_image_mip_level_extent(&real->vk, level);
+   t->vk.extent.depth = 1;
+   t->vk.mip_levels = 1;
+   t->vk.array_layers = 1;
+   return t;
+}
+
+/* Copies the render area of depth layer @layer of @r between the
+ * attachment and @temp (@in: into the temporary).
+ */
+static void
+ds_redirect_copy(struct g4vk_cmd_buffer *cmd, const struct g4vk_rendering *r,
+                 struct g4vk_image *temp, uint32_t layer, bool in)
+{
+   struct g4vk_image *real = r->ds.image;
+   VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+   if (r->has_stencil && vk_format_has_stencil(real->vk.format))
+      aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+   const VkExtent3D ext = vk_image_mip_level_extent(&real->vk, r->ds.level);
+   const int32_t x0 = MAX2(r->area.offset.x, 0);
+   const int32_t y0 = MAX2(r->area.offset.y, 0);
+   const int64_t x1 = MIN2((int64_t)r->area.offset.x + r->area.extent.width,
+                           (int64_t)ext.width);
+   const int64_t y1 = MIN2((int64_t)r->area.offset.y + r->area.extent.height,
+                           (int64_t)ext.height);
+   if (x1 <= x0 || y1 <= y0)
+      return;
+   const VkImageCopy2 region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {
+         .aspectMask = aspects,
+         .mipLevel = in ? r->ds.level : 0,
+         .baseArrayLayer = in ? layer : 0,
+         .layerCount = 1,
+      },
+      .srcOffset = { x0, y0, 0 },
+      .dstSubresource = {
+         .aspectMask = aspects,
+         .mipLevel = in ? 0 : r->ds.level,
+         .baseArrayLayer = in ? 0 : layer,
+         .layerCount = 1,
+      },
+      .dstOffset = { x0, y0, 0 },
+      .extent = { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0), 1 },
+   };
+   /* The rendering so far reaches memory and the sampler sees it. */
+   genX(cmd_buffer_emit_barrier)(cmd);
+   genX(cmd_buffer_copy_image)(cmd, in ? real : temp, in ? temp : real,
+                               &region);
+   genX(cmd_buffer_emit_barrier)(cmd);
+}
+
+/* The depth layer the next application draw renders to (attachment layer
+ * plus layer offset) is redirected if the bound pixel shader computes
+ * depth and the layer or level is not 0 (and not a face of a cube-layout
+ * image, which is reached through tile offsets).  False on failure.
+ */
+static bool
+ds_redirect_begin(struct g4vk_cmd_buffer *cmd)
+{
+   struct g4vk_rendering *r = &cmd->state.rendering;
+   const struct g4vk_shader *fs = cmd->state.fs;
+   if (r->ds.image == NULL || !r->has_depth || fs == NULL ||
+       !(fs->nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) ||
+       unlikely(g4vk_debug & G4VK_DEBUG_XDEPTHLAYER))
+      return true;
+   const uint32_t layer = r->ds.layer + r->layer_offset;
+   if ((r->ds.level == 0 && layer == 0) ||
+       r->ds.image->surf.dim_layout == ISL_DIM_LAYOUT_GFX4_3D ||
+       ds_redirect_temp(r, layer) != NULL)
+      return true;
+   if (r->ds_redirect_count == ARRAY_SIZE(r->ds_redirect)) {
+      /* Not reachable: one layer per view, maxMultiviewViewCount views. */
+      refuse(cmd, "a pixel shader computing depth into more depth layers "
+                  "than views");
+      return false;
+   }
+
+   struct g4vk_image *temp = ds_temp_create(cmd, r->ds.image, r->ds.level);
+   if (temp == NULL)
+      return false;
+   const struct g4vk_rendering saved = *r;
+   ds_redirect_copy(cmd, &saved, temp, layer, true);
+   *r = saved;
+   r->ds_redirect[r->ds_redirect_count].layer = layer;
+   r->ds_redirect[r->ds_redirect_count].temp = temp;
+   r->ds_redirect_count++;
+   cmd->state.fb_emitted = false;
+   cmd->state.dirty |= G4VK_DIRTY_ALL;
+   g4vk_stat_cmd(cmd, ds_redirects, 1);
+   return !vk_command_buffer_has_error(&cmd->vk);
+}
+
+/* ds_redirect_begin for every view of the next application draw. */
+static bool
+ds_redirect_draw(struct g4vk_cmd_buffer *cmd)
+{
+   const struct g4vk_rendering *r = &cmd->state.rendering;
+   const struct g4vk_shader *fs = cmd->state.fs;
+   if (likely(r->ds.image == NULL || !r->has_depth || fs == NULL ||
+              !(fs->nir->info.outputs_written &
+                BITFIELD64_BIT(FRAG_RESULT_DEPTH))))
+      return true;
+   if (r->view_mask == 0)
+      return ds_redirect_begin(cmd);
+   bool ok = true;
+   u_foreach_bit(view, r->view_mask) {
+      set_layer_offset(cmd, view);
+      ok = ok && ds_redirect_begin(cmd);
+   }
+   set_layer_offset(cmd, 0);
+   return ok;
+}
+
+void
+genX(cmd_buffer_ds_redirect_end)(struct g4vk_cmd_buffer *cmd)
+{
+   const struct g4vk_rendering saved = cmd->state.rendering;
+   for (uint32_t i = 0; i < saved.ds_redirect_count; i++) {
+      ds_redirect_copy(cmd, &saved, saved.ds_redirect[i].temp,
+                       saved.ds_redirect[i].layer, false);
+   }
+   cmd->state.rendering = saved;
+   cmd->state.rendering.ds_redirect_count = 0;
+   cmd->state.fb_emitted = false;
+   cmd->state.dirty |= G4VK_DIRTY_ALL;
+}
 /* ------------------------------------------------------------------------
  * Dirty tracking (the early-out of application draws)
  *
@@ -3467,6 +3691,12 @@ genX(cmd_buffer_draw)(struct g4vk_cmd_buffer *cmd,
    if (cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable)
       return;
 
+   /* Computed depth into a depth layer or level other than 0: the layer
+    * through a layer-0 temporary, copied in here (before the draw state).
+    */
+   if (!ds_redirect_draw(cmd))
+      return;
+
    struct app_draw *a = app_draw(cmd);
    uint32_t g = prepare_app_draw(cmd, a);
    if (g == ~0u)
@@ -3525,6 +3755,9 @@ genX(cmd_buffer_draw_indirect)(struct g4vk_cmd_buffer *cmd,
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
+
+   if (!ds_redirect_draw(cmd))
+      return;
 
    struct app_draw *a = app_draw(cmd);
    uint32_t g = prepare_app_draw(cmd, a);

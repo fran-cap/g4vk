@@ -35,4 +35,7 @@ struct g4t_mutation {
 #include "rule_tests.def"
 #undef G4T_RULE_TEST
 
+/* Streams that must stay clean (rules_main.c clean_tests). */
+void g4t_mutate_u16_redirected_layer0(struct g4t_mutation *m);
+
 #endif /* G4T_RULES_H */

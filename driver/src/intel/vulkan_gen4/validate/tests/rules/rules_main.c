@@ -181,6 +181,26 @@ waiver_tests(const struct g4val_spec *spec)
    return fail;
 }
 
+/* STATUS item 16: the direct form (computed depth into a layer or level
+ * other than 0) stays a HANG-class finding, the driver's fallback form (a
+ * layer-0 temporary) is clean.  Returns the number of failed expectations.
+ */
+static unsigned
+u16_fallback_tests(const struct g4val_spec *spec)
+{
+   unsigned fail = 0;
+   const struct g4val_rule_info *ri = g4val_rule_info(G4VAL_RULE_U_16);
+   if (ri == NULL || ri->sev != G4VAL_SEV_HANG || ri->status != G4VAL_STATUS_ACTIVE) {
+      fprintf(stderr, "U-16: not an active HANG rule\n");
+      fail++;
+   }
+   const struct rule_test clean = { "u16_redirected_layer0", NULL,
+                                    g4t_mutate_u16_redirected_layer0, NULL };
+   if (run(spec, &clean) != 0)
+      fail++;
+   return fail;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -218,6 +238,9 @@ main(int argc, char **argv)
       const unsigned wf = waiver_tests(spec);
       printf("%-40s %s\n", "waiver selectors", wf == 0 ? "pass" : "FAIL");
       failed += wf;
+      const unsigned uf = u16_fallback_tests(spec);
+      printf("%-40s %s\n", "U-16 direct HANG, fallback clean", uf == 0 ? "pass" : "FAIL");
+      failed += uf;
    }
    printf("%u passed, %u stub, %u failed\n", passed, stubs, failed);
    g4val_spec_destroy(spec);

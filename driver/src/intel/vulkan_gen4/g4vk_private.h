@@ -879,6 +879,9 @@ struct g4vk_attachment {
    VkResolveModeFlagBits resolve_mode;
 };
 
+/* maxMultiviewViewCount: a redirected depth layer per view. */
+#define G4VK_MAX_DS_REDIRECTS 6
+
 struct g4vk_rendering {
    bool active;
    VkRect2D area;
@@ -909,6 +912,17 @@ struct g4vk_rendering {
     * LOD / Minimum Array Element (computed depth refused: genX_draw.c).
     */
    bool ds_native_select;
+   /* Depth layers (ds.layer + layer offset) that application draws with a
+    * pixel shader computing depth render through a single-level,
+    * single-layer temporary instead (STATUS open item 16; genX_draw.c
+    * ds_redirect_begin): copied in before the first such draw, copied back
+    * when the rendering ends or suspends.  One per view at most.
+    */
+   uint32_t ds_redirect_count;
+   struct {
+      uint32_t layer;
+      struct g4vk_image *temp;
+   } ds_redirect[G4VK_MAX_DS_REDIRECTS];
    /* Sample count of the attachments (1 or 4).  A 4-sample rendering is
     * done at twice the width and height on the 2W x 2H surfaces of its
     * images (g4vk_image.c); width, height, area and every rectangle stay
@@ -1374,6 +1388,10 @@ struct g4vk_cmd_buffer {
     * copies), struct g4vk_bo *, released at reset.
     */
    struct util_dynarray temp_bos;
+   /* Internal images on temporaries (the layer-0 depth temporaries of
+    * genX_draw.c ds_redirect_begin), struct g4vk_image *, freed at reset.
+    */
+   struct util_dynarray temp_images;
 
    /* struct g4vk_segment: empty when the command buffer was never split
     * (one execbuf), else every segment including the first.

@@ -155,6 +155,9 @@
  *   vb_repacks          draws whose vertex bindings of stride 2048 were
  *                       repacked by a CPU job (genX_draw.c "Vertex strides
  *                       above the pitch field")
+ *   ds_redirects        depth layers or levels redirected to a layer-0
+ *                       temporary for a pixel shader computing depth
+ *                       (genX_draw.c "Computed depth into a layer or level")
  */
 #define G4VK_CMD_STATS(X)                                                   \
    X(draws) X(internal_draws) X(state_bytes) X(batch_bytes) X(relocs)       \
@@ -174,7 +177,7 @@
    X(samp_emitted) X(samp_reused) X(samp_shared)                            \
    X(get_programs) X(signature_hits)                                        \
    X(dyn_full) X(dyn_delta) X(dyn_skip)                                     \
-   X(vb_repacks)                                                            \
+   X(vb_repacks) X(ds_redirects)                                            \
    X(draw_ns)
 
 /* Per device:
@@ -271,6 +274,12 @@ extern uint64_t g4vk_debug;
  * a test switch for g4vk_nir_flatten.c (simulator corpus, dEQP).
  */
 #define G4VK_DEBUG_FLATTENCF    (1ull << 32)
+/* Experiment switch (driver/tools/depthlayer): a pixel shader computing
+ * depth into a depth layer or level other than 0 is drawn directly, with
+ * neither the layer-0 temporary nor the refusal.  Reaches the measured
+ * GPU hang; only for the hardware experiment under the watchdog.
+ */
+#define G4VK_DEBUG_XDEPTHLAYER  (1ull << 33)
 /* Vertex bindings of stride 2048: the CPU job checks every repacked
  * attribute against the source buffer and logs the counts.
  */

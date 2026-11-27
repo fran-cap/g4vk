@@ -46,6 +46,7 @@ static const struct debug_control debug_control[] = {
    { "novarylink", G4VK_DEBUG_NOVARYLINK },
    { "novaryflat", G4VK_DEBUG_NOVARYFLAT },
    { "flattencf", G4VK_DEBUG_FLATTENCF },
+   { "xdepthlayer", G4VK_DEBUG_XDEPTHLAYER },
    { "checkrepack", G4VK_DEBUG_CHECKREPACK },
    { NULL, 0 },
 };
