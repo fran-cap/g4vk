@@ -3249,6 +3249,55 @@ Not run on the X200s yet. Every item below is host-verified only.
   sample above repeated with the same counts. Baseline entries unchanged:
   the expected changes on hardware are in `docs/release-1.0.md` section 5
   item 7.
+* Merge with gap-misc, perf-ubopush2 and gap-tex (host-verified only).
+  Sampler entries: gap-tex's fetch class (`G4VK_SAMPLER_USED_FETCH`, now
+  part of `G4VK_SAMPLER_USED_MASK`) is a class like the others in
+  `sampler_entry()`: a fetch or cube-fetch entry shares the key slot of
+  its sampler and counts against the stage's entries, now 96 (16 samplers
+  in 5 classes plus the internal entry: 81). The texture lowering reads
+  the per-sampler key (`samp[]`, `lod[]`) by key slot through
+  `g4vk_tex_key.entry_slot`, which the driver fills from the bind map in
+  its copy of the key before `g4vk_nir_lower_tex_emu()` (the hashed
+  variant key keeps it zero); zero means "index = slot", which the
+  texemu harness relies on. A lowered lookup through an entry of 16 or
+  more is an ordinary sample message and takes patch 0005's header
+  pointer (`ld` and `resinfo` ignore the sampler). Pass order in the FS
+  variant: texture lowering, unnormalized/border/swizzle, flat inputs,
+  clip-distance discard, multisample lowering, zeroed inputs, control-flow
+  flattening. The clip discard is now a demote at the top of the shader
+  (a clipped fragment stays a helper for its quad's derivatives, which
+  the multisample pass doubles at 4x); it reads the inputs before the
+  multisample pass rewrites them, so at 4x the distance is the sample's
+  (the physical pixel). Flattening levels 1 and 2 leave a top-level
+  demote where it is; level 3 (the whole entry point one dispatch loop)
+  defers it to the end of the shader like every demote in a loop, with
+  the same result, since a demoted invocation runs on as a helper either
+  way.
+  No debug bit added. Spilling (patches 0004/0006) with the new shaders:
+  the gap-tex cube lookups do not spill (63x63 `linear_mipmap_linear`
+  1195 SIMD16 instructions, 0 spills; VS integer cube lookups 136 vec4
+  instructions; at most 0.12 s per case under the no-op shim, 64 cases
+  of the filtering/shadow/gather/VS cube groups, no crash or timeout); the
+  7 W4 graphicsfuzz cases 4.6 to 6.8 s per test, `cov-global` 3902
+  instructions as before; the flattened gf-/cf- corpus tests pass in
+  g4sim. `perfvfy samplers` extended: 14 filtering samplers with 2D, 1D
+  and native cube images, 6 of them with a 7x7 (2D-array, lowered) cube,
+  and two compare samplers (LESS, GREATER) with a depth 2D array and a
+  depth cube (per-texel compares through fetch-class entries), 57
+  lookups: lavapipe 0 of 64 pixels wrong in the FS and the VS; under the
+  shim both pipelines build and submit (FS SIMD16 3891 instructions, 0
+  spills, 151 sends; `add(1) m2.3 g0.3 0x100` before the lookups of the
+  high entries). Gate on the merged tree (g4vk-4868f467c466): zero
+  warnings in vulkan_gen4; simtest PASS, 943 results; shim-gate PASS
+  (smoke set; and gap-tex's texture groups at 1/8); texemu `--baseline`
+  (4 slices) plain 362 Pass, `emu` 362, `soft` 362, lost 0; dEQP sampler
+  groups under the shim as before the merge (24420 cases, no crash, no
+  timeout, no sampler refusal); g4val quick tier CLEAN in modes A/B/E/N
+  (309 workloads, 32871 dEQP cases, 0 findings above WARN outside the
+  waivers, 0 crashes or timeouts, A/B DATA 6 EQUAL 302, A/N DATA 5 EQUAL
+  303, `glsl-2` A/A2 unstable as before). The committed tree differs from
+  the gated one by one code comment (`g4vk_nir_lower_fs_clip_discard`),
+  rebuilt with zero warnings (g4vk-a5476dcff187).
 
 ## Cube maps as 2D arrays (host-verified only)
 

@@ -161,8 +161,9 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 - 4: unchanged, route documented (internal sampler of `texelFetch` /
   `textureSize` not needed by the PRM; more than 16 states need the header
   Sampler State Pointer, an elk patch). Lifted in gap-rest2 (host-verified
-  only): up to 64 entries per stage, entries from 16 on through the header
-  pointer (elk patch 0005).
+  only): up to 96 entries per stage (with the fetch classes of the cube
+  work: 81 at most), entries from 16 on through the header pointer (elk
+  patch 0005).
 - 5: the CURBE bound is at most 19 of 32 units within the claimed limits
   (unreachable). The VUE bound was reachable (16 varyings, clip distances
   and the edge flag: 6 URB units against a maximum of 5). Raising the
@@ -197,7 +198,7 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 | STATUS 17 (mask-stack depth) | row M, 7 | driver | open |
 | STATUS 7 and row O (cube-layout views, block-texel cube faces) | 2 entries plus hidden gap 2, 6 | driver | texture work |
 | STATUS 12 (stride 2048) | hidden gap 1 | driver, or a ruling | open |
-| Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | gap-rest: 4 documented, 5 CURBE part proved unreachable; the VUE part: open item 20 (hw-int9), closed in gap-rest2 (FS discard plus elk patch 0008, host-verified only). gap-rest2: 4 lifted (up to 64 SAMPLER_STATE entries per stage, elk patch 0005, host-verified only) |
+| Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | gap-rest: 4 documented, 5 CURBE part proved unreachable; the VUE part: open item 20 (hw-int9), closed in gap-rest2 (FS discard plus elk patch 0008, host-verified only). gap-rest2: 4 lifted (up to 96 SAMPLER_STATE entries per stage, elk patch 0005, host-verified only) |
 | Rows H, J | 382 | waiver with the source evidence above; CTS reports are the owner's to file | gap-rest: `driver/ci/g4vk-gm45-waivers.txt` (W-H1..W-H7, W-J); CTS reports owner |
 | Rows P, Q | 2 | waiver | gap-rest: W-P, W-Q (Q confirmed on the X200s with the bundled loader, hw-int9) |
 | Row Q | 1 | CTS run with the bundled loader | done (hw-int9): passes with `X200_BUNDLED_LOADER=1` |
@@ -269,7 +270,9 @@ are not built.
      and pass; then `name=dEQP-VK\.graphicsfuzz\..*` for regressions.
      Hang risk: low (spill and fill code, scratch as before).
    - `driver/tools/perfvfy samplers` (expected: 0 pixels wrong in the FS
-     and the VS), `name=dEQP-VK\.binding_model\..*@1/8`,
+     and the VS; 57 lookups, among them a native and an NPOT cube and
+     depth 2D-array and cube compares through fetch-class entries above
+     15), `name=dEQP-VK\.binding_model\..*@1/8`,
      `name=dEQP-VK\.pipeline\.monolithic\.sampler\..*@1/4`,
      `name=dEQP-VK\.texture\..*@1/8`: no new failures. Risk: a wrong
      SAMPLER_STATE for entries 16 and above (wrong pixels), no hang

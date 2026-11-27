@@ -1634,7 +1634,15 @@ g4vk_nir_lower_fs_clip_discard(nir_shader *nir, uint8_t mask)
       nir_def *out = nir_flt_imm(&b, d, 0.0);
       cond = cond != NULL ? nir_ior(&b, cond, out) : out;
    }
-   nir_discard_if(&b, cond);
+   /* A demote, not a terminate: a clipped fragment stays a helper for the
+    * derivatives of its quad, as a pixel outside a geometrically clipped
+    * primitive is.  At the top of the shader, outside all control flow:
+    * before the multisample pass (the distance read is the sample's, the
+    * physical pixel of the 4x surface) and the control-flow flattening
+    * (which defers it to the end of the shader at level 3, the same
+    * result for a demote).
+    */
+   nir_demote_if(&b, cond);
    nir->info.fs.uses_discard = true;
    nir_progress(true, impl, nir_metadata_control_flow);
    return true;
