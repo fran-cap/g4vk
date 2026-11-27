@@ -2140,38 +2140,58 @@ crossing face edges. That is a known limit; no CTS case does it.
 
 ### Cost (elk, SIMD16 FS, from `INTEL_DEBUG=fs` under the shim; whole CTS shaders)
 
-Native POT cube (`texture.filtering.cube.formats.*`, 64x64): not lowered,
-so the code is the same as before. The only difference is that the shader
-is keyed (`G4VK_SHADER_TEX_EMU`).
+Native POT cube: not lowered, so the code is the same as before. The only
+difference is that the shader is keyed (`G4VK_SHADER_TEX_EMU`).
+
+Measured on g4vk-764ed370a2c1 (`INTEL_DEBUG=vs,fs` under the no-op shim).
 
 | Lookup | FS instructions | sends |
 |---|---|---|
-| shadow cube, `linear_mipmap_linear`, D24 (PCF, 2 x 4 `ld`) | 1043 | 29 |
-| shadow 2D array, `linear_mipmap_linear`, D24 (PCF) | 440 | 20 |
+| native POT cube, `filtering.cube.formats.r8g8b8a8_unorm.linear.seamless` (one hardware `sample`) | 36 | 5 |
+| native POT cube, `filtering.cube.sizes.64x64.linear.seamless` | 36 | 5 |
+| NPOT cube (2D array), `sizes.63x63.linear.seamless`: whole shader, interior and edge paths | 698 | 20 |
+| NPOT cube (2D array), `sizes.63x63.linear_mipmap_linear.seamless` | 1198 | 29 |
+| shadow cube, `linear_mipmap_linear`, D24 (PCF, 2 x 4 `ld`) | 1038 | 29 |
+| shadow 2D array, `linear_mipmap_linear`, D24 (PCF) | 435 | 20 |
 | gather, cube rgba8 (native, 4 `sample_l` by direction) | 596 | 15 |
 | gather, cube depth32f (2D array, 4 `ld`) | 485 | 14 |
 | `textureQueryLod`, cube | 155 | 9 |
 | VS: `textureLod` isamplerCube (NEAREST level, `ld`) | 104 (VS) | 9 |
 
-The PCF and gather shaders compile without spills. The deepest IF nesting
+The NPOT shader runs one of two paths per pixel. Interior pixels run one
+`sample_l` on the face layer plus the face, coordinate and LOD arithmetic.
+Pixels whose footprint touches an edge skip that `sample_l` and run the IF
+branch instead: 4 `ld` per level and the remap. The static counts above
+include both paths. The sends of the FS program, counted per branch in the
+disassembly:
+
+| Case | every pixel | interior branch | edge branch (with its nested IF) |
+|---|---|---|---|
+| `63x63.linear` | 10 | 1 | 9 (4 + 5) |
+| `63x63.linear_mipmap_linear` | 10 | 1 | 18 (8 + 10) |
+
+"Every pixel" includes the size and level queries and the framebuffer
+write. Static counts do not give per-path cycles; those need the X200s.
+
+The PCF, gather and NPOT shaders compile without spills. The deepest IF nesting
 the lowering adds is 2: the edge branch, plus the out-of-face remap inside
 the footprint.
 
 ### Host evidence
 
 Baseline entries (`texemu.sh --baseline`: the 364 entries of rows A-G and
-O), at commit time:
+O), `/out/texemu/base-3`, harness sources 97619ace5e47, in four slices:
 
 | Mode | Pass | Other |
 |---|---|---|
 | plain lavapipe | 362 | 2 NotSupported (row O) |
-| `emu` | 359 | 2 Flake, 1 Crash |
-| `soft` | 358 | 3 Flake, 1 Crash |
+| `emu` | 362 | 2 NotSupported; lost 0 |
+| `soft` | 362 | 2 NotSupported; lost 0 |
 
-The Flake and Crash cases (6 distinct) all passed when rerun one at a time
-in both modes. They are resource limits of two parallel harness jobs under
-the 4 GiB cap, not lowering results. So every targeted entry that lavapipe
-passes, passes lowered.
+Every targeted entry that lavapipe passes also passes lowered. An earlier
+run with one large slice had 3-4 crashes or flakes per lowered mode. Those
+cases passed when rerun alone: they were resource limits of two harness
+jobs under the 4 GiB cap.
 
 Expected to turn into Pass on the X200s (the baseline entries stay until
 then):
@@ -2192,7 +2212,50 @@ block-texel cube view of a compressed image has 6 layers, and the
 block-texel surface path takes one. Route: one surface per face, or the
 CPU-decoded copy that BC6H/BC7 use.
 
-Default sets of the harness (shadow, gather, texture_functions cube/shadow, filtering.cube, mipmap.cube, cube image views, texturequerylod, explicit_lod): not yet run to the end at this commit (cut off); see the later entries of this section.
+Default sets of the harness (`/out/texemu/full-3`, harness sources
+97619ace5e47, sampled as in `texemu.sh`), cases that lavapipe passes and
+what the lowered modes did with them:
+
+| Set | plain Pass | emu | soft |
+|---|---|---|---|
+| `shadow` (cube, 2D/1D array) | 134 | 134, lost 0 | 134, lost 0 |
+| `gather` | 189 | 189, lost 0 | not run |
+| `functions` (cube, shadow) | 187 | 187, lost 0 | not run |
+| `filtering_cube` | 179 | 179, lost 0 | 179, lost 0 |
+| `mipmap_cube` | 97 | 97, lost 0 | 97, lost 0 |
+| `image_view` (cube views) | 38 | 38, lost 0 | not run |
+| `query_lod` | 190 | 190, lost 0 | not run |
+| `explicit_lod` (NPOT REPEAT) | 103 | 103, lost 0 | not run |
+
+The "emu" and "soft" cells count the passing cases, plus the ones that fail
+only because they are `not g4vk` (listed, not counted): 55 non-seamless
+cube cases, 20 non-seamless shadow cube cases, 74 sparse gathers, 15
+sparse or `*Clamp` texture functions and 1 `image_view_min_lod` case.
+g4vk reports all of those NotSupported. `soft` runs only on the sets with
+a filtered cube path.
+
+The first full run found one real error. `textureGatherOffsets` with
+explicit offsets added the footprint corner on top of the offset. In the
+driver that code is not reached: elk splits explicit offsets first. It is
+fixed anyway, and every `graphics.offsets` case now passes.
+
+The same gates found a second error, in the driver. The texture lowering
+emitted flrp after flrp had been lowered, and the Gen4 vec4 backend
+asserts on LRP. This hit vertex shaders with a filtered cube lookup:
+binding_model `*.vertex*.cube*`, 16 cases, which crashed in the validate
+tier. It is fixed by lowering flrp after the pass.
+
+Gates on g4vk-764ed370a2c1, each built in the same container run, with
+the driver hash checked:
+- zero warnings in `vulkan_gen4`;
+- validate quick tier, in three chunks: CLEAN, no crashes, differential
+  DATA only;
+- simtest: PASS;
+- shim-gate (`texture.shadow`, `texture.filtering.cube`,
+  `texture.mipmap.cubemap`, `texture.explicit_lod`,
+  `glsl.texture_gather`, `glsl.texture_functions`,
+  `pipeline.monolithic.image_view`, `binding_model.shader_access`,
+  fraction 8): PASS.
 
 ### Not proven without hardware
 
@@ -2221,6 +2284,7 @@ Under an hour; `hw-group.sh` groups with `BASELINE=` the current baseline:
 | `npot2d` | `dEQP-VK\.texture\.explicit_lod\.2d\..*` | 10 Pass |
 | `querylod` | `dEQP-VK\.glsl\.texture_functions\.query\.texturequerylod\..*` | no new failure |
 | `cubeviews` | `dEQP-VK\.pipeline\.monolithic\.image_view\.view_type\.cube.*@10` | no new failure |
+| `bindvscube` | `dEQP-VK\.binding_model\.shader_access\.primary_cmd_buf\..*vertex.*\.cube.*` | no new failure (VS cube lookups after the flrp lowering) |
 
 Hang risks and fences:
 
