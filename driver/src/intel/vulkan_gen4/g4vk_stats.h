@@ -157,6 +157,9 @@
  *                       ran every group
  *   ubo_pushes          UBO ranges recorded for a copy into CURBE at submit
  *                       time (genX_draw.c "UBO range push")
+ *   curbe_mru_hits      CURBEs not written because an earlier copy of the
+ *                       same epoch has the same contents (emit_curbe; counted
+ *                       in neither emit_curbe nor skip_curbe)
  */
 #define G4VK_CMD_STATS(X)                                                   \
    X(draws) X(internal_draws) X(state_bytes) X(batch_bytes) X(relocs)       \
@@ -176,7 +179,7 @@
    X(samp_emitted) X(samp_reused) X(samp_shared)                            \
    X(get_programs) X(signature_hits)                                        \
    X(dyn_full) X(dyn_delta) X(dyn_skip)                                     \
-   X(ubo_pushes)                                                            \
+   X(ubo_pushes) X(curbe_mru_hits)                                          \
    X(draw_ns)
 
 /* Per device:

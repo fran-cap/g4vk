@@ -1578,6 +1578,24 @@ struct ubo_push_src {
    uint32_t gen;
 };
 
+/* The tag of @s at its place in @curbe_map: what makes two CURBEs with a
+ * pushed range equal for the draw state cache (the copy is the same bytes
+ * when the source and sizes are, "UBO range push").
+ */
+static inline void
+write_ubo_tag(uint32_t *curbe_map, const struct ubo_push_src *s)
+{
+   uint32_t *tag = curbe_map + s->dw;
+   tag[0] = UBO_PUSH_TAG;
+   tag[1] = (uint32_t)(uintptr_t)s->bo;
+   tag[2] = (uint32_t)((uint64_t)(uintptr_t)s->bo >> 32);
+   tag[3] = (uint32_t)s->offset;
+   tag[4] = (uint32_t)(s->offset >> 32);
+   tag[5] = s->copy;
+   tag[6] = s->len;
+   tag[7] = UBO_PUSH_TAG;
+}
+
 /* The pushed ranges of @pd (stage area at CURBE dword @stage_dw): the tag
  * of each copied range in @curbe_map, its source in @src[*@n].  The
  * descriptor is the one the variant was chosen for (G4VK_DIRTY_DESC runs
@@ -1643,16 +1661,7 @@ fill_ubo_push(const struct draw_state *ds, const struct g4vk_shader *shader,
       uint32_t gen;
       if (!g4vk_buffer_ubo_pushable(buffer, &gen))
          gen = ~gen;   /* an alias since the variant was chosen: re-check */
-      uint32_t *tag = curbe_map + dw;
-      tag[0] = UBO_PUSH_TAG;
-      tag[1] = (uint32_t)(uintptr_t)buffer->bo;
-      tag[2] = (uint32_t)((uint64_t)(uintptr_t)buffer->bo >> 32);
-      tag[3] = (uint32_t)src_off;
-      tag[4] = (uint32_t)(src_off >> 32);
-      tag[5] = (uint32_t)copy;
-      tag[6] = len;
-      tag[7] = UBO_PUSH_TAG;
-      src[(*n)++] = (struct ubo_push_src) {
+      src[*n] = (struct ubo_push_src) {
          .dw = dw,
          .len = len,
          .copy = (uint32_t)copy,
@@ -1661,6 +1670,7 @@ fill_ubo_push(const struct draw_state *ds, const struct g4vk_shader *shader,
          .mem = buffer->mem,
          .gen = gen,
       };
+      write_ubo_tag(curbe_map, &src[(*n)++]);
    }
 }
 
@@ -1743,6 +1753,28 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    if (unlikely(cmd->state.dirty_check))
       dirty_check_failed("CURBE");
 
+   /* An earlier copy of this epoch with the same contents: the parameters
+    * and clip planes are its bytes, and pushed ranges are equal tags, i.e.
+    * the same source bytes copied once at this segment's submit (the epoch
+    * is one segment and one state BO, so that copy precedes this draw's
+    * execution as the first draw's own did; "UBO range push").
+    */
+   const uint64_t epoch = cmd->state.bind_cache.epoch;
+   for (uint32_t i = 0; ndw > 0 && i < G4VK_CURBE_MRU; i++) {
+      if (e->curbe_mru[i].epoch == epoch &&
+          e->curbe_mru[i].len == curbe->total &&
+          memcmp(e->curbe_mru[i].data, curbe_map, ndw * 4) == 0) {
+         u->curbe = e->curbe_mru[i].offset;
+         memcpy(e->curbe_data, curbe_map, ndw * 4);
+         e->curbe_len = curbe->total;
+         e->curbe = u->curbe;
+         e->valid |= G4VK_EMIT_CURBE;
+         u->curbe_changed = true;
+         g4vk_stat_cmd(cmd, curbe_mru_hits, 1);
+         return true;
+      }
+   }
+
    uint32_t *dst = g4vk_cmd_buffer_state_alloc(cmd, ndw * 4, 64, &u->curbe);
    if (dst == NULL)
       return false;
@@ -1755,6 +1787,12 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    e->valid |= G4VK_EMIT_CURBE;
    u->curbe_changed = true;
    g4vk_stat_cmd(cmd, emit_curbe, 1);
+   /* The allocation may have switched the state BO (a new epoch). */
+   const uint32_t slot = e->curbe_mru_next++ % G4VK_CURBE_MRU;
+   e->curbe_mru[slot].epoch = cmd->state.bind_cache.epoch;
+   e->curbe_mru[slot].offset = u->curbe;
+   e->curbe_mru[slot].len = curbe->total;
+   memcpy(e->curbe_mru[slot].data, curbe_map, ndw * 4);
    return true;
 }
 
@@ -2527,6 +2565,7 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
 
    if (g & (G_UNITS | G_CLAMP))
       compute_derived(ds, &c->p, &c->d);
+
    if (((g & G_UNITS) &&
         !emit_units(cmd, ds, &c->p, &c->urb, &c->curbe, &c->b, &c->d, u)) ||
        ((g & G_CURBE) && !emit_curbe(cmd, ds, &c->p, &c->curbe, &c->b, u)) ||

@@ -1136,6 +1136,8 @@ struct g4vk_ubo_push {
 #define G4VK_EMIT_VP          (1u << 2)
 #define G4VK_EMIT_UNITS       (1u << 3)
 #define G4VK_EMIT_CURBE       (1u << 4)
+/* Earlier CURBE contents kept for reuse (g4vk_gfx_emitted::curbe_mru). */
+#define G4VK_CURBE_MRU        4
 #define G4VK_EMIT_CC_COLOR    (1u << 5)
 #define G4VK_EMIT_BIAS_CLAMP  (1u << 6)
 #define G4VK_EMIT_VE          (1u << 7)
@@ -1187,6 +1189,18 @@ struct g4vk_gfx_emitted {
    /* Last CURBE contents, curbe_len units of 16 dwords (G4VK_EMIT_CURBE). */
    uint32_t curbe, curbe_len;
    uint32_t curbe_data[32 * 16];
+   /* Earlier CURBE contents of this epoch (genX_draw.c emit_curbe): a
+    * draw whose contents equal one of them points CONSTANT_BUFFER at it
+    * instead of writing a new copy.  Valid while epoch equals
+    * bind_cache.epoch (g4vk_cmd_buffer_invalidate_gfx: one state BO, one
+    * execbuf); round-robin replacement.
+    */
+   struct {
+      uint64_t epoch;                 /* 0: never filled */
+      uint32_t offset, len;
+      uint32_t data[32 * 16];
+   } curbe_mru[G4VK_CURBE_MRU];
+   uint32_t curbe_mru_next;
    float blend_constants[4];        /* G4VK_EMIT_CC_COLOR */
    float bias_clamp;                /* G4VK_EMIT_BIAS_CLAMP */
    /* Packed 3DSTATE_VERTEX_ELEMENTS: header + 2 dwords per element, up to
