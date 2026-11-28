@@ -1,6 +1,7 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2006-2022 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: elk elk_fs_thread_payload.cpp.
  *
  * Owner: P5 (shared functions, payload, replay).  Replay of one capture
  * (tier 1, design 7.3) and the subcommands "g4sim replay" and "g4sim cmp".

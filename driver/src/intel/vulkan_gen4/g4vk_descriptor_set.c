@@ -1,6 +1,8 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2015 Intel Corporation
+ * Copyright © 2019 Red Hat.
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: hasvk anv_descriptor_set.c; lavapipe lvp_descriptor_set.c.
  *
  * Descriptor set layouts, pools, sets and updates, kept entirely on the
  * CPU: a set is an array of typed slots holding object pointers.  How the
@@ -8,11 +10,9 @@
  * decided with the first pipeline that reads them (M3+).
  *
  * Immutable samplers are stored as pointers; M3 has to copy their state
- * when it packs SAMPLER_STATE.
- */
+ * when it packs SAMPLER_STATE. */
 
 #include "g4vk_private.h"
-
 #include "util/mesa-blake3.h"
 #include "util/u_atomic.h"
 #include "vk_alloc.h"

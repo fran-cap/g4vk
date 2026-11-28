@@ -1,6 +1,7 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2018 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: crocus crocus_blt.c.
  *
  * Transfer commands on the BLT commands of the render ring, as crocus does
  * on Gen4/5 (crocus_blt.c): XY_SRC_COPY_BLT for copies, XY_COLOR_BLT for
@@ -26,8 +27,7 @@
  *
  * Buffers are linear surfaces.  Whatever cannot be expressed puts the
  * command buffer in the error state with VK_ERROR_FEATURE_NOT_PRESENT
- * (listed in STATUS.md).
- */
+ * (listed in STATUS.md). */
 
 #include <string.h>
 

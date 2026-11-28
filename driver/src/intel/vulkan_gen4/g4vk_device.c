@@ -1,6 +1,7 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: hasvk anv_device.c.
  *
  * Instance, physical device and device objects for the Gen4.5 driver.
  *
@@ -8,8 +9,7 @@
  * and the common Vulkan runtime (vk_instance / vk_physical_device /
  * vk_device / vk_queue).  The values reported here are the M1 claims listed
  * in driver/STATUS.md; the numbers come from
- * docs/research/02-hardware-vs-vulkan-1.1-gap.md.
- */
+ * docs/research/02-hardware-vs-vulkan-1.1-gap.md. */
 
 #include <errno.h>
 #include <fcntl.h>

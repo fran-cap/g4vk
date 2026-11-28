@@ -1,11 +1,11 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: hasvk anv_device.c.
  *
  * VkDeviceMemory (one GEM BO per allocation), VkBuffer and VkBufferView.
  * The objects themselves come from the common runtime (vk_device_memory,
- * vk_buffer, vk_buffer_view).
- */
+ * vk_buffer, vk_buffer_view). */
 
 #include "g4vk_private.h"
 

@@ -1,6 +1,7 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2017 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: crocus crocus_program.c.
  *
  * The programs of a draw: the state-dependent parts of the VS and FS
  * variant keys (texture swizzles and emulation bits, depth/stencil, render

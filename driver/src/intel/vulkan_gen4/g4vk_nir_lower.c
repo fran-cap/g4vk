@@ -1,6 +1,8 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2015 Intel Corporation
+ * Copyright © 2019 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: hasvk anv_nir_apply_pipeline_layout.c, anv_nir_compute_push_layout.c.
  *
  * Descriptor and push-constant lowering at shader creation (shape after
  * hasvk's anv_nir_apply_pipeline_layout() and anv_nir_compute_push_layout(),
@@ -41,8 +43,7 @@
  * images, dynamically indexed image/sampler arrays (the matching features
  * are not claimed).  textureGather, textureQueryLod, cube lookups, shadow
  * compares on cube or array textures and integer textureLod/Grad in the VS
- * are emulated per variant (g4vk_nir_tex.c; see lower_tex).
- */
+ * are emulated per variant (g4vk_nir_tex.c; see lower_tex). */
 
 #include "g4vk_private.h"
 
@@ -58,8 +59,7 @@ struct lower_state {
    bool uses_view_index;
    /* Phase 0 lowers textures and images, phase 1 everything else, so that
     * texture surfaces come first in the binding table (elk's sampler key
-    * covers indices below ELK_MAX_SAMPLERS).
-    */
+    * covers indices below ELK_MAX_SAMPLERS). */
    unsigned phase;
 };
 

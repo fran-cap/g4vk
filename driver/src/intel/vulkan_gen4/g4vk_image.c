@@ -1,6 +1,8 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2015 Intel Corporation
+ * Copyright © 2017 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: hasvk anv_image.c; crocus crocus_resource.c.
  *
  * VkImage and VkImageView objects, laid out by ISL for Gen4.5: creation,
  * memory requirements, binding and the linear subresource layout.
@@ -16,8 +18,7 @@
  *
  * Tiling follows crocus on Gen4/5 (crocus_resource.c): colour surfaces are
  * linear or X-tiled, depth/stencil is Y-tiled (isl_gfx4.c enforces it),
- * stencil is packed with depth.
- */
+ * stencil is packed with depth. */
 
 #include "g4vk_private.h"
 
@@ -46,8 +47,7 @@ vk_to_isl_surf_dim(VkImageType type)
 /* Whether @image (laid out from @info) is a block-compressed image that can
  * have block-texel views, and a level or layer of it starts at an X/Y
  * offset inside its tile that SURFACE_STATE cannot express (X Offset in
- * units of 4 texels, Y Offset in units of 2 rows).
- */
+ * units of 4 texels, Y Offset in units of 2 rows). */
 static bool
 block_texel_needs_linear(const struct g4vk_image *image,
                          const struct isl_surf_init_info *info)

@@ -1,6 +1,8 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2015 Intel Corporation
+ * Copyright © 2017 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: hasvk anv_batch_chain.c; crocus crocus_batch.c.
  *
  * Queue submission: DRM_IOCTL_I915_GEM_EXECBUFFER2 on the render ring with
  * the device's GEM context, relocations (no softpin: one global GTT shared
@@ -42,8 +44,7 @@
  * passes its BO and invalidated after a failed one.  When every relocation
  * of an execbuf already holds its target's last reported placement, the
  * execbuf carries I915_EXEC_NO_RELOC (execbuf_submit); the relocation lists
- * are passed complete either way.
- */
+ * are passed complete either way. */
 
 #include "g4vk_private.h"
 
@@ -63,8 +64,7 @@
 
 /* struct g4vk_execbuf lives in the queue (g4vk_private.h): its arrays keep
  * their storage from one execbuf and one submission to the next, so a
- * steady state allocates nothing here.
- */
+ * steady state allocates nothing here. */
 static void
 execbuf_reset(struct g4vk_execbuf *eb, struct g4vk_device *device)
 {

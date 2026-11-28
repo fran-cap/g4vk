@@ -1,6 +1,7 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2019 Red Hat.
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: lavapipe lvp_pipeline.c, lvp_image.c.
  *
  * Compute on the CPU (docs/design/m5b-cpu-compute-storage-msaa.md, section
  * 1): Gen4 has no compute pipeline, so compute shaders run in an llvmpipe
@@ -27,8 +28,7 @@
  * - A dispatch is a CPU job (G4VK_HOST_OP_CPU_JOB, g4vk_cmd_buffer.c): it
  *   runs at submit time after every GPU command recorded before it has
  *   executed, and before anything recorded after it is submitted.
- *   llvmpipe's launch_grid returns when the grid has run.
- */
+ *   llvmpipe's launch_grid returns when the grid has run. */
 
 #include "g4vk_private.h"
 
