@@ -252,7 +252,24 @@ Consequences a reader should know:
 
 ## Licence
 
-MIT, as Mesa; see [`LICENSE`](LICENSE). Test data taken from the Vulkan
-CTS (Apache-2.0) and three benchmark shaders modelled on vkmark
-(LGPL-2.1-or-later) keep their own licences; [`NOTICE.md`](NOTICE.md)
-lists them by path.
+MIT, as Mesa; see [`LICENSE`](LICENSE) (copyright "Yes_We_Vul-can_x200
+contributors"). Two groups of files keep the licence of their source,
+and none of them is part of the driver library:
+
+- simulator test inputs derived from the Vulkan CTS: 21 GraphicsFuzz
+  shader tests and two draw captures, Apache-2.0, each with the copyright
+  notice of its CTS source;
+- six files of the `g4bench` benchmark tool (three shaders derived from
+  vkmark and their SPIR-V arrays), LGPL-2.1-or-later, Copyright © 2017
+  Collabora Ltd.
+
+[`NOTICE.md`](NOTICE.md) lists them by path; the licence texts are in
+[`LICENSES/`](LICENSES/). Upstream reports and patches that could come
+out of this work are listed for the owner in
+[`docs/upstream-candidates.md`](docs/upstream-candidates.md); nothing has
+been submitted.
+
+No binaries are published: the driver is built from source with the
+toolchain in this repository (section "Build" above,
+[`docs/toolchain.md`](docs/toolchain.md)), and installed from the
+resulting tarball ([`docs/install.md`](docs/install.md)).

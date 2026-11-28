@@ -1,4 +1,4 @@
-# Installing g4vk from a release tarball
+# Installing g4vk from a tarball built from source
 
 For a ThinkPad X200-family machine with the Intel GM45 (PCI 8086:2a42)
 running Ubuntu or Lubuntu 22.04. This page documents what the existing
@@ -61,7 +61,8 @@ and have to be copied next to it.
 
 ## Get the files
 
-There is no published download. The tarball is built on a build host
+No binaries are published (owner's decision, 2026-11-28): the driver is
+built from source, and there is no download. The tarball is built on a build host
 (`docs/toolchain.md`: `.\toolchain\run.ps1 -Action mesa-release`, output
 in `artifacts\`); the two scripts come from `scripts/` of the same commit.
 Copy all three into one directory on the laptop, for example:
@@ -237,9 +238,11 @@ no service, no kernel module, no loader configuration.
 
 ## Open
 
-- No distribution package (`.deb`), no PPA, no signed release artefact,
-  no checksum file next to the tarball, no download location: a user
-  needs a build host or a copy of its `artifacts\` output.
+- No binaries are published (decided for now): no distribution package
+  (`.deb`), no PPA, no signed release artefact, no checksum file next to
+  the tarball, no download location. A user builds from source on a
+  build host (or gets a copy of its `artifacts\` output). The items below
+  matter only if binaries are published later.
 - The tarball does not contain `x200-install.sh` and `x200-env.sh`; a
   release has to ship them beside it or pack them in.
 - The tarball is a whole Mesa build (crocus, llvmpipe, hasvk, lavapipe,

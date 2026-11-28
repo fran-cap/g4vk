@@ -44,7 +44,8 @@ routine follows one. The patches change Mesa files directly.
   `src/gallium/drivers/llvmpipe`, `src/intel/tools`).
 - Compatibility: same licence.
 
-A binary release contains a complete Mesa build (the other drivers of that
+No binaries are published (owner's decision, 2026-11-28); the driver is
+built from source. Should that change: a binary release contains a complete Mesa build (the other drivers of that
 build, and the libraries they link); Mesa's own licence notices apply to
 it and have to ship with it.
 
