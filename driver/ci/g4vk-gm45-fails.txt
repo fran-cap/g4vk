@@ -45,6 +45,10 @@
 # patch 0009 routes the long jumps through an add to IP, the refusal is
 # gone and the six are expected to pass; kept here until the X200s
 # confirms them.
+# Removed 2026-11-27 (hw-int15, g4vk-696e564aaff0, gap-bigkernel round,
+# STATUS.md "Long jumps (gap-bigkernel)"): the six graphicsfuzz.spv-*
+# entries (pass on the X200s, about 31 to 45 s each, no GPU hang). Every
+# entry left is also in g4vk-gm45-waivers.txt.
 # Removed 2026-11-27 (hw-int14, g4vk-a1e787fb043e, gap-tex2 round with
 # the weight rounding of 2ab30e4, STATUS.md "Gap closure (gap-tex2)"): the
 # 10 texture.explicit_lod.2d.sizes.*_repeat entries (row G) and the 2
@@ -179,12 +183,6 @@ dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.noubo.nosbo.nosampl
 dEQP-VK.binding_model.descriptorset_random.sets4.unifindexed.noubo.nosbo.nosampledimg.outimgonly.noiub.uab.frag.noia.0,Fail
 dEQP-VK.glsl.crash_test.divbyzero_vert,Fail
 dEQP-VK.glsl.logical_copy.initialized_struct,Fail
-dEQP-VK.graphicsfuzz.spv-access-chains,Fail
-dEQP-VK.graphicsfuzz.spv-copy-object,Fail
-dEQP-VK.graphicsfuzz.spv-dead-break-and-unroll,Fail
-dEQP-VK.graphicsfuzz.spv-stable-maze-flatten-copy-composite,Fail
-dEQP-VK.graphicsfuzz.spv-stable-maze-O-dead-code,Fail
-dEQP-VK.graphicsfuzz.spv-stable-maze-O-memory-accesses,Fail
 dEQP-VK.image.depth_stencil_descriptor.depth_attachment_stencil_read_only_optimal.d24_unorm_s8_uint.depth_rw_stencil_att_sampled,Fail
 dEQP-VK.image.depth_stencil_descriptor.depth_attachment_stencil_read_only_optimal.d24_unorm_s8_uint.depth_rw_stencil_sampled,Fail
 dEQP-VK.image.depth_stencil_descriptor.depth_read_only_optimal.d16_unorm.depth_att_sampled_stencil_none,Fail

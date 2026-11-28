@@ -862,7 +862,7 @@ requirements), with the planned route. Closed items keep their number.
     range or reaches the target through an intermediate jump; the bound could be
     16-byte units if G4X code is never compacted (these kernels are 16
     bytes per instruction).
-    **Fixed on the host in gap-bigkernel (host-verified only; section
+    **Fixed on the host in gap-bigkernel (section
     "Long jumps (gap-bigkernel)"):** cause proven from the generated code:
     in each of the six kernels the outer loop's `while` jumps 40712 units
     back (42840 in the two `maze-O` ones, which also have an `else` 34302
@@ -874,8 +874,14 @@ requirements), with the planned route. Closed items keep their number.
     ip imm` after the instruction; the size bound is gone, replaced by a
     check of every jump of every VS/FS kernel against its structural
     target. In g4sim against lavapipe the 13 fragment shaders of the six
-    cases fail before (NO_EOT) and pass after. Stays open until the X200s
-    draws them (hardware list in that section).
+    cases fail before (NO_EOT) and pass after.
+    **Closed: verified on the X200s (hw-int15, g4vk-696e564aaff0):** the
+    six pass, one case per process under the lockup watchdog with the
+    rcs0 heartbeat at its default (2500 ms): 30.8 to 31.0 s per case
+    (`spv-stable-maze-flatten-copy-composite`, three shaders, 45.4 s), no
+    GPU hang, error state clear. The add to IP is taken from inside an FS
+    loop and on an `else` as on the SPF kernels. Removed from the
+    baseline (row N closed).
 
 ## Verification at M1
 
@@ -3543,7 +3549,7 @@ The deferred submit mode (every device since timeline semaphores) moved
 no number: vkcube, vkmark 276, g4bench and Quake3e are within 1 % of the
 build before the round.
 
-## Long jumps (gap-bigkernel; host-verified only): open item 22
+## Long jumps (gap-bigkernel; verified on the X200s, hw-int15): open item 22 (closed)
 
 The six `dEQP-VK.graphicsfuzz.spv-*` cases that hung the GM45 in hw-int12
 (`spv-access-chains`, `spv-copy-object`, `spv-dead-break-and-unroll`,
@@ -3671,13 +3677,34 @@ it; on Gen4 the only per-channel alternatives are scattered data-port
 messages elk does not have, or select chains of the same order of size).
 Expected on the X200s: the six draw and pass (baseline row N, 6 entries
 expected to leave; they stay until the hardware confirms); no other
-kernel changes. Unproven without hardware: that the GM45 takes `add ip`
+kernel changes. Unproven without hardware at the time (settled in hw-int15, below): that the GM45 takes `add ip`
 from inside an FS loop and an `else` the same way as the SPF kernels do,
 and the draw time of these kernels (2000 spills, many loop iterations).
 
 Hardware list: `docs/release-1.0.md` section 5, gap-bigkernel item (six cases one per
 process under the watchdog, `spv-copy-object` first; then
 `graphicsfuzz.*` and `glsl.*@1/8`).
+
+### Verification on the X200s (hw-int15, 2026-11-27)
+
+Build g4vk-696e564aaff0 (integrate 94c172d: main plus every finished
+round), debugoptimized, deployed as `current` (loaded library checked in
+every `deqp-vk` process); 0 warnings in vulkan_gen4; simtest PASS 957.
+GPU HANG count 10 before and after the session (no new hang), error state
+clear after every step.
+
+| Step | Result |
+|---|---|
+| First contact | vkcube rc 0; g4bench `draws 1000 same` 0.436 / 0.439 / 0.441 ms, image identical to hw-int14; vkmark 294 (every scene within 1 fps of hw-int14); Quake3e 640x480 timedemo 264.7 fps, 0 driver messages |
+| The six, one case per process (`hw-group.sh` watchdog, rcs0 heartbeat 2500 ms), in the list's order | all Pass: `spv-copy-object` 30.97 s, `spv-access-chains` 30.82, `spv-dead-break-and-unroll` 30.76, `spv-stable-maze-flatten-copy-composite` 45.44 (three shaders), `spv-stable-maze-O-dead-code` 31.01, `spv-stable-maze-O-memory-accesses` 31.01 (case time, compile and draw; hw-int12 hung on the first) |
+| `graphicsfuzz.*` full | 743 Pass + the six (UnexpectedImprovement(Pass)) + 8 Skip, 493 s; no other change against hw-int12 (742 + `cov-global`) |
+| `glsl.*@1/8` | 1999 Pass / 1474 Skip, 0 unexpected (= hw-int12, hw-int14) |
+
+The `while` and `else` jumps through the add-to-IP blocks are taken from
+inside FS loops on the GM45 as on the SPF kernels; no diagnostic variant
+was needed. Baseline 302 -> 296: the six are removed; every remaining
+entry is in `g4vk-gm45-waivers.txt` (the two files list the same 296
+cases with the same status).
 
 ## Cube maps as 2D arrays (verified on the X200s, hw-int11, with one correction)
 
