@@ -154,6 +154,11 @@ faces, a shadow copy for multi-face views of native cubes. Baseline 302.
 branch through an add to the instruction pointer (patch 0009); every jump
 is checked. Baseline 296, all of it waived.
 
+**Release candidate.** The release build type is the shipped build. A
+full sweep on it, including the half of `pipeline.*` no earlier sweep
+selected, has no failure outside the baseline; that half added 30 cases
+of an already waived test family. Baseline 326, all of it waived.
+
 **Applications.** Quake3e with OpenArena 0.8.8 runs on the X200s in the
 default and the offscreen 4x/bloom/HDR configuration, 24 to 33 % faster
 than the same engine on crocus at the first run and 266 fps at 640x480
@@ -161,7 +166,7 @@ after the performance rounds; mpv 0.34.1 plays video through Vulkan.
 
 ### Known at release
 
-- 296 CTS cases are expected failures, each waived with its reason
+- 326 CTS cases are expected failures, each waived with its reason
   (`driver/ci/g4vk-gm45-waivers.txt`).
 - Crocus is ahead in three measured cases (10-draw frame, bare clear,
   vkmark blur).

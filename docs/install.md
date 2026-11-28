@@ -29,7 +29,8 @@ when its environment says so.
 ## What a tarball contains
 
 `toolchain/build-mesa.sh` produces
-`x200-mesa-<mesa version>-<mesa commit>-g4vk-<driver hash>-core2.tar.zst`.
+`x200-mesa-<mesa version>-<mesa commit>-g4vk-<driver hash>-release-core2.tar.zst`
+(`run.ps1 -Action mesa-release`; the development build has no `-release`).
 Its root is a complete Mesa install tree, not the Vulkan driver alone:
 
 | Path in the tarball | Content |
@@ -206,5 +207,7 @@ no service, no kernel module, no loader configuration.
 - Only Ubuntu 22.04 on one machine is tested. Other distributions and
   releases need a rebuild (`docs/toolchain.md`): the binaries depend on
   glibc 2.35 or newer and on the shared LLVM 15 of Ubuntu 22.04.
-- The shipped build type (`debugoptimized` with assertions, or `release`)
-  is not decided; STATUS "Release build type" has the measurements.
+- The shipped build type is `release` (no assertions; the refusals that
+  keep the GPU from hanging are runtime checks in both types). The
+  `debugoptimized` build without the `-release` suffix is the development
+  build.

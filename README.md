@@ -33,7 +33,7 @@ each milestone.
    the width and height (`standardSampleLocations` is false). Further
    emulations are listed below.
 4. Vulkan CTS 1.4.7.1 on the X200s: no unexplained failure. The baseline
-   of expected failures has 296 entries, all waived with the reason and
+   of expected failures has 326 entries, all waived with the reason and
    the CTS source lines
    ([`driver/ci/g4vk-gm45-waivers.txt`](driver/ci/g4vk-gm45-waivers.txt)).
 5. Two applications ran on the hardware: Quake3e with OpenArena data, and
@@ -68,11 +68,13 @@ Wayland surfaces.
 
 - Suite: dEQP-VK 1.4.7.1, `vk-main` mustpass, run with deqp-runner, one
   process at a time, on the X200s.
-- The last full sweep of all groups ran at milestone M6 (`pipeline.*` at
-  one half, every other group complete). Each later change was followed by
-  the failing cases and the groups it reaches; the per-round results are
-  in `driver/STATUS.md`.
-- Expected failures: 296, every one waived. 262 are tests that write
+- The release candidate (release build type) ran a full sweep of all 55
+  groups, with both halves of `pipeline.*`: about 200,000 passing cases,
+  no failure outside the baseline, no flake, no GPU hang; followed by a
+  soak of Quake3e and vkmark loops with flat memory use. Results are in
+  `driver/STATUS.md`, "Release candidate: full sweep on the release build
+  (hw-release)".
+- Expected failures: 326, every one waived. 292 are tests that write
   storage memory from a vertex or fragment shader without requiring the
   optional feature that allows it (seven test families), 32 are multiview
   multisample tests that assume the standard sample locations without
@@ -192,7 +194,7 @@ package.
 ## Known limits
 
 - One device family (GM45/G4X), one tested machine, X11 only.
-- Not conformant; 296 waived CTS cases as described above.
+- Not conformant; 326 waived CTS cases as described above.
 - The GM45 has one 2 GiB global GTT shared by all clients and only a
   whole-GPU reset: a GPU hang caused by any client disturbs every client.
   Known hanging constructs are fenced in the driver; an unknown one would
