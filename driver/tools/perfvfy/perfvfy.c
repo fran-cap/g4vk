@@ -40,6 +40,7 @@
 #include "fsq_spv.h"
 #include "via_spv.h"
 #include "vcube_spv.h"
+#include "vlayer_spv.h"
 #include "vvol_spv.h"
 #include "vdepth_spv.h"
 #include "samp_spv.h"
@@ -1853,6 +1854,12 @@ vexpect_face(uint32_t x, uint32_t y, int base, uint8_t out[4])
 }
 
 static void
+vexpect_layer3(uint32_t x, uint32_t y, int base, uint8_t out[4])
+{
+   vcolor(base + x % 3, out);
+}
+
+static void
 vexpect_slice(uint32_t x, uint32_t y, int depth, uint8_t out[4])
 {
    const uint32_t z = ((x + 32 * y) * 37) & (depth - 1);
@@ -1939,8 +1946,10 @@ test_views(void)
    VkImageView cube6_face[6], cube12_face[12];
    for (uint32_t l = 0; l < 6; l++)
       cube6_face[l] = vview(c, &cube6, VK_IMAGE_VIEW_TYPE_2D, rgba, col, l, 1);
-   vview(c, &cube6, VK_IMAGE_VIEW_TYPE_2D_ARRAY, rgba, col, 0, 6);
-   vview(c, &cube6, VK_IMAGE_VIEW_TYPE_2D_ARRAY, rgba, col, 2, 3);
+   VkImageView cube6_arr[2] = {
+      vview(c, &cube6, VK_IMAGE_VIEW_TYPE_2D_ARRAY, rgba, col, 0, 6),
+      vview(c, &cube6, VK_IMAGE_VIEW_TYPE_2D_ARRAY, rgba, col, 2, 3),
+   };
    if (feat.imageCubeArray)
       vview(c, &cube6, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, rgba, col, 0, 6);
    vview(c, &cube12, VK_IMAGE_VIEW_TYPE_CUBE, rgba, col, 0, 6);
@@ -2023,10 +2032,12 @@ test_views(void)
    VkShaderModule fs_ia = make_shader(c, via_spv, sizeof(via_spv));
    VkShaderModule fs_cube = make_shader(c, vcube_spv, sizeof(vcube_spv));
    VkShaderModule fs_vol = make_shader(c, vvol_spv, sizeof(vvol_spv));
+   VkShaderModule fs_layer = make_shader(c, vlayer_spv, sizeof(vlayer_spv));
    VkRenderPass rp_ia = vrp_ia(c);
    VkPipeline p_ia = vpipe(c, rp_ia, vpl[0], vs, fs_ia, VW, VW);
    VkPipeline p_cube = vpipe(c, c->rp, vpl[1], vs, fs_cube, VW, VW);
    VkPipeline p_vol = vpipe(c, c->rp, vpl[2], vs, fs_vol, VW, VW);
+   VkPipeline p_layer = vpipe(c, c->rp, vpl[1], vs, fs_layer, VW, VW);
    VkFramebuffer fbs[16];
    int nfb = 0;
    VkFramebufferCreateInfo fi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
@@ -2114,6 +2125,33 @@ test_views(void)
       fails += vcheck(&t, vexpect_face, cv[i].base, cv[i].what);
    }
 
+   /* 2b'. 2D-array views of faces of the 6-layer image (native cube
+    * layout: sampled from its 2D-array shadow, STATUS missing item 7).
+    */
+   printf("views: 2D-array views of a native cube image\n");
+   struct { VkImageView view; int base; const char *what; } av[2] = {
+      { cube6_arr[0], 0, "2D-array view of faces 0-5 of the 6-layer image" },
+      { cube6_arr[1], 2, "2D-array view of faces 2-4 of the 6-layer image" },
+   };
+   for (int i = 0; i < 2; i++) {
+      if (av[i].view == VK_NULL_HANDLE)
+         continue;
+      VkDescriptorSetAllocateInfo ai = {
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, vpool, 1,
+         &vdsl[1] };
+      CHECK(vkAllocateDescriptorSets(c->dev, &ai, &set));
+      VkDescriptorImageInfo ii = { samp, av[i].view,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL,
+                                 set, 1, 0, 1,
+                                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii,
+                                 NULL, NULL };
+      vkUpdateDescriptorSets(c->dev, 1, &w, 0, NULL);
+      vdraw(c, &t, c->rp, fb_t, 1, p_layer, vpl[1], set, -1);
+      fails += vcheck(&t, av[i].base == 0 ? vexpect_face : vexpect_layer3,
+                      av[i].base, av[i].what);
+   }
+
    /* 2c. 3D views sampled per slice. */
    printf("views: 3D sampling\n");
    for (int i = 0; i < 3; i++) {
@@ -2177,11 +2215,13 @@ test_views(void)
    vkDestroyPipeline(c->dev, p_ia, NULL);
    vkDestroyPipeline(c->dev, p_cube, NULL);
    vkDestroyPipeline(c->dev, p_vol, NULL);
+   vkDestroyPipeline(c->dev, p_layer, NULL);
    vkDestroyRenderPass(c->dev, rp_ia, NULL);
    vkDestroyShaderModule(c->dev, vs, NULL);
    vkDestroyShaderModule(c->dev, fs_ia, NULL);
    vkDestroyShaderModule(c->dev, fs_cube, NULL);
    vkDestroyShaderModule(c->dev, fs_vol, NULL);
+   vkDestroyShaderModule(c->dev, fs_layer, NULL);
    for (int i = 0; i < 3; i++) {
       vkDestroyPipelineLayout(c->dev, vpl[i], NULL);
       vkDestroyDescriptorSetLayout(c->dev, vdsl[i], NULL);

@@ -123,6 +123,7 @@ cmd_buffer_free_batches(struct g4vk_cmd_buffer *cmd)
    }
    util_dynarray_clear(&cmd->host_ops);
    util_dynarray_clear(&cmd->ubo_pushes);
+   util_dynarray_clear(&cmd->shadow_synced);
    cmd->split_batch = NULL;
    cmd->split_used = 0;
 }
@@ -591,6 +592,7 @@ g4vk_cmd_buffer_create(struct vk_command_pool *pool,
    util_dynarray_init(&cmd->segments, NULL);
    util_dynarray_init(&cmd->host_ops, NULL);
    util_dynarray_init(&cmd->ubo_pushes, NULL);
+   util_dynarray_init(&cmd->shadow_synced, NULL);
 
    /* Storage for the dynamic state the runtime keeps by pointer;
     * vk_dynamic_graphics_state_clear() preserves these pointers.
@@ -636,6 +638,7 @@ g4vk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
    util_dynarray_fini(&cmd->segments);
    util_dynarray_fini(&cmd->host_ops);
    util_dynarray_fini(&cmd->ubo_pushes);
+   util_dynarray_fini(&cmd->shadow_synced);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&cmd->vk.pool->alloc, cmd);
 }
