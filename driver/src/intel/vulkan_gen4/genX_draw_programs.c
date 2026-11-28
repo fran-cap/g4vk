@@ -498,6 +498,8 @@ program_signature(const struct g4vk_cmd_buffer *cmd,
    memset(sig, 0, sizeof(*sig));
    sig->vs = ds->vs;
    sig->fs = ds->fs;
+   sig->vs_serial = ds->vs->serial;
+   sig->fs_serial = ds->fs->serial;
 
    /* texture_key(): with an internal texture, only its swizzle. */
    sig->internal_tex = ds->internal_tex_ss != 0;
@@ -634,7 +636,10 @@ desc_words(const struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
             peek_descriptor(ds->desc, &map->samplers[i]);
          if (d == NULL || *n >= G4VK_PROG_DESC_WORDS)
             return false;
-         w[(*n)++] = (uint64_t)(uintptr_t)d->image.sampler;
+         /* By serial, not address: application entries outlive the
+          * recording, and a destroyed sampler's address may be reused.
+          */
+         w[(*n)++] = d->image.sampler != NULL ? d->image.sampler->serial : 0;
       }
    }
    if (shader_push_reads_descriptors(ds->vs) ||

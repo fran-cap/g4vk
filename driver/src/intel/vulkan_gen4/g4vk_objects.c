@@ -102,6 +102,7 @@ g4vk_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *pCreateInfo,
    sampler->compare_op = pCreateInfo->compareOp;
    sampler->unnormalized_coordinates = pCreateInfo->unnormalizedCoordinates;
    g4vk_sampler_compute_key(sampler, &sampler->key);
+   sampler->serial = p_atomic_inc_return(&device->object_serial);
 
    *pSampler = g4vk_sampler_to_handle(sampler);
    return VK_SUCCESS;

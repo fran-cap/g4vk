@@ -1114,6 +1114,7 @@ shader_create(struct g4vk_device *device, nir_shader *nir,
       vk_shader_free(&device->vk, pAllocator, &shader->vk);
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
+   shader->serial = p_atomic_inc_return(&device->object_serial);
 
    /* Draw-time keys read nir->info (outputs_written, uses_discard); the
     * lowering in preprocess and nir_builder shaders leave it stale or empty.

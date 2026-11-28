@@ -376,6 +376,10 @@ extern uint64_t g4vk_debug;
  * kernel heap (g4vk_shader.c kernel_alloc).
  */
 #define G4VK_DEBUG_NOKERNELHEAP (1ull << 45)
+/* perf-frame: the application entries of the program signature cache
+ * are dropped at every reset (as before), not kept across recordings.
+ */
+#define G4VK_DEBUG_NOAPPPROGKEEP (1ull << 46)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
                                   G4VK_DEBUG_CUBESOFT)
