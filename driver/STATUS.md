@@ -5309,15 +5309,39 @@ units and VUE/URB entries beyond the `urb_limits` table ("the VUE or the
 constants do not fit in the URB"; the asserts in the CLIP and CURBE
 emission behind it are backed by these refusals and by `MIN2` clamps),
 scratch above 2 MiB per thread (`variant_get`, "cannot allocate ...
-scratch"), kernels beyond the 16-bit jump counts (open item 22, refused at
-creation), mask-stack depth (refused or flattened, item 17), binding table
+scratch"), kernels beyond the 16-bit jump counts (open item 22: long jumps
+rerouted by elk patch 0009, and any jump that still misses its structural
+target refused at creation by `jump_mismatch`), mask-stack depth (refused or flattened, item 17), binding table
 entries and sampler counts (`MIN2` clamps in VS_STATE/WM_STATE), and the
 UBO range push (`continue` after the assert). The hang fences of the
 hardware facts (cube/array shadow compare, logic ops on non-UNORM targets,
 computed depth into layers, spilled kernels) are all runtime lowerings or
 refusals. elk's own asserts (for example the jump-target checks in
-`elk_eu_emit.c`) are also gone in release; the kernel size bound covers
-the one known hang behind them.
+`elk_eu_emit.c`) are also gone in release. The one known hang behind them
+(a backward jump beyond the signed 16-bit Jump Count, stored truncated) was
+fenced by a kernel size bound until the gap-bigkernel round; since then
+the fence is the driver's `jump_mismatch` check (`g4vk_shader.c`): every VS
+and FS jump of the generated code is compared with its structural target
+after elk patch 0009 has rerouted the long ones, and a kernel with a
+mismatch is refused (`G4VK_DEBUG=xbigkernel` overrides, experiment only).
+It is ordinary code, not an assert, so it is in the release build.
+
+Re-checked on the release build of g4vk-b7fcfef7dea3 (hw-release, the
+shipped build type since then): every refusal or lowering of the list
+above is a runtime check, and its message string is present in the
+release `libvulkan_intel_gen4.so` (sha256 b81aaf87da7e): "a CLIP or SF
+kernel needs more than 128 registers" and "the VUE or the constants do
+not fit in the URB" (`compute_layouts`), "cannot allocate ... of scratch
+per thread" (`variant_get`), the `jump_mismatch` refusal ("... shader of
+... bytes: ..."), the mask-stack refusal after flattening ("... after
+flattening its control flow"), "logic ops on non-UNORM render targets"
+(`genX_draw_bindings.c`). The cube/array shadow-compare lowering
+(`g4vk_nir_lower.c`) and the layer-0 depth temporary (`genX_draw.c`) are
+unconditional code paths. The asserts that remain behind them are each
+backed by a runtime value: `urb_layout_fits` returns its result after the
+assert, the CLIP thread-count asserts by the constant entry counts of the
+URB `tries` table (10, 10, 5), the CURBE assert by the 32-unit refusal and
+a `MIN2`, the UBO-range assert by the `continue` after it.
 
 ## Frame floor (perf-frame; verified on the X200s, hw-int16)
 
