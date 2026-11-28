@@ -58,12 +58,43 @@ it and have to ship with it.
 
 - Origin: https://github.com/KhronosGroup/VK-GL-CTS, tag
   `vulkan-cts-1.4.7.1` (`toolchain/versions.env`)
-- Licence: Apache License 2.0
-- Copyright: Google LLC and The Khronos Group Inc., as stated per file in
-  the amber sources
+- Licence: Apache License 2.0 (`LICENSES/Apache-2.0.txt`)
+- Notice in the files: every `gf-*.g4t` starts with the copyright line of
+  its amber file, verbatim, `SPDX-License-Identifier: Apache-2.0`, the
+  amber file it was derived from and the changes made (Apache-2.0 section
+  4). The generators write these lines (`sim/gen-gf-tests.py`,
+  `sim/gen-gf-spv-tests.py`) and refuse an amber file without a copyright
+  line or not under Apache-2.0. The two captures are binary; their notice
+  is in a REUSE sidecar file `<name>.g4c.license`, and their `.g4t`
+  descriptions (MIT) point at it.
 - Compatibility: Apache-2.0 material may be distributed next to MIT code.
-  These files stay under Apache-2.0; they are test input and are not
-  compiled into the driver.
+  These files stay under Apache-2.0; they are simulator test input and are
+  not compiled into the driver.
+
+Source and copyright per file (all amber files under
+`external/vulkancts/data/vulkan/amber/graphicsfuzz/`):
+
+| File under `driver/src/intel/vulkan_gen4/sim/tests/` | Source | Copyright |
+|---|---|---|
+| `shaders/gf-cov-dfdx-dfdy-after-nested-loops.g4t` | `cov-dfdx-dfdy-after-nested-loops.amber` | 2021 Google LLC |
+| `shaders/gf-cov-global-loop-counter-accumulate-integer-condition-large-array-elements-variant.g4t` | `cov-global-loop-counter-accumulate-integer-condition-large-array-elements.amber` | 2021 Google LLC |
+| `shaders/gf-cov-nested-loops-global-loop-counter-do-while-accumulate-float.g4t` | `cov-nested-loops-global-loop-counter-do-while-accumulate-float.amber` | 2021 Google LLC |
+| `shaders/gf-cov-nested-loops-set-struct-data-verify-in-function.g4t` | `cov-nested-loops-set-struct-data-verify-in-function.amber` | 2021 Google LLC |
+| `shaders/gf-cov-optimize-phis-for.g4t` | `cov-optimize-phis-for.amber` | 2020 Google LLC |
+| `shaders/gf-cov-scaled-number-nested-loops-array-access.g4t` | `cov-scaled-number-nested-loops-array-access.amber` | 2020 Google LLC |
+| `shaders/gf-cov-scaled-number-nested-loops.g4t` | `cov-scaled-number-nested-loops.amber` | 2020 Google LLC |
+| `shaders/gf-cov-value-tracking-selection-dag-negation-clamp-loop.g4t` | `cov-value-tracking-selection-dag-negation-clamp-loop.amber` | 2020 Google LLC |
+| `shaders/gf-spv-access-chains-reference.g4t`, `-variant.g4t` | `spv-access-chains.amber` | 2020 Google LLC |
+| `shaders/gf-spv-copy-object-reference.g4t`, `-variant.g4t` | `spv-copy-object.amber` | 2020 Google LLC |
+| `shaders/gf-spv-dead-break-and-unroll-reference.g4t`, `-variant.g4t` | `spv-dead-break-and-unroll.amber` | 2020 Google LLC |
+| `shaders/gf-spv-stable-maze-O-dead-code-reference.g4t`, `-variant.g4t` | `spv-stable-maze-O-dead-code.amber` | 2020 Google LLC |
+| `shaders/gf-spv-stable-maze-O-memory-accesses-reference.g4t`, `-variant.g4t` | `spv-stable-maze-O-memory-accesses.amber` | 2020 Google LLC |
+| `shaders/gf-spv-stable-maze-flatten-copy-composite-reference.g4t`, `-variant.g4t`, `-variant-2.g4t` | `spv-stable-maze-flatten-copy-composite.amber` | 2020 Google LLC |
+| `bugs/m14-mixed-pulls.g4c`, `bugs/m14-mixed-pulls-patched.g4c` (notice: `.g4c.license`) | `external/vulkancts/modules/vulkan/shaderrender/vktShaderRenderStructTests.cpp` (case `dEQP-VK.glsl.struct.uniform.struct_array_dynamic_index_fragment`) | 2015 The Khronos Group Inc.; 2015 Samsung Electronics Co., Ltd.; 2016 The Android Open Source Project |
+
+The 21 `.g4t` files were regenerated from the CTS checkout with the
+updated generators; apart from the added notice lines they are
+byte-identical to the previous versions.
 
 ## vkmark (LGPL-2.1-or-later)
 
@@ -120,13 +151,11 @@ build.
 
 1. The `LICENSE` file and the copyright-holder line: decided (MIT,
    "Yes_We_Vul-can_x200 contributors", owner, 2026-11-28).
-2. The 21 `gf-*.g4t` files do not carry the copyright line of the amber
-   file they were extracted from (Apache-2.0 section 4 asks for the
-   notices of the source form to be retained). The generators need the CTS
-   checkout to read it; it was not available to this round. To do: have
-   both generators copy the `# Copyright` line of the amber file into the
-   output and regenerate, and add the Apache-2.0 text (for example
-   `LICENSES/Apache-2.0.txt`).
+2. The GraphicsFuzz-derived tests: decided (owner, 2026-11-28): kept,
+   with their copyright notices. Done: the 21 `gf-*.g4t` files carry the
+   amber file's copyright line and the Apache-2.0 identifier, the two
+   `m14` captures a `.g4c.license` sidecar, and the licence text is in
+   `LICENSES/Apache-2.0.txt`.
 3. The vkmark-derived shaders: decided (owner, 2026-11-28): kept under
    LGPL-2.1-or-later with the licence text in
    `LICENSES/LGPL-2.1-or-later.txt` and an SPDX header in each file.

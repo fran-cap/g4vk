@@ -1,3 +1,7 @@
+# Licence: this description is MIT (top-level LICENSE); the capture
+# m14-mixed-pulls.g4c is derived from VK-GL-CTS external/vulkancts/modules/vulkan/shaderrender/vktShaderRenderStructTests.cpp
+# (Copyright (c) 2015 The Khronos Group Inc.; Copyright (c) 2015 Samsung Electronics Co., Ltd.; Copyright (c) 2016 The Android Open Source Project; Apache-2.0, LICENSES/Apache-2.0.txt),
+# see m14-mixed-pulls.g4c.license.
 # First-acceptance item 2 of the design (P6).  SIMD16 program of the
 # fragment shader of
 # dEQP-VK.glsl.struct.uniform.struct_array_dynamic_index_fragment from a
