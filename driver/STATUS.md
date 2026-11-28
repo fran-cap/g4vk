@@ -6513,3 +6513,420 @@ GPU split shows the expected 0.002-0.004 ms; none costs beyond the run
 spread in the 1000-draw cases, vkmark or Quake3e, none changes an image or
 a CTS result, and no hang. Each switch alone gives back 0.001-0.005 ms in
 at least one case. No default changed, no driver change in this session.
+
+## Small frames, round 3 (perf-frame3; host-verified only)
+
+Round for 1.0.1, whose criterion is: ahead of crocus on every measured
+benchmark on the X200s. Input is hw-int17 (above): `draws 10 same` 0.212 /
+0.176 ms (0.163 / 0.155 with C3 blocked), the bare 800x600 clear 0.706 /
+0.682 ms with the gap in the CPU work before the execbuffer (0.051 against
+0.030 ms), vkmark blur in IMMEDIATE 91 against glmark2's 94-95 fps, and a
+present path of 2 execbuffers and about 14-18 ioctls per frame against
+crocus's 1 and 10. Every change is on by default and has a `G4VK_DEBUG`
+switch that restores the old behaviour. Nothing here has run on the
+X200s; the hardware list is at the end.
+
+### Present path (work item A)
+
+Why the common WSI asks for the extra work (`third_party/mesa`, read only):
+
+* `wsi_swapchain_init` calls `wsi_drm_init_swapchain_implicit_sync`. If
+  the driver can export SYNC_FD semaphores (`wsi_device::
+  semaphore_export_handle_types`, filled by `wsi_device_init` from
+  `vkGetPhysicalDeviceExternalSemaphoreProperties`) and the kernel has
+  dma-buf sync-file import/export (`wsi_drm_check_dma_buf_sync_file_import_export`,
+  a probe on a 4 KiB exported allocation), the swapchain gets a
+  `dma_buf_semaphore` and the WSI emulates implicit sync itself: at every
+  present `wsi_signal_dma_buf_from_semaphore` exports that semaphore as a
+  sync file and imports it into the image's dma-buf
+  (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`); at every acquire
+  `wsi_create_sync_for_dma_buf_wait` exports the dma-buf's fences
+  (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`) into a new syncobj for the acquire
+  semaphore and fence. Without it the images are allocated with
+  `wsi_memory_allocate_info::implicit_sync` and the driver is asked to
+  sync them implicitly; acquire semaphores and fences then get the
+  runtime's dummy (signalled) payload. This Mesa has no
+  `WSI_MEMORY_SIGNAL_SUBMIT_INFO_MESA` / `signal_semaphore_with_memory`
+  any more; `implicit_sync` is what replaced them. hasvk and anv take the
+  emulation on kernels with sync-file import/export and the
+  `implicit_sync` path (`ANV_BO_ALLOC_IMPLICIT_SYNC | IMPLICIT_WRITE`:
+  no `EXEC_OBJECT_ASYNC`, `EXEC_OBJECT_WRITE` on the image) on older ones.
+* Independently of that, `wsi_common_queue_present` always submits one
+  `wsi_queue_submit2_unordered` per present: it waits on the present's
+  wait semaphores and signals the image's throttle fence (and the
+  `dma_buf_semaphore`). It has no command buffers; with
+  `vk_device::copy_sync_payloads` set the runtime copies the wait
+  semaphores' payloads into the signals (`vk_device_copy_semaphore_payloads`)
+  instead of submitting. hasvk, anv, radv, v3dv, nvk and panvk set it
+  (`vk_drm_syncobj_copy_payloads`); g4vk did not, so every present was an
+  execbuffer of the trivial batch (one more ring request, flush and
+  interrupt).
+* Before the copy the runtime waits for the wait semaphores to have a
+  fence (`VK_SYNC_WAIT_PENDING`); for binary syncobjs that is a sync-file
+  export and close per call (`spin_wait_for_sync_file`: the kernel never
+  implemented `WAIT_AVAILABLE` for binary syncobjs), and it resets the
+  waited semaphores (one `SYNCOBJ_RESET`). The throttle fence is waited
+  for and reset (`SYNCOBJ_WAIT`, `SYNCOBJ_RESET`) at every present.
+
+Changes:
+
+| # | change | switch (undo) |
+|---|---|---|
+| A1 | Implicit sync by the kernel: SYNC_FD is removed from the WSI's copy of the semaphore export types (the application still sees it), so the swapchain has no `dma_buf_semaphore`; no sync-file export or import at present or acquire (`g4vk_wsi.c`) | `nowsiimplicit` (51) |
+| A2 | `copy_sync_payloads` = `g4vk_copy_sync_payloads`: one `SYNCOBJ_TRANSFER` per signal (binary to binary, point 0; the ioctl exists with `DRM_CAP_SYNCOBJ_TIMELINE`, which the provider reports when it has `timeline_wait`); the runtime's sync-file copy for several waits or without the cap; waits on dummy syncs (acquire semaphores under A1) left out. `VK_SYNC_WAIT_PENDING` on binary syncobjs returns at once in IMMEDIATE submit mode (`g4vk_syncobj_wait_many`), where every signal operation has its fence when its call returns | `nowsicopy` (50) |
+| A3 | Deferred binary syncobj reset: `vkResetFences` and the runtime's reset of waited semaphores only mark the handle (per-device bitset, 4096 handles); an execbuffer signal, a transfer, a CPU signal or an import replaces the fence and drops the mark; any other use (CPU wait or status query, export, move, execbuffer wait) carries the reset out first; a lock orders carrying a reset out against a submission that replaces the fence; shareable and shared syncs are reset at once (`g4vk_queue.c` "Binary syncobjs") | `nolazyreset` (53) |
+
+What guarantees that the X server or compositor never reads a frame before
+it is rendered (A1): every execbuffer that writes a swapchain image passes
+its BO with `EXEC_OBJECT_WRITE` (render target, copy and blit relocations:
+the invariant `I915_EXEC_NO_RELOC` already relies on, `g4vk_queue.c`
+execbuf_submit; storage writes reach an image through a GPU copy from the
+CPU job's linear copy, `g4vk_compute.c`), and g4vk never passes
+`EXEC_OBJECT_ASYNC`, so i915 installs the request's fence as the
+exclusive (write) fence of the BO's reservation object. The X server's
+execbuffer that reads the pixmap (glamor/crocus or SNA: implicitly synced
+on an imported BO) and a page flip of it wait for that fence. The CPU
+never writes a swapchain image. What guarantees that acquire never hands
+back an image still being read or scanned out (for GPU work): the X server
+returns an image (IdleNotify, then the image's xshmfence, which
+`x11_acquire_next_image` awaits) only once it has queued its last read of
+it or flipped away from it, and the next g4vk execbuffer that writes the
+image waits in the kernel for every fence in the reservation object,
+the X server's read among them (implicit sync of a written BO). The acquire
+semaphore and fence carry nothing (dummy payload), as with hasvk/anv on
+kernels without sync-file import/export: CPU-side, an application cannot
+reach a swapchain image's memory. A2: the image's throttle fence and the
+`dma_buf_semaphore` (under `nowsiimplicit`) get the fence of the
+present's wait semaphore, as the trivial batch gave them; the trivial
+batch also ordered them after every earlier execbuffer of the queue,
+which the WSI does not rely on (its helper is unordered by design).
+
+### X11 IMMEDIATE (work item B)
+
+What `wsi_common_x11.c` does in IMMEDIATE on Xorg (not Xwayland): the
+present thread (`x11_manage_present_queue`) sends `PresentPixmap` with
+`XCB_PRESENT_OPTION_ASYNC` (and `ASYNC_MAY_TEAR` if the server has the
+capability) and does not wait for the image's fence (it does so only for
+MAILBOX on Xorg, `need_fence_wait`, so that a queued image is complete);
+FIFO alone waits for COMPLETE events. The event thread hands images back
+through the acquire queue as IDLE events arrive; acquire awaits the
+image's xshmfence. The image count is the application's request
+(`x11_surface_create_swapchain`; `minImageCount` 3 from
+`x11_get_min_image_count`, vkmark asks for max(minImageCount, 3)); g4vk
+passes no driconf options (`dri_options` NULL), so no
+`vk_x11_override_min_image_count`, `strict_image_count` or
+`ensure_min_image_count` applies; `wsi_device::sw` is false; same-GPU
+legacy scanout images need no blit. Nothing in the driver's
+configuration makes an IMMEDIATE frame wait for the previous one. The
+driver-visible difference against crocus in that path was A1/A2:
+with the dma-buf semaphore the acquire fence vkmark waits for at the
+start of a frame (`next_vulkan_image`: `waitForFences` on the frame
+slot's acquire fence) carried the dma-buf's fences at acquire time,
+which include the X server's copy of the image's previous use; with A1
+it is the dummy payload, as crocus's DRI3 back buffers have no such wait
+on the client side (`loader_dri3_helper.c` waits for the buffer's
+xshmfence only). The remaining measured wait (hw-int17) was g4vk's own
+`GEM_WAIT` before the UBO-push copies of vkmark's SIMULTANEOUS_USE
+command buffers, which did not change fps when removed (`noubopush`),
+so the IMMEDIATE frame is GPU-bound there: the X server's copy of each
+async present runs on the same ring. Whether A1 changes the blur
+number is for the hardware list (step 3); no IMMEDIATE-specific change
+was made.
+
+### Work behind the execbuffer (work item C)
+
+Instructions between the return of the frame's `SYNCOBJ_WAIT` and the
+entry of its `EXECBUFFER2` ("pre", the CPU work the GPU waits for in a
+record-submit-wait loop) and from the return of the execbuffer to the
+next wait ("post", overlapped with the GPU), from callgrind with
+collection switched at the ioctls (`cgtoggle.so`, collection off inside
+every ioctl; (I(70) - I(20)) / 50):
+
+| case | pre / post, `nopresubmitreset,nolazyreset` (before) | `nopresubmitreset` | `nolazyreset` | default |
+|---|---|---|---|---|
+| draws 10 same | 35854 / 1038 | 35785 / 1068 | 35257 / 1654 | 35159 / 1684 |
+| fill 800 600 0 flat (bare clear) | 19327 / 910 | 19258 / 940 | 18724 / 1526 | 18663 / 1556 |
+| draws 1 same | 31351 / 1038 | 31300 / 1068 | 30764 / 1654 | 30684 / 1684 |
+| draws 1000 one | 31948 / 1038 | 31882 / 1068 | 31353 / 1654 | 31279 / 1684 |
+
+| # | change | switch (undo) |
+|---|---|---|
+| C1 | A ONE_TIME_SUBMIT primary (not SIMULTANEOUS_USE) gets the GPU-independent part of its next reset right after its submission's last execbuffer, while the GPU runs it (`g4vk_cmd_buffer_submitted`): the runtime's dynamic graphics state clear (about 2 KB of memset) and render-pass state reset, the driver's recording state (`cmd_buffer_reset_state`). The BOs stay until the reset (the kept first batch and state BOs are reused without a busy check, which needs the command buffer idle). A per-command-buffer lock is held from before the first execbuffer to the end of that work; every reset and the destruction take it (another thread may reset the command buffer once the GPU has finished, before vkQueueSubmit has returned) | `nopresubmitreset` (52) |
+
+C1 moves about 600 instructions per frame from before the execbuffer to
+after it (A3 another 60-100 plus one ioctl, below). What the "pre" part is
+made of after the round (bare clear, 18.7k): the recording 15.3k (the
+load-op clear draw 9.1k: unit state, bindings, viewport, CURBE, render
+context 0.4k; the runtime's render-pass begin/end 1.4k), `vkQueueSubmit`
+up to the ioctl 2.5k (the runtime's submit allocation and the driver's
+execbuffer building), `vkBeginCommandBuffer` 0.3k (was 0.9k). None of
+that depends on anything but the application's next calls: it cannot
+move behind the previous frame's execbuffer. Preparing the next batch
+(the render context) behind the execbuffer would need a second batch BO
+(the kept one is in flight until the wait) and its `GEM_BUSY`; the
+render context is 0.4k instructions: not done.
+
+### Remaining user CPU (work item D)
+
+* `vk_dynamic_graphics_state_copy` at the first pipeline bind (1.27k
+  instructions per frame) stays: the runtime copies field by field and
+  marks only changed fields; a whole-structure copy for a freshly reset
+  state would also copy the fields the pipeline does not set (the
+  pipeline's leftovers instead of the defaults), and the memo of
+  perf-frame2 measured no gain. Not changed.
+* Memsets: the dynamic-state clear (2 KB) now runs after the execbuffer
+  (C1). The render-pass state of `vk_common_CmdBeginRenderPass2` /
+  `CmdEndRenderPass2` (about 600 bytes each) is the runtime's; avoiding it
+  needs a runtime change or the driver's own render-pass layer: not done.
+
+### Wait and C3 (work item E)
+
+* Both drivers sleep in one `SYNCOBJ_WAIT` per frame. g4bench waits
+  with `vkWaitForFences` and then `vkResetFences` (one `SYNCOBJ_RESET` in
+  the serial part of the frame); `gldraws` calls `glFinish`, whose wait
+  is crocus's batch syncobj and needs no reset (crocus creates a new
+  syncobj after its execbuffer, overlapped). A3 removes that ioctl:
+  g4bench frames now have 2 ioctls (`EXECBUFFER2`, `SYNCOBJ_WAIT`).
+* hw-int17's split: the C3 effect is in the "request add to fence
+  signalled" segment (+0.018 ms for both drivers against no C3; the CPU
+  leaves C3 before the interrupt handler signals the fence); "fence
+  signalled to wait return" is 0.018 against 0.015. g4vk's frame does
+  not sleep longer than crocus's in a way the driver controls: the wait
+  begins 0.003 ms after the execbuffer (crocus: 0.015, its batch reset),
+  so the sleep is 0.012 ms longer, C1 and A3 shorten that.
+* A bounded spin before the blocking wait: the GPU part of these frames
+  is 0.11-0.13 ms (`draws 10`) and 0.6 ms (clear); a spin of tens of
+  microseconds ends before the GPU does and still sleeps, one of 0.13-0.6
+  ms busy-waits a core for most of the frame. The fence wait timeout of
+  `SYNCOBJ_WAIT` is jiffies-based (no short timed sleep to keep the CPU
+  out of C3). Not implemented: neither conservative nor effective for
+  the measured frames.
+
+### Host numbers
+
+No-op drm-shim (`INTEL_STUB_GPU_PLATFORM=g4x`), release-like
+debugoptimized build of the final tree (g4vk-146e19d45257), valgrind
+3.18 callgrind, slot ubopush2. Tools (git-ignored,
+`artifacts/perf-frame3/`): `cgtoggle.so` (collection between the return
+of `SYNCOBJ_WAIT` and the entry of `EXECBUFFER2`, or the reverse, off
+inside every ioctl), `ioctlcount.so` (ioctls by number, DRM and dma-buf),
+`hlpresent` (VK_EXT_headless_surface present loop: 2 frames in flight,
+ONE_TIME_SUBMIT clear of the acquired image, 800x600, fence wait and
+reset per frame), `fakeprime.so` (the shim has no PRIME export: memfd
+dma-bufs, dma-buf sync-file export/import and `SYNCOBJ_TRANSFER`
+emulated with the shim's own syncobj ioctls), `DRM_SHIM_SYNCOBJ=1`.
+Shim time is not a measure; instruction counts include the shim's ioctl
+emulation (about 17k instructions per ioctl) where marked.
+
+g4bench frames (per frame; "pre" and "post" as in work item C, ioctls
+excluded; `ioctls` from `ioctlcount.so`, (count(N2) - count(N1)) /
+(N2 - N1)):
+
+| case | `$OLD` pre / post | default pre / post | ioctls `$OLD` -> default |
+|---|---|---|---|
+| draws 10 same | 35854 / 1038 | 35159 / 1684 | 3 -> 2 |
+| draws 1 same | 31351 / 1038 | 30684 / 1684 | 3 -> 2 |
+| draws 1000 one | 31948 / 1038 | 31279 / 1684 | 3 -> 2 |
+| fill 800 600 0 flat | 19327 / 910 | 18663 / 1556 | 3 -> 2 |
+
+`$OLD` = `nowsicopy,nowsiimplicit,nopresubmitreset,nolazyreset` (the
+`$OLD` columns were measured as `nopresubmitreset,nolazyreset`: g4bench
+does not present, the WSI switches do not reach it). The
+default frame is `EXECBUFFER2` and `SYNCOBJ_WAIT`; `$OLD` adds
+`SYNCOBJ_RESET` (crocus under the same shim: `EXECBUFFER2`, `GEM_BUSY`
+2, `SET_DOMAIN` 4, `SYNCOBJ_CREATE`, `DESTROY`, `WAIT`; all but the wait
+after its execbuffer). Per change (each switch alone against default):
+C1 -626 / +616 instructions (draws 10 same; -595 / +616 for the clear),
+A3 -98 / +30 and one ioctl. Execbuffer contents are unchanged (same
+objects, relocations and batch length in every mode).
+
+Present loop (FIFO; IMMEDIATE gives the same counts on the headless
+surface), per presented frame:
+
+| mode (state) | ioctls | of which | instructions incl. shim |
+|---|---|---|---|
+| `nowsicopy,nowsiimplicit,nolazyreset` (before the round) | 13 | EXECBUFFER2 2, SYNCOBJ_CREATE 1, DESTROY 1, HANDLE_TO_FD 1, FD_TO_HANDLE 1, WAIT 2, RESET 3, DMABUF_EXPORT_SYNC_FILE 1, DMABUF_IMPORT_SYNC_FILE 1 | 216.3k |
+| `nowsicopy,nolazyreset` (A1) | 6 | EXECBUFFER2 2, WAIT 2, RESET 2 | 125.8k |
+| `nolazyreset` (A1, A2) | 7 | EXECBUFFER2 1, WAIT 2, RESET 3, TRANSFER 1 | 160.3k |
+| default (A1, A2, A3) | 4 | EXECBUFFER2 1, WAIT 2, TRANSFER 1 | 107.5k |
+| `nowsicopy` (A1, A3) | 4 | EXECBUFFER2 2, WAIT 2 | 90.7k |
+| `nowsiimplicit` (A2, A3) | 12 | EXECBUFFER2 1, CREATE, DESTROY, HANDLE_TO_FD, FD_TO_HANDLE, RESET, EXPORT, IMPORT 1 each, WAIT 2, TRANSFER 2 | 233.0k |
+| `nowsiimplicit,nolazyreset` (A2) | 15 | as above with RESET 4 | 285.7k |
+
+On the hardware the vkmark/vkcube frames of hw-int17 had about 18 ioctls
+(two acquire-side exports with vkmark's acquire fence, a `GEM_WAIT` of
+the UBO push); the same reductions apply there, the `GEM_WAIT` stays.
+A2 on the host: the trivial batch's execbuffer is a no-op in the shim
+while its replacement, `SYNCOBJ_TRANSFER`, is emulated by `fakeprime.so`
+with a wait and a signal, so the instruction count rises (125.8k ->
+160.3k, `nowsicopy` 90.7k against 107.5k with A3). What A2 removes is
+kernel and GPU work the shim does not model: the relocation of the
+trivial batch, a ring request with flush and interrupt, and a signal
+fence 0.04-0.10 ms behind the frame's (hw-int17 step 4). It stays the
+default on that measurement; whether it gains on the X200s is step 3 of
+the hardware list.
+
+Gates on g4vk-146e19d45257 (the four driver commits; each commit of the
+round built on its own, zero warnings in `vulkan_gen4` each:
+8129cca6339d, 46dfab547edf, 60253259e8d9, c5efab71ed0e, 146e19d45257):
+
+* `-Action mesa -Slot ubopush2 -Memory 4g -Jobs 2`: zero warnings in
+  `vulkan_gen4`.
+* simtest PASS 957 (none expected by the baseline, none outside it).
+* shim-gate PASS (same results per group as perf-frame2:
+  `api.smoke` Fail 6 and `draw.renderpass.simple_draw` Fail 4 are the
+  shim's no-op rendering, not compared).
+* g4val quick tier: CLEAN, 0 findings above WARN; A/B DATA 6 and A/N
+  DATA 5 in the same workloads as perf-frame2 (`copy-21`, `clear-17`,
+  `tex-3`-`5`, `shadowcube-0`: contents of GPU-written objects), glsl-2
+  UNSTABLE as before. `--debug-a $OLD` (mode A with the old behaviour):
+  CLEAN with the same DATA/UNSTABLE set, every command stream EQUAL: the
+  round changes no batch, state or relocation.
+
+### RAM
+
+`g4vk_bo.h`: the comment said the machine had 3.8 GiB; the X200s has
+8 GiB since 2026-11-28 (results before that date were measured with
+3.8 GiB). No heuristic or limit in the driver is derived from the RAM
+size at build time: the BO cache cap (16 MiB) and the kept-BO budget
+(16 MiB) are fixed constants sized by the 2 GiB GTT, and the memory heap
+is sized at run time (min of 3/4 of the GTT and 3/4 of the RAM from
+`intel_device_info` or `os_get_total_physical_memory`,
+`g4vk_physical_device_init_memory`; 1.5 GiB on the X200s with either RAM
+size).
+
+### Switches
+
+| switch (bit) | undoes | read |
+|---|---|---|
+| `nowsicopy` (50) | A2: the WSI's present submission is an execbuffer of the trivial batch; `VK_SYNC_WAIT_PENDING` through the runtime's sync-file spin | at device creation (copy_sync_payloads) and per wait |
+| `nowsiimplicit` (51) | A1: SYNC_FD stays in the WSI's semaphore export types (dma-buf semaphore, sync-file import at present and export at acquire) | at physical device creation |
+| `nopresubmitreset` (52) | C1: the whole reset at the next `vkBeginCommandBuffer` | at `vkBeginCommandBuffer` |
+| `nolazyreset` (53) | A3: every binary syncobj reset is a `SYNCOBJ_RESET` at once | per reset |
+
+`G4VK_DEBUG=nowsicopy,nowsiimplicit,nopresubmitreset,nolazyreset` is the
+driver before the round in every path the round touches (the command
+streams are equal anyway, g4val above).
+
+### Risks
+
+* A1 rests on i915's implicit sync of every written BO. A write that
+  reaches a swapchain image without `EXEC_OBJECT_WRITE` would let the X
+  server read it early (a torn or partly rendered frame). The invariant
+  is the one `I915_EXEC_NO_RELOC` already depends on; a CPU write of a
+  swapchain image would break it (none exists: no host-visible
+  swapchain memory, storage writes go through a GPU copy). Hardware
+  list step 4.
+* A1: an application that imports the image's dma-buf elsewhere is not
+  possible (WSI images are not exportable to the application), so the
+  missing acquire-side dma-buf fence only concerns the X server, which
+  implicit sync covers.
+* A2: the throttle fence of a present is signalled when the present's
+  wait semaphore signals, not after every earlier execbuffer of the
+  queue. A present without wait semaphores (invalid with work pending on
+  the image, but done by some applications that rely on queue order)
+  gets the throttle fence signalled at once; the X server still waits
+  for the image's write fence (A1), so the image is not shown early,
+  only the throttle is looser. Under `nowsiimplicit` the dma-buf
+  semaphore gets the same fence. Hardware list steps 4 and 5
+  (`wsi.xlib.*`).
+* A2: `VK_SYNC_WAIT_PENDING` returns at once only in IMMEDIATE submit
+  mode; a device with `timelineSemaphore` enabled is DEFERRED and keeps
+  the runtime's wait.
+* A3: a syncobj whose reset is deferred still holds its old (signalled)
+  fence in the kernel. Everything that reads it through this device
+  carries the reset out first; nothing outside can read it (shareable
+  and shared syncs are excluded; the X server never sees a syncobj
+  without explicit sync, which g4vk does not offer). A status query of a
+  fence that another thread is submitting can block for the duration of
+  that submission's execbuffers (the lock), including a CPU job between
+  them. Handles of 4096 and above are reset at once.
+* C1: a ONE_TIME_SUBMIT command buffer submitted again without a reset
+  (invalid usage) still executes its batches, which stay until the
+  reset; only its recording state (not used by a submission) is already
+  reset. A reset from another thread while the submission runs is
+  ordered by the command buffer's lock; a secondary or SIMULTANEOUS_USE
+  command buffer is not affected. `api.command_buffers.*` in the
+  hardware list.
+
+### Not improved, and why
+
+* The 15-19k instructions of recording before the execbuffer (bare
+  clear): the application's own calls; nothing of it can be done earlier.
+* `vk_dynamic_graphics_state_copy` at the first bind and the runtime's
+  render-pass memsets: runtime code (work item D).
+* The X11 IMMEDIATE frame (work item B): no driver configuration makes
+  it wait; A1 removes the acquire-fence wait on the X server's copy,
+  whether that moves blur from 91 is for the hardware.
+* The C3 wake-up (work item E): not addressable by a spin of defensible
+  length.
+
+### Hardware list (perf-frame3)
+
+Build: this branch's tree (release and debugoptimized), `X200_VK=gen4
+source ~/x200-mesa/x200-env.sh`, `DISPLAY=:0`, screen unblanked
+(xscreensaver off), crocus the same day. `OLD=nowsicopy,nowsiimplicit,nopresubmitreset,nolazyreset`.
+After every step: `/sys/class/drm/card0/error` clear and no `GPU HANG`
+in `dmesg`.
+
+1. **g4bench A/B**, normal idle policy and C3 blocked, 5 runs each,
+   default, `$OLD`, and each switch alone, against crocus `gldraws`:
+   `draws 10 same`, `draws 1 same`, `draws 1000 one`, `draws 1000 same`,
+   `fill 800 600 0 flat`, `fill 256 256 0 flat`. Expected direction:
+   `nopresubmitreset` and `nolazyreset` each give back a few µs in the
+   small cases (one `SYNCOBJ_RESET` and about 600 instructions before
+   the execbuffer); `strace -c -f -e trace=ioctl` of a 2000-frame run:
+   2 ioctls per frame in default against 3 with `nolazyreset`.
+2. **ftrace split** (as hw-int17 step 2) of `draws 10 same` and the bare
+   clear, default and `$OLD`: the "wait return to execbuffer" segment
+   should shrink; "fence signalled to wait return" and the C3 segment
+   are the reference for whether a spin is worth reconsidering.
+3. **Present path**: vkmark (blur, clear, gouraud) in IMMEDIATE, MAILBOX
+   and FIFO, default, `nowsiimplicit`, `nowsicopy` and `$OLD`, and
+   glmark2-es2 blur with swap interval 0 the same day; `strace -c -f`
+   or `G4VK_PERF` of 300 frames of `vkcube --present_mode 0` and of
+   vkmark blur IMMEDIATE: ioctls per presented frame (expected default
+   EXECBUFFER2 1, SYNCOBJ_WAIT 2, SYNCOBJ_TRANSFER 1 and no
+   `DMA_BUF_IOCTL_*`; `$OLD` 2 execbuffers and about 13-18). Quake3e
+   640x480 and 1440x900 timedemo, default and `$OLD`.
+4. **Tearing and black frames** (A1 changes what orders the X server's
+   read after the render; A2 what signals the throttle fence):
+   * vkcube in FIFO, MAILBOX and IMMEDIATE for 60 s each, default and
+     `nowsiimplicit`: watched, and screenshots every second
+     (`import -window root` of the vkcube window, or `xwd`); no black,
+     partly cleared or torn frame in FIFO/MAILBOX (IMMEDIATE may tear
+     by definition: `PRESENT_OPTION_ASYNC`).
+   * No frame shown before it is rendered. The check needs a frame whose
+     early read is visible: vkmark `-b blur` fullscreen at 1440x900 in
+     FIFO, MAILBOX and IMMEDIATE (about 11 ms of GPU time per frame,
+     load-op clear to the background colour first, so an image read
+     before its render finishes shows the plain clear colour or a
+     partly blurred image). Watch for flicker to the clear colour, and
+     take 200 root-window screenshots during each run (`xwd -root -silent
+     | convert xwd:- -format '%[fx:mean]\n' info:` per shot, or `import
+     -window root`): with A1 the per-shot mean must stay in the band of
+     the `nowsiimplicit` reference run (no shot at the clear colour's
+     mean, no black shot). Repeat with vkcube (FIFO and IMMEDIATE) and
+     with `G4VK_DEBUG=nowsicopy` (A1 alone), since A2 changes when the
+     throttle fence signals, not what the X server waits for.
+   * `glxgears` or a crocus client running next to vkcube (the X server's
+     own reads of both): no corruption in either.
+5. **CTS guard** (debugoptimized, `hw-group.sh`, fresh copy of the
+   baseline):
+   * `wsi.xlib.*` complete (A1, A2): every swapchain, present and acquire
+     case, including `wsi.xlib.swapchain.simulate_oom.*`,
+     `wsi.xlib.present_fence.*`, `wsi.xlib.maintenance1.*` where
+     supported;
+   * `synchronization.basic.*`, `synchronization.op.single_queue.*` @1/4,
+     `synchronization.signal_order.*`, `synchronization.cross_instance.*`,
+     `synchronization.internally_synchronized_objects.*` (A3: fences and
+     binary semaphores reset, waited, signalled, exported and imported);
+   * `api.external.fence.*` and `api.external.semaphore.*` complete (A3:
+     shareable syncs are reset at once; opaque-fd and sync-fd export of a
+     reset fence; A1: the application still sees SYNC_FD export);
+   * `api.fence*` and `api.object_management.*fence*`, `*semaphore*`;
+   * `api.command_buffers.*` complete (C1: ONE_TIME_SUBMIT reset after
+     submission, resets from other threads, pool resets, secondaries
+     untouched);
+   * `memory.pipeline_barrier.*` complete and `draw.*` @1/4 as a general
+     regression guard.
