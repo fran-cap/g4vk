@@ -145,7 +145,7 @@ What the CTS does not show:
 |---|---|---|
 | 1 | Vertex binding stride 2048 is claimed and refused at draw time (STATUS item 12) | no vk-main case draws with the maximum stride (`vktPipelineBindVertexBuffers2Tests.cpp:1008` passes it as an ignored value) |
 | 2 | Cube views of part of a cube-layout image, and multi-layer or multi-level non-cube views of one (item 7) | no baseline entry; whether a case in the unexecuted half of `pipeline.*` reaches it is unknown. gap-tex2: closed (2D-array shadow copy refreshed at draw time; a partial cube view of a six-layer image is invalid usage), verified with `perfvfy views` on the host and on the X200s (hw-int14: 0 checks failed) |
-| 3 | Half of `pipeline.*` (about 585000 cases, 1/2 fraction) has never run on the X200s, apart from `pipeline.*.sampler.*` | sweep time; of the 2602 such cases this sample executed, the shim cannot judge the result |
+| 3 | Half of `pipeline.*` (about 585000 cases, 1/2 fraction) has never run on the X200s, apart from `pipeline.*.sampler.*` | sweep time; of the 2602 such cases this sample executed, the shim cannot judge the result. hw-release: closed, the half ran on the X200s (586738 cases; only W-H3 cases and the four M5b part 2 entries fail) |
 | 4 | More than 16 (sampler, texture class) pairs in a stage are refused at pipeline creation, while 16 samplers per stage are claimed and each may be used with cube, 1D and other lookups | no CTS case shares a sampler across classes at the limit |
 | 5 | A draw whose VS, FS and clip constants exceed 32 CURBE units, or whose VUE does not fit the URB, is refused (`genX_draw.c` `compute_layouts`) | never reached by the CTS; the bound against the claimed limits (128 bytes of push constants per stage, 64 output components, 8 clip distances) is not written down |
 | 6 | Uncompressed views of block-compressed images with several levels or layers, of 3D images, or as input attachments are refused in VS/FS (`KHR_maintenance2`, core in 1.1) | only the two cases of row O reach it; the multi-layer cases skip on `blockTexelViewCompatibleMultipleLayers`. gap-tex2: row O was a single-face view (closed, see row O); several levels or layers are invalid usage in Vulkan 1.1 (a non-compressed view of a BLOCK_TEXEL_VIEW_COMPATIBLE image must have levelCount and layerCount 1; maintenance6 relaxes the layer count), so nothing Vulkan 1.1 requires stays refused |
@@ -244,8 +244,11 @@ features). The vkQuake fallback and PPSSPP are not built.
    with `nocubelayout`); F closed; G open (STATUS Textures table).
 3. (done in hw-int9) `api.get_device_proc_addr.non_enabled` with
    `X200_BUNDLED_LOADER=1`: Pass.
-4. The other half of `pipeline.*` (about 2 h at the measured rate), which
-   also settles the four baseline entries kept from M5b part 2.
+4. (done in hw-release, 2026-11-28; STATUS "The other half of
+   `pipeline.*` (release build)") The other half of `pipeline.*`: 586738
+   cases in 6727 s, Pass 28966, no hang; the four M5b part 2 entries still
+   fail (kept, waived), 30 more `bind_point.graphics_compute.write_write.*`
+   cases fail as W-H3 (added, baseline 296 -> 326), nothing else.
 5. After each of W1-W4: the groups it reaches, then the full sweep that
    regenerates the baseline for the release.
 6. (done in hw-int9, 2026-11-27; results in STATUS "gap-rest round")
@@ -402,3 +405,32 @@ features). The vkQuake fallback and PPSSPP are not built.
     default-on; baseline unchanged (296). Still behind crocus: `draws 10
     same` (0.042 ms, 0.012 with the idle state fixed), the bare clear
     (0.028), vkmark blur (91 / 95).
+
+## 6. Release candidate checklist (hw-release, 2026-11-28)
+
+State after the hw-release session: build g4vk-b7fcfef7dea3 (main 96bbf09
+plus the release-build-type change), release build type shipped as
+`current` on the X200s; STATUS "Release candidate: full sweep on the
+release build (hw-release)". "Verified" means run on the X200s. Anything
+not listed as verified is not verified.
+
+| # | Item | State | Evidence, and what is open |
+|---|---|---|---|
+| 1 | Criterion 1: every gap closed | done | Every row of section 1 closed in the driver and verified on the X200s, or waived with CTS source lines (rows H, J, P, Q: the 326 entries of `driver/ci/g4vk-gm45-waivers.txt`); hidden gaps 1-8 of section 2 closed or shown to be invalid usage; of STATUS "Vulkan 1.1 mandatory items still missing" only item 14 is open, an optional feature that is not claimed |
+| 2 | Criterion 2: a real application | done, verified | Quake3e/OpenArena (hw-app1) and mpv (hw-int12); on the release build of this tree: Quake3e 640x480 267.5 fps, 60 timedemos in the soak, mpv 720p with 0 dropped frames, no driver message, no hang |
+| 3 | Shipped build type = release | done on the hw-release branch (the lead merges) | `run.ps1 -Action mesa-release`, artifact `...-g4vk-<hash>-release-core2.tar.zst`, `deploy-to-x200.ps1 -Release`; `current` on the X200s is the release build (`x200_status`: `buildtype=release`); debugoptimized stays the development build and is kept installed |
+| 4 | Zero warnings in `vulkan_gen4`, both build types | done | release 68 objects, debugoptimized 66 objects, 0 warnings |
+| 5 | Host gates on the release build | done (host) | `simtest --release` PASS 957, `shim-gate --release` PASS and per case equal to debugoptimized, `validate --release --tier quick` CLEAN |
+| 6 | Hang fences in the release build | done | every refusal that replaces an assert-only protection is a runtime check whose message is in the release library (STATUS "Release build type: broader CTS pass (hw-int14)", re-checked in hw-release) |
+| 7 | Full sweep on the release build | done, verified | 55 groups, `pipeline.*` at 1/2, 20082 s: Pass 171497, ExpectedFail 292 (of the 296), 0 Fail/Crash/Timeout, Warn 4, 0 unexpected, no flake, no hang, error state clear after every group |
+| 8 | The other half of `pipeline.*` (section 5 item 4) | done, verified | 586738 cases, 6727 s: Pass 28966, ExpectedFail 4 (the M5b part 2 entries, still failing, waived), Fail 30 (`bind_point.graphics_compute.write_write.*`, W-H3, Fail 6/6 on both builds), no hang |
+| 9 | Soak | done, verified | 24 minutes, Quake3e and vkmark alternating: memory flat after warm-up, fps of the last iteration equal to the first, no hang |
+| 10 | Baseline regenerated for the release | done | `driver/ci/g4vk-gm45-fails.txt` = the release sweep's non-Pass results of both `pipeline.*` halves and every other group: 326 entries, every one waived in `driver/ci/g4vk-gm45-waivers.txt` (W-H1 to W-H7, W-J, W-P, W-Q; the four M5b part 2 entries are W-H6); no unwaived expected failure left |
+| 11 | Capability change found by the sweep | recorded, not changed | 352 `image.texel_view_compatible.compute.*.3d_image` cases that passed before are NotSupported since gap-rest2 (optional format combination; STATUS hw-release section); refinement possible after 1.0 |
+| 12 | Waived CTS issues reported upstream (rows H, J) | open (owner) | source evidence in sections 1.2 and 1.3 |
+| 13 | Upstream candidates (`docs/research/08-upstream-bug-candidates.md`) | open (owner) | not required for the tag |
+| 14 | User documentation and packaging (install and environment for users, known limitations, release notes) | open | not started: `docs/toolchain.md` is developer documentation, there is no user-facing README or release note |
+| 15 | Licence and privacy scan of the repository | open | not done |
+| 16 | Quake3e timedemo on the tagged build (section 5 item 1) | done if the tag is this tree | 267.5 fps on g4vk-b7fcfef7dea3 release; a tag on a later tree needs it again |
+| 17 | Conformance submission | not planned | W-P stays waived (`conformanceVersion` 0.0.0.0) |
+| 18 | Tag `1.0.0` | open | not created |

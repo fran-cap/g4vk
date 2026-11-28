@@ -37,14 +37,18 @@ edit it. Changes to Mesa go into `driver/mesa-wiring.patch` or a small numbered 
 
 ```powershell
 .\toolchain\run.ps1 -Action check          # prerequisites
-.\toolchain\run.ps1 -Action mesa           # Mesa + g4vk -> artifacts\x200-mesa-*.tar.zst
+.\toolchain\run.ps1 -Action mesa           # Mesa + g4vk, development build (debugoptimized) -> artifacts\x200-mesa-*.tar.zst
+.\toolchain\run.ps1 -Action mesa-release   # shipped build (release) -> artifacts\x200-mesa-*-release-core2.tar.zst
 .\toolchain\run.ps1 -Action mesa -ScriptArgs '--clean'
 ```
 
 - Builds run in Docker Desktop on the Windows host. Run one build container at a time and cap it
   (`--memory 6g`, low `-j`); an uncapped build has hung the whole WSL VM before.
 - Restarting WSL or Docker affects unrelated work on the host. Ask the user first, every time.
-- A driver change is expected to build with zero warnings in `vulkan_gen4`.
+- A driver change is expected to build with zero warnings in `vulkan_gen4`, in both build types.
+- The release build type is the shipped one and is what runs as `current` on the laptop; debugoptimized
+  (assertions on) is the development build. Deploy with `scripts\deploy-to-x200.ps1 -Release`; details,
+  and which trees a `-Slot` keeps private, in `docs/toolchain.md`.
 
 ## Testing
 

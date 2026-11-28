@@ -29,6 +29,8 @@ usage: simtest.sh [options]
   --build DIR        Mesa build directory      (default: $X200_WORK/build/mesa-<march>)
   --driver DIR       driver tree (sim sources, baseline) (default: /driver)
   --march ARCH       only selects the default build directory (default: core2)
+  --release          the release build: build directory mesa-<march>-release and
+                     stage tree mesa-<march>-release (run.ps1 -Action mesa-release)
   --jobs N           parallel tests            (default: min(nproc, RAM / 0.5 GiB))
   --out DIR          result directory          (default: $X200_OUT/sim/<build name>)
   --seed N           generator seed            (default: 1)
@@ -44,6 +46,7 @@ EOF
 }
 
 MARCH="${X200_MARCH:-core2}" BUILD="" DRIVER="${X200_DRIVER_DIR:-/driver}" JOBS="" OUT="" SEED=1
+VARIANT=""
 FILTER="" REFONLY=0 NOGEN=0 STUBFAILS=0 DEQP="" DEQP_FRACTION=1
 
 while [ $# -gt 0 ]; do
@@ -51,6 +54,7 @@ while [ $# -gt 0 ]; do
     --build) BUILD="$2"; shift 2 ;;
     --driver) DRIVER="$2"; shift 2 ;;
     --march) MARCH="$2"; shift 2 ;;
+    --release) VARIANT="-release"; shift ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
@@ -66,7 +70,7 @@ while [ $# -gt 0 ]; do
 done
 
 init_dirs
-BUILD="${BUILD:-$X200_BUILD_ROOT/mesa-$MARCH}"
+BUILD="${BUILD:-$X200_BUILD_ROOT/mesa-$MARCH$VARIANT}"
 # A test runs a lavapipe process and a g4vk process of a few hundred MiB at
 # most: two jobs per GiB of the memory cap.
 JOBS="${JOBS:-$(( $(default_jobs 1) * 2 ))}"
@@ -92,10 +96,10 @@ BUILD_NAME="g4vk-$(cd "$DRIVER" && find . -type f ! -name STATUS.md \
                 \( ! -path './src/intel/vulkan_gen4/sim/*' \
                    -o -path './src/intel/vulkan_gen4/sim/g4sim_capture_format.h' \) \
                 -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)"
-OUT="${OUT:-$X200_OUT/sim/$BUILD_NAME}"
+OUT="${OUT:-$X200_OUT/sim/$BUILD_NAME$VARIANT}"
 # Per-test work directories stay on the volume (many small files); only
 # results and summaries go to $OUT.
-WORK="$X200_WORK/sim/$BUILD_NAME${X200_SLOT:+-$X200_SLOT}"
+WORK="$X200_WORK/sim/$BUILD_NAME$VARIANT${X200_SLOT:+-$X200_SLOT}"
 rm -rf "$WORK"
 mkdir -p "$OUT" "$WORK"
 
@@ -175,8 +179,8 @@ if [ -n "$DEQP" ]; then
   [ -x "$RUNNER" ] || die "no deqp-runner at $RUNNER (see docs/toolchain.md, shim gate)"
   CAPS="$WORK/deqp-captures"
   mkdir -p "$CAPS"
-  LIB="$X200_STAGE_ROOT/mesa-$MARCH/opt/x200-mesa/lib"
-  ICD="$X200_STAGE_ROOT/mesa-$MARCH/opt/x200-mesa/share/vulkan/icd.d/intel_gen4_icd.json"
+  LIB="$X200_STAGE_ROOT/mesa-$MARCH$VARIANT/opt/x200-mesa/lib"
+  ICD="$X200_STAGE_ROOT/mesa-$MARCH$VARIANT/opt/x200-mesa/share/vulkan/icd.d/intel_gen4_icd.json"
   WRAP="$WORK/deqp-capture.sh"
   cat > "$WRAP" <<EOF
 #!/bin/sh

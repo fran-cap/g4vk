@@ -111,11 +111,19 @@ export PATH="$_x200_path:$PATH"
 
 export X200_PREFIX
 export X200_ACTIVE="$_x200_mesa"
+# Build id (the artifact name without x200-mesa-) and build type of the
+# active tree: "...-g4vk-<hash>-release-core2" / buildtype=release for the
+# shipped build, "...-g4vk-<hash>-core2" / debugoptimized for development.
+X200_BUILD_ID="$(basename "$(readlink "$X200_PREFIX/mesa/current" 2>/dev/null || echo "$_x200_mesa")")"
+X200_BUILD_ID="${X200_BUILD_ID#x200-mesa-}"
+X200_BUILDTYPE="$(sed -n 's/^buildtype=//p' "$_x200_mesa/X200-BUILD-INFO.txt" 2>/dev/null)"
+export X200_BUILD_ID X200_BUILDTYPE="${X200_BUILDTYPE:-unknown}"
 unset _x200_mesa _x200_lib _x200_icd _x200_vk _x200_ld _x200_path
 
 x200_status() {
   echo "x200 private Mesa: ${X200_ACTIVE:-<inactive>}"
   [ -n "${X200_ACTIVE:-}" ] || return 0
+  echo "  build ${X200_BUILD_ID:-?} (buildtype=${X200_BUILDTYPE:-?})"
   [ -r "$X200_ACTIVE/X200-BUILD-INFO.txt" ] && sed -n '2,5p' "$X200_ACTIVE/X200-BUILD-INFO.txt" | sed 's/^/  /'
   echo "  VK_DRIVER_FILES=${VK_DRIVER_FILES:-}"
   echo "  LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
@@ -133,7 +141,7 @@ x200_off() {
     if [ "$saved" = "__unset__" ]; then unset "$v"; else export "$v=$saved"; fi
     unset "_X200_SAVED_$v"
   done
-  unset X200_ACTIVE
+  unset X200_ACTIVE X200_BUILD_ID X200_BUILDTYPE
   [ "${X200_QUIET:-0}" = "1" ] || echo "x200 private Mesa: off (system Mesa in use again)"
 }
 

@@ -57,12 +57,15 @@ usage: shim-gate.sh [options]
   --jobs N          deqp-runner jobs (default: min(nproc, 2 per GiB of the memory cap))
   --timeout S       per-case timeout (default 120)
   --march ARCH      selects the stage trees (default core2)
+  --release         test the release build (stage tree mesa-<march>-release,
+                    run.ps1 -Action mesa-release) instead of the debugoptimized one
   --no-deqp         vulkaninfo checks only
   -h, --help
 EOF
 }
 
 MARCH="${X200_MARCH:-core2}" GROUPS_LIST="$SMOKE_GROUPS" FRACTION=1 AGAINST="" JOBS="" TIMEOUT=120 NODEQP=0
+VARIANT=""
 DRIVER="${X200_DRIVER_DIR:-/driver}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -73,6 +76,7 @@ while [ $# -gt 0 ]; do
     --jobs) JOBS="$2"; shift 2 ;;
     --timeout) TIMEOUT="$2"; shift 2 ;;
     --march) MARCH="$2"; shift 2 ;;
+    --release) VARIANT="-release"; shift ;;
     --driver) DRIVER="$2"; shift 2 ;;
     --no-deqp) NODEQP=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -84,7 +88,7 @@ init_dirs
 JOBS="${JOBS:-$(( $(default_jobs 1) * 2 ))}"
 if [ "$JOBS" -gt "$(nproc)" ]; then JOBS="$(nproc)"; fi
 
-PREFIX="$X200_STAGE_ROOT/mesa-$MARCH/opt/x200-mesa"
+PREFIX="$X200_STAGE_ROOT/mesa-$MARCH$VARIANT/opt/x200-mesa"
 LIB="$PREFIX/lib"
 ICD="$PREFIX/share/vulkan/icd.d/intel_gen4_icd.json"
 SHIM="$LIB/libintel_noop_drm_shim.so"
@@ -110,7 +114,7 @@ TREE_SHA="$(cd "$DRIVER" && find . -type f ! -name STATUS.md \
 if [ "$BUILT_SHA" != "$TREE_SHA" ]; then
   die "the stage tree holds g4vk-${BUILT_SHA:-unknown}, this checkout is g4vk-$TREE_SHA: run toolchain/run.ps1 -Action mesa from this checkout first"
 fi
-BUILD_NAME="g4vk-$TREE_SHA"
+BUILD_NAME="g4vk-$TREE_SHA$VARIANT"
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 RESULTS_ROOT="$X200_OUT/shim-gate"
