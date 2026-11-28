@@ -29,7 +29,7 @@ against the classification recorded at M6.
 | K | `glsl.derivate.*.texture.msaa4.*`: derivatives of a NEAREST texture lookup under the 4x emulation are 0 | 66 | none | CTS source `vktShaderRenderDerivateTests.cpp:1340-1486`; the 6 passing cases of the group are the ones whose reference is 0 | driver work W3, or a ruling that the result is within the spec's latitude |
 | L | FS computing depth into depth layer or level > 0, refused (hangs the GPU) | 1 | 16 | STATUS | driver work (isolate, else temporary single-layer depth surface) |
 | M | IF/loop nesting deeper than the EU mask stacks, refused | 7 | 17 | STATUS | driver work (system routine or NIR flattening) |
-| N | Shader compile time over the 120 s limit (6 `graphicsfuzz.spv-*`, 1 `cov-global-loop-counter-...-large-array-elements`) | 7 Timeout | none | STATUS only; a host profile was not obtained | W4: compile time fixed (15 s on the X200s); hw-int12: `cov-global` passes, removed; the six `spv-*` kernels (about 43000 instructions) hung the GPU when drawn and are refused by a kernel size bound (STATUS 22): 6 Fail |
+| N | Shader compile time over the 120 s limit (6 `graphicsfuzz.spv-*`, 1 `cov-global-loop-counter-...-large-array-elements`) | 7 Timeout | none | STATUS only; a host profile was not obtained | W4: compile time fixed (15 s on the X200s); hw-int12: `cov-global` passes, removed; the six `spv-*` kernels (about 43000 instructions) hung the GPU when drawn and are refused by a kernel size bound (STATUS 22): 6 Fail. gap-bigkernel (host-verified only): cause proven, a `while` 40712 units back stored truncated to the 16-bit Jump Count; elk patch 0009 routes long jumps through an add to IP, the bound is replaced by a check of every jump; the 6 are expected to pass (section 5, gap-bigkernel item) |
 | O | Per-face uncompressed views of a block-compressed cube sampled in the FS, refused (`image.sample_texture.*two_samplers_cubemap`) | 2 | none (nearest: 7) | CTS source `vktImageSampleCompressedTextureTests.cpp:313-398` | driver work: `KHR_maintenance2` is core in 1.1 |
 | P | `api.driver_properties.conformance_version` | 1 | none | | permanent until a conformance submission; waiver |
 | Q | `api.get_device_proc_addr.non_enabled` | 1 | none | host run: Pass on g4vk (shim) and on lavapipe with the 1.4.363 loader built by `-Action vulkan-tools` | environment: run the CTS with `X200_BUNDLED_LOADER=1` (hardware check), then drop the entry |
@@ -193,7 +193,7 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 | W1: cube lookups with texel fetches across face edges in the shader (NPOT faces, gather, integer LOD in the VS, per-texel shadow compare; then base level) | rows A-E, 351 entries; STATUS 3, 9, 10, 11, 13 | driver | gap-tex: done, verified on the X200s (hw-int11): the 351 entries pass and are removed, together with row F |
 | W2: timestamp queries | row I, 96 entries | driver (optional feature) | gap-rest: done, verified on the X200s (hw-int9): the 96 entries pass and are removed; `pipeline.monolithic.timestamp.*` 222 Pass |
 | W3: derivatives under the 4x emulation, or a ruling | row K, 66 | driver / ruling | gap-rest: done (logical-pixel derivatives), verified on the X200s (hw-int9): the 66 entries pass and are removed; Quake3e 4x unchanged |
-| W4: compile-time bound | row N, 7 | driver | gap-rest2: compile time fixed. Cause: elk's Gen4 FS spill refused (spill MRFs counted as used), so register allocation never ended; patch 0004 (spilling next to varying pull loads), patch 0006 and `spilling_rate` 8 (batched spilling, no allocation attempts the register pressure rules out). On the X200s (hw-int12): about 15 s per test; spilling works (`cov-global` passes, removed); the six `spv-*` kernels of about 43000 instructions hung the GPU when drawn (Gen4 16-bit jump counts, likely) and are refused: 6 Fail, STATUS 22 open |
+| W4: compile-time bound | row N, 7 | driver | gap-rest2: compile time fixed. Cause: elk's Gen4 FS spill refused (spill MRFs counted as used), so register allocation never ended; patch 0004 (spilling next to varying pull loads), patch 0006 and `spilling_rate` 8 (batched spilling, no allocation attempts the register pressure rules out). On the X200s (hw-int12): about 15 s per test; spilling works (`cov-global` passes, removed); the six `spv-*` kernels of about 43000 instructions hung the GPU when drawn (Gen4 16-bit jump counts, likely) and are refused: 6 Fail, STATUS 22 open. gap-bigkernel: the jump overflow proven from the code (a `while` of -40712 units truncated), fixed by elk patch 0009 (long jumps through an add to IP) with a driver check of every jump; g4sim: the 13 fragment shaders of the six cases match lavapipe; hardware check pending (section 5, gap-bigkernel item) |
 | STATUS 16 (computed depth into layer/level > 0) | row L | driver | gap-misc: done (layer-0 temporary), verified on the X200s (hw-int10): `low_resolution_z.fuzz.4` passes and is removed; `depthlayer` fallback 14/14 without a hang; the direct form hangs exactly with a colour attachment bound (9 of 14 cases) |
 | STATUS 17 (mask-stack depth) | row M, 7 | driver | gap-misc: done (control-flow flattening), verified on the X200s (hw-int10): the 7 entries pass and are removed |
 | STATUS 7 and row O (cube-layout views, block-texel cube faces) | 2 entries plus hidden gap 2, 6 | driver | texture work |
@@ -313,3 +313,26 @@ features). The vkQuake fallback and PPSSPP are not built.
      1 Pass as in hw-int9). Hang risk: medium: the view-volume-only CLIP
      kernel (patch 0008), a CLIP GRF Register Count of 7 (113 to 128
      GRFs) and 6-unit VUE entries have not run on hardware.
+12. gap-bigkernel (STATUS open item 22, "Long jumps (gap-bigkernel)"),
+    about 15 minutes, `BASELINE=` a copy of the current fails file (the six
+    `spv-*` entries are still in it, so a pass shows as
+    UnexpectedImprovement). Hang risk: medium: the first kernels on the GPU
+    that branch through an add to IP from inside an FS loop (the same add
+    the CLIP and SF kernels run in single-program-flow mode). Fence: one
+    case per process under the watchdog of `hw-group.sh`, the rcs0
+    heartbeat at its default, error state and `dmesg | grep 'GPU HANG'`
+    after each:
+    - `name=dEQP-VK\.graphicsfuzz\.spv-copy-object` first (the case that
+      hung in hw-int12), then `spv-access-chains`,
+      `spv-dead-break-and-unroll`, `spv-stable-maze-flatten-copy-composite`
+      (one `while` through the block each), then
+      `spv-stable-maze-O-dead-code` and `spv-stable-maze-O-memory-accesses`
+      (an `else` and a `while` through it): expected Pass, about 15 s of
+      compile per shader, two or three shaders per case. A hang or a
+      timeout on the first: stop and save the error state (what to check
+      first: ACTHD and IPEHR against the hw-int12 hang; ACTHD inside the FS
+      kernel BO means the shader still runs; a GPU HANG means the add to IP
+      from inside the loop is not taken as on the SPF kernels).
+    - Then `name=dEQP-VK\.graphicsfuzz\..*` and `name=dEQP-VK\.glsl\..*@1/8`:
+      no change against hw-int12 expected beyond the six (no other kernel
+      changes).
