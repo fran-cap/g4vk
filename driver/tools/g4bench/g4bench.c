@@ -21,9 +21,11 @@
  *        G4B_SETS=<K> (2 to 16, default 2): ubo, tex and all cycle through
  *        K descriptor sets, each with its own uniform buffer and texture
  *        (sets 0 and 1 as with K = 2).
- *   g4bench fill <W> <H> <layers> flat|tex|tex4 [frames] [uvscale]
+ *   g4bench fill <W> <H> <layers> flat|tex|tex4|blur [frames] [uvscale]
  *        <layers> blended full-target triangles; tex samples one 1024x1024
- *        mipmapped trilinear texture, tex4 four of them.
+ *        mipmapped trilinear texture, tex4 four of them; blur is vkmark's
+ *        effect2d blur (15 lookups of that texture, steps of one target
+ *        pixel from the UBO, not blended).
  *   g4bench geom <N> <case> [frames]
  *        One draw of N small triangles per frame (the geometry cost, as
  *        draws one), the VS/FS varying interface or the index use varied:
@@ -178,6 +180,7 @@
 #include "fs_flat.h"
 #include "fs_tex.h"
 #include "fs_tex4.h"
+#include "fs_blur.h"
 #include "fs_texsep.h"
 #include "fs_flat2.h"
 #include "fs_mrt2.h"
@@ -544,7 +547,7 @@ struct gfx {
    VkRenderPass rp;
    VkFramebuffer fb;
    VkPipelineLayout layout;
-   VkPipeline flat, flat_blend, tex, tex_blend, tex4_blend;
+   VkPipeline flat, flat_blend, tex, tex_blend, tex4_blend, blur;
    VkDescriptorSetLayout dsl;
    /* G4B_SETS of them (2 to G4B_MAX_SETS). */
    uint32_t nsets;
@@ -832,6 +835,8 @@ gfx_init(struct gfx *g, uint32_t w, uint32_t h, uint32_t ntri, int need_tex)
    g->tex = make_pipeline(g, vsm, tex, 0);
    g->tex_blend = make_pipeline(g, vsm, tex, 1);
    g->tex4_blend = make_pipeline(g, vsm, tex4, 1);
+   g->blur = make_pipeline(g, vsm, module(fs_blur_spv, sizeof(fs_blur_spv)),
+                           0);
 
    /* ntri small triangles on a 64 x 64 grid, in two identical buffers. */
    for (uint32_t b = 0; b < 2; b++) {
@@ -4110,7 +4115,7 @@ main(int argc, char **argv)
                     strcmp(argv[1], "mix") != 0 &&
                     strcmp(argv[1], "uboedge") != 0)) {
       fprintf(stderr, "usage: g4bench draws N variant [frames]\n"
-                      "       g4bench fill W H layers flat|tex|tex4 [frames] [uvscale]\n"
+                      "       g4bench fill W H layers flat|tex|tex4|blur [frames] [uvscale]\n"
                       "       g4bench geom N ubo|pc|var8x1|var8x8|list|indexed|offscreen|phong|vue6|vue6line|vue5 [frames]\n"
                       "       g4bench mix N [frames]\n"
                       "       g4bench compute N ssbo|img|imgrw [frames] [size]\n"
@@ -4153,11 +4158,20 @@ main(int argc, char **argv)
       const int frames = argc > 6 ? atoi(argv[6]) : 50;
       const float uvscale = argc > 7 ? (float)atof(argv[7]) : 4.0f;
       const int kind = strcmp(argv[5], "flat") == 0 ? 0 :
-                       strcmp(argv[5], "tex") == 0 ? 1 : 2;
+                       strcmp(argv[5], "tex") == 0 ? 1 :
+                       strcmp(argv[5], "blur") == 0 ? 3 : 2;
       gfx_init(&g, w, h, 0, kind ? 2 : 1);
-      g.fill_pipe = kind == 0 ? g.flat_blend : kind == 1 ? g.tex_blend
-                                                         : g.tex4_blend;
+      g.fill_pipe = kind == 0 ? g.flat_blend : kind == 1 ? g.tex_blend :
+                    kind == 3 ? g.blur : g.tex4_blend;
       g.ubo[0][3] = 0.25f;
+      /* blur (shaders/blur.frag, vkmark's effect2d blur): the steps are the
+       * colour's first two components, one texel of the target as vkmark
+       * sets them.
+       */
+      if (kind == 3) {
+         g.ubo[0][0] = 1.0f / (float)w;
+         g.ubo[0][1] = 1.0f / (float)h;
+      }
       g.ubo[0][6] = g.ubo[0][7] = uvscale;
       char label[96];
       snprintf(label, sizeof(label), "fill %s %ux%u layers=%u", argv[5], w, h,
