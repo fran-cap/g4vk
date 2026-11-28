@@ -728,12 +728,232 @@ run_ubo_pushes(struct g4vk_queue *queue, struct g4vk_cmd_buffer *cmd,
  * operations wrapped; the originals are in pdevice->syncobj_base.  The
  * type is still recognised as a DRM syncobj (vk_sync_type_is_drm_syncobj
  * compares finish, which is not wrapped).
+ *
+ * Deferred reset (G4VK_DEBUG=nolazyreset: off).  vkResetFences and the
+ * runtime's reset of waited binary semaphores cost one SYNCOBJ_RESET ioctl
+ * each, and an application's frame resets its fence between the wait and
+ * the next submission, the part of the frame the GPU waits for.  A reset
+ * syncobj that is next signalled by an execbuf (I915_EXEC_FENCE_SIGNAL) or
+ * a SYNCOBJ_TRANSFER does not need the kernel reset: both replace the
+ * syncobj's fence.  So the reset of a sync that nothing outside this
+ * VkDevice can see (neither VK_SYNC_IS_SHAREABLE nor VK_SYNC_IS_SHARED;
+ * every handle of it is this device's own, from its own fd) and whose
+ * handle is below G4VK_LAZY_RESET_HANDLES only sets the handle's bit in
+ * device->lazy_reset.  Every other use of the syncobj first carries the
+ * reset out (lazy_reset_materialize: a CPU wait or status query, an
+ * export, a move away, an execbuf wait); a signal of it (execbuf signal,
+ * transfer, CPU signal, import) clears the bit instead.  The lock orders
+ * the two: a reset carried out on one thread (a vkWaitForFences on the
+ * fence, which Vulkan allows concurrently) cannot land after another
+ * thread's execbuf has attached the new fence, because the submission
+ * clears the bits under the lock and keeps it until its execbufs are in
+ * (lazy_reset_claim / lazy_reset_release; a failed submission sets the
+ * bits again).  A new handle (init, opaque import) starts without the bit,
+ * so a destroyed handle's stale bit never reaches the syncobj that reuses
+ * the number.
  * ------------------------------------------------------------------------ */
+
+static inline struct g4vk_device *
+to_g4vk_device(struct vk_device *vk)
+{
+   return container_of(vk, struct g4vk_device, vk);
+}
 
 static inline struct g4vk_physical_device *
 sync_pdevice(struct vk_device *vk)
 {
    return container_of(vk->physical, struct g4vk_physical_device, vk);
+}
+
+/* The handle whose reset may be deferred, or 0. */
+static inline uint32_t
+lazy_handle(struct vk_sync *sync)
+{
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NOLAZYRESET) ||
+       (sync->flags & (VK_SYNC_IS_SHAREABLE | VK_SYNC_IS_SHARED)) ||
+       !vk_sync_type_is_drm_syncobj(sync->type))
+      return 0;
+   const uint32_t h =
+      container_of(sync, struct vk_drm_syncobj, base)->syncobj;
+   return h < G4VK_LAZY_RESET_HANDLES ? h : 0;
+}
+
+static inline bool
+lazy_test(struct g4vk_device *device, uint32_t h)
+{
+   return h != 0 &&
+          (p_atomic_read(&device->lazy_reset[h / 64]) >> (h % 64)) & 1;
+}
+
+static inline void
+lazy_set(struct g4vk_device *device, uint32_t h)
+{
+   __atomic_fetch_or(&device->lazy_reset[h / 64], 1ull << (h % 64),
+                     __ATOMIC_SEQ_CST);
+}
+
+/* Clears the bit; returns whether it was set. */
+static inline bool
+lazy_clear(struct g4vk_device *device, uint32_t h)
+{
+   if (h == 0)
+      return false;
+   const uint64_t m = 1ull << (h % 64);
+   return (__atomic_fetch_and(&device->lazy_reset[h / 64], ~m,
+                              __ATOMIC_SEQ_CST) & m) != 0;
+}
+
+/* Carries out a deferred reset of @sync, if there is one. */
+static VkResult
+lazy_reset_materialize(struct vk_device *vk, struct vk_sync *sync)
+{
+   struct g4vk_device *device = to_g4vk_device(vk);
+   const uint32_t h = lazy_handle(sync);
+   if (!lazy_test(device, h))
+      return VK_SUCCESS;
+   VkResult result = VK_SUCCESS;
+   simple_mtx_lock(&device->lazy_reset_lock);
+   if (lazy_clear(device, h)) {
+      result = sync_pdevice(vk)->syncobj_base.reset(vk, sync);
+      if (result != VK_SUCCESS)
+         lazy_set(device, h);
+   }
+   simple_mtx_unlock(&device->lazy_reset_lock);
+   return result;
+}
+
+/* Before a submission or transfer that signals @syncs (it replaces their
+ * fences): takes the lock if any of them has a deferred reset, clears
+ * those bits and notes them in @claimed[].  Returns whether the lock is
+ * held.
+ */
+static bool
+lazy_reset_claim(struct g4vk_device *device, uint32_t count,
+                 struct vk_sync *const *syncs, bool *claimed)
+{
+   bool locked = false;
+   for (uint32_t i = 0; i < count; i++) {
+      claimed[i] = false;
+      const uint32_t h = lazy_handle(syncs[i]);
+      if (!lazy_test(device, h))
+         continue;
+      if (!locked) {
+         simple_mtx_lock(&device->lazy_reset_lock);
+         locked = true;
+      }
+      claimed[i] = lazy_clear(device, h);
+   }
+   return locked;
+}
+
+/* After the signal operations of lazy_reset_claim are in the kernel (or
+ * failed: then the deferred resets are put back).
+ */
+static void
+lazy_reset_release(struct g4vk_device *device, uint32_t count,
+                   struct vk_sync *const *syncs, const bool *claimed,
+                   bool locked, bool failed)
+{
+   if (failed) {
+      for (uint32_t i = 0; i < count; i++) {
+         if (claimed[i])
+            lazy_set(device, lazy_handle(syncs[i]));
+      }
+   }
+   if (locked)
+      simple_mtx_unlock(&device->lazy_reset_lock);
+}
+
+static VkResult
+g4vk_syncobj_init(struct vk_device *vk, struct vk_sync *sync,
+                  uint64_t initial_value)
+{
+   VkResult result = sync_pdevice(vk)->syncobj_base.init(vk, sync,
+                                                         initial_value);
+   if (result == VK_SUCCESS) {
+      /* A handle number freed by an earlier syncobj may come back. */
+      const uint32_t h =
+         container_of(sync, struct vk_drm_syncobj, base)->syncobj;
+      if (h < G4VK_LAZY_RESET_HANDLES)
+         lazy_clear(to_g4vk_device(vk), h);
+   }
+   return result;
+}
+
+static VkResult
+g4vk_syncobj_reset(struct vk_device *vk, struct vk_sync *sync)
+{
+   const uint32_t h = lazy_handle(sync);
+   if (h != 0) {
+      lazy_set(to_g4vk_device(vk), h);
+      return VK_SUCCESS;
+   }
+   return sync_pdevice(vk)->syncobj_base.reset(vk, sync);
+}
+
+static VkResult
+g4vk_syncobj_reset_many(struct vk_device *vk, uint32_t count,
+                        struct vk_sync *const *syncs)
+{
+   STACK_ARRAY(struct vk_sync *, eager, count);
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < count; i++) {
+      const uint32_t h = lazy_handle(syncs[i]);
+      if (h != 0)
+         lazy_set(to_g4vk_device(vk), h);
+      else
+         eager[n++] = syncs[i];
+   }
+   VkResult result = n == 0 ? VK_SUCCESS :
+      sync_pdevice(vk)->syncobj_base.reset_many(vk, n, eager);
+   STACK_ARRAY_FINISH(eager);
+   return result;
+}
+
+static VkResult
+g4vk_syncobj_signal(struct vk_device *vk, struct vk_sync *sync,
+                    uint64_t value)
+{
+   struct g4vk_device *device = to_g4vk_device(vk);
+   bool claimed;
+   const bool locked = lazy_reset_claim(device, 1, &sync, &claimed);
+   VkResult result = sync_pdevice(vk)->syncobj_base.signal(vk, sync, value);
+   lazy_reset_release(device, 1, &sync, &claimed, locked,
+                      result != VK_SUCCESS);
+   return result;
+}
+
+static VkResult
+g4vk_syncobj_signal_many(struct vk_device *vk, uint32_t count,
+                         const struct vk_sync_signal *signals)
+{
+   struct g4vk_device *device = to_g4vk_device(vk);
+   if (count == 0)
+      return VK_SUCCESS;
+   STACK_ARRAY(struct vk_sync *, syncs, count);
+   STACK_ARRAY(bool, claimed, count);
+   for (uint32_t i = 0; i < count; i++)
+      syncs[i] = signals[i].sync;
+   const bool locked = lazy_reset_claim(device, count, syncs, claimed);
+   VkResult result =
+      sync_pdevice(vk)->syncobj_base.signal_many(vk, count, signals);
+   lazy_reset_release(device, count, syncs, claimed, locked,
+                      result != VK_SUCCESS);
+   STACK_ARRAY_FINISH(claimed);
+   STACK_ARRAY_FINISH(syncs);
+   return result;
+}
+
+static VkResult
+g4vk_syncobj_move(struct vk_device *vk, struct vk_sync *dst,
+                  struct vk_sync *src)
+{
+   /* The move resets @dst (and moves @src's fence into it). */
+   VkResult result = lazy_reset_materialize(vk, src);
+   if (result != VK_SUCCESS)
+      return result;
+   lazy_clear(to_g4vk_device(vk), lazy_handle(dst));
+   return sync_pdevice(vk)->syncobj_base.move(vk, dst, src);
 }
 
 static VkResult
@@ -759,9 +979,66 @@ g4vk_syncobj_wait_many(struct vk_device *vk, uint32_t wait_count,
        vk->submit_mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
        !(g4vk_debug & G4VK_DEBUG_NOWSICOPY))
       return VK_SUCCESS;
+   for (uint32_t i = 0; i < wait_count; i++) {
+      VkResult result = lazy_reset_materialize(vk, waits[i].sync);
+      if (result != VK_SUCCESS)
+         return result;
+   }
    return sync_pdevice(vk)->syncobj_base.wait_many(vk, wait_count, waits,
                                                    wait_flags,
                                                    abs_timeout_ns);
+}
+
+static VkResult
+g4vk_syncobj_import_opaque_fd(struct vk_device *vk, struct vk_sync *sync,
+                              int fd)
+{
+   struct g4vk_device *device = to_g4vk_device(vk);
+   lazy_clear(device, lazy_handle(sync));
+   VkResult result =
+      sync_pdevice(vk)->syncobj_base.import_opaque_fd(vk, sync, fd);
+   if (result == VK_SUCCESS) {
+      const uint32_t h =
+         container_of(sync, struct vk_drm_syncobj, base)->syncobj;
+      if (h < G4VK_LAZY_RESET_HANDLES)
+         lazy_clear(device, h);
+   }
+   return result;
+}
+
+static VkResult
+g4vk_syncobj_export_opaque_fd(struct vk_device *vk, struct vk_sync *sync,
+                              int *fd)
+{
+   VkResult result = lazy_reset_materialize(vk, sync);
+   if (result != VK_SUCCESS)
+      return result;
+   return sync_pdevice(vk)->syncobj_base.export_opaque_fd(vk, sync, fd);
+}
+
+static VkResult
+g4vk_syncobj_import_sync_file(struct vk_device *vk, struct vk_sync *sync,
+                              int sync_file)
+{
+   struct g4vk_device *device = to_g4vk_device(vk);
+   bool claimed;
+   const bool locked = lazy_reset_claim(device, 1, &sync, &claimed);
+   VkResult result =
+      sync_pdevice(vk)->syncobj_base.import_sync_file(vk, sync, sync_file);
+   lazy_reset_release(device, 1, &sync, &claimed, locked,
+                      result != VK_SUCCESS);
+   return result;
+}
+
+static VkResult
+g4vk_syncobj_export_sync_file(struct vk_device *vk, struct vk_sync *sync,
+                              int *sync_file)
+{
+   VkResult result = lazy_reset_materialize(vk, sync);
+   if (result != VK_SUCCESS)
+      return result;
+   return sync_pdevice(vk)->syncobj_base.export_sync_file(vk, sync,
+                                                          sync_file);
 }
 
 void
@@ -769,7 +1046,17 @@ g4vk_syncobj_type_init(struct g4vk_physical_device *pdevice)
 {
    struct vk_sync_type *t = &pdevice->sync_syncobj_type;
    pdevice->syncobj_base = *t;
+   t->init = g4vk_syncobj_init;
+   t->reset = g4vk_syncobj_reset;
+   t->reset_many = g4vk_syncobj_reset_many;
+   t->signal = g4vk_syncobj_signal;
+   t->signal_many = g4vk_syncobj_signal_many;
+   t->move = g4vk_syncobj_move;
    t->wait_many = g4vk_syncobj_wait_many;
+   t->import_opaque_fd = g4vk_syncobj_import_opaque_fd;
+   t->export_opaque_fd = g4vk_syncobj_export_opaque_fd;
+   t->import_sync_file = g4vk_syncobj_import_sync_file;
+   t->export_sync_file = g4vk_syncobj_export_sync_file;
 }
 
 /* vk_device::copy_sync_payloads (perf-frame3, g4vk_CreateDevice).  The
@@ -787,6 +1074,8 @@ g4vk_syncobj_type_init(struct g4vk_physical_device *pdevice)
  * kernels g4vk runs on has it), independently of whether g4vk uses
  * timeline points.  Otherwise, and for several waits, the runtime's
  * vk_drm_syncobj_copy_payloads (sync-file export, merge and import).
+ * Both replace the signal syncobjs' fences: their deferred resets are
+ * dropped (lazy_reset_claim).
  *
  * A wait on a dummy sync (an acquire semaphore whose temporary payload the
  * WSI made already signalled, g4vk_wsi.c) is left out: it has no fence
@@ -801,15 +1090,30 @@ g4vk_copy_sync_payloads(struct vk_device *vk_device, uint32_t wait_count,
    if (signal_count == 0)
       return VK_SUCCESS;
 
+   struct g4vk_device *device = to_g4vk_device(vk_device);
    STACK_ARRAY(struct vk_sync_wait, real, wait_count);
-   uint32_t n = 0;
-   for (uint32_t i = 0; i < wait_count; i++) {
-      if (!vk_sync_type_is_dummy(waits[i].sync->type))
-         real[n++] = waits[i];
-   }
-
+   STACK_ARRAY(struct vk_sync *, dsts, signal_count);
+   STACK_ARRAY(bool, claimed, signal_count);
    VkResult result = VK_SUCCESS;
-   if (n == 1 && vk_device->sync->timeline_wait != NULL) {
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < wait_count && result == VK_SUCCESS; i++) {
+      if (vk_sync_type_is_dummy(waits[i].sync->type))
+         continue;
+      result = lazy_reset_materialize(vk_device, waits[i].sync);
+      real[n++] = waits[i];
+   }
+   for (uint32_t i = 0; i < signal_count; i++)
+      dsts[i] = signals[i].sync;
+
+   bool locked = false;
+   for (uint32_t i = 0; i < signal_count; i++)
+      claimed[i] = false;
+   if (result == VK_SUCCESS)
+      locked = lazy_reset_claim(device, signal_count, dsts, claimed);
+
+   if (result != VK_SUCCESS) {
+      /* nothing */
+   } else if (n == 1 && vk_device->sync->timeline_wait != NULL) {
       struct vk_drm_syncobj *src = vk_sync_as_drm_syncobj(real[0].sync);
       assert(src != NULL && real[0].wait_value == 0);
       for (uint32_t i = 0; i < signal_count; i++) {
@@ -828,6 +1132,10 @@ g4vk_copy_sync_payloads(struct vk_device *vk_device, uint32_t wait_count,
       result = vk_drm_syncobj_copy_payloads(vk_device, n, real,
                                             signal_count, signals);
    }
+   lazy_reset_release(device, signal_count, dsts, claimed, locked,
+                      result != VK_SUCCESS);
+   STACK_ARRAY_FINISH(claimed);
+   STACK_ARRAY_FINISH(dsts);
    STACK_ARRAY_FINISH(real);
    return result;
 }
@@ -912,6 +1220,22 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       simple_mtx_lock(&cmd->submit_lock);
    }
 
+   /* Deferred syncobj resets ("Binary syncobjs" above): a wait carries its
+    * reset out first (waiting on a reset binary sync is invalid usage, so
+    * this is not expected to happen); the signals replace the fence, so
+    * their deferred resets are dropped, under the lock until the execbufs
+    * are in.
+    */
+   for (uint32_t i = 0; i < submit->wait_count && result == VK_SUCCESS; i++)
+      result = lazy_reset_materialize(&device->vk, submit->waits[i].sync);
+   STACK_ARRAY(struct vk_sync *, signal_syncs, submit->signal_count);
+   STACK_ARRAY(bool, signal_claimed, submit->signal_count);
+   for (uint32_t i = 0; i < submit->signal_count; i++)
+      signal_syncs[i] = submit->signals[i].sync;
+   const bool lazy_locked =
+      lazy_reset_claim(device, submit->signal_count, signal_syncs,
+                       signal_claimed);
+
    /* Set once an execbuf of this submission has reached the kernel: from
     * then on the wait semaphores are consumed and part of the work has run,
     * so a failure cannot be reported as an out-of-memory error that leaves
@@ -919,7 +1243,7 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     */
    bool submitted_any = false;
 
-   for (uint32_t e = 0; e < exec_count; e++) {
+   for (uint32_t e = 0; e < exec_count && result == VK_SUCCESS; e++) {
       const struct exec_unit *u =
          util_dynarray_element(units, struct exec_unit, e);
       struct g4vk_cmd_buffer *cmd = u->cmd;
@@ -1037,6 +1361,11 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       result = vk_queue_set_lost(&queue->vk, "submission failed after "
                                  "partial execution: %d", result);
    }
+
+   lazy_reset_release(device, submit->signal_count, signal_syncs,
+                      signal_claimed, lazy_locked, result != VK_SUCCESS);
+   STACK_ARRAY_FINISH(signal_claimed);
+   STACK_ARRAY_FINISH(signal_syncs);
 
    for (uint32_t c = 0; c < submit->command_buffer_count; c++) {
       struct g4vk_cmd_buffer *cmd =

@@ -491,6 +491,8 @@ struct g4vk_cs_shader {
    struct g4vk_cs_binding bindings[G4VK_CS_MAX_BINDINGS];
 };
 
+#define G4VK_LAZY_RESET_HANDLES 4096
+
 struct g4vk_device {
    struct vk_device vk;
    struct g4vk_physical_device *physical;
@@ -523,6 +525,13 @@ struct g4vk_device {
     * (g4vk_cmd_buffer.c cmd_buffer_keep), atomic.
     */
    int64_t cmd_kept_bytes;
+   /* perf-frame3: binary syncobjs whose reset is deferred, one bit per
+    * handle below G4VK_LAZY_RESET_HANDLES (atomic), and the lock that
+    * orders carrying out a deferred reset against a submission that
+    * replaces the fence instead (g4vk_queue.c "Binary syncobjs").
+    */
+   uint64_t lazy_reset[G4VK_LAZY_RESET_HANDLES / 64];
+   simple_mtx_t lazy_reset_lock;
 
    /* The last serial given to a shader or sampler (g4vk_shader::serial),
     * atomic; never reused.

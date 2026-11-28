@@ -414,6 +414,12 @@ extern uint64_t g4vk_debug;
  * submission (g4vk_cmd_buffer_submitted).
  */
 #define G4VK_DEBUG_NOPRESUBMITRESET (1ull << 52)
+/* perf-frame3: every binary syncobj reset (vkResetFences, the runtime's
+ * reset of waited semaphores) is a SYNCOBJ_RESET ioctl at once, as before,
+ * instead of being left to the next signal (g4vk_queue.c "Binary
+ * syncobjs").
+ */
+#define G4VK_DEBUG_NOLAZYRESET  (1ull << 53)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
                                   G4VK_DEBUG_CUBESOFT)

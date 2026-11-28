@@ -1081,6 +1081,7 @@ g4vk_CreateDevice(VkPhysicalDevice physicalDevice,
    device->physical = pdevice;
    g4vk_stats_device_init(device);
    g4vk_bo_cache_init(device);
+   simple_mtx_init(&device->lazy_reset_lock, mtx_plain);
    g4vk_cpu_device_init(device);
    device->vk.command_buffer_ops = &g4vk_cmd_buffer_ops;
    device->vk.shader_ops = &g4vk_device_shader_ops;
