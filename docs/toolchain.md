@@ -799,6 +799,12 @@ Default sets, as name=regex over `vk-main` (`--only` selects some):
 | `image_view` | `pipeline.monolithic.image_view.*` and `api.image*view*` |
 | `query_lod` | `*texturequerylod*` |
 | `explicit_lod` | `texture.explicit_lod.*` (NPOT REPEAT) |
+| `wrap_lod` | `glsl.texture_functions.texture{lod,grad,projlod,projgrad}*` of 1D/2D/3D (array) samplers: in `soft`, every lookup takes the wrap-edge `ld` filter of `lower_npot_wrap` |
+| `srgb_cube` | `texture.filtering.cube.formats.a8b8g8r8_srgb.*`: in `soft`, the cube edge `ld` filter on an sRGB view |
+
+In `soft` the wrap-edge filter of `lower_npot_wrap` also runs for every
+pixel and for power-of-two views, so the POT cases of `wrap_lod` exercise
+it in 1D, 3D and array forms, which no non-power-of-two CTS case does.
 
 Cases of features that g4vk does not claim are run by lavapipe but are
 listed as `not g4vk` and not counted. The list is `NOT_G4VK` in

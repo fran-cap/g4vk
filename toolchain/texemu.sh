@@ -43,7 +43,9 @@ filtering_cube=dEQP-VK\\.texture\\.filtering\\.cube\\..*@4
 mipmap_cube=dEQP-VK\\.texture\\.mipmap\\.cube.*
 image_view=dEQP-VK\\.pipeline\\.monolithic\\.image_view\\.view_type\\.cube.*|dEQP-VK\\.api\\.image.*view.*@80
 query_lod=dEQP-VK\\..*texturequerylod.*
-explicit_lod=dEQP-VK\\.texture\\.explicit_lod\\..*@2"
+explicit_lod=dEQP-VK\\.texture\\.explicit_lod\\..*@2
+wrap_lod=dEQP-VK\\.glsl\\.texture_functions\\.(texturelod|texturegrad|textureprojlod|textureprojgrad)[a-z]*\\.(.*\\.)?sampler(1d|2d|3d)(array)?_(fixed|float)_(fragment|vertex)
+srgb_cube=dEQP-VK\\.texture\\.filtering\\.cube\\.formats\\.a8b8g8r8_srgb\\..*seamless"
 
 usage() {
   cat <<EOF
@@ -51,7 +53,8 @@ usage: texemu.sh [options]
 
   --sets SPEC       newline- or ';'-separated name=regex list over dEQP-VK case
                     names (default: shadow, gather, functions, filtering_cube,
-                    mipmap_cube, image_view, query_lod, explicit_lod)
+                    mipmap_cube, image_view, query_lod, explicit_lod,
+                    wrap_lod, srgb_cube)
   --only NAMES      comma-separated subset of the set names
   --baseline        instead: one set "baseline", the entries of
                     driver/ci/g4vk-gm45-fails.txt this work targets (cube,

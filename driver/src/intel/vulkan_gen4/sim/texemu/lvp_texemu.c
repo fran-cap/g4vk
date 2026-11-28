@@ -128,7 +128,8 @@ lvp_texemu_native_cube(const struct vk_image *image)
 }
 
 /* Views by llvmpipe texture functions (the descriptor's): G4VK_TX_CUBE_*
- * bits of cube views.
+ * bits of cube views and G4VK_TX_NPOT, as g4vk_image_view_compute_key.
+ * Bit 0 marks an entry; bit 1 a cube view.
  */
 static struct hash_table *view_bits;
 static simple_mtx_t view_lock = SIMPLE_MTX_INITIALIZER;
@@ -136,14 +137,26 @@ static simple_mtx_t view_lock = SIMPLE_MTX_INITIALIZER;
 void
 lvp_texemu_note_view(const void *functions, const struct vk_image_view *view)
 {
-   if (!lvp_texemu_enabled() || functions == NULL ||
-       (view->view_type != VK_IMAGE_VIEW_TYPE_CUBE &&
-        view->view_type != VK_IMAGE_VIEW_TYPE_CUBE_ARRAY))
+   if (!lvp_texemu_enabled() || functions == NULL)
       return;
-   uint32_t bits = G4VK_TX_CUBE_ARRAY;
-   if (lvp_texemu_native_cube(view->image))
-      bits = view->base_mip_level > 0 ||
-             view->level_count < view->image->mip_levels ? G4VK_TX_CUBE_BASE : 0;
+   const bool cube = view->view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+                     view->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+   uint32_t bits = 0;
+   if (cube) {
+      bits = G4VK_TX_CUBE_ARRAY | 2u;
+      if (lvp_texemu_native_cube(view->image))
+         bits = (view->base_mip_level > 0 ||
+                 view->level_count < view->image->mip_levels ?
+                 G4VK_TX_CUBE_BASE : 0) | 2u;
+   }
+   const VkExtent3D ext = view->extent;
+   const bool is_1d = view->view_type == VK_IMAGE_VIEW_TYPE_1D ||
+                      view->view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+   const bool is_3d = view->view_type == VK_IMAGE_VIEW_TYPE_3D;
+   if (!util_is_power_of_two_nonzero(ext.width) ||
+       (!is_1d && !util_is_power_of_two_nonzero(ext.height)) ||
+       (is_3d && !util_is_power_of_two_nonzero(ext.depth)))
+      bits |= G4VK_TX_NPOT;
    simple_mtx_lock(&view_lock);
    if (view_bits == NULL)
       view_bits = _mesa_pointer_hash_table_create(NULL);
@@ -151,16 +164,21 @@ lvp_texemu_note_view(const void *functions, const struct vk_image_view *view)
    simple_mtx_unlock(&view_lock);
 }
 
+/* The G4VK_TX_* bits of the view behind @functions for a slot that @cube
+ * looks up as a cube (an unknown cube view: the 2D-array layout).
+ */
 static uint32_t
-view_cube_bits(const void *functions)
+view_tex_bits(const void *functions, bool cube)
 {
-   uint32_t bits = G4VK_TX_CUBE_ARRAY;
+   uint32_t bits = cube ? G4VK_TX_CUBE_ARRAY | 2u : 0;
    simple_mtx_lock(&view_lock);
    struct hash_entry *e = view_bits ? _mesa_hash_table_search(view_bits, functions) : NULL;
    if (e != NULL)
       bits = (uint32_t)(uintptr_t)e->data & ~1u;
    simple_mtx_unlock(&view_lock);
-   return bits;
+   if (!cube || !(bits & 2u))
+      bits &= ~(G4VK_TX_CUBE_ARRAY | G4VK_TX_CUBE_BASE);
+   return bits & ~2u;
 }
 
 void
@@ -211,10 +229,7 @@ needs_emu(const nir_shader *nir, const nir_tex_instr *tex)
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE || tex->op == nir_texop_tg4 ||
        tex->op == nir_texop_lod || (tex->is_shadow && tex->is_array))
       return true;
-   if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array &&
-       !tex->is_shadow &&
-       nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
-       (tex->op == nir_texop_txl || tex->op == nir_texop_txd))
+   if (g4vk_tex_is_npot_wrap_candidate(tex))
       return true;
    return vs && nir_alu_type_get_base_type(tex->dest_type) != nir_type_float &&
           (tex->op == nir_texop_txl || tex->op == nir_texop_txd);
@@ -391,8 +406,7 @@ fill_key(struct lvp_device *device, const struct texemu_shader *te,
                   key->gk.tex[k] |= G4VK_TX_DEPTH_UNORM;
             }
          }
-         if (s->cube)
-            key->gk.tex[k] |= view_cube_bits(f);
+         key->gk.tex[k] |= view_tex_bits(f, s->cube);
          /* The view swizzle llvmpipe applies to every fetch, in the key
           * encoding (g4vk_image.c view_key_swizzle): the border colour of
           * the emulation is swizzled with it.

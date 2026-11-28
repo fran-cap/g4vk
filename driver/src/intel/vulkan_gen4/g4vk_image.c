@@ -530,6 +530,18 @@ g4vk_image_view_compute_key(const struct g4vk_image_view *view,
           view->vk.view_format != VK_FORMAT_D32_SFLOAT_S8_UINT)
          key->tex_emu |= G4VK_TX_DEPTH_UNORM;
    }
+   /* A view that is not a power of two on an axis it addresses: wrapped
+    * explicit-LOD lookups of it are filtered in the shader at the wrap
+    * edges (g4vk_nir_tex.c lower_npot_wrap).
+    */
+   const VkExtent3D ext = view->vk.extent;
+   const bool is_1d = view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D ||
+                      view->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+   const bool is_3d = view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D;
+   if (!util_is_power_of_two_nonzero(ext.width) ||
+       (!is_1d && !util_is_power_of_two_nonzero(ext.height)) ||
+       (is_3d && !util_is_power_of_two_nonzero(ext.depth)))
+      key->tex_emu |= G4VK_TX_NPOT;
    if (cube_view_as_array(view))
       key->tex_emu |= G4VK_TX_CUBE_ARRAY;
    else if ((view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||

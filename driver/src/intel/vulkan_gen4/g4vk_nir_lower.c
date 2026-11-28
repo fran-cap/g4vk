@@ -633,20 +633,15 @@ lower_tex(nir_tex_instr *tex, struct lower_state *st)
     * - every cube lookup: cube-compatible images have the 2D-array layout
     *   (g4vk_image.c), the face is selected and edges are filtered in the
     *   shader (seamless).
-    * - 2D textureLod (LOD not constant 0) and textureGrad of float
-    *   textures: REPEAT/MIRRORED_REPEAT coordinates are wrapped in the
-    *   shader when the sampler minifies LINEAR (g4vk_nir_tex.c
-    *   lower_2d_wrap; non-power-of-two REPEAT textures through sample_l
-    *   differed from the reference, STATUS Textures).
+    * - 1D/2D/3D(-array) textureLod (LOD not constant 0) and textureGrad of
+    *   float textures: on non-power-of-two views with LINEAR minification
+    *   and a REPEAT/MIRRORED_REPEAT axis, the footprint at a wrap edge is
+    *   filtered in the shader (g4vk_nir_tex.c lower_npot_wrap; the
+    *   hardware filter across that edge is off, STATUS Textures).
     */
    const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
    const int lod_src = nir_tex_instr_src_index(tex, nir_tex_src_lod);
-   const bool lod_zero = lod_src >= 0 && nir_src_is_const(tex->src[lod_src].src) &&
-                         nir_src_as_float(tex->src[lod_src].src) == 0.0f;
-   const bool wrap_2d = tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
-      !tex->is_array && !tex->is_shadow &&
-      nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
-      ((tex->op == nir_texop_txl && !lod_zero) || tex->op == nir_texop_txd);
+   const bool wrap_npot = g4vk_tex_is_npot_wrap_candidate(tex);
    const bool vs_int_lod = st->info->stage == MESA_SHADER_VERTEX &&
       nir_alu_type_get_base_type(tex->dest_type) != nir_type_float &&
       (tex->op == nir_texop_txd ||
@@ -654,7 +649,7 @@ lower_tex(nir_tex_instr *tex, struct lower_state *st)
         !(lod_src >= 0 && nir_src_is_const(tex->src[lod_src].src) &&
           nir_src_as_float(tex->src[lod_src].src) == 0.0f)));
    if (tex->op == nir_texop_tg4 || tex->op == nir_texop_lod || vs_int_lod ||
-       cube || wrap_2d || tex->sampler_dim == GLSL_SAMPLER_DIM_3D ||
+       cube || wrap_npot || tex->sampler_dim == GLSL_SAMPLER_DIM_3D ||
        (tex->is_shadow && tex->is_array))
       st->map->flags |= G4VK_SHADER_TEX_EMU;
    /* Lookups the emulation reads only with ld (texel fetches): gathers and

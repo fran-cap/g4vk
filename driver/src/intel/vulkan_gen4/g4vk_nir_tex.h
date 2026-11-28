@@ -83,6 +83,10 @@ g4vk_tex_key_slot(const struct g4vk_tex_key *gk, uint32_t index)
 #define G4VK_TS_VALID             (1u << 13)
 #define G4VK_TX_DEPTH_UNORM       (1u << 19)
 #define G4VK_TS_WRAP_SHIFT        21        /* VkSamplerAddressMode u, v, w */
+/* The view's base level is not a power of two on an axis its type
+ * addresses (1D: width; 2D, cube and arrays: width, height; 3D: all three).
+ */
+#define G4VK_TX_NPOT              (1u << 28)
 #define G4VK_TX_CUBE_BASE         (1u << 29)  /* native cube view, base level > 0 */
 #define G4VK_TX_CUBE_ARRAY        (1u << 30)  /* cube view sampled as 2D array */
 #define G4VK_TX_DEPTH             (1u << 31)  /* depth/stencil view: (D, 0, 0, 1) */
@@ -93,9 +97,33 @@ g4vk_tex_key_slot(const struct g4vk_tex_key *gk, uint32_t index)
  */
 #define G4VK_TEX_EMU_LOWER_IDIV   (1u << 0)
 /* Filtered cube lookups always take the software (ld) path instead of the
- * hardware filter inside a face (G4VK_DEBUG=cubesoft, the harness).
+ * hardware filter inside a face, and wrapped explicit-LOD lookups
+ * (lower_npot_wrap) take it for every pixel and also on power-of-two views
+ * (G4VK_DEBUG=cubesoft, the harness).
  */
 #define G4VK_TEX_EMU_CUBE_SOFT    (1u << 1)
+
+/* A lookup that g4vk_nir_tex.c lower_npot_wrap may filter in the shader
+ * (with the sampler and view state of the variant): textureLod (LOD not
+ * constant 0) or textureGrad of a float 1D/2D/3D texture or 1D/2D array,
+ * no depth compare.  Such shaders are keyed (G4VK_SHADER_TEX_EMU).
+ */
+static inline bool
+g4vk_tex_is_npot_wrap_candidate(const nir_tex_instr *tex)
+{
+   if ((tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_3D) || tex->is_shadow ||
+       nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
+      return false;
+   if (tex->op == nir_texop_txd)
+      return true;
+   if (tex->op != nir_texop_txl)
+      return false;
+   const int i = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   return !(i >= 0 && nir_src_is_const(tex->src[i].src) &&
+            nir_src_as_float(tex->src[i].src) == 0.0f);
+}
 
 /* Lowers the texture operations Gen4 has no message for (see
  * g4vk_nir_tex.c), with @swizzles (elk's key swizzles by binding-table

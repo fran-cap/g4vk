@@ -52,7 +52,8 @@ deqp vsintcube  dEQP-VK\.glsl\.texture_functions\.texture(lod|grad)\.[iu]sampler
 deqp cubebase   dEQP-VK\.texture\.mipmap\.cubemap\.(base|max)_level\..*
 deqp cubefilt   dEQP-VK\.texture\.filtering\.cube\..*                       40
 deqp cubeviews  dEQP-VK\.pipeline\.monolithic\.image_view\.view_type\.cube.*  80
-# 2D textureLod/textureGrad with REPEAT wrapped in the shader (lower_2d_wrap).
+# textureLod/textureGrad of non-power-of-two views, REPEAT: the footprint at
+# the wrap edge filtered in the shader with ld (lower_npot_wrap).
 deqp npotwrap   dEQP-VK\.texture\.explicit_lod\.2d\.sizes\..*repeat          12
 # Dynamic offsets: an input of the dirty tracking no g4bench class changes.
 deqp dynoff     dEQP-VK\.pipeline\.monolithic\.dynamic_offset\..*     20

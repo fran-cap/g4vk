@@ -1367,8 +1367,8 @@ lower_query_lod(nir_builder *b, struct tex_emu *st, nir_tex_instr *tex)
  * colour blended in by the part of the filter footprint outside [0, 1]
  * along R (level 0 depth; NEAREST: all or nothing).
  */
-static bool
-lower_3d_r_border(nir_builder *b, struct tex_emu *st, nir_tex_instr *tex)
+static nir_def *
+r_border_blend(nir_builder *b, struct tex_emu *st, nir_tex_instr *tex)
 {
    const uint32_t samp = sampler_bits(st, tex);
    nir_def *coord = src_or_null(tex, nir_tex_src_coord);
@@ -1398,54 +1398,244 @@ lower_3d_r_border(nir_builder *b, struct tex_emu *st, nir_tex_instr *tex)
    /* The texel operand is swizzled by apply_view_swizzles afterwards; the
     * border already is (as in apply_int_border).
     */
-   nir_def *res = nir_flrp(b, border, texel, inside);
-   nir_def_rewrite_uses_after(texel, res);
+   return nir_flrp(b, border, texel, inside);
+}
+
+static bool
+lower_3d_r_border(nir_builder *b, struct tex_emu *st, nir_tex_instr *tex)
+{
+   nir_def *res = r_border_blend(b, st, tex);
+   nir_def_rewrite_uses_after(&tex->def, res);
    return true;
 }
 
-/* 2D explicit-LOD and gradient lookups with LINEAR minification on REPEAT
- * or MIRRORED_REPEAT axes: the coordinate is wrapped into [0, 1) (mirror:
- * [0, 2)) in the shader, so the sampler's wrap only places the filter
- * footprint at the texture edge.  On the X200s, non-power-of-two REPEAT
- * textures minified with LINEAR filtering through sample_l differed from
- * the reference at about 0.8 % of the pixels (texture.explicit_lod.2d.
- * sizes.{3x7,31x55,57x35}.*_repeat), while the same lookups with implicit
- * LOD pass; the candidate cause is the sampler's wrap of a coordinate
- * outside [0, 1) on a non-power-of-two level.  Host-verified only (the
- * wrapped coordinate addresses the same texels); the LOD and gradients
- * are explicit, so the wrap does not reach them.
- */
+/* ---------------------------------------------------------------------
+ * Wrapped explicit-LOD lookups of non-power-of-two textures
+ *
+ * On the X200s (hw-int11), textureLod of non-power-of-two REPEAT textures
+ * with LINEAR minification differed from the reference where the bilinear
+ * footprint at a level above 0 crosses the wrap edge, with coordinates
+ * inside [0, 1) (texture.explicit_lod.2d.sizes.{3x7,31x55,57x35}.*_repeat;
+ * 3x7 at LOD 1: level 1 is 1x3, rows 2 and 0 blended 0.427/0.573 against
+ * an allowed 0.4275-0.447 / 0.553-0.5725).  The sampler discards the
+ * integer part of the coordinate and steps to the texel on the other side
+ * of the edge (G45 PRM Vol. 4, 4.2.4.1 TEXCOORDMODE_WRAP) with a precision
+ * that is short for a size that is not a power of two.  The PRM describes
+ * one address unit for TCX/TCY/TCZ of every surface type, so 1D, 2D, 3D
+ * and 1D/2D arrays are treated alike.
+ *
+ * Lowered: textureLod (LOD not constant 0) and textureGrad of float
+ * textures whose view is not a power of two (G4VK_TX_NPOT), with LINEAR
+ * minification and REPEAT or MIRRORED_REPEAT on an axis.  Where the
+ * footprint of a level read (d0, and d0 + 1 for a sampler that rounds a
+ * NEAREST level up, as on the cube path) comes within half a texel of a
+ * wrap edge of a non-power-of-two axis, the lookup is filtered in the
+ * shader: 2, 4 or 8 texels per level read with ld, the address modes
+ * applied with integer arithmetic per level (wrap()), the border colour for
+ * CLAMP_TO_BORDER axes, LINEAR mipmapping across two levels.  Elsewhere,
+ * and for magnified or NEAREST-filtered pixels, the original hardware
+ * lookup runs unchanged.  Implicit-LOD lookups are not lowered: the same
+ * sizes, filters and wrap modes pass texture.filtering.2d on the X200s.
+ * --------------------------------------------------------------------- */
+
+/* Whether @mode wraps (REPEAT, MIRRORED_REPEAT). */
 static bool
-lower_2d_wrap(nir_builder *b, struct tex_emu *st, nir_tex_instr *tex)
+mode_wraps(uint32_t mode)
+{
+   return mode == VK_SAMPLER_ADDRESS_MODE_REPEAT ||
+          mode == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+}
+
+/* Whether the footprint at @x (texels of a level of @fs texels, offsets
+ * included) crosses a wrap edge of @mode: within half a texel of a
+ * multiple of the size (REPEAT) or of the mirror points (MIRRORED_REPEAT).
+ */
+static nir_def *
+wrap_edge(nir_builder *b, nir_def *x, nir_def *fs, uint32_t mode)
+{
+   const bool mirror = mode == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+   nir_def *p = mirror ? nir_fmul_imm(b, fs, 2.0f) : fs;
+   nir_def *xr = nir_fsub(b, x, nir_fmul(b, p, nir_ffloor(b, nir_fdiv(b, x, p))));
+   if (mirror)
+      xr = nir_fsub(b, fs, nir_fabs(b, nir_fsub(b, xr, fs)));
+   return nir_ior(b, nir_flt_imm(b, xr, 0.5f),
+                  nir_flt(b, nir_fadd_imm(b, fs, -0.5f), xr));
+}
+
+/* LINEAR filtering of level @d of a 1D/2D/3D(-array) float texture with
+ * texel reads: the 2^dims texels of the footprint, the sampler's address
+ * modes per axis, the border colour outside CLAMP_TO_BORDER axes.
+ */
+static nir_def *
+wrap_filter_level(nir_builder *b, const struct tex_emu *st,
+                  const nir_tex_instr *tex, nir_def *coord, nir_def *offset,
+                  nir_def *size0, nir_def *layer, nir_def *d)
 {
    const uint32_t samp = sampler_bits(st, tex);
-   if (!(samp & G4VK_TS_VALID) || !(samp & G4VK_TS_MIN_LINEAR) ||
-       src_or_null(tex, nir_tex_src_projector) != NULL)
+   const uint32_t dims = tex_dims(tex);
+   const bool depth = texture_bits(st, tex) & G4VK_TX_DEPTH;
+   nir_def *border = border_value(b, st, tex, false);
+   nir_def *base[3], *w[3], *size[3];
+   for (uint32_t a = 0; a < dims; a++) {
+      size[a] = level_size(b, nir_channel(b, size0, a), d);
+      nir_def *u = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, coord, a),
+                                            nir_i2f32(b, size[a])), -0.5f);
+      nir_def *fu = nir_ffloor(b, u);
+      w[a] = nir_fsub(b, u, fu);
+      base[a] = nir_f2i32(b, fu);
+      if (offset != NULL)
+         base[a] = nir_iadd(b, base[a], nir_channel(b, offset, a));
+   }
+   nir_def *v[8];
+   const uint32_t count = 1u << dims;
+   for (uint32_t k = 0; k < count; k++) {
+      nir_def *oob = nir_imm_false(b);
+      nir_def *ic[4];
+      for (uint32_t a = 0; a < dims; a++) {
+         const uint32_t mode = (samp >> (G4VK_TS_WRAP_SHIFT + 3 * a)) & 7;
+         ic[a] = wrap(b, nir_iadd_imm(b, base[a], (k >> a) & 1), size[a], mode,
+                      &oob);
+      }
+      uint32_t n = dims;
+      if (layer != NULL)
+         ic[n++] = layer;
+      nir_def *t = emit_txf(b, tex, nir_vec(b, ic, n), d);
+      if (depth) {
+         /* Depth views read as (D, 0, 0, 1). */
+         t = nir_vec4(b, nir_channel(b, t, 0), nir_imm_float(b, 0.0f),
+                      nir_imm_float(b, 0.0f), nir_imm_float(b, 1.0f));
+      }
+      v[k] = nir_bcsel(b, oob, border, t);
+   }
+   /* Axis 0 first, then 1, then 2. */
+   for (uint32_t a = 0; a < dims; a++) {
+      const uint32_t step = 1u << a;
+      for (uint32_t k = 0; k < count; k += 2 * step)
+         v[k] = nir_flrp(b, v[k], v[k + step], w[a]);
+   }
+   return v[0];
+}
+
+/* Whether a float 3D lookup's sampler clamps only R to the border
+ * (lower_3d_r_border).
+ */
+static bool
+needs_3d_r_border(const struct tex_emu *st, const nir_tex_instr *tex)
+{
+   const uint32_t samp = sampler_bits(st, tex);
+   const uint32_t w = (samp >> G4VK_TS_WRAP_SHIFT) & 0x1ff;
+   const uint32_t border = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+   return tex->sampler_dim == GLSL_SAMPLER_DIM_3D &&
+          (samp & G4VK_TS_VALID) && (w >> 6) == border &&
+          (w & 7) != border && ((w >> 3) & 7) != border;
+}
+
+/* See the top of this section.  false: @tex is not changed. */
+static bool
+lower_npot_wrap(nir_builder *b, struct tex_emu *st, nir_tex_instr *tex)
+{
+   const uint32_t samp = sampler_bits(st, tex);
+   const uint32_t dims = tex_dims(tex);
+   const bool soft = st->flags & G4VK_TEX_EMU_CUBE_SOFT;
+   /* No state (the compile check at shader creation): the longest code. */
+   const int slot = g4vk_tex_key_slot(st->gk, tex->sampler_index);
+   const bool stateless = slot < 0 || !(st->gk->samp[slot] & G4VK_TS_VALID);
+   uint32_t wrapped = 0;
+   for (uint32_t a = 0; a < dims; a++) {
+      if (mode_wraps((samp >> (G4VK_TS_WRAP_SHIFT + 3 * a)) & 7))
+         wrapped |= 1u << a;
+   }
+   if (!(samp & G4VK_TS_MIN_LINEAR) || wrapped == 0 ||
+       (!(texture_bits(st, tex) & G4VK_TX_NPOT) && !stateless && !soft) ||
+       nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0)
       return false;
    const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (ci < 0)
       return false;
-   nir_def *coord = tex->src[ci].src.ssa;
-   nir_def *c[2];
-   bool any = false;
+
    b->cursor = nir_before_instr(&tex->instr);
-   for (uint32_t i = 0; i < 2; i++) {
-      const uint32_t mode = (samp >> (G4VK_TS_WRAP_SHIFT + 3 * i)) & 7;
-      c[i] = nir_channel(b, coord, i);
-      if (mode == VK_SAMPLER_ADDRESS_MODE_REPEAT) {
-         c[i] = nir_ffract(b, c[i]);
-         any = true;
-      } else if (mode == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT) {
-         c[i] = nir_fsub(b, c[i], nir_fmul_imm(b, nir_ffloor(b, nir_fmul_imm(
-                                     b, c[i], 0.5f)), 2.0f));
-         any = true;
+   nir_def *coord = tex->src[ci].src.ssa;
+   nir_def *proj = src_or_null(tex, nir_tex_src_projector);
+   nir_def *offset = src_or_null(tex, nir_tex_src_offset);
+   nir_def *uv = nir_trim_vector(b, coord, dims);
+   if (proj != NULL)
+      uv = nir_fdiv(b, uv, proj);
+
+   nir_def *size0 = emit_txs(b, tex, nir_imm_int(b, 0));
+   nir_def *levels = emit_levels(b, tex);
+   nir_def *layer = tex->is_array ?
+      array_layer(b, nir_channel(b, coord, dims), nir_channel(b, size0, dims)) :
+      NULL;
+   nir_def *lambda;
+   if (tex->op == nir_texop_txl) {
+      lambda = src_or_null(tex, nir_tex_src_lod);
+   } else {
+      lambda = lambda_from_gradients(
+         b, nir_trim_vector(b, src_or_null(tex, nir_tex_src_ddx), dims),
+         nir_trim_vector(b, src_or_null(tex, nir_tex_src_ddy), dims),
+         nir_i2f32(b, nir_trim_vector(b, size0, dims)));
+   }
+   struct lod_sel ls;
+   select_levels(b, st, tex, lambda, levels, false, &ls);
+   nir_def *lin = filter_linear(b, samp, &ls);
+
+   nir_def *near;
+   if (soft) {
+      near = lin;
+   } else {
+      nir_def *dc = nir_imin(b, nir_iadd_imm(b, ls.d0, 1),
+                             nir_iadd_imm(b, levels, -1));
+      nir_def *edge = nir_imm_false(b);
+      u_foreach_bit(a, wrapped) {
+         const uint32_t mode = (samp >> (G4VK_TS_WRAP_SHIFT + 3 * a)) & 7;
+         nir_def *s0 = nir_channel(b, size0, a);
+         /* A power-of-two axis of the view has power-of-two levels. */
+         nir_def *npot = nir_ine_imm(b, nir_iand(b, s0, nir_iadd_imm(b, s0, -1)), 0);
+         nir_def *off = offset != NULL ?
+            nir_i2f32(b, nir_channel(b, offset, a)) : NULL;
+         nir_def *lv[2] = { ls.d0, dc };
+         nir_def *e = nir_imm_false(b);
+         for (uint32_t n = 0; n < 2; n++) {
+            nir_def *fs = nir_i2f32(b, level_size(b, s0, lv[n]));
+            nir_def *x = nir_fmul(b, nir_channel(b, uv, a), fs);
+            if (off != NULL)
+               x = nir_fadd(b, x, off);
+            e = nir_ior(b, e, wrap_edge(b, x, fs, mode));
+         }
+         edge = nir_ior(b, edge, nir_iand(b, npot, e));
+      }
+      near = nir_iand(b, lin, edge);
+   }
+
+   const uint32_t ncomp = tex->def.num_components;
+   nir_def *sw, *hw;
+   nir_if *nif = nir_push_if(b, near);
+   {
+      sw = wrap_filter_level(b, st, tex, uv, offset, size0, layer, ls.d0);
+      if (ls.f != NULL) {
+         nir_def *sw1 = wrap_filter_level(b, st, tex, uv, offset, size0,
+                                          layer, ls.d1);
+         sw = nir_flrp(b, sw, sw1, ls.f);
+      }
+      sw = nir_trim_vector(b, sw, ncomp);
+   }
+   nir_push_else(b, nif);
+   nir_tex_instr *clone = nir_instr_as_tex(nir_instr_clone(b->shader,
+                                                           &tex->instr));
+   {
+      nir_builder_instr_insert(b, &clone->instr);
+      hw = &clone->def;
+      /* The hardware lookup keeps the R border blend of lower_3d_r_border
+       * (the texel path applies the border itself).
+       */
+      if (needs_3d_r_border(st, clone)) {
+         hw = r_border_blend(b, st, clone);
+         b->cursor = nir_after_cf_list(&nif->else_list);
       }
    }
-   if (!any)
-      return false;
-   nir_def *n = coord->num_components == 2 ? nir_vec2(b, c[0], c[1]) :
-      nir_vector_insert_imm(b, nir_vector_insert_imm(b, coord, c[0], 0), c[1], 1);
-   nir_src_rewrite(&tex->src[ci].src, n);
+   nir_pop_if(b, nif);
+   nir_def *res = nir_if_phi(b, sw, hw);
+   nir_def_replace(&tex->def, res);
    return true;
 }
 
@@ -1455,20 +1645,13 @@ lower_one(nir_builder *b, struct tex_emu *st, nir_tex_instr *tex)
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
       return lower_cube(b, st, tex);
 
-   if (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array &&
-       !tex->is_shadow &&
-       nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
-       (tex->op == nir_texop_txl || tex->op == nir_texop_txd))
-      return lower_2d_wrap(b, st, tex);
+   if (g4vk_tex_is_npot_wrap_candidate(tex) && lower_npot_wrap(b, st, tex))
+      return true;
 
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_shadow &&
        nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
        is_sample_op(tex->op)) {
-      const uint32_t samp = sampler_bits(st, tex);
-      const uint32_t w = (samp >> G4VK_TS_WRAP_SHIFT) & 0x1ff;
-      const uint32_t border = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-      if ((samp & G4VK_TS_VALID) && (w >> 6) == border &&
-          (w & 7) != border && ((w >> 3) & 7) != border)
+      if (needs_3d_r_border(st, tex))
          return lower_3d_r_border(b, st, tex);
       return false;
    }
