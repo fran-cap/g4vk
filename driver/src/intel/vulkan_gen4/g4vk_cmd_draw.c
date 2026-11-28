@@ -311,6 +311,8 @@ rendering_begin(struct g4vk_cmd_buffer *cmd)
 {
    cmd->state.rendering.active = true;
    cmd->state.fb_emitted = false;
+   /* Render targets change (genX_draw.c "Shadow copies"). */
+   cmd->state.shadow_epoch++;
    /* Every group of the next draw (genX_draw.c "Dirty tracking"): clears
     * at the start may emit the framebuffer first.
     */
@@ -323,6 +325,7 @@ rendering_end(struct g4vk_cmd_buffer *cmd)
    cmd->state.rendering = (struct g4vk_rendering) { 0 };
    cmd->state.fb_emitted = false;
    cmd->state.dirty |= G4VK_DIRTY_ALL;
+   cmd->state.shadow_epoch++;
 }
 
 /* Checks of an attachment view; false (and the command buffer in the error

@@ -3285,6 +3285,113 @@ ds_redirect_draw(struct g4vk_cmd_buffer *cmd)
    return ok;
 }
 
+/* ------------------------------------------------------------------------
+ * Shadow copies
+ *
+ * A 2D or 2D-array view of several faces or levels of a native cube image
+ * (struct g4vk_image_view::shadowed) samples the image's 2D-array shadow.
+ * Before an application draw whose VS or FS reads such a view, the image is
+ * copied into the shadow with the BLT (every level and face: XY_SRC_COPY_BLT
+ * per face and level, genX(cmd_buffer_copy_image)), between barriers that
+ * flush the render cache before and invalidate the texture cache after.
+ * The copy is skipped when the same command buffer copied the image since
+ * the last barrier or rendering begin/end (state.shadow_epoch): valid
+ * usage orders every write of an image before such a read with one of
+ * those.  Draws without such a view pay one atomic read
+ * (device->shadow_views).  Cost when it triggers: the image's size in BLT
+ * bandwidth plus two full barriers per draw-and-epoch, and every state group
+ * of the draw again.
+ * ------------------------------------------------------------------------ */
+
+static bool
+shadow_synced(const struct g4vk_cmd_buffer *cmd, const struct g4vk_image *image)
+{
+   util_dynarray_foreach(&cmd->shadow_synced, struct g4vk_shadow_sync, s) {
+      if (s->image == image && s->epoch == cmd->state.shadow_epoch)
+         return true;
+   }
+   return false;
+}
+
+static bool
+shadow_copy(struct g4vk_cmd_buffer *cmd, struct g4vk_image *image)
+{
+   struct g4vk_image shadow;
+   g4vk_image_shadow_alias(image, &shadow);
+   /* The barriers of the copy order no application write. */
+   const uint32_t epoch = cmd->state.shadow_epoch;
+   genX(cmd_buffer_emit_barrier)(cmd);
+   for (uint32_t l = 0; l < image->vk.mip_levels; l++) {
+      const VkExtent3D ext = vk_image_mip_level_extent(&image->vk, l);
+      const VkImageCopy2 region = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l, 0,
+                             image->vk.array_layers },
+         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, l, 0,
+                             image->vk.array_layers },
+         .extent = { ext.width, ext.height, 1 },
+      };
+      genX(cmd_buffer_copy_image)(cmd, image, &shadow, &region);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return false;
+   }
+   genX(cmd_buffer_emit_barrier)(cmd);
+   cmd->state.shadow_epoch = epoch;
+   const struct g4vk_shadow_sync s = {
+      .image = image,
+      .epoch = epoch,
+   };
+   if (!g4vk_dynarray_push(&cmd->shadow_synced, struct g4vk_shadow_sync, s)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+   return true;
+}
+
+/* The shadow copies the next application draw needs.  False on failure. */
+static bool
+shadow_sync_draw(struct g4vk_cmd_buffer *cmd)
+{
+   if (likely(p_atomic_read(&g4vk_cmd_buffer_device(cmd)->shadow_views) == 0))
+      return true;
+   const struct g4vk_shader *stages[2] = { cmd->state.vs, cmd->state.fs };
+   bool copied = false;
+   for (uint32_t s = 0; s < 2; s++) {
+      if (stages[s] == NULL)
+         continue;
+      const struct g4vk_bind_map *map = &stages[s]->bind;
+      for (uint32_t i = 0; i < map->surface_count; i++) {
+         const struct g4vk_bind_entry *e = &map->surfaces[i];
+         if (e->kind != G4VK_BIND_TEXTURE || e->set >= G4VK_MAX_SETS)
+            continue;
+         /* (A set that is not bound is refused by the draw itself.) */
+         const struct g4vk_descriptor_set *set = cmd->state.desc.sets[e->set];
+         if (set == NULL || e->binding >= set->layout->binding_count)
+            continue;
+         const struct g4vk_descriptor_set_binding_layout *bl =
+            &set->layout->bindings[e->binding];
+         if (e->element >= bl->descriptor_count)
+            continue;
+         const struct g4vk_image_view *view =
+            set->descriptors[bl->descriptor_index + e->element].image.image_view;
+         if (view == NULL || !view->shadowed)
+            continue;
+         struct g4vk_image *image =
+            container_of(view->vk.image, struct g4vk_image, vk);
+         if (shadow_synced(cmd, image))
+            continue;
+         if (!shadow_copy(cmd, image))
+            return false;
+         copied = true;
+      }
+   }
+   if (copied) {
+      cmd->state.fb_emitted = false;
+      cmd->state.dirty |= G4VK_DIRTY_ALL;
+   }
+   return true;
+}
+
 void
 genX(cmd_buffer_ds_redirect_end)(struct g4vk_cmd_buffer *cmd)
 {
@@ -4237,6 +4344,11 @@ genX(cmd_buffer_draw)(struct g4vk_cmd_buffer *cmd,
     */
    if (!ds_redirect_draw(cmd))
       return;
+   /* Views of several faces or levels of a native cube image: their
+    * shadow copied in here (before the draw state).
+    */
+   if (!shadow_sync_draw(cmd))
+      return;
 
    struct app_draw *a = app_draw(cmd);
    uint32_t g = prepare_app_draw(cmd, a, (uint64_t)draw->vertex_count *
@@ -4298,7 +4410,7 @@ genX(cmd_buffer_draw_indirect)(struct g4vk_cmd_buffer *cmd,
       return;
    }
 
-   if (!ds_redirect_draw(cmd))
+   if (!ds_redirect_draw(cmd) || !shadow_sync_draw(cmd))
       return;
 
    struct app_draw *a = app_draw(cmd);

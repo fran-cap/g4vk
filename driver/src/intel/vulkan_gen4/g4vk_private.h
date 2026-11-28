@@ -486,6 +486,10 @@ struct g4vk_device {
     */
    simple_mtx_t cpu_mtx;
    struct pipe_context *cpu_ctx;
+   /* Live image views with struct g4vk_image_view::shadowed (atomic): the
+    * draws look for them only while there are any.
+    */
+   uint32_t shadow_views;
    /* An empty compute state of cpu_ctx, launched with an empty grid after
     * each job so that llvmpipe drops the job's bindings.
     */
@@ -688,10 +692,38 @@ struct g4vk_image {
    bool bc_emulated;
    struct isl_surf block_surf;
    uint64_t block_offset;
+
+   /* Native cube layout (g4vk_image_native_cube) only: a copy of the image
+    * in the 2D-array layout, for the non-cube views of several faces or
+    * levels that layout cannot address (struct g4vk_image_view::shadowed).
+    * Created with the first such view, owned, freed with the image; its
+    * contents are copied from the image by the draws that sample such a
+    * view (genX_draw.c "Shadow copies").
+    */
+   simple_mtx_t shadow_lock;
+   struct isl_surf shadow_surf;
+   struct g4vk_bo *shadow_bo;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_image, vk.base, VkImage,
                                VK_OBJECT_TYPE_IMAGE)
+
+struct g4vk_shadow_sync {
+   const struct g4vk_image *image;
+   uint32_t epoch;
+};
+
+/* @in as its 2D-array shadow (struct g4vk_image::shadow_bo), for copies
+ * into it and for the surfaces of shadowed views.
+ */
+static inline void
+g4vk_image_shadow_alias(const struct g4vk_image *in, struct g4vk_image *out)
+{
+   *out = *in;
+   out->surf = in->shadow_surf;
+   out->bo = in->shadow_bo;
+   out->offset = 0;
+}
 
 /* A shallow alias of @in as copies and compute see it, @out: a 4-sample
  * image as its single-sample 2W x 2H surface (g4vk_image.c), every sample
@@ -735,6 +767,11 @@ struct g4vk_image_view {
     */
    struct g4vk_surface_template tex_ss, ia_ss;
    struct g4vk_view_key key;
+   /* A 2D or 2D-array view of several faces or levels of a native cube
+    * image: sampled from the image's 2D-array shadow (struct g4vk_image),
+    * which the draws sampling it copy first.
+    */
+   bool shadowed;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(g4vk_image_view, vk.base, VkImageView,
@@ -1603,6 +1640,10 @@ struct g4vk_cmd_buffer {
    struct util_dynarray host_ops;
    /* struct g4vk_ubo_push, in recording order (struct g4vk_segment). */
    struct util_dynarray ubo_pushes;
+   /* struct g4vk_shadow_sync: images whose 2D-array shadow was copied in
+    * this recording, with state.shadow_epoch at the copy.
+    */
+   struct util_dynarray shadow_synced;
    /* Begun with VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT: may still be
     * pending when submitted again (the UBO copies wait for it).
     */
@@ -1624,6 +1665,10 @@ struct g4vk_cmd_buffer {
        * the current rendering are in the batch.
        */
       bool fb_emitted;
+      /* Advanced by every barrier and rendering begin/end: a shadow copied
+       * at the same value is still current (genX_draw.c "Shadow copies").
+       */
+      uint32_t shadow_epoch;
 
       struct g4vk_shader *vs, *fs;
       struct g4vk_cs_shader *cs;

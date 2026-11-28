@@ -129,6 +129,7 @@ g4vk_CreateImage(VkDevice _device,
       vk_image_create(&device->vk, pCreateInfo, pAllocator, sizeof(*image));
    if (image == NULL)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   simple_mtx_init(&image->shadow_lock, mtx_plain);
 
    const VkImageUsageFlags usage = image->vk.usage | image->vk.stencil_usage;
    const bool is_ds = vk_format_is_depth_or_stencil(pCreateInfo->format);
@@ -304,7 +305,43 @@ g4vk_DestroyImage(VkDevice _device, VkImage _image,
    if (!image)
       return;
 
+   if (image->shadow_bo != NULL)
+      g4vk_bo_unref(device, image->shadow_bo);
+   simple_mtx_destroy(&image->shadow_lock);
    vk_image_destroy(&device->vk, pAllocator, &image->vk);
+}
+
+/* The 2D-array shadow of a native cube image (struct g4vk_image), created
+ * on first use: the same format, extent, levels and layers, X-tiled or
+ * linear as the image (both are BLT surfaces).
+ */
+static VkResult
+image_ensure_shadow(struct g4vk_device *device, struct g4vk_image *image)
+{
+   VkResult result = VK_SUCCESS;
+   simple_mtx_lock(&image->shadow_lock);
+   if (image->shadow_bo == NULL) {
+      const struct isl_surf_init_info info = {
+         .dim = ISL_SURF_DIM_2D,
+         .format = image->surf.format,
+         .width = image->vk.extent.width,
+         .height = image->vk.extent.height,
+         .depth = 1,
+         .levels = image->vk.mip_levels,
+         .array_len = image->vk.array_layers,
+         .samples = 1,
+         .usage = ISL_SURF_USAGE_TEXTURE_BIT,
+         .tiling_flags = 1u << image->surf.tiling,
+      };
+      if (!isl_surf_init_s(&device->physical->isl_dev, &image->shadow_surf,
+                           &info))
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      else
+         result = g4vk_bo_create(device, image->shadow_surf.size_B,
+                                 &image->shadow_bo);
+   }
+   simple_mtx_unlock(&image->shadow_lock);
+   return result;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -618,6 +655,15 @@ g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
       g4vk_get_aspect_format(view->vk.view_format, view->vk.aspects);
    if (format == ISL_FORMAT_UNSUPPORTED || image->bo == NULL)
       return "sampling this image view";
+   /* Several faces or levels of a native cube image: its 2D-array shadow,
+    * which the draw copies first (an input attachment reads one face at
+    * one level, a surface of the image itself).
+    */
+   struct g4vk_image shadow;
+   if (view->shadowed && !input_attachment) {
+      g4vk_image_shadow_alias(image, &shadow);
+      image = &shadow;
+   }
 
    /* An uncompressed (block-texel) view of a block-compressed image: one
     * texel per block of the stored blocks (the block store of BC6H/BC7),
@@ -720,8 +766,9 @@ g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
    /* A non-cube view of a native cube-layout image (face_image_surf): one
     * face at one level is a single-image surface with X/Y Offset
     * ([DevCTG+], tiled surfaces only).  Several faces or levels have no
-    * surface on that layout (G4VK_DEBUG=nocubelayout gives the image the
-    * 2D-array layout instead; STATUS missing item 7).
+    * surface on that layout: sampled views of them are shadowed (above;
+    * g4vk_CreateImageView), so the refusal below is left for views
+    * without SAMPLED usage (STATUS missing item 7).
     */
    struct isl_surf face;
    uint64_t offset_B = 0;
@@ -818,6 +865,29 @@ g4vk_CreateImageView(VkDevice _device,
    if (view == NULL)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   /* A non-cube view of several faces or levels of a native cube image
+    * (Vulkan allows 2D views with any level range and 2D-array views of any
+    * faces on a cube-compatible image) has no surface on the cube layout:
+    * it samples the image's 2D-array shadow, copied by the draws that read
+    * it (STATUS missing item 7).  Sampled views only (the shadow is read,
+    * never written back); compute reads such views through its own staging
+    * copy (g4vk_compute.c).
+    */
+   struct g4vk_image *image = container_of(view->vk.image, struct g4vk_image, vk);
+   if (g4vk_image_native_cube(image) &&
+       view->vk.view_type != VK_IMAGE_VIEW_TYPE_CUBE &&
+       view->vk.view_type != VK_IMAGE_VIEW_TYPE_CUBE_ARRAY &&
+       (view->vk.level_count > 1 || view->vk.layer_count > 1) &&
+       (view->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && image->bo != NULL) {
+      VkResult result = image_ensure_shadow(device, image);
+      if (result != VK_SUCCESS) {
+         vk_image_view_destroy(&device->vk, pAllocator, &view->vk);
+         return vk_error(device, result);
+      }
+      view->shadowed = true;
+      p_atomic_inc(&device->shadow_views);
+   }
+
    init_view_template(isl_dev, view, false, &view->tex_ss);
    init_view_template(isl_dev, view, true, &view->ia_ss);
    g4vk_image_view_compute_key(view, &view->key);
@@ -836,6 +906,8 @@ g4vk_DestroyImageView(VkDevice _device, VkImageView _view,
    if (view == NULL)
       return;
 
+   if (view->shadowed)
+      p_atomic_dec(&device->shadow_views);
    vk_image_view_destroy(&device->vk, pAllocator, &view->vk);
 }
 

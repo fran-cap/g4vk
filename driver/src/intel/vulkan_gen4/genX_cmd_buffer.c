@@ -116,6 +116,10 @@ genX(cmd_buffer_emit_barrier)(struct g4vk_cmd_buffer *cmd)
    if (cmd->state.render_ready)
       g4vk_emit_texture_cache_invalidate(cmd);
    g4vk_stat_cmd(cmd, barriers, 1);
+   /* Writes ordered before a later read: shadows copied so far may be
+    * stale (genX_draw.c "Shadow copies").
+    */
+   cmd->state.shadow_epoch++;
    /* G4VK_DEBUG=xtailflush (g4vk_EndCommandBuffer). */
    if (unlikely(g4vk_debug & G4VK_DEBUG_XTAILFLUSH)) {
       const bool same = batch != NULL && cmd->current == batch;
