@@ -95,7 +95,7 @@ BUILD_NAME="g4vk-$(cd "$DRIVER" && find . -type f ! -name STATUS.md \
 OUT="${OUT:-$X200_OUT/sim/$BUILD_NAME}"
 # Per-test work directories stay on the volume (many small files); only
 # results and summaries go to $OUT.
-WORK="$X200_WORK/sim/$BUILD_NAME"
+WORK="$X200_WORK/sim/$BUILD_NAME${X200_SLOT:+-$X200_SLOT}"
 rm -rf "$WORK"
 mkdir -p "$OUT" "$WORK"
 
