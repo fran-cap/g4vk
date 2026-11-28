@@ -362,7 +362,9 @@ features). The vkQuake fallback and PPSSPP are not built.
     (gap-bigkernel)", "Verification on the X200s (hw-int15)") the six
     `spv-*` cases pass (30.8 to 45.4 s each), no GPU hang;
     `graphicsfuzz.*` and `glsl.*@1/8` unchanged otherwise. Baseline
-    302 -> 296, all of it waived. The list as run:
+    302 -> 296, all of it waived. The release-type library of the same
+    tree: the six pass in 26.2 to 38.5 s, vkmark 294, Quake3e 267.4 fps,
+    `graphicsfuzz.*@1/4` clean. The list as run:
     gap-bigkernel (STATUS open item 22, "Long jumps (gap-bigkernel)"),
     about 15 minutes, `BASELINE=` a copy of the current fails file (the six
     `spv-*` entries are still in it, so a pass shows as

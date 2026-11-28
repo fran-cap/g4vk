@@ -3699,6 +3699,7 @@ clear after every step.
 | The six, one case per process (`hw-group.sh` watchdog, rcs0 heartbeat 2500 ms), in the list's order | all Pass: `spv-copy-object` 30.97 s, `spv-access-chains` 30.82, `spv-dead-break-and-unroll` 30.76, `spv-stable-maze-flatten-copy-composite` 45.44 (three shaders), `spv-stable-maze-O-dead-code` 31.01, `spv-stable-maze-O-memory-accesses` 31.01 (case time, compile and draw; hw-int12 hung on the first) |
 | `graphicsfuzz.*` full | 743 Pass + the six (UnexpectedImprovement(Pass)) + 8 Skip, 493 s; no other change against hw-int12 (742 + `cov-global`) |
 | `glsl.*@1/8` | 1999 Pass / 1474 Skip, 0 unexpected (= hw-int12, hw-int14) |
+| Release-type library of the same tree (experiment build, `X200_PREFIX` tree, library checked in every process: sha256 5df1c246d37a) | the six, one per process: all Pass, 26.24 to 26.49 s, `spv-stable-maze-flatten-copy-composite` 38.51 s (15 % less than debugoptimized); vkmark 294 (every scene equal within 1 fps); Quake3e 640x480 267.4 fps (debugoptimized 264.7); `graphicsfuzz.*@1/4` 202 Pass (one of them a `spv-*`) + 1 Skip, 0 unexpected; no hang |
 
 The `while` and `else` jumps through the add-to-IP blocks are taken from
 inside FS loops on the GM45 as on the SPF kernels; no diagnostic variant
