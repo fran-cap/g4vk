@@ -398,6 +398,11 @@ extern uint64_t g4vk_debug;
  * first anyway, as before (g4vk_cmd_buffer_state_alloc_raw).
  */
 #define G4VK_DEBUG_NOSTATERAW   (1ull << 49)
+/* perf-frame3: a ONE_TIME_SUBMIT command buffer's recording state is reset
+ * in its next reset (vkBeginCommandBuffer), as before, not right after its
+ * submission (g4vk_cmd_buffer_submitted).
+ */
+#define G4VK_DEBUG_NOPRESUBMITRESET (1ull << 52)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
                                   G4VK_DEBUG_CUBESOFT)

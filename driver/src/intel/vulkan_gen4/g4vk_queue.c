@@ -718,6 +718,16 @@ run_ubo_pushes(struct g4vk_queue *queue, struct g4vk_cmd_buffer *cmd,
    g4vk_stat_dev(device, ubo_push_ns, os_time_get_nano() - start);
    return VK_SUCCESS;
 }
+static bool
+cmd_seen_before(const struct vk_queue_submit *submit, uint32_t c)
+{
+   for (uint32_t i = 0; i < c; i++) {
+      if (submit->command_buffers[i] == submit->command_buffers[c])
+         return true;
+   }
+   return false;
+}
+
 /* One execbuf: a segment of a command buffer, or the trivial batch. */
 struct exec_unit {
    struct g4vk_cmd_buffer *cmd;   /* NULL: trivial batch */
@@ -771,6 +781,22 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       util_dynarray_num_elements(units, struct exec_unit);
 
    struct g4vk_execbuf *eb = &queue->exec;
+
+   /* perf-frame3: ONE_TIME_SUBMIT command buffers get the GPU-independent
+    * part of their next reset after the last execbuf
+    * (g4vk_cmd_buffer_submitted), while the GPU executes them.  Their
+    * submit_lock is taken before their first execbuf: once that has
+    * completed, another thread may reset the command buffer, and that
+    * reset has to come after (it waits for the lock).  A command buffer
+    * named twice (invalid for ONE_TIME_SUBMIT) is locked once.
+    */
+   for (uint32_t c = 0; c < submit->command_buffer_count; c++) {
+      struct g4vk_cmd_buffer *cmd =
+         container_of(submit->command_buffers[c], struct g4vk_cmd_buffer, vk);
+      if (cmd_seen_before(submit, c) || !cmd->one_time)
+         continue;
+      simple_mtx_lock(&cmd->submit_lock);
+   }
 
    /* Set once an execbuf of this submission has reached the kernel: from
     * then on the wait semaphores are consumed and part of the work has run,
@@ -896,6 +922,16 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                 "device lost", result);
       result = vk_queue_set_lost(&queue->vk, "submission failed after "
                                  "partial execution: %d", result);
+   }
+
+   for (uint32_t c = 0; c < submit->command_buffer_count; c++) {
+      struct g4vk_cmd_buffer *cmd =
+         container_of(submit->command_buffers[c], struct g4vk_cmd_buffer, vk);
+      if (cmd_seen_before(submit, c) || !cmd->one_time)
+         continue;
+      if (result == VK_SUCCESS && !cmd->presubmit_reset)
+         g4vk_cmd_buffer_submitted(cmd);
+      simple_mtx_unlock(&cmd->submit_lock);
    }
 
    if (unlikely(g4vk_perf))

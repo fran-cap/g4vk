@@ -29,7 +29,9 @@
 
 #include "util/os_time.h"
 #include "util/u_atomic.h"
+#include "vk_cmd_queue.h"
 #include "vk_command_pool.h"
+#include "vk_meta_object_list.h"
 #include "vk_util.h"
 
 #define G4VK_BATCH_BO_FIRST_SIZE   (32 * 1024)
@@ -728,6 +730,7 @@ g4vk_cmd_buffer_create(struct vk_command_pool *pool,
    util_dynarray_init(&cmd->host_ops, NULL);
    util_dynarray_init(&cmd->ubo_pushes, NULL);
    util_dynarray_init(&cmd->shadow_synced, NULL);
+   simple_mtx_init(&cmd->submit_lock, mtx_plain);
 
    /* Storage for the dynamic state the runtime keeps by pointer;
     * vk_dynamic_graphics_state_clear() preserves these pointers.
@@ -739,6 +742,25 @@ g4vk_cmd_buffer_create(struct vk_command_pool *pool,
    return VK_SUCCESS;
 }
 
+/* vk_command_buffer_reset (vk_command_buffer.c of the pinned Mesa) without
+ * vk_dynamic_graphics_state_clear and vk_command_buffer_reset_render_pass,
+ * which g4vk_cmd_buffer_submitted already ran.  Keep in step with it.
+ */
+static void
+cmd_buffer_reset_runtime_rest(struct g4vk_cmd_buffer *cmd)
+{
+   struct vk_command_buffer *vk = &cmd->vk;
+   vk->state = MESA_VK_COMMAND_BUFFER_STATE_INITIAL;
+   vk->record_result = VK_SUCCESS;
+   if (vk->cmd_queue.ctx)
+      vk_cmd_queue_reset(&vk->cmd_queue);
+   vk_meta_object_list_reset(vk->base.device, &vk->meta_objects);
+   util_dynarray_foreach(&vk->labels, VkDebugUtilsLabelEXT, label)
+      vk_free(&vk->base.device->alloc, (void *)label->pLabelName);
+   util_dynarray_clear(&vk->labels);
+   vk->region_begin = true;
+}
+
 static void
 g4vk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
                       VkCommandBufferResetFlags flags)
@@ -746,7 +768,13 @@ g4vk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
    struct g4vk_cmd_buffer *cmd =
       container_of(vk_cmd, struct g4vk_cmd_buffer, vk);
 
-   vk_command_buffer_reset(&cmd->vk);
+   simple_mtx_lock(&cmd->submit_lock);
+   const bool presubmit = cmd->presubmit_reset;
+   cmd->presubmit_reset = false;
+   if (presubmit)
+      cmd_buffer_reset_runtime_rest(cmd);
+   else
+      vk_command_buffer_reset(&cmd->vk);
    /* The BOs go back to the device's BO cache, which stands in for the
     * pool, except the first batch BO and the first state BO of a reset
     * without RELEASE_RESOURCES (perf-frame): those stay with the command
@@ -762,8 +790,36 @@ g4vk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
                      !(g4vk_debug & G4VK_DEBUG_NOCMDKEEP) &&
                      !vk_device_is_lost_no_report(cmd->vk.base.device);
    cmd_buffer_free_batches(cmd, keep);
-   cmd_buffer_reset_state(cmd);
+   if (!presubmit)
+      cmd_buffer_reset_state(cmd);
    cmd->state_fresh = true;
+   simple_mtx_unlock(&cmd->submit_lock);
+}
+
+/* perf-frame3: what a reset of a one_time command buffer does that does
+ * not depend on the GPU having finished with it, done right after its
+ * submission (g4vk_queue_submit, after the last execbuf; submit_lock
+ * held), while the GPU executes it, instead of in the next
+ * vkBeginCommandBuffer, after the application's wait.  Such a command
+ * buffer cannot be submitted again before a reset (Vulkan: ONE_TIME_SUBMIT
+ * makes it invalid after the submission), and nothing of what is cleared
+ * here is read by the submission or by the GPU: the runtime's dynamic
+ * graphics state and render-pass state and the driver's recording state
+ * (cmd_buffer_reset_state) describe the recording, the batch is complete.
+ * The BOs stay until the reset (cmd_buffer_free_batches: the kept first
+ * batch and state BOs are reused without a busy check, which needs the
+ * command buffer to be idle).  The reset itself then does the rest
+ * (cmd_buffer_reset_runtime_rest, the BOs).  G4VK_DEBUG=nopresubmitreset
+ * resets everything in the reset, as before.
+ */
+void
+g4vk_cmd_buffer_submitted(struct g4vk_cmd_buffer *cmd)
+{
+   assert(cmd->one_time && !cmd->presubmit_reset);
+   vk_dynamic_graphics_state_clear(&cmd->vk.dynamic_graphics_state);
+   vk_command_buffer_reset_render_pass(&cmd->vk);
+   cmd_buffer_reset_state(cmd);
+   cmd->presubmit_reset = true;
 }
 
 static void
@@ -772,6 +828,10 @@ g4vk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
    struct g4vk_cmd_buffer *cmd =
       container_of(vk_cmd, struct g4vk_cmd_buffer, vk);
 
+   /* Waits for a vkQueueSubmit that may still be finishing with it. */
+   simple_mtx_lock(&cmd->submit_lock);
+   simple_mtx_unlock(&cmd->submit_lock);
+   simple_mtx_destroy(&cmd->submit_lock);
    cmd_buffer_free_batches(cmd, false);
    util_dynarray_fini(&cmd->batch_bos);
    util_dynarray_fini(&cmd->state_bos);
@@ -813,6 +873,11 @@ g4vk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd->state_fresh = false;
    cmd->simultaneous_use =
       (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0;
+   cmd->one_time =
+      cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+      (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
+      !cmd->simultaneous_use &&
+      !(g4vk_debug & G4VK_DEBUG_NOPRESUBMITRESET);
 
    /* Secondaries record into the runtime's vk_cmd_queue instead (see
     * g4vk_CreateDevice): every vkCmd* entrypoint enqueues for them, so no
