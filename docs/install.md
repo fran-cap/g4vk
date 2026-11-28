@@ -10,6 +10,11 @@ The installation is private: one directory, no root, no change to the
 distribution's Mesa, the kernel or Xorg. A process uses the driver only
 when its environment says so.
 
+This page was followed as written on the X200s on 2026-11-28 (hw-final,
+release build g4vk-9b82019f6a01, `--prefix` form, then removed again):
+install, `vulkaninfo --summary` and `vkcube` as described under
+"Verify".
+
 ## Requirements
 
 - Intel GM45 / GMA 4500MHD (Gen4.5, "G4X"). Every other device is refused
@@ -20,8 +25,11 @@ when its environment says so.
   tested.
 - An X11 session with DRI3 (Xorg with the modesetting driver as installed
   by Lubuntu 22.04). Wayland surfaces are not offered.
-- Access to `/dev/dri/renderD128` (membership of the `render` or `video`
-  group, as for any GPU client).
+- Read and write access to `/dev/dri/renderD128`, as for any GPU client.
+  On Lubuntu 22.04 the user logged in at the local seat gets it through an
+  ACL set by logind (`ls -l /dev/dri` shows a `+`), with no group
+  membership: the tested user is in neither `render` nor `video`. Other
+  users (a second account, a service) need membership of `render`.
 - Packages: `libllvm15` (normally present, the distribution's Mesa uses
   it) and `zstd` for `.tar.zst` tarballs. For checking the result:
   `vulkan-tools` (`vulkaninfo`, `vkcube`), or the `x200-vktools` tarball.
@@ -51,13 +59,40 @@ The two scripts are not inside the tarball; they are
 `scripts/x200-install.sh` and `scripts/x200-env.sh` of this repository
 and have to be copied next to it.
 
-## Install
+## Get the files
 
-On the laptop, with the tarball and the two scripts in one directory:
+There is no published download. The tarball is built on a build host
+(`docs/toolchain.md`: `.\toolchain\run.ps1 -Action mesa-release`, output
+in `artifacts\`); the two scripts come from `scripts/` of the same commit.
+Copy all three into one directory on the laptop, for example:
 
 ```sh
-bash x200-install.sh x200-mesa-<...>-core2.tar.zst
+mkdir -p ~/g4vk-dl
+scp <build host>:<repo>/artifacts/x200-mesa-<...>-release-core2.tar.zst \
+    <build host>:<repo>/scripts/x200-install.sh \
+    <build host>:<repo>/scripts/x200-env.sh  ~/g4vk-dl/
 ```
+
+`x200-install.sh` copies `x200-env.sh` (and `x200-probe.sh`, if present)
+from its own directory into the prefix. If `x200-env.sh` is not next to
+it, the installation succeeds without the environment script and the
+steps below do not work.
+
+## Install
+
+On the laptop, in the directory with the tarball and the two scripts:
+
+```sh
+cd ~/g4vk-dl
+bash x200-install.sh x200-mesa-<...>-release-core2.tar.zst                 # into ~/x200-mesa
+bash x200-install.sh --prefix ~/g4vk x200-mesa-<...>-release-core2.tar.zst  # or another prefix
+```
+
+If `~/x200-mesa` already holds an installation, the first form adds the
+build to it and switches its `current` to the new build (the earlier ones
+stay, see `--keep` below). The tarball can be deleted afterwards. The
+rest of this page writes `<prefix>` for `~/x200-mesa` or the directory
+given with `--prefix`.
 
 From a Windows build host over ssh, `scripts/deploy-to-x200.ps1 -Target
 <user@address or ssh alias>` does the same: it copies the scripts and the
@@ -80,7 +115,7 @@ What `x200-install.sh` does:
   ~/x200-mesa/mesa/current -> <tarball name>
   ~/x200-mesa/vktools/current, cts/current (if those tarballs were given)
   ~/x200-mesa/{lib,share,bin,include} -> mesa/current/...
-  ~/x200-mesa/x200-env.sh, x200-probe.sh
+  ~/x200-mesa/x200-env.sh                  (x200-probe.sh only if it was next to the installer)
   ```
 
 - The newest three builds per slot are kept (`--keep N`), older ones are
@@ -89,7 +124,7 @@ What `x200-install.sh` does:
   the libraries that are missing.
 
 Switching back to an earlier build: `ln -sfn <tarball name>
-~/x200-mesa/mesa/current`.
+<prefix>/mesa/current` (the tarball name without `.tar.zst`).
 
 ## Select the driver for a process
 
@@ -99,10 +134,14 @@ loader at its manifest.
 With the environment script, for the current shell:
 
 ```sh
-X200_VK=gen4 source ~/x200-mesa/x200-env.sh    # g4vk only
+X200_VK=gen4 source <prefix>/x200-env.sh       # g4vk only; prints the x200_status summary
 x200_status                                    # what is active
 x200_off                                       # back to the previous environment
 ```
+
+The script finds its prefix from its own location (`X200_PREFIX`
+overrides it). `x200_status` names the build, e.g.
+`build 27.0.0-devel-...-g4vk-<hash>-release-core2 (buildtype=release)`.
 
 `x200-env.sh` sets, and `x200_off` restores:
 
@@ -127,7 +166,7 @@ crocus of this Mesa build instead of the distribution's.
 Without the script, for one command:
 
 ```sh
-P=~/x200-mesa/mesa/current
+P=<prefix>/mesa/current
 VK_ICD_FILENAMES=$P/share/vulkan/icd.d/intel_gen4_icd.json \
 VK_DRIVER_FILES=$P/share/vulkan/icd.d/intel_gen4_icd.json \
 LD_LIBRARY_PATH=$P/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} \
@@ -136,18 +175,27 @@ LD_LIBRARY_PATH=$P/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} \
 
 ## Verify
 
+In a terminal of the X session (or with `DISPLAY=:0`):
+
 ```sh
-X200_VK=gen4 source ~/x200-mesa/x200-env.sh
+X200_VK=gen4 source <prefix>/x200-env.sh
 vulkaninfo --summary
 vkcube
 ```
 
-`vulkaninfo --summary` must list one device: the GM45, `apiVersion` 1.1.x,
-type integrated GPU, `conformanceVersion` 0.0.0.0. If it lists `llvmpipe`
+`vulkaninfo --summary` must list one device, `GPU0`: `deviceName` Mobile
+Intel GM45 Express Chipset (CTG), `deviceID` 0x2a42, `apiVersion` 1.1.x,
+`deviceType` INTEGRATED_GPU, `driverName` "Intel open-source Mesa driver
+(Gen4, unofficial)", `conformanceVersion` 0.0.0.0. If it lists `llvmpipe`
 instead, the environment is not set in that shell. The driver prints a
 "not conformant" warning on stderr at instance creation;
-`MESA_VK_IGNORE_CONFORMANCE_WARNING=1` silences it. `vkcube` must show the
-rotating cube in a window.
+`MESA_VK_IGNORE_CONFORMANCE_WARNING=1` silences it. The `vulkaninfo` of
+Ubuntu 22.04 also prints "Xlib is not thread-safe ..."; that line comes
+from the tool and is harmless. The instance layers listed are the
+distribution's implicit layers (`VK_LAYER_MESA_device_select` and
+others); they stay as they are. `vkcube` must print `Selected GPU 0:
+Mobile Intel® GM45 Express Chipset (CTG)` and show the rotating cube in a
+window until it is closed.
 
 After any use, a GPU problem would show in the kernel log and in the i915
 error state:
@@ -180,7 +228,7 @@ sudo cat /sys/class/drm/card0/error        # "No error state collected"
 
 ```sh
 x200_off                      # in every shell that sourced the script, or close it
-rm -rf ~/x200-mesa            # or: sudo rm -rf /opt/x200-mesa
+rm -rf ~/x200-mesa            # or the --prefix directory; or: sudo rm -rf /opt/x200-mesa
 rm -rf ~/x200-incoming        # if deploy-to-x200.ps1 was used
 ```
 
@@ -190,7 +238,8 @@ no service, no kernel module, no loader configuration.
 ## Open
 
 - No distribution package (`.deb`), no PPA, no signed release artefact,
-  no checksum file next to the tarball.
+  no checksum file next to the tarball, no download location: a user
+  needs a build host or a copy of its `artifacts\` output.
 - The tarball does not contain `x200-install.sh` and `x200-env.sh`; a
   release has to ship them beside it or pack them in.
 - The tarball is a whole Mesa build (crocus, llvmpipe, hasvk, lavapipe,
