@@ -3,6 +3,11 @@
 Status: candidate list, not a set of bug reports. Nothing in this document has
 been posted anywhere.
 
+The final, per-project list for the owner (with the patches in
+`driver/patches/`, the CTS waiver families and the disclosure rules) is
+`docs/upstream-candidates.md` (2026-11-28). This file stays the evidence
+behind its Mesa and kernel entries, cited there as "08 #n".
+
 ## Read this first
 
 * This list was produced by an AI-assisted review of the g4vk notes, the driver

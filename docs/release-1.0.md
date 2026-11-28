@@ -504,6 +504,13 @@ covered here.
 
 ### 7.3 Upstream bug candidates
 
+**Superseded (rel-fin, 2026-11-28): the final list for the owner is
+`docs/upstream-candidates.md`**: 28 entries grouped by project (Mesa elk
+12, crocus 4, common code 2, kernel 1, VK-GL-CTS 8, loader 1), each with
+evidence, patch and readiness, affected hardware, the suggested form and
+the project's AI-disclosure rule. The table below is the earlier summary
+and keeps its numbering of `docs/research/08-upstream-bug-candidates.md`.
+
 From `docs/research/08-upstream-bug-candidates.md`, in its ranking. Agents
 do not post; Mesa requires a human submitter who writes the report and
 any patch personally, the kernel a disclosure and a sign-off. Each needs a
