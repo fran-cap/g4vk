@@ -1172,6 +1172,11 @@ struct g4vk_ubo_adapt {
    uint32_t recent_next;
    uint32_t switches;          /* class changes since the last fold */
    uint64_t pend_verts;        /* small-draw vertices since the last fold */
+   /* Small draws since the last fold whose push constants changed: each
+    * needs a new CURBE, which under the push holds a new copy of the
+    * pushed ranges.
+    */
+   uint32_t pend_rewrites;
    uint64_t push_ns, pull_ns, switch_ns;   /* decayed estimates */
 };
 

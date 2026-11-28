@@ -4012,6 +4012,13 @@ draw_views(const struct g4vk_cmd_buffer *cmd)
  *   UBO_ADAPT_SWITCH_NS 2200 switching between the push and pull variants
  *                            reloads the unit states (pipeline-switch cost,
  *                            hw-int6 draws 1000 pipe: about 2.2 us per draw)
+ *   UBO_ADAPT_REWRITE_NS 300 a draw that changes only push constants needs a
+ *                            new CURBE in either variant, and under the push
+ *                            one more copy of the pushed ranges with it
+ *                            (hw-int10 draws 1000 pc, push against pull:
+ *                            +0.22 ms record and +0.074 ms submit per 1000
+ *                            draws; the GPU wait was 0.05 ms lower, which
+ *                            the per-vertex pull cost already counts)
  * A draw of at least UBO_ADAPT_BIG_VERTS = (NEW + RELOAD) / VERT = 277
  * vertices x instances always pushes: its pulls cost more than a new CURBE
  * even when every such draw needs one.  Indirect draws (counts unknown at
@@ -4027,6 +4034,8 @@ draw_views(const struct g4vk_cmd_buffer *cmd)
  * (a new one) when the bound sources' signature changed
  * (genX(draw_ubo_push_sources); the first source of a recording costs
  * nothing, its CURBE is written in either variant);
+ * push_ns also adds REWRITE per small draw since the last step whose push
+ * constants changed (open item 21; G4VK_DEBUG=nopcrewrite leaves it out);
  * pull_ns adds VERT per small-draw vertex since the last step (draws
  * without a change included); switch_ns adds SWITCH per change between a
  * big and a small draw since the last step (pulling small draws would
@@ -4048,6 +4057,7 @@ draw_views(const struct g4vk_cmd_buffer *cmd)
 #define UBO_ADAPT_NEW_NS    1000
 #define UBO_ADAPT_VERT_NS   4
 #define UBO_ADAPT_SWITCH_NS 2200
+#define UBO_ADAPT_REWRITE_NS 300
 #define UBO_ADAPT_BIG_VERTS                                                  \
    ((UBO_ADAPT_NEW_NS + UBO_ADAPT_RELOAD_NS) / UBO_ADAPT_VERT_NS)
 
@@ -4078,12 +4088,15 @@ ubo_adapt_step(struct g4vk_cmd_buffer *cmd, bool desc)
                     UBO_ADAPT_NEW_NS + UBO_ADAPT_RELOAD_NS;
       a->sig = sig;
    }
+   if (!(g4vk_debug & G4VK_DEBUG_NOPCREWRITE))
+      push += (uint64_t)a->pend_rewrites * UBO_ADAPT_REWRITE_NS;
    a->push_ns = a->push_ns - (a->push_ns >> 3) + push;
    a->pull_ns = a->pull_ns - (a->pull_ns >> 3) +
                 a->pend_verts * UBO_ADAPT_VERT_NS;
    a->switch_ns = a->switch_ns - (a->switch_ns >> 3) +
                   (uint64_t)a->switches * UBO_ADAPT_SWITCH_NS;
    a->pend_verts = 0;
+   a->pend_rewrites = 0;
    a->switches = 0;
    const uint64_t keep = a->pull_ns + a->switch_ns;
    if (!a->pull && a->push_ns > 2 * keep) {
@@ -4118,6 +4131,7 @@ ubo_adapt_draw(struct g4vk_cmd_buffer *cmd, uint64_t verts)
    }
    if (!big) {
       a->pend_verts += verts;
+      a->pend_rewrites += !!(cmd->state.dirty & G4VK_DIRTY_PUSH);
       const bool desc = cmd->state.dirty & G4VK_DIRTY_DESC;
       if (desc || a->pend_verts >= UBO_ADAPT_STEP_VERTS)
          ubo_adapt_step(cmd, desc);

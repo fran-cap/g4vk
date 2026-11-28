@@ -305,6 +305,10 @@ extern uint64_t g4vk_debug;
 /* UBO range push A/B (see above). */
 #define G4VK_DEBUG_NOUBOPUSH    (1ull << 31)
 #define G4VK_DEBUG_NOUBOPUSHADAPT (1ull << 36)
+/* perf-small: the adaptive UBO push does not price the CURBE rewrite of a
+ * draw that changes only push constants (the model of perf-ubopush2).
+ */
+#define G4VK_DEBUG_NOPCREWRITE  (1ull << 37)
 /* Bits from 32 on: g4vk_debug is 64 bits wide; a capture
  * header records the low 32 (g4sim_capture_format.h).
  */

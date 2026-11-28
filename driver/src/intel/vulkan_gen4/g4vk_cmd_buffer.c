@@ -193,6 +193,7 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    memset(cmd->state.ubo_adapt.recent, 0, sizeof(cmd->state.ubo_adapt.recent));
    cmd->state.ubo_adapt.switches = 0;
    cmd->state.ubo_adapt.pend_verts = 0;
+   cmd->state.ubo_adapt.pend_rewrites = 0;
    g4vk_cmd_buffer_invalidate_gfx(cmd);
    g4vk_cmd_buffer_invalidate_programs(cmd);
    g4vk_cmd_buffer_pack_reset(cmd);
