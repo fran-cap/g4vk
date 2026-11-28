@@ -434,7 +434,7 @@ X200s (items 3, 14 and 16; STATUS "Final tree check (hw-final)").
 | 12 | Waived CTS issues reported upstream (rows H, J) | open (owner) | source evidence in sections 1.2 and 1.3 |
 | 13 | Upstream candidates (`docs/research/08-upstream-bug-candidates.md`) | open (owner) | not required for the tag |
 | 14 | User documentation and packaging (install and environment for users, known limitations, release notes) | prepared (rel-eng); install guide verified (hw-final) | `README.md`, `docs/install.md`, `CHANGELOG.md`; `docs/install.md` followed as written on the X200s into a scratch prefix and corrected (hw-final); open: packaging form and the gaps listed in `docs/install.md` (section 7.2) |
-| 15 | Licence and privacy scan of the repository | done (rel-eng), owner decisions open | `docs/release-privacy-scan.md`, `LICENSE` (proposal), `NOTICE.md`; section 7.2 |
+| 15 | Licence and privacy scan of the repository | done (rel-eng), owner decisions open | `docs/release-privacy-scan.md`, `LICENSE` (MIT, adopted 2026-11-28), `NOTICE.md`; section 7.2 |
 | 16 | Quake3e timedemo on the tagged build (section 5 item 1) | done, verified (hw-final) | final tree g4vk-9b82019f6a01 release: library byte-identical to the swept b7fcfef7dea3 release library (only `X200-BUILD-INFO.txt` differs in the tarball); 640x480 267.3 / 267.9 / 267.8 fps, 1440x900 74.8 fps; first contact (vkcube, vkmark 294, g4bench, mpv 0 dropped) and CTS guard (9 groups, 0 unexpected, all 48 W-H3 bind_point entries ExpectedFail) clean, no hang; STATUS "Final tree check (hw-final)". Commits after 335540e change only tools and docs; the `g4vk-<hash>` changes with the tools under `driver/tools/`, the library does not |
 | 17 | Conformance submission | not planned | W-P stays waived (`conformanceVersion` 0.0.0.0) |
 | 18 | Tag `1.0.0` | open | not created |
@@ -451,7 +451,7 @@ covered here.
 |---|---|---|
 | Privacy and secrets scan of the tree and of all 336 commits | `docs/release-privacy-scan.md` | no credential, key, e-mail address, user name, home path, MAC, serial or machine UUID anywhere; one host alias and one placeholder address removed from the tree, both still in the history |
 | Licence headers | 60 files under `driver/` | the header the other driver files carry; comments only, but the `g4vk-<hash>` build name changes (it hashes the whole `driver/` directory) |
-| `LICENSE` (MIT) and `NOTICE.md` | top level | proposal; `NOTICE.md` lists origin and licence per path and four open points |
+| `LICENSE` (MIT) and `NOTICE.md` | top level | adopted by the owner (2026-11-28); `NOTICE.md` lists origin and licence per path |
 | `README.md` | top level | new; every figure from `driver/STATUS.md` |
 | `docs/install.md` | | from `scripts/x200-install.sh`, `x200-env.sh`, `deploy-to-x200.ps1`; gaps listed there under "Open" |
 | `CHANGELOG.md` | top level | 1.0.0, marked "not tagged yet" |

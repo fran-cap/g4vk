@@ -1,8 +1,9 @@
 # Licences and origins
 
-Prepared in the 1.0.0 release-engineering round (2026-11-28). The top-level
-`LICENSE` (MIT) is a proposal until the owner confirms it; see "Open
-points" at the end.
+The top-level `LICENSE` (MIT, copyright line "Yes_We_Vul-can_x200
+contributors" as in the source headers) is the licence of this repository,
+adopted by the owner on 2026-11-28. Files that carry another licence are
+listed below by path.
 
 ## This repository's own work
 
@@ -90,8 +91,8 @@ it and have to ship with it.
 
 ## Open points
 
-1. The `LICENSE` file and the copyright-holder line are the owner's
-   decision. The line used is the one the source files already carry.
+1. The `LICENSE` file and the copyright-holder line: decided (MIT,
+   "Yes_We_Vul-can_x200 contributors", owner, 2026-11-28).
 2. The 21 `gf-*.g4t` files do not carry the copyright line of the amber
    file they were extracted from (Apache-2.0 section 4 asks for the
    notices of the source form to be retained). The generators need the CTS
