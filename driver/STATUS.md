@@ -5952,3 +5952,212 @@ budget) and the BO cache (16 MiB) do not grow the total. The last fps of
 each process equals the first within 1-2 fps (noise; Quake3e's first
 demo of a process is the slowest by 1-2 fps). Error state clear and
 `GPU HANG` 10 at the end.
+
+## Small frames, round 2 (perf-frame2; host-verified only)
+
+Round against the three places where crocus stays ahead after perf-frame
+(hw-int16, g4vk / crocus): `draws 10 same` 0.218 / 0.176 ms, the bare
+800x600 clear 0.711 / 0.683 ms, vkmark effect2d blur 91 / 95 fps. Not part
+of the 1.0 release candidate. Nothing of it has run on the X200s; every
+change is on by default and has a `G4VK_DEBUG` switch that restores the
+old behaviour.
+
+### Analysis (host, no-op shim)
+
+Instructions per frame are callgrind's (I(70) - I(20)) / 50 (record,
+submit, wait); batch contents from `INTEL_DEBUG=bat`, ioctls from a
+wrapper in front of the shim, memset/memcpy callers from a preload that
+counts bytes per call site.
+
+* `draws 10 same`, user CPU: on the host the driver-only count was
+  already below crocus's (about 37k against 44k, perf-frame), so the
+  hardware gap is not instruction count. What the Core 2 pays more for
+  than the host: writes through the write-combined batch and state maps
+  (crocus records into a cached shadow copy on non-LLC parts,
+  `crocus_batch.c` `use_shadow_copy`) and cache misses. Per frame g4vk
+  zeroed 592 bytes of state BO through the WC map, 544 of them right
+  before the caller wrote all of them (CURBE, draw parameters, clear
+  vertices): change 3 below. The other memsets per frame (about 9.9 KB)
+  go to cached memory: the runtime's `vk_dynamic_graphics_state_clear`
+  (2 KB, once per recording), `vk_common_CmdBeginRenderPass2`, the
+  rendering state at begin/end (600 B each) and the internal draw's stack
+  state; the latter are kept (the checkdirty comparison and partly
+  initialised arrays depend on them).
+* Full dynamic-state copy: the first pipeline bind of every recording is
+  the runtime's `vk_dynamic_graphics_state_copy` (1.34k instructions per
+  frame of `draws 10 same`). A memo of that copy (the pipeline state
+  compared byte-wise, the result applied by one copy) was built and
+  measured: 88.175k -> 88.171k instructions per frame, because the
+  compare of the 1.3 KB state costs what the copy's per-field compares
+  cost. Dropped, not committed.
+* Begin/end render pass and present: begin/end rendering are 600-byte
+  memsets and copies of the rendering state in cached memory, no ioctl.
+  The X11 present path is the common WSI's: with `SYNC_FD` semaphore
+  export and kernel dma-buf sync-file import/export, `vkQueuePresentKHR`
+  submits a signal-only batch for the swapchain's `dma_buf_semaphore`
+  (no command buffers: g4vk's trivial batch, one more execbuffer and ring
+  request per frame), exports it as a sync file and imports it into the
+  image's dma-buf, where crocus's DRI3 path relies on the implicit fence
+  of its one execbuffer. g4bench does not present, so the host has no
+  number for it; an execbuffer-free signal-only submission (merging the
+  wait semaphores and the queue's last fence into the signalled syncobjs)
+  touches every semaphore and fence path and is left for a round with
+  hardware numbers (see the hardware list, step 3).
+* Wait strategy: both drivers sleep in one `SYNCOBJ_WAIT` per frame;
+  g4vk's (through the runtime) carries `WAIT_FOR_SUBMIT`, crocus's
+  `WAIT_ALL`, the same wait once the execbuffer is in. Not changeable
+  without a runtime patch and not expected to matter; the C3 idle-state
+  effect of hw-int16 stays the likely part of the wakeup difference.
+* GPU side of `draws 10 same` (+0.005 ms): per frame g4vk sent 696 bytes,
+  42 commands, with 4 MI_FLUSH and 4 PIPE_CONTROL; crocus 688 bytes
+  (8 objects against g4vk's 6). Two pairs repeated the pair just
+  before them: change 2. The load-op clear was a 6-vertex TRILIST through
+  the CLIP unit against blorp's 3-vertex RECTLIST: change 1.
+* Bare clear: the same two findings (344 bytes, 25 commands against
+  crocus's 256 / 12); the remaining difference is the render context
+  that g4vk emits every batch (Gen4 has no hardware contexts) and the
+  VS/SF/WM unit state of the clear draw, which blorp also emits.
+* vkmark blur: `fill 800 600 1 blur` is a clear plus one draw (448 bytes
+  after this round, 488 before); load op CLEAR, store op STORE, no
+  resolve, one sampler, no flush between passes beyond the end-of-pass
+  barrier (trimmed to one by change 2). The FS is the same elk program
+  as crocus's (perf-frame). What is left on the g4vk side is the present
+  path above and the per-frame floor.
+
+### Changes (each with a G4VK_DEBUG switch for A/B)
+
+| # | change | switch (undo) | commit |
+|---|---|---|---|
+| 1 | Clears draw one RECTLIST rectangle in screen space (3 vertices, CLIP off, SF viewport transform off, as blorp on Gen4); copy, resolve and blit draws keep two triangles | `norectclear` (47) | g4vk: clears draw one RECTLIST rectangle, as blorp does |
+| 2 | A barrier right after an equal one in the same batch BO is left out (unless the texture invalidate it lacked is due); STATE_BASE_ADDRESS's texture invalidate and the framebuffer's MI_FLUSH right after the render context are left out (the hw-int6 `xsbatexinv` / `xfbflush` experiments, now default); counters `barriers_trimmed`, `flushes_trimmed` | `noflushtrim` (48) | g4vk: leave out flushes that repeat the one just before |
+| 3 | CURBE, draw parameters and clear vertices are allocated without zeroing (written in full through the WC map) | `nostateraw` (49) | g4vk: state allocations written in full are not zeroed first |
+
+### Host numbers
+
+Instructions per frame (callgrind; each switch alone against default,
+which has all three changes; "all three" = `norectclear,noflushtrim,nostateraw`,
+the behaviour of 335540e):
+
+| case | all three (before) | `norectclear` | `noflushtrim` | `nostateraw` | default (after) |
+|---|---|---|---|---|---|
+| draws 10 same | 88671 | 88177 | 88506 | 88238 | 88143 |
+| fill 800 600 0 flat | 71997 | 71561 | 71877 | 71578 | 71507 |
+| fill 800 600 1 blur | 86885 | 86380 | 86688 | 86460 | 86332 |
+| draws 1000 one | 84784 | 84300 | 84631 | 84372 | 84273 |
+
+Batch per frame (last batch of the run, `INTEL_DEBUG=bat`) and other
+per-frame figures:
+
+| case | before | after | crocus |
+|---|---|---|---|
+| draws 10 same | 696 B, 42 commands, 4 MI_FLUSH, 4 PIPE_CONTROL | 656 B, 38, 2, 2 | 688 B |
+| fill 800 600 0 flat | 344 B, 25, 4, 4 | 304 B, 21, 2, 2 | 256 B, 12 |
+| fill 800 600 1 blur | 488 B, 33, 4, 4 | 448 B, 29, 2, 2 | - |
+| clear vertices per rectangle | 6 | 3 | 3 |
+| state bytes per frame (`draws 10 same`) | 1016 | 968 | - |
+| memset bytes per frame, `draws 10 same` (WC part) | 10416 (592) | 9872 (48) | - |
+| ioctls per frame | 3 (`EXECBUFFER2`, `SYNCOBJ_WAIT`, `SYNCOBJ_RESET`) | 3 | 10 |
+
+g4bench record+submit time under the shim (median of 5 interleaved runs
+of the per-run minimum, 300 frames) is equal in every mode to the
+microsecond (0.004 ms `draws 10 same`, 0.003 bare clear, 0.004 blur,
+0.021 `draws 1000 same`, 0.139 `draws 1000 tex`): the host is not where
+these changes show. The expected saving is on the GPU (two flush pairs
+and three vertices and a CLIP pass less per frame, no split tiles in the
+clear) and in WC write traffic, so the effect is for the X200s to show.
+
+### Verification on the host
+
+Driver tree g4vk-55b955b023ac (the three commits, before this STATUS
+section):
+
+* Zero warnings in `vulkan_gen4` (`-Action mesa -Slot ubopush2`).
+* simtest PASS 957 (none expected by the baseline, none outside it).
+* shim-gate PASS.
+* g4val quick tier: default CLEAN (0 findings above WARN, so no C-11
+  finding for the RECTLIST clears: CLIP not in NORMAL mode, viewport
+  transform off). `--debug-a checkdirty` CLEAN. `--debug-a
+  norectclear,noflushtrim,nostateraw` (mode A with the old behaviour, B
+  and N with the new): 0 findings above WARN, verdict DIFF, 0 STRUCTURE
+  in every workload; the 213 DIFF groups with clears are exactly the
+  seven components of the RECTLIST clear (3DPRIMITIVE topology and vertex
+  count, CLIP_STATE and the CLIP kernel and viewport not used, SF_STATE
+  Viewport Transform Enable, the clear's vertex buffer state and
+  contents), and the "flushes before the event" summaries of A and B are
+  equal at every event, so the trimmed flushes changed no flush state in
+  force. The other groups are contents of objects that the GPU writes
+  (no-op under the shim) in `clear-17`, `copy-21`, `tex-3`-`5`,
+  `shadowcube-0` (DATA in the default run as well), `glsl-2` (UNSTABLE)
+  and `sync-0` (a 256 KiB and a 32 KiB object, the sizes of the state and
+  batch BOs, recycled through the BO cache: their stale bytes differ with
+  the old batch and state contents).
+* Batch contents: in `noflushtrim` against default the packet sequences
+  differ only by the left-out MI_FLUSH / PIPE_CONTROL pairs (after
+  STATE_BASE_ADDRESS and at the end of the batch); `nostateraw` changes
+  no batch or state byte that is read (the zeroed bytes were
+  overwritten). `norectclear` is the one change of GPU state: the clear's
+  PIPELINED_POINTERS (Clip Enable), SF unit (Viewport Transform Enable)
+  and 3DPRIMITIVE (topology, vertex count) differ, by intent.
+* g4bench toggle classes (12 classes and 10 cases) in default,
+  `checkdirty` and all three switches plus `checkdirty`: 66 of 66 runs
+  rc 0, no assertion or checkdirty message.
+* The commits were split from one gated tree; the two intermediate
+  commits were not built on their own.
+
+### Risks
+
+* RECTLIST: the SNA hazard of docs/research/07 F1 was seen with RECTLIST
+  and SNA's own SF kernel; blorp has cleared with RECTLIST on the GM45
+  under crocus for years with the elk triangle SF kernel, which g4vk
+  uses as well. A wrong pixel at a clear edge (4x scaled, offset render
+  areas, layered clears) or a hang would show in steps 1 and 4.
+  `norectclear` is the undo.
+* Flush trim: a barrier is only left out when nothing was emitted
+  between it and an equal or stronger one in the same batch BO; a
+  missing flush would show as stale texture reads in
+  `synchronization.*`, `renderpasses.*` or `api.copy_and_blit.*`.
+  `noflushtrim` is the undo.
+* State raw: a caller that leaves a byte unwritten would read garbage;
+  the three callers write every byte (CURBE: `ndw * 4` bytes copied,
+  parameters: 4 dwords, vertices: every component).
+* Baseline: unchanged (no conformance result is expected to move).
+
+### Hardware list (perf-frame2)
+
+Build of this branch as current (debugoptimized), environment as in
+hw-int16 (`source ~/g4vk-test/perf/g4bench/env.sh gen4`, `DISPLAY=:0`,
+screen unblanked), g4bench rebuilt from this tree.
+`OLD=norectclear,noflushtrim,nostateraw`. After each step
+`/sys/class/drm/card0/error` and `dmesg | grep -c "GPU HANG"`.
+
+1. g4bench, 5 interleaved runs, 300 frames (1000 for `draws 10`), median
+   of the per-run minimum: `draws 10 same`, `draws 1 same`,
+   `draws 1000 one`, `draws 1000 same`, `draws 1000 tex`,
+   `fill 800 600 0 flat`, `fill 256 256 0 flat`, `fill 800 600 1 blur`,
+   `G4B_DEPTH=1 draws 10 same`, `G4B_DEPTH=1 fill 800 600 0 flat`, and
+   `G4B_SAMPLES=4 fill 800 600 0 flat` if the build has it; modes
+   default, `$OLD` and each switch alone; crocus `gldraws` the same day.
+   Images identical across the modes (`cmp` of the dumped frames). Targets:
+   `draws 10 same` below 0.218, the bare clear below 0.711.
+2. ftrace split of hw-int13 for `draws 10 same` and the bare clear,
+   default and `$OLD`: GPU time per batch (request add to retire) is
+   where changes 1 and 2 show; user CPU from wait return to execbuffer
+   for change 3.
+3. vkmark default and `$OLD`: 3 runs of `effect2d:kernel=blur` (target
+   crocus 95 fps), `clear`, `shading`. Same session, `effect2d:kernel=blur`
+   with an ftrace of `i915_request_add` and the ioctls per frame
+   (`strace -c -f` over 10 s): confirms whether present adds the second
+   execbuffer per frame described above, the input for an
+   execbuffer-free signal-only submission.
+4. CTS guard against a fresh baseline copy: `api.image_clearing.*`,
+   `renderpass.*` 1/4 (load op clear and `vkCmdClearAttachments`,
+   multisample variants), `renderpass2.*` 1/8, `dynamic_rendering.*` 1/8,
+   `draw.*` 1/4, `synchronization.basic.*`, `synchronization.op.*` 1/8,
+   `memory.pipeline_barrier.*`, `api.copy_and_blit.*` 1/8,
+   `pipeline.monolithic.multisample.*` 1/4, `wsi.xlib.*` 1/2, g4bench
+   `run-toggle.sh` and `run-bindcache.sh` in default and `checkdirty`;
+   0 unexpected, HANG count unchanged. Per change: 1 reaches
+   `api.image_clearing.*`, the `renderpass*`/`dynamic_rendering*`
+   clears and the multisample clears; 2 reaches `synchronization.*`,
+   `memory.pipeline_barrier.*`, `renderpass*` and `api.copy_and_blit.*`;
+   3 reaches every draw (`draw.*`, `pipeline.*`) and every clear.
