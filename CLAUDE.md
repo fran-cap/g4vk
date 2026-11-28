@@ -61,7 +61,9 @@ pre-check only.
 - CTS groups run through `~/g4vk-test/hw-group.sh <outdir> "name=regex[@fraction]"`, with
   `BASELINE=` pointing at a copy of `driver/ci/g4vk-gm45-fails.txt`. The script sets the lockup
   watchdog sysctls, keeps the screen unblanked (window-system tests time out on a blanked screen)
-  and prints the GPU error state after each group.
+  and prints the GPU error state after each group. The tracked copy of it, of its deqp-vk wrapper
+  and of the full-sweep runner and plan is `driver/tools/cts/`; the OpenGL draw-loop counterpart
+  of g4bench (the crocus figures) is `driver/tools/gldraws/`.
 - There is one laptop: only one agent uses it at a time. Wait for test runs in the foreground.
 - After any run check `/sys/class/drm/card0/error` and `dmesg` for `GPU HANG`. A hang is a
   regression even if the tests pass.

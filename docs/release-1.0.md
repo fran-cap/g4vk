@@ -539,11 +539,16 @@ as AI-generated text they cannot be submitted as they are.
   `gen-*.py` scripts next to them (the GraphicsFuzz ones need a CTS
   checkout).
 - **Referenced but not in the repository:** `hw-group.sh`, the CTS group
-  runner named in `CLAUDE.md`, in section 5 above and in STATUS, exists
+  runner named in `CLAUDE.md`, in section 5 above and in STATUS, existed
   only under `~/g4vk-test` on the laptop; `gldraws`, the OpenGL
-  counterpart of g4bench behind every crocus figure of the draw loops, is
-  not tracked either. Both are needed to reproduce the results and should
-  be added (the laptop was not available to this round).
+  counterpart of g4bench behind every crocus figure of the draw loops, was
+  not tracked either. Added in hw-final: `driver/tools/cts/`
+  (`hw-group.sh`, its deqp-vk wrapper `deqp-hw-wrap.sh`, `sweep.sh`,
+  `sweep-plan.txt`) and `driver/tools/gldraws/` (`gldraws.c`, `build.sh`,
+  `run-gl.sh`, `env.sh`), each equal to the laptop copy except for the
+  licence header, the home-relative paths turned into `G4VK_TEST` /
+  `X200_PREFIX` variables with the same defaults, and the sibling scripts
+  looked up next to the calling script.
 - **Stale or inconsistent text, not changed here** (`driver/STATUS.md` is
   being edited by the release sweep):
   - STATUS title "milestone M6"; the introduction has a broken sentence
