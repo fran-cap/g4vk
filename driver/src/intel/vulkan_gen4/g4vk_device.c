@@ -1039,6 +1039,26 @@ g4vk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_alloc;
    device->vk.command_dispatch_table = &device->cmd_dispatch;
 
+   /* The emulated timeline type (vk_sync_timeline) puts the runtime in
+    * DEFERRED submit mode: every vkQueueSubmit allocates a vk_queue_submit,
+    * queues it under the submit mutex and flushes the queue (perf-frame:
+    * about 1300 instructions per submission on the host).  Timeline
+    * semaphores can only exist when the timelineSemaphore feature is
+    * enabled (VUID-VkSemaphoreTypeCreateInfo-timelineSemaphore-03252), so
+    * a device without it has binary syncobjs only and submits each
+    * submission directly, as before timeline semaphores were added
+    * (vk_device_init picks IMMEDIATE for a device without an emulated
+    * timeline type).  This runs before any queue exists, so every queue
+    * takes the mode at vk_queue_init.  G4VK_DEBUG=nosubmitimm keeps the
+    * runtime's choice.
+    */
+   if (device->vk.timeline_mode == VK_DEVICE_TIMELINE_MODE_EMULATED &&
+       !device->vk.enabled_features.timelineSemaphore &&
+       !(g4vk_debug & G4VK_DEBUG_NOSUBMITIMM)) {
+      device->vk.timeline_mode = VK_DEVICE_TIMELINE_MODE_NONE;
+      device->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+   }
+
    device->physical = pdevice;
    g4vk_stats_device_init(device);
    g4vk_bo_cache_init(device);

@@ -353,6 +353,11 @@ extern uint64_t g4vk_debug;
  * the default heartbeat, request timeout with a 60 s one).
  */
 #define G4VK_DEBUG_XBIGKERNEL   (1ull << 41)
+/* perf-frame: a device without the timelineSemaphore feature enabled
+ * submits in the runtime's DEFERRED mode anyway (as every device did since
+ * timeline semaphores were added), not in IMMEDIATE mode.
+ */
+#define G4VK_DEBUG_NOSUBMITIMM  (1ull << 42)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
                                   G4VK_DEBUG_CUBESOFT)
