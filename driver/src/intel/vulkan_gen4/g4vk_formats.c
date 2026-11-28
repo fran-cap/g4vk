@@ -1,6 +1,7 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: hasvk anv_formats.c.
  *
  * Format capability queries for Gen4.5, derived from ISL's per-generation
  * format table (src/intel/isl/isl_format.c) for this devinfo.

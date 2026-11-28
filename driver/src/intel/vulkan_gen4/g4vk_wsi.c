@@ -1,6 +1,7 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: hasvk anv_wsi.c.
  *
  * Common WSI glue (pattern: src/intel/vulkan_hasvk/anv_wsi.c).  Swapchains
  * are the common code's: native images (same GPU as the X server) are

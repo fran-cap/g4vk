@@ -1,6 +1,7 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2019 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: crocus crocus_genx_macros.h.
  *
  * genxml packing glue shared by the genX_*.c files (compiled with
  * -DGFX_VERx10=45).  Include last: genX_pack.h defines short macros such as

@@ -472,7 +472,8 @@ Owner's decisions of 2026-11-28, carried out in the rel-fin round (host
 only): items 1, 2 and 9 below are decided, 11 is answered with a list;
 5 and 6 were settled before.
 Still open: 3 (being done separately by the lead), 7 and 8 (not
-requested yet), 12, and the Intel copyright question in 2.
+requested yet) and 12. The Intel copyright question in 2 is decided and
+carried out (rel-copyright).
 
 1. **Licence: decided.** MIT, `LICENSE` as it stands, copyright line
    "g4vk contributors" as in the source headers. The
@@ -484,9 +485,22 @@ requested yet), 12, and the Intel copyright question in 2.
    six files). The GraphicsFuzz-derived simulator tests stay, with the
    copyright line of their amber file in each `.g4t` and a
    `.g4c.license` sidecar for the two `m14` captures. `NOTICE.md` maps
-   every file to its source. Open: whether files that follow crocus
-   closely should also carry the Intel copyright line (`NOTICE.md` open
-   point 4); no decision was given.
+   every file to its source. Upstream copyright lines: decided (owner,
+   2026-11-28): driver files that closely follow Mesa code carry the
+   upstream copyright line as well, as Mesa does for derived code. Done
+   in rel-copyright: 19 files compared function by function with the
+   pinned Mesa tree carry the copyright line(s) of their Mesa source(s)
+   (Intel Corporation for crocus, hasvk, anv and elk; Red Hat for
+   lavapipe; all MIT) and a line naming those files; 100 files were
+   examined and left unchanged (independent text). Mapping and method:
+   `NOTICE.md` "Files derived from Mesa sources" and open point 4. The
+   headers keep every `__LINE__` user at its line, so the release
+   library stays byte-identical (rebuilt with `-Action mesa-release
+   -Slot gap-misc`: sha256 b81aaf87da7e7d59...; both build types 0
+   warnings in `vulkan_gen4`, `simtest` PASS 957); the build name
+   changes from g4vk-e75f22a91fe4 (`main` at c00501b) to
+   g4vk-b48363507486 because source
+   comments are build input.
 3. **History: open, in hand.** The rewrite that removes the host alias and
    the placeholder address (`docs/release-privacy-scan.md`) is being done
    by the lead separately; this round did not touch the history. Every

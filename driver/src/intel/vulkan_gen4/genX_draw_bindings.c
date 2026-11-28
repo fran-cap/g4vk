@@ -1,6 +1,8 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2017 Intel Corporation
+ * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: crocus crocus_state.c; hasvk genX_state.c.
  *
  * The bindings of a draw: render-target SURFACE_STATEs, the VS and FS
  * binding tables with the SURFACE_STATEs of their descriptors (sampled
@@ -16,14 +18,12 @@
  * g4vk_bind_cache, at the end of this file) when its inputs are equal.
  * A sampler array they write is shared by contents (emit_samplers): two
  * entries whose sets hold equal samplers point at one array, so the unit
- * states that point at it do not change when only the textures do.
- */
+ * states that point at it do not change when only the textures do. */
 
 #include "genX_draw.h"
 
 /* Sampler comparison: Vulkan returns 1 if ref <op> texel, the hardware 0
- * if texel <op> ref (crocus translate_shadow_func).
- */
+ * if texel <op> ref (crocus translate_shadow_func). */
 static uint32_t
 translate_shadow_func(VkCompareOp op)
 {

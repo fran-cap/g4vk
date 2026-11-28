@@ -1,6 +1,7 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: hasvk anv_batch_chain.c.
  *
  * Command buffers on top of the common vk_command_pool/vk_command_buffer.
  * Commands are written directly into write-combined batch BOs.  A command
@@ -22,8 +23,7 @@
  * Batch, state and temporary BOs come from the device's BO cache
  * (g4vk_bo_cache_get) and go back to it at reset and free, so the sizes
  * cost memory only once per concurrently recorded command buffer, not per
- * recording.
- */
+ * recording. */
 
 #include "g4vk_private.h"
 

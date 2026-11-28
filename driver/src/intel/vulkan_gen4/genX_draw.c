@@ -1,6 +1,8 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2017 Intel Corporation
+ * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: crocus crocus_state.c; hasvk genX_pipeline.c.
  *
  * 3D pipeline state and draws: the Gen4 paths of crocus_state.c
  * (crocus_upload_render_state and the GFX_VER < 6 unit-state code), with
@@ -44,8 +46,7 @@
  *
  * The programs of a draw are looked up in genX_draw_programs.c, its binding
  * tables, surface and sampler state are packed in genX_draw_bindings.c;
- * genX_draw.h has what the three share.
- */
+ * genX_draw.h has what the three share. */
 
 #include "genX_draw.h"
 
@@ -67,8 +68,7 @@
  *   ss.align on Gen4) = 60, plus 32 padding per stage's table;
  * - per sampler: SAMPLER_BORDER_COLOR_STATE 48 at 32 + SAMPLER_STATE 16 =
  *   96, plus 32 padding per stage's sampler array;
- * - CURBE: 64 per unit, at 64.
- */
+ * - CURBE: 64 per unit, at 64. */
 #define DRAW_STATE_FIXED_BYTES                                              \
    (4 * (GENX(SF_VIEWPORT_length) + GENX(CLIP_VIEWPORT_length) +             \
          GENX(CC_VIEWPORT_length) + GENX(VS_STATE_length) +                  \

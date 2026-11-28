@@ -1,6 +1,7 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: hasvk anv_private.h.
  *
  * Unofficial Vulkan driver for Intel Gen4.5 (G4X / GM45) graphics.
  * Milestone M4: graphics pipelines through the common runtime (vk_shader),

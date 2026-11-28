@@ -1,12 +1,13 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2017 Intel Corporation
+ * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: crocus crocus_bufmgr.c; hasvk anv_gem.c.
  *
  * GEM buffer objects.  Modelled on crocus_bufmgr.c (GEM_CREATE, GEM_CLOSE,
  * GEM_MMAP_OFFSET with I915_MMAP_OFFSET_WC, the bucketed BO cache with its
  * busy check and idle-time cleanup) and hasvk anv_gem.c, minus MADV and
- * every LLC / softpin / local-memory path.
- */
+ * every LLC / softpin / local-memory path. */
 
 #include "g4vk_bo.h"
 #include "g4vk_private.h"
@@ -49,8 +50,7 @@ gem_close(int fd, uint32_t handle)
 
 /* Returns MAP_FAILED and sets *err to a negative errno on failure.
  * @flags: I915_MMAP_OFFSET_WC, or I915_MMAP_OFFSET_WB for the read-only
- * cached mapping of g4vk_bo_map_wb().
- */
+ * cached mapping of g4vk_bo_map_wb(). */
 static void *
 gem_mmap_offset(int fd, uint32_t handle, uint64_t size, uint64_t flags,
                 int *err, const char **step)

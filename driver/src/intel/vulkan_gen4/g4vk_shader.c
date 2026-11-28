@@ -1,6 +1,9 @@
-/*
- * Copyright © 2026 g4vk contributors
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2015 Intel Corporation
+ * Copyright © 2024 Intel Corporation
+ * Copyright © 2017 Intel Corporation
  * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: hasvk anv_pipeline.c; anv anv_shader_compile.c; crocus crocus_program.c.
  *
  * Shaders through the common runtime.  vk_device_shader_ops lets
  * src/vulkan/runtime provide vkCreateGraphicsPipelines, the pipeline cache
@@ -29,13 +32,10 @@
  * unnormalizedCoordinates (by sampler key slot, g4vk_sampler_key_slot),
  * whose coordinates are divided by the texture
  * size here: Gen4 SAMPLER_STATE has no non-normalized mode
- * (docs/research/07 D11).
- */
+ * (docs/research/07 D11). */
 
 #include "g4vk_private.h"
-
 #include <stdarg.h>
-
 #include "compiler/elk/elk_compiler.h"
 #include "compiler/elk/elk_nir.h"
 #include "compiler/nir/nir.h"
