@@ -166,6 +166,8 @@
  *   ds_redirects        depth layers or levels redirected to a layer-0
  *                       temporary for a pixel shader computing depth
  *                       (genX_draw.c "Computed depth into a layer or level")
+ *   blt_clears          load-op colour clears done with XY_COLOR_BLT
+ *                       (G4VK_DEBUG=xbltclear, genX_blt.c)
  *   curbe_mru_hits      CURBEs not written because an earlier copy of the
  *                       same epoch has the same contents (emit_curbe; counted
  *                       in neither emit_curbe nor skip_curbe)
@@ -196,7 +198,7 @@
    X(dyn_full) X(dyn_delta) X(dyn_skip)                                     \
    X(ubo_pushes) X(curbe_mru_hits)                                          \
    X(ubo_adapt_push) X(ubo_adapt_pull) X(ubo_adapt_switches) X(ubo_adapt_flips) \
-   X(vb_repacks) X(ds_redirects)                                            \
+   X(vb_repacks) X(ds_redirects) X(blt_clears)                              \
    X(draw_ns)
 
 /* Per device:
@@ -305,6 +307,22 @@ extern uint64_t g4vk_debug;
 /* UBO range push A/B (see above). */
 #define G4VK_DEBUG_NOUBOPUSH    (1ull << 31)
 #define G4VK_DEBUG_NOUBOPUSHADAPT (1ull << 36)
+/* perf-small: the adaptive UBO push does not price the CURBE rewrite of a
+ * draw that changes only push constants (the model of perf-ubopush2).
+ */
+#define G4VK_DEBUG_NOPCREWRITE  (1ull << 37)
+/* perf-small: load-op and vkCmdClearAttachments depth/stencil clears in a
+ * draw of their own, not in the first colour clear's draw.
+ */
+#define G4VK_DEBUG_NOCLEARMERGE (1ull << 38)
+/* perf-small experiment (off by default): load-op clears of whole colour
+ * levels with XY_COLOR_BLT (genX_blt.c).
+ */
+#define G4VK_DEBUG_XBLTCLEAR    (1ull << 39)
+/* perf-small: the internal program-cache entry is dropped at every reset
+ * (as before), not kept across recordings.
+ */
+#define G4VK_DEBUG_NOPROGKEEP   (1ull << 40)
 /* Bits from 32 on: g4vk_debug is 64 bits wide; a capture
  * header records the low 32 (g4sim_capture_format.h).
  */

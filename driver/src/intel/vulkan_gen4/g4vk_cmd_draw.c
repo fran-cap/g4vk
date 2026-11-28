@@ -500,23 +500,12 @@ g4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       return;
 
    /* Load-op clears of every layer (or every view) rendered to: one clear
-    * per colour attachment (each has its own value), depth/stencil with
-    * the first.
+    * draw per colour attachment (each has its own value, and the clear FS
+    * writes one target), depth/stencil in the first one's draw, so that
+    * the GPU fills the render area once instead of twice
+    * (G4VK_DEBUG=noclearmerge: a draw of its own after the colour ones).
     */
    struct g4vk_clear_params clear = { .layer_count = r->layer_count };
-   for (uint32_t i = 0; i < r->color_count; i++) {
-      const VkRenderingAttachmentInfo *att =
-         &pRenderingInfo->pColorAttachments[i];
-      if (r->color[i].image == NULL ||
-          att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
-         continue;
-      const struct g4vk_clear_params c = {
-         .color_rts = 1u << i,
-         .color = att->clearValue.color,
-         .layer_count = r->layer_count,
-      };
-      gfx45_cmd_buffer_clear(cmd, &c, 1, &r->area);
-   }
    if (r->has_depth && d_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
       clear.ds_aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
       clear.depth = d_att->clearValue.depthStencil.depth;
@@ -525,7 +514,47 @@ g4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       clear.ds_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
       clear.stencil = s_att->clearValue.depthStencil.stencil;
    }
-   if (clear.ds_aspects)
+   bool ds_todo = clear.ds_aspects != 0;
+   const bool merge = !(g4vk_debug & G4VK_DEBUG_NOCLEARMERGE);
+   /* G4VK_DEBUG=xbltclear (experiment): whole-level colour clears of a
+    * rendering without a depth/stencil clear (that one keeps its draw,
+    * with a colour clear merged into it) as BLT fills, the others drawn.
+    */
+   const bool blt = (g4vk_debug & G4VK_DEBUG_XBLTCLEAR) && !ds_todo &&
+                    r->view_mask == 0 && r->area.offset.x == 0 &&
+                    r->area.offset.y == 0;
+   for (uint32_t i = 0; i < r->color_count; i++) {
+      const VkRenderingAttachmentInfo *att =
+         &pRenderingInfo->pColorAttachments[i];
+      if (r->color[i].image == NULL ||
+          att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
+         continue;
+      if (blt) {
+         const struct g4vk_attachment *a = &r->color[i];
+         const VkExtent3D ext = vk_image_mip_level_extent(&a->image->vk,
+                                                          a->level);
+         if (r->area.extent.width == ext.width &&
+             r->area.extent.height == ext.height &&
+             gfx45_cmd_buffer_clear_attachment_blt(cmd, a->image, a->format,
+                                                   a->level, a->layer,
+                                                   r->layer_count,
+                                                   &att->clearValue.color))
+            continue;
+      }
+      struct g4vk_clear_params c = {
+         .color_rts = 1u << i,
+         .color = att->clearValue.color,
+         .layer_count = r->layer_count,
+      };
+      if (ds_todo && merge) {
+         c.ds_aspects = clear.ds_aspects;
+         c.depth = clear.depth;
+         c.stencil = clear.stencil;
+         ds_todo = false;
+      }
+      gfx45_cmd_buffer_clear(cmd, &c, 1, &r->area);
+   }
+   if (ds_todo)
       gfx45_cmd_buffer_clear(cmd, &clear, 1, &r->area);
 }
 
@@ -667,6 +696,34 @@ clear_attachments(struct g4vk_cmd_buffer *cmd, uint32_t attachmentCount,
 {
    const struct g4vk_rendering *r = &cmd->state.rendering;
 
+   /* A depth/stencil clear goes into the draw of the first colour clear
+    * of the call (same rects and layers; the clear FS writes one target,
+    * so each colour attachment keeps a draw of its own), as in
+    * vkCmdBeginRendering.  Only when one entry has depth or stencil
+    * aspects; with several, every entry is drawn in order as before.
+    */
+   struct g4vk_clear_params ds_clear = {
+      .base_layer = base_layer,
+      .layer_count = layer_count,
+   };
+   bool merge = !(g4vk_debug & G4VK_DEBUG_NOCLEARMERGE);
+   uint32_t ds_count = 0;
+   for (uint32_t a = 0; a < attachmentCount; a++) {
+      const VkImageAspectFlags ds = pAttachments[a].aspectMask &
+         (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+      if (ds == 0)
+         continue;
+      ds_count++;
+      if (ds & VK_IMAGE_ASPECT_DEPTH_BIT)
+         ds_clear.depth = pAttachments[a].clearValue.depthStencil.depth;
+      if (ds & VK_IMAGE_ASPECT_STENCIL_BIT)
+         ds_clear.stencil = pAttachments[a].clearValue.depthStencil.stencil;
+      ds_clear.ds_aspects |= ds;
+   }
+   if (ds_count > 1)
+      merge = false;
+   bool ds_todo = merge && ds_clear.ds_aspects != 0;
+
    for (uint32_t a = 0; a < attachmentCount; a++) {
       const VkClearAttachment *att = &pAttachments[a];
       struct g4vk_clear_params clear = {
@@ -676,18 +733,29 @@ clear_attachments(struct g4vk_cmd_buffer *cmd, uint32_t attachmentCount,
       const VkImageAspectFlags ds = att->aspectMask &
          (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
       if (ds != 0) {
+         if (merge)
+            continue;
          clear.ds_aspects = ds;
          clear.depth = att->clearValue.depthStencil.depth;
          clear.stencil = att->clearValue.depthStencil.stencil;
       } else {
          if (att->colorAttachment == VK_ATTACHMENT_UNUSED ||
-             att->colorAttachment >= r->color_count)
+             att->colorAttachment >= r->color_count ||
+             r->color[att->colorAttachment].image == NULL)
             continue;
          clear.color_rts = 1u << att->colorAttachment;
          clear.color = att->clearValue.color;
+         if (ds_todo) {
+            clear.ds_aspects = ds_clear.ds_aspects;
+            clear.depth = ds_clear.depth;
+            clear.stencil = ds_clear.stencil;
+            ds_todo = false;
+         }
       }
       gfx45_cmd_buffer_clear(cmd, &clear, rectCount, rects);
    }
+   if (ds_todo)
+      gfx45_cmd_buffer_clear(cmd, &ds_clear, rectCount, rects);
 }
 
 /* ------------------------------------------------------------------------

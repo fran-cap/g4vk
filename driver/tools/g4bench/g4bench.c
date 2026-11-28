@@ -154,7 +154,9 @@
  * checksum of the final frame.
  *
  * Environment: G4B_WARMUP (frames before timing, default 5); G4B_LINEAR_RT=1
- * (render target with linear tiling); G4B_DUMP=<file> writes the final
+ * (render target with linear tiling); G4B_DEPTH=1 (draws, fill, geom: a
+ * D24S8 attachment cleared by the load op, never tested; 2: X8_D24 depth
+ * only); G4B_DUMP=<file> writes the final
  * frame of draws and fill as a binary PPM (P6, alpha dropped) for image
  * comparison between drivers or builds.  G4B_RESUBMIT=1 records the command
  * buffer once and submits it again every frame (the record time is then
@@ -537,6 +539,7 @@ run_frames(const char *label, int frames, record_fn rec, void *ctx,
 
 struct gfx {
    uint32_t w, h;
+   int depth;                    /* G4B_DEPTH */
    VkImage rt;
    VkRenderPass rp;
    VkFramebuffer fb;
@@ -624,11 +627,15 @@ make_pipeline(struct gfx *g, VkShaderModule vsm, VkShaderModule fsm, int blend)
       VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
    cb.attachmentCount = 1;
    cb.pAttachments = &cba;
+   /* No depth test (G4B_DEPTH only adds a cleared depth attachment). */
+   const VkPipelineDepthStencilStateCreateInfo dss = {
+      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
    VkGraphicsPipelineCreateInfo gp = {
       VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
    gp.stageCount = 2;
    gp.pStages = stages;
    gp.pVertexInputState = &vin;
+   gp.pDepthStencilState = &dss;
    gp.pInputAssemblyState = &ia;
    gp.pViewportState = &vps;
    gp.pRasterizationState = &rs;
@@ -665,16 +672,46 @@ gfx_init(struct gfx *g, uint32_t w, uint32_t h, uint32_t ntri, int need_tex)
    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
    sub.colorAttachmentCount = 1;
    sub.pColorAttachments = &ref;
+   /* G4B_DEPTH=1: a D24S8 depth/stencil attachment cleared by the load op
+    * next to the colour one and never tested (the frame of an application
+    * with a depth buffer: vkmark).  G4B_DEPTH=2: depth only (X8_D24).
+    */
+   VkAttachmentDescription atts[2] = { att, att };
+   VkImageView views[2] = { rtv, VK_NULL_HANDLE };
+   const VkAttachmentReference dref = {
+      1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+   const char *gd = getenv("G4B_DEPTH");
+   g->depth = gd != NULL ? atoi(gd) : 0;
+   if (g->depth) {
+      const VkFormat df = g->depth == 2 ? VK_FORMAT_X8_D24_UNORM_PACK32 :
+                          VK_FORMAT_D24_UNORM_S8_UINT;
+      VkImage di = make_image(df, w, h, 1,
+                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+      VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+      vi.image = di;
+      vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      vi.format = df;
+      vi.subresourceRange = (VkImageSubresourceRange) {
+         VK_IMAGE_ASPECT_DEPTH_BIT |
+         (g->depth == 2 ? 0 : VK_IMAGE_ASPECT_STENCIL_BIT), 0, 1, 0, 1 };
+      CHECK(vkCreateImageView(dev, &vi, NULL, &views[1]));
+      atts[1].format = df;
+      atts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      atts[1].stencilLoadOp = g->depth == 2 ? VK_ATTACHMENT_LOAD_OP_DONT_CARE :
+                              VK_ATTACHMENT_LOAD_OP_CLEAR;
+      atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+      sub.pDepthStencilAttachment = &dref;
+   }
    VkRenderPassCreateInfo rpi = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
-   rpi.attachmentCount = 1;
-   rpi.pAttachments = &att;
+   rpi.attachmentCount = g->depth ? 2 : 1;
+   rpi.pAttachments = atts;
    rpi.subpassCount = 1;
    rpi.pSubpasses = &sub;
    CHECK(vkCreateRenderPass(dev, &rpi, NULL, &g->rp));
    VkFramebufferCreateInfo fi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
    fi.renderPass = g->rp;
-   fi.attachmentCount = 1;
-   fi.pAttachments = &rtv;
+   fi.attachmentCount = g->depth ? 2 : 1;
+   fi.pAttachments = views;
    fi.width = w;
    fi.height = h;
    fi.layers = 1;
@@ -821,14 +858,15 @@ gfx_init(struct gfx *g, uint32_t w, uint32_t h, uint32_t ntri, int need_tex)
 static void
 begin_pass(struct gfx *g, VkCommandBuffer cmd)
 {
-   VkClearValue cv = { 0 };
-   cv.color.float32[3] = 1.0f;
+   VkClearValue cv[2] = { { { { 0 } } } };
+   cv[0].color.float32[3] = 1.0f;
+   cv[1].depthStencil.depth = 1.0f;
    VkRenderPassBeginInfo bi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
    bi.renderPass = g->rp;
    bi.framebuffer = g->fb;
    bi.renderArea = (VkRect2D) { { 0, 0 }, { g->w, g->h } };
-   bi.clearValueCount = 1;
-   bi.pClearValues = &cv;
+   bi.clearValueCount = g->depth ? 2 : 1;
+   bi.pClearValues = cv;
    vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
 }
 

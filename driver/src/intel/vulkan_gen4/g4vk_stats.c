@@ -53,6 +53,10 @@ static const struct debug_control debug_control[] = {
    { "checkrepack", G4VK_DEBUG_CHECKREPACK },
    { "cfnote", G4VK_DEBUG_CFNOTE },
    { "noubopushadapt", G4VK_DEBUG_NOUBOPUSHADAPT },
+   { "nopcrewrite", G4VK_DEBUG_NOPCREWRITE },
+   { "noclearmerge", G4VK_DEBUG_NOCLEARMERGE },
+   { "xbltclear", G4VK_DEBUG_XBLTCLEAR },
+   { "noprogkeep", G4VK_DEBUG_NOPROGKEEP },
    { NULL, 0 },
 };
 
