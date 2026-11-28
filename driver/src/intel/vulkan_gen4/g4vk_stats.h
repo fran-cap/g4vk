@@ -309,6 +309,10 @@ extern uint64_t g4vk_debug;
  * draw that changes only push constants (the model of perf-ubopush2).
  */
 #define G4VK_DEBUG_NOPCREWRITE  (1ull << 37)
+/* perf-small: load-op and vkCmdClearAttachments depth/stencil clears in a
+ * draw of their own, not in the first colour clear's draw.
+ */
+#define G4VK_DEBUG_NOCLEARMERGE (1ull << 38)
 /* Bits from 32 on: g4vk_debug is 64 bits wide; a capture
  * header records the low 32 (g4sim_capture_format.h).
  */

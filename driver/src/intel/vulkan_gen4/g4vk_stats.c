@@ -54,6 +54,7 @@ static const struct debug_control debug_control[] = {
    { "cfnote", G4VK_DEBUG_CFNOTE },
    { "noubopushadapt", G4VK_DEBUG_NOUBOPUSHADAPT },
    { "nopcrewrite", G4VK_DEBUG_NOPCREWRITE },
+   { "noclearmerge", G4VK_DEBUG_NOCLEARMERGE },
    { NULL, 0 },
 };
 
