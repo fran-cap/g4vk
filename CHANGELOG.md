@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.0.1 (not tagged yet)
+
+Performance release: g4vk is ahead of crocus on the X200s in every
+measured benchmark that has a like-for-like OpenGL counterpart, at the
+normal power management. `driver/STATUS.md` "Small frames, round 2" to
+"round 4" hold the analysis and the measurements.
+
+- **Small frames, round 2.** Load-op clears as rectangles, a trimmed
+  flush, no zeroing of state that is fully written.
+- **Small frames, round 3.** Presents rely on the kernel's implicit
+  synchronisation and signal through one sync-object transfer (13 to 4
+  system calls per presented frame, 27 to 32 % less CPU per presented
+  frame); fence and semaphore resets are deferred to the next signal;
+  one-time-submit command buffers are reset behind their submission. A
+  present on a device with deferred submission waits for the queue; a
+  submission no longer holds a device-wide lock across its CPU jobs.
+- **Small frames, round 4.** Adaptive fence wait: a wait predicted to end
+  within 1 ms sleeps on a timer until shortly before the predicted signal,
+  polls for about 60 us around it and then blocks as before; waits that
+  keep missing the prediction back off to the blocking wait. On by
+  default; `G4VK_DEBUG=nowaitspin` restores the 1.0.0 wait and
+  `G4VK_WAITSPIN=<margin_us>[,<max_us>]` tunes it. Cost: in a loop that
+  only waits for very short GPU frames one core is busy 47 to 88 % of the
+  time instead of 34 to 43 %.
+- **Tools.** `driver/tools/presentcheck`, a wrong-frame test of the
+  present path; sRGB and nearest texture options for the blur fill of
+  g4bench and gldraws.
+
+Measured (release build, ms per frame, g4vk / crocus): draws 10 same
+0.147 / 0.175, draws 1 same 0.145 / 0.180, draws 1000 one 0.214 / 0.272,
+bare clear 800x600 0.659 / 0.683, 256x256 0.129 / 0.167; Quake3e 640x480
+267 / 201 fps. vkmark's blur scene (92 fps) against glmark2's 5x3 box
+(95 fps) is not a like-for-like pair: vkmark samples an sRGB texture; on
+the same shader and texture the two drivers are within 0.6 %.
+
+The CTS baseline is unchanged (326 expected failures, all waived).
+
 ## 1.0.0 (2026-11-28)
 
 First release: a Vulkan 1.1 driver for the Intel GM45 (Gen4.5), with
