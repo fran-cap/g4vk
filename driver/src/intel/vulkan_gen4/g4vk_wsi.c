@@ -16,6 +16,8 @@
 #include "g4vk_private.h"
 
 #include "vk_instance.h"
+#include "vk_queue.h"
+#include "wsi_common_entrypoints.h"
 
 static PFN_vkVoidFunction
 g4vk_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
@@ -85,6 +87,52 @@ g4vk_init_wsi(struct g4vk_physical_device *pdevice)
    wsi_device_setup_syncobj_fd(&pdevice->wsi_device, pdevice->local_fd);
 
    return VK_SUCCESS;
+}
+
+/* Implicit sync covers only work that is in the kernel when the X server
+ * queues its read.  In IMMEDIATE submit mode (no timeline semaphores, the
+ * usual case) every vkQueueSubmit has made its execbufs before it returns.
+ * A device with timeline semaphores is in DEFERRED mode (g4vk_CreateDevice):
+ * a submission that waits for a timeline point not yet signalled stays in
+ * the runtime's queue, and a present behind it would reach the X server
+ * before the image's writer has attached its fence: with a wait semaphore
+ * under G4VK_DEBUG=nowsicopy (the WSI's own submission is then deferred as
+ * well), and without one in any mode.  The WSI's dma-buf semaphore
+ * (nowsiimplicit) blocked there, in the sync-file export of a semaphore
+ * signalled behind the queue's earlier work; the same is done here: the
+ * present waits until the queue has handed every earlier submission to
+ * the kernel (as vk_queue_drain does; vk_queue_flush wakes it).
+ */
+static VkResult
+g4vk_queue_wait_submitted(struct vk_queue *queue)
+{
+   VkResult result = VK_SUCCESS;
+   mtx_lock(&queue->submit.mutex);
+   while (!list_is_empty(&queue->submit.submits)) {
+      if (vk_device_is_lost(queue->base.device)) {
+         result = VK_ERROR_DEVICE_LOST;
+         break;
+      }
+      if (cnd_wait(&queue->submit.pop, &queue->submit.mutex) == thrd_error) {
+         result = vk_queue_set_lost(queue, "cnd_wait failed");
+         break;
+      }
+   }
+   mtx_unlock(&queue->submit.mutex);
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+g4vk_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
+{
+   VK_FROM_HANDLE(vk_queue, queue, _queue);
+   if (queue->submit.mode != VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
+       !(g4vk_debug & G4VK_DEBUG_NOWSIIMPLICIT)) {
+      VkResult result = g4vk_queue_wait_submitted(queue);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   return wsi_QueuePresentKHR(_queue, pPresentInfo);
 }
 
 void
