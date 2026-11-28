@@ -16,13 +16,13 @@ against the classification recorded at M6.
 
 | # | Cause | Entries | STATUS item | Checked how | What closes it |
 |---|---|---|---|---|---|
-| A | Linear filtering on cube maps with non-power-of-two faces, at face edges: `texture.filtering.cube.combinations.*` (225, all on 63x63) and `.sizes.{7x7,63x63}.*` (10) | 235 | 13 (worded wider than the evidence, see 1.1) | CTS source: `combinations` uses size 63, `formats` size 64; sweep results | driver work W1 |
-| B | `textureGather` on cube maps, refused | 98 | 10 | STATUS, result text `VK_ERROR_FEATURE_NOT_PRESENT` | W1 |
-| C | Integer `textureLod`/`textureGrad` of a cube in the VS, refused | 4 | 11 | same | W1 |
-| D | Cube shadow compare, linear mipmap linear, no per-texel compare | 12 | 9 | STATUS | W1 |
-| E | Cube view with base level > 0, linear filter | 2 | 3 | STATUS | W1 (probably), else hardware limitation; PRM G45 Vol. 4 4.2.4.6 only allows for corner artefacts |
-| F | `texture.mipmap.cubemap.max_level.linear_nearest` | 1 | 13 (recorded as "a cube seam") | not checked: one case of 91 on a power-of-two cube, while every other power-of-two edge case passes | needs investigation |
-| G | NPOT 2D texture, REPEAT, linear minification with mipmaps: `texture.explicit_lod.2d.sizes.{3x7,31x55,57x35}.*_repeat` | 10 | none (Textures table "hardware quirk", no PRM reference) | names only | needs investigation (1.1) |
+| A | Linear filtering on cube maps with non-power-of-two faces, at face edges: `texture.filtering.cube.combinations.*` (225, all on 63x63) and `.sizes.{7x7,63x63}.*` (10) | 235 | 13 (worded wider than the evidence, see 1.1) | CTS source: `combinations` uses size 63, `formats` size 64; sweep results | W1: closed, verified on the X200s (hw-int11): 235 Pass, removed |
+| B | `textureGather` on cube maps, refused | 98 | 10 | STATUS, result text `VK_ERROR_FEATURE_NOT_PRESENT` | W1: closed (hw-int11), removed |
+| C | Integer `textureLod`/`textureGrad` of a cube in the VS, refused | 4 | 11 | same | W1: closed (hw-int11), removed |
+| D | Cube shadow compare, linear mipmap linear, no per-texel compare | 12 | 9 | STATUS | W1: closed (hw-int11), removed |
+| E | Cube view with base level > 0, linear filter | 2 | 3 | STATUS | W1: closed (hw-int11, filtered in the shader from texels read by direction), removed |
+| F | `texture.mipmap.cubemap.max_level.linear_nearest` | 1 | 13 (recorded as "a cube seam") | hw-int11: 34 of 16384 pixels wrong at face edges on the native layout, Pass with `nocubelayout`; the view has fewer levels than the image (CTS `updateTextureViewMipLevels`) | closed in hw-int11: such views are filtered in the shader like base-level views (STATUS 3), removed |
+| G | NPOT 2D texture, REPEAT, linear minification with mipmaps: `texture.explicit_lod.2d.sizes.{3x7,31x55,57x35}.*_repeat` | 10 | none (Textures table "NPOT + REPEAT") | hw-int11: the failing samples have coordinates inside [0, 1); the hardware bilinear filter across the REPEAT wrap edge of an NPOT level > 0 is off | open: the shader wrap of gap-tex does not help; route: four `ld` per level at wrap edges (1.1) |
 | H | FS or VS writes to storage buffers/images in tests that do not require `fragmentStoresAndAtomics` / `vertexPipelineStoresAndAtomics`; refused at pipeline creation | 350 | none (item 14 says the features are optional) | CTS source of all eight test families (1.2) | test-suite issue: waiver plus a CTS report by the owner. A driver route exists only for buffers (OWord block writes), not for images |
 | I | `vkCmdWriteTimestamp` in the multiview occlusion-query tests that are not the timestamp variants | 96 | none (item 4: timestamps optional) | CTS source `vktMultiViewRenderTests.cpp:3217-3317` against `:4711-4715` | driver work W2 (timestamps), or test-suite issue |
 | J | Multiview 4x multisample tests expect half coverage on a pixel diagonal | 32 | none | CTS source `vktMultiViewRenderTests.cpp:1461-1477` | test-suite issue (1.3); not closable with a 2x2 ordered grid |
@@ -190,7 +190,7 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 
 | Item | Closes | Kind | Owner |
 |---|---|---|---|
-| W1: cube lookups with texel fetches across face edges in the shader (NPOT faces, gather, integer LOD in the VS, per-texel shadow compare; then base level) | rows A-E, 351 entries; STATUS 3, 9, 10, 11, 13 | driver | texture work (gap-tex) |
+| W1: cube lookups with texel fetches across face edges in the shader (NPOT faces, gather, integer LOD in the VS, per-texel shadow compare; then base level) | rows A-E, 351 entries; STATUS 3, 9, 10, 11, 13 | driver | gap-tex: done, verified on the X200s (hw-int11): the 351 entries pass and are removed, together with row F |
 | W2: timestamp queries | row I, 96 entries | driver (optional feature) | gap-rest: done, verified on the X200s (hw-int9): the 96 entries pass and are removed; `pipeline.monolithic.timestamp.*` 222 Pass |
 | W3: derivatives under the 4x emulation, or a ruling | row K, 66 | driver / ruling | gap-rest: done (logical-pixel derivatives), verified on the X200s (hw-int9): the 66 entries pass and are removed; Quake3e 4x unchanged |
 | W4: compile-time bound | row N, 7 | driver | gap-rest2: fixed, host-verified only. Cause: elk's Gen4 FS spill refused (spill MRFs counted as used), so register allocation never ended; patch 0004 (spilling next to varying pull loads), patch 0006 and `spilling_rate` 8 (batched spilling, no allocation attempts the register pressure rules out). Host 5 to 8 s per test (no-op shim), expected 45 to 65 s on the X200s against 120 s (STATUS "gap-rest2 round") |
@@ -202,7 +202,7 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 | Rows H, J | 382 | waiver with the source evidence above; CTS reports are the owner's to file | gap-rest: `driver/ci/g4vk-gm45-waivers.txt` (W-H1..W-H7, W-J); CTS reports owner |
 | Rows P, Q | 2 | waiver | gap-rest: W-P, W-Q (Q confirmed on the X200s with the bundled loader, hw-int9) |
 | Row Q | 1 | CTS run with the bundled loader | done (hw-int9): passes with `X200_BUNDLED_LOADER=1` |
-| Rows F, G | 11 | probe on hardware | hardware session |
+| Rows F, G | 11 | probe on hardware | hw-int11: F closed (max-level views filtered in the shader), removed; G open (wrap-edge filter of NPOT levels, 10 entries) |
 | `VK_KHR_timeline_semaphore` | mpv (secondary application) | driver: emulated timeline over the binary syncobj type | gap-rest2: enabled; the gap-rest crash was the no-op shim (waits that succeeded at once), fixed in the shim (patch 0007 syncobj model); host: the crashing case passes, `synchronization.*` sample 16030 cases without crash or timeout, mpv runs under apps-shim with the extension (host-verified only; STATUS "Timeline semaphores") |
 
 ## 4. Application plan
@@ -233,8 +233,9 @@ are not built.
    bloom, HDR). Left: mpv (timeline semaphores on since gap-rest2; the command line of `toolchain/apps-shim.sh`); the
    Quake3e timedemo once more on the release build
    (`scripts/apps/q3-timedemo.sh`).
-2. NPOT probe for rows A and G (cube 63 against 64, 2D 31x55 REPEAT), and
-   `texture.mipmap.cubemap.max_level.linear_nearest` alone (row F).
+2. (done in hw-int11, 2026-11-27) NPOT probe for rows A and G and row F
+   alone: A holds (63x63 passes on the 2D-array path, 64x64 natively and
+   with `nocubelayout`); F closed; G open (STATUS Textures table).
 3. (done in hw-int9) `api.get_device_proc_addr.non_enabled` with
    `X200_BUNDLED_LOADER=1`: Pass.
 4. The other half of `pipeline.*` (about 2 h at the measured rate), which
@@ -268,7 +269,11 @@ are not built.
    pass and are removed; the direct form of item 16 hangs exactly with a
    colour attachment bound; one performance correction (CURBE reuse) and
    one open performance item (STATUS 21).
-8. gap-rest2 round (W4, sampler pairs, block-texel 3D, timeline
+8. (done in hw-int11, 2026-11-27; results in STATUS "Cube maps as 2D
+   arrays") gap-tex round: 351 of the 362 expected entries pass (rows A-E),
+   row F closed by a fix in the same session (one more), row G (10) still
+   failing; no GPU hang; the guard groups have no new failure.
+9. gap-rest2 round (W4, sampler pairs, block-texel 3D, timeline
    semaphores, open item 20; STATUS "gap-rest2 round"), with `BASELINE=`
    the current fails file; error state and `dmesg` after each:
    - `name=dEQP-VK\.graphicsfuzz\.(spv-access-chains|spv-copy-object|spv-dead-break-and-unroll|spv-stable-maze-O-dead-code|spv-stable-maze-O-memory-accesses|spv-stable-maze-flatten-copy-composite|cov-global-loop-counter-accumulate-integer-condition-large-array-elements)`:

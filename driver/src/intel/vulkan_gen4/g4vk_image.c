@@ -534,7 +534,13 @@ g4vk_image_view_compute_key(const struct g4vk_image_view *view,
       key->tex_emu |= G4VK_TX_CUBE_ARRAY;
    else if ((view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
              view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) &&
-            view->vk.base_mip_level > 0)
+            (view->vk.base_mip_level > 0 ||
+             view->vk.level_count < view->vk.image->mip_levels))
+      /* A base level > 0 or fewer levels than the image: the hardware's
+       * LINEAR filter across the face edges is wrong on both (measured:
+       * texture.mipmap.cubemap.base_level.linear_* and
+       * max_level.linear_nearest, 34 of 16384 pixels at face edges).
+       */
       key->tex_emu |= G4VK_TX_CUBE_BASE;
 }
 
@@ -608,8 +614,9 @@ g4vk_image_view_fill_surface(const struct isl_device *isl_dev, void *ss,
    /* Cube views of the native cube layout (g4vk_CreateImage) are
     * SURFTYPE_CUBE; a base level is the Surface Min LOD, whose linear
     * filtering across the face edges is wrong (docs/research/07 D8,
-    * dEQP-VK.texture.mipmap.cubemap.base_level.linear_*), so the shader
-    * filters those lookups itself (G4VK_TX_CUBE_BASE, g4vk_nir_tex.c
+    * dEQP-VK.texture.mipmap.cubemap.base_level.linear_*), and so is that
+    * of a view with fewer levels than the image (max_level.linear_nearest),
+    * so the shader filters those lookups itself (G4VK_TX_CUBE_BASE, g4vk_nir_tex.c
     * lower_cube_native).  Cube views of the 2D-array layout are 2D arrays
     * of their faces (cube_view_as_array), with any base level and layer
     * range.  An input attachment is read with a 2D fetch of one layer
