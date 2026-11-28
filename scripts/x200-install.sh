@@ -17,7 +17,7 @@ set -euo pipefail
 
 PREFIX='~/x200-mesa'
 SYSTEM=0
-KEEP=3
+KEEP=10
 ARTIFACTS=()
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }

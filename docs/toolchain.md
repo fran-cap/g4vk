@@ -356,7 +356,7 @@ in `X200_BUILDTYPE`; `x200_status` prints both.
 Layout on the laptop (default prefix `~/x200-mesa`, no root involved):
 
 ```
-~/x200-mesa/mesa/<artifact-name>/      one directory per deployed build (newest 3 kept)
+~/x200-mesa/mesa/<artifact-name>/      one directory per deployed build (newest 10 kept)
 ~/x200-mesa/mesa/current -> <artifact-name>
 ~/x200-mesa/vktools/current, ~/x200-mesa/cts/current
 ~/x200-mesa/{lib,share,bin,include} -> mesa/current/...

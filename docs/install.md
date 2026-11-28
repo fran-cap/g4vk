@@ -119,7 +119,7 @@ What `x200-install.sh` does:
   ~/x200-mesa/x200-env.sh                  (x200-probe.sh only if it was next to the installer)
   ```
 
-- The newest three builds per slot are kept (`--keep N`), older ones are
+- The newest ten builds per slot are kept (`--keep N`), older ones are
   deleted; the build `current` points to is never deleted.
 - It compares `X200-NEEDED-LIBS.txt` with the `ldconfig` cache and prints
   the libraries that are missing.

@@ -58,7 +58,7 @@ param(
     [switch]$Release,
     [int]$Port = 22,
     [string]$IdentityFile = '',
-    [int]$Keep = 3,
+    [int]$Keep = 10,
     [switch]$Probe,
     [switch]$ProbeOnly,
     [switch]$DryRun
