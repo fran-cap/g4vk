@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
 # usage: run-perf.sh <outdir> [draws] [frames]
 #
 # The fixed hand benchmark of the performance work: every draws variant

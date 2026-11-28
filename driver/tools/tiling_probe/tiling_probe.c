@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * SPDX-License-Identifier: MIT
+ */
+
 /* tiling_probe: checks with raw i915 ioctls what X-tiled swapchain images
  * rely on (performance package S, X-tiled scanout through legacy
  * I915_GEM_SET_TILING), before the driver change is deployed.

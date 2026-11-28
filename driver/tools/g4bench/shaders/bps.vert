@@ -1,4 +1,6 @@
 #version 450
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 // b.vert writing gl_PointSize, for point topologies and polygon mode POINT
 // (toggle polymode, prim).
 layout(location = 0) in vec2 pos;

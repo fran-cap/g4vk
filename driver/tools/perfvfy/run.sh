@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
 # usage: run.sh [VAR=value ...] -- <perfvfy args>
 # Runs perfvfy with the given environment and prints its exit status, the
 # wall time, the first line of the GPU error state and the dmesg GPU HANG

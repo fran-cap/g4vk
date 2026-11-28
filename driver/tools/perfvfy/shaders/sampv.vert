@@ -1,4 +1,6 @@
 #version 450
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_samplerless_texture_functions : require
 /* samplers (VS): point k at pixel (k, 0) of a 64x1 target, coloured with

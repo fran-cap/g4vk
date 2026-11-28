@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * SPDX-License-Identifier: MIT
+ */
+
 /* g4bench: off-screen Vulkan micro-benchmarks for the g4vk performance
  * work, the fixed hand benchmark every package reports against (run with
  * G4VK_PERF=1 for the driver counters).  No window system: every frame is

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
 # Writes tests/shaders/gf-*.g4t from the GraphicsFuzz amber files of the
 # dEQP-VK.graphicsfuzz cases that nest control flow deeper than the EU mask
 # stacks (STATUS open item 17): the fragment shader's GLSL (the comment

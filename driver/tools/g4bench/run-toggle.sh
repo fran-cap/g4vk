@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
 # usage: run-toggle.sh <outdir> [frames]
 #
 # The draw state and program cache test: every "g4bench toggle" class plus

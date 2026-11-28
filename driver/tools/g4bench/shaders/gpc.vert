@@ -1,4 +1,6 @@
 #version 450
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 // geom pc: position and colour from push constants only, the VS of the
 // GL comparison program (artifacts/perf/g4bench/gldraws.c): no UBO, no
 // texture coordinate.

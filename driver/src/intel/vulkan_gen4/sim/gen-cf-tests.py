@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
 # Writes the control-flow nesting cases of tests/shaders/cf-*.g4t (STATUS
 # open item 17): shaders whose generated code nests IF deeper than the 16
 # levels or loops deeper than the 8 loops of the EU mask stacks, with side

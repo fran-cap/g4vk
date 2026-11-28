@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
 # Differential mode on real g4vk command streams, in the toolchain container
 # (toolchain/run.ps1 -Action shell -ScriptArgs 'bash /driver/src/intel/
 # vulkan_gen4/validate/tests/diff/run-diff.sh <phase>...').

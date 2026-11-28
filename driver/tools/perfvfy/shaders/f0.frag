@@ -1,4 +1,6 @@
 #version 450
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 layout(set = 0, binding = 1) uniform FU { vec4 f; } fu;
 layout(set = 1, binding = 0) uniform sampler2D tex;
 layout(location = 0) in vec4 vcol;

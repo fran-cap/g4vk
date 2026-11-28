@@ -1,4 +1,6 @@
 #version 450
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 /* vbstride: attributes from bindings of stride 2048 (per vertex and per
  * instance, one at the end of the stride) and one of stride 16.
  */

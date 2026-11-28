@@ -1,3 +1,8 @@
+/*
+ * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * SPDX-License-Identifier: MIT
+ */
+
 /* perfvfy: self-checking Vulkan tests for the g4vk performance milestone
  * (BO cache, program/draw-state/binding caches, NO_RELOC, tiled swapchain
  * images, pre-packed SURFACE_STATE of image views).  Every test computes

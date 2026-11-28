@@ -1,4 +1,6 @@
 #version 450
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 // g4bench uboedge: one point per pixel; modes 1 and 2 read the buffer in
 // the VS (dynamic index), the others pass the index to the FS.
 #extension GL_EXT_scalar_block_layout : require

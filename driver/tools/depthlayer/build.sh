@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
 # Builds depthlayer with the system gcc (VK_INC and VK_LIB as in
 # driver/tools/perfvfy/build.sh).  The SPIR-V arrays (*_spv.h) are generated
 # from shaders/ by regen-spv.sh.

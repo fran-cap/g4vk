@@ -1,4 +1,6 @@
 #version 450
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 // geom vue5: fifteen vec4 outputs
 // plus eight clip distances.  With the 3-slot Gen4 VUE header that is 20
 // slots: a 5-unit VUE, the largest the VS/CLIP limit takes
