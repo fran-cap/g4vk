@@ -5856,7 +5856,7 @@ every group now). Every group has the reference's case count.
 | graphicsfuzz | 757 | 749 / 0 / 8 | 735 / 14 / 8 | +14 Fail -> Pass: the 7 mask-stack cases (hw-int10), `cov-global-...` (hw-int12), the six `spv-*` (hw-int15); wall 240 s against 900 |
 | image | 105646 | 12825 / 104 / 92717 | 13174 / 194 + 1 Crash / 92277 | `sample_cubemap.write_face_0` Crash -> Pass (perf-verify defect 1, fixed in ca9cb9c); `sample_texture.*two_samplers_cubemap` 2 Fail -> Pass (row O); `texel_view_compatible.graphic.*.3d_image` 88 Fail -> Skip (W-H1, NotSupported since gap-rest2); `texel_view_compatible.compute.{basic,extended}.3d_image` 352 Pass -> Skip (see below); 104 = W-H1 88 + W-H4 16 |
 | multiview | 838 | 406 / 32 / 400 | 214 / 128 / 496 | +96 Fail -> Pass (`*queries*` without timestamps, W2, hw-int9); +96 Skip -> Pass (`*_and_timestamps`, run since timestamps exist); 32 = W-J |
-| pipeline (1/2) | 585494 | 28778 / 21 / 556695 | 28669 / 21 / 556804 | +109 Skip -> Pass: `monolithic.timestamp.*` (W2); 21 = W-H3 18 + W-H6 3 |
+| pipeline (1/2) | 585494 | 28778 / 21 / 556695 | 28669 / 21 / 556804 | +109 Skip -> Pass: `monolithic.timestamp.*` (W2); 21 = W-H3 18 + W-H6 3 (the other 4 W-H6 entries are in the second half) |
 | query_pool | 19276 | 402 / 0 / 18874 | 400 / 0 / 18876 | +2 Skip -> Pass: `concurrent_queries.{primary,secondary}_command_buffer` (timestamps) |
 | renderpasses | 81687 | 23302 / 7 / 58378 | 23301 / 8 / 58378 | +1 Fail -> Pass: `renderpass2.suballocation.low_resolution_z.fuzz.4` (row L, hw-int10); 7 = W-H5 |
 | synchronization | 64872 | 2237 / 0 / 62635 | 1932 / 0 / 62940 | +305 Skip -> Pass: timeline semaphores (`timeline_semaphore.*` 217, `implicit.timeline_semaphore` 64, `op.single_queue.timeline_semaphore` 17, `basic.timeline_semaphore` 7) |
@@ -5888,6 +5888,38 @@ Speed: per-group wall times equal the reference within a few percent except
 `texture` (990 against 511 s, the cube edge filtering in the shader),
 `binding_model` (930 against 691 s), `renderpasses` (601 against 750 s) and
 `graphicsfuzz` (240 against 900 s, the compile-time fix).
+
+### The other half of `pipeline.*` (release build)
+
+After the soak, 06:45-08:37: `dEQP-VK.pipeline.*` with
+`--fraction 2 --fraction-start 2`, the half that no sweep had selected
+(docs/release-1.0.md section 2 gap 3, section 5 item 4), one
+`hw-group.sh` run on the release build, `BASELINE=` the 296-entry copy.
+6727 s, error state clear, `GPU HANG` 10 before and after.
+
+| | cases | Pass | ExpectedFail | Fail | Crash, Timeout | Skip |
+|---|---|---|---|---|---|---|
+| second half (new) | 586738 | 28966 | 4 | 30 | 0 | 557738 |
+| first half (the sweep above) | 585494 | 28778 | 21 | 0 | 0 | 556695 |
+
+- ExpectedFail 4: the four entries kept from M5b part 2
+  (`multisample.mixed_count.{1_4,1_4_unused,4_1}`,
+  `multisample_shader_builtin.write_sample_mask.4_samples`) still fail
+  as listed; they stay in the baseline (W-H6).
+- Fail 30: `pipeline.monolithic.bind_point.graphics_compute.write_write.*`,
+  the cases of this half of the family whose other 18 are W-H3 (the FS
+  writes an SSBO, `vktPipelineBindPointTests.cpp` checks no
+  `fragmentStoresAndAtomics`; g4vk refuses the pipeline,
+  `VK_ERROR_FEATURE_NOT_PRESENT` at `vkPipelineConstructionUtil.cpp:176`).
+  Rerun 3x on the release and 3x on the debugoptimized build, all 30
+  interleaved per pass: Fail in all six passes, same message, no hang.
+  Added to W-H3 (18 -> 48) and to the fails file.
+- No other non-Pass result in this half (Warn, Flake and Missing 0).
+
+Baseline: `driver/ci/g4vk-gm45-fails.txt` 296 -> 326, every entry also in
+`driver/ci/g4vk-gm45-waivers.txt` (the two files list the same 326). With
+both halves run, the baseline now covers all of `pipeline.*`; the sweep
+plan keeps running the first half (a full `pipeline.*` adds about 1.9 h).
 
 ### Soak (release build, after the sweep)
 

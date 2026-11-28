@@ -54,6 +54,12 @@
 # 10 texture.explicit_lod.2d.sizes.*_repeat entries (row G) and the 2
 # image.sample_texture.*two_samplers_cubemap entries (row O). No texture
 # entry is left: toolchain/texemu.sh --baseline has nothing to select.
+# Added 2026-11-28 (hw-release, g4vk-b7fcfef7dea3 release build): 30
+# pipeline.monolithic.bind_point.graphics_compute.write_write.* entries
+# from the half of pipeline.* the sweeps do not select, run once in
+# full (W-H3, the same CTS defect as the 18 of the other half: FS SSBO
+# store without a fragmentStoresAndAtomics check, refused at pipeline
+# creation; Fail 3/3 on the release and the debugoptimized build).
 # Format: <test>,<Fail|Crash|Timeout>
 dEQP-VK.api.driver_properties.conformance_version,Fail
 dEQP-VK.api.get_device_proc_addr.non_enabled,Fail
@@ -321,22 +327,52 @@ dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.8,Fail
 dEQP-VK.multiview.renderpass2.multisample_resolve.no_queries.max_multi_view_view_count,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_cs_gp_gs.cmd_dispatch_draw,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_cs_gp_gs.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_cs_gs_gp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_cs_gs_gp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gp_cs_gs.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gp_cs_gs.cmd_draw_dispatch,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gp_gs_cs.cmd_dispatch_draw,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gp_gs_cs.cmd_draw_dispatch,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gs_cs_gp.cmd_dispatch_draw,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gs_cs_gp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gs_gp_cs.cmd_dispatch_draw,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cp_gs_gp_cs.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_cp_gp_gs.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_cp_gp_gs.cmd_draw_dispatch,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_cp_gs_gp.cmd_dispatch_draw,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_cp_gs_gp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_gp_cp_gs.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_gp_cp_gs.cmd_draw_dispatch,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_gp_gs_cp.cmd_dispatch_draw,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_gp_gs_cp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_gs_cp_gp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_gs_cp_gp.cmd_draw_dispatch,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_gs_gp_cp.cmd_dispatch_draw,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_cs_gs_gp_cp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_cp_cs_gs.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_cp_cs_gs.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_cp_gs_cs.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_cp_gs_cs.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_cs_cp_gs.cmd_dispatch_draw,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_cs_cp_gs.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_cs_gs_cp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_cs_gs_cp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_gs_cp_cs.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_gs_cp_cs.cmd_draw_dispatch,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_gs_cs_cp.cmd_dispatch_draw,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gp_gs_cs_cp.cmd_draw_dispatch,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_cp_cs_gp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_cp_cs_gp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_cp_gp_cs.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_cp_gp_cs.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_cs_cp_gp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_cs_cp_gp.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_cs_gp_cp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_cs_gp_cp.cmd_draw_dispatch,Fail
 dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_gp_cp_cs.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_gp_cp_cs.cmd_draw_dispatch,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_gp_cs_cp.cmd_dispatch_draw,Fail
+dEQP-VK.pipeline.monolithic.bind_point.graphics_compute.write_write.setup_gs_gp_cs_cp.cmd_draw_dispatch,Fail
 dEQP-VK.pipeline.monolithic.multisample.mixed_count.1_4,Fail
 dEQP-VK.pipeline.monolithic.multisample.mixed_count.1_4_unused,Fail
 dEQP-VK.pipeline.monolithic.multisample.mixed_count.4_1,Fail
