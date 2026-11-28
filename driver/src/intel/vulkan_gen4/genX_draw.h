@@ -61,6 +61,12 @@ struct draw_state {
    uint32_t topology;            /* _3DPRIM_* */
    enum mesa_prim reduced;       /* MESA_PRIM_POINTS / LINES / TRIANGLES */
    bool primitive_restart;
+   /* Clears (emit_rect_draw): a RECTLIST in screen space, so the CLIP unit
+    * is off and the SF viewport transform disabled (PRM: RECTLIST needs
+    * both; blorp's Gen4 clears, crocus gen4_blorp_exec.h).  Never set for
+    * application draws.
+    */
+   bool rectlist;
 
    VkViewport viewport;
    VkRect2D scissor;

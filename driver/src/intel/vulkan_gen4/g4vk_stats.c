@@ -63,6 +63,7 @@ static const struct debug_control debug_control[] = {
    { "nocmdkeep", G4VK_DEBUG_NOCMDKEEP },
    { "nokernelheap", G4VK_DEBUG_NOKERNELHEAP },
    { "noappprogkeep", G4VK_DEBUG_NOAPPPROGKEEP },
+   { "norectclear", G4VK_DEBUG_NORECTCLEAR },
    { "noflushtrim", G4VK_DEBUG_NOFLUSHTRIM },
    { "nostateraw", G4VK_DEBUG_NOSTATERAW },
    { NULL, 0 },

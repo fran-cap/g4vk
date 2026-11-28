@@ -383,6 +383,11 @@ extern uint64_t g4vk_debug;
  * are dropped at every reset (as before), not kept across recordings.
  */
 #define G4VK_DEBUG_NOAPPPROGKEEP (1ull << 46)
+/* perf-frame2: clears draw two triangles per rectangle (TRILIST through
+ * the CLIP unit and the SF viewport transform), as before, instead of one
+ * RECTLIST rectangle in screen space (genX_draw.c emit_rect_draw).
+ */
+#define G4VK_DEBUG_NORECTCLEAR  (1ull << 47)
 /* perf-frame2: every flush as before: a barrier right after an equal one,
  * the framebuffer's MI_FLUSH and STATE_BASE_ADDRESS's texture cache
  * invalidate right after the render context's (the last two are what the

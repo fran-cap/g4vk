@@ -1330,6 +1330,8 @@ struct g4vk_packed {
 
 struct g4vk_urb_key {
    uint32_t nr[5], vsize, sfsize, csize;
+   /* PIPELINED_POINTERS Clip Enable off (a RECTLIST clear). */
+   uint32_t no_clip;
 };
 
 /* One VERTEX_BUFFER_STATE as packed: everything the packet encodes. */
