@@ -346,11 +346,11 @@ extern uint64_t g4vk_debug;
  * (g4vk_shader.c variant_get).
  */
 #define G4VK_DEBUG_CFNOTE       (1ull << 35)
-/* Experiment (hangs on the X200s): accept VS/FS kernels beyond the reach
- * of the Gen4 16-bit jump counts (g4vk_shader.c G4VK_MAX_KERNEL_BYTES).
- * The graphicsfuzz shaders of about 43000 instructions that compile with
- * spilling never finished drawing on the GM45 (hw-int12: GPU HANG with
- * the default heartbeat, request timeout with a 60 s one).
+/* Experiment (can hang the X200s): accept VS/FS kernels whose jumps the
+ * check in g4vk_shader.c (jump_mismatch) rejects, i.e. a jump that does
+ * not reach its structural target through the 16-bit Jump Count.  Without
+ * driver/patches/0009 the graphicsfuzz.spv-* shaders (a while 40712 units
+ * back) never finished drawing on the GM45 (hw-int12).
  */
 #define G4VK_DEBUG_XBIGKERNEL   (1ull << 41)
 /* The bits fixed at the first parse (see above). */

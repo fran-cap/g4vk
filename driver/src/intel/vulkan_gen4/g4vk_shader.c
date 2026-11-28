@@ -648,8 +648,6 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
  * bytes, else 16; the hardware opcode is bits 6:0 in both forms.
  */
 #define G4VK_MASK_STACK_ENTRIES 16
-/* 32767 jump units of 8 bytes (see variant_get). */
-#define G4VK_MAX_KERNEL_BYTES (32767u * 8u)
 
 static const char *
 mask_stack_overflow(const uint32_t *code, uint32_t size, int *depths)
@@ -684,6 +682,163 @@ mask_stack_overflow(const uint32_t *code, uint32_t size, int *depths)
    if (2 * max_loops > G4VK_MASK_STACK_ENTRIES)
       return "loops nested deeper than the hardware mask stack (8)";
    return NULL;
+}
+
+/* An uncompacted, unpredicated add with destination ARF IP (register file
+ * ARF, dword 1 bits 28:21 = ELK_ARF_IP 0xa0) and an immediate src1: the
+ * branch of driver/patches/0009 (and of single-program-flow code), IP +=
+ * imm bytes.
+ */
+static bool
+is_ip_add(const uint32_t *code, uint32_t size, uint32_t at)
+{
+   if (at % 16 != 0 || at + 16 > size)
+      return false;
+   const uint32_t dw0 = code[at / 4], dw1 = code[at / 4 + 1];
+   return (dw0 & 0x7f) == 64 && !(dw0 & (1u << 29)) &&
+          ((dw0 >> 16) & 0xf) == 0 && (dw1 & 0x3) == 0 &&
+          ((dw1 >> 21) & 0xff) == 0xa0 && ((dw1 >> 10) & 0x3) == 3;
+}
+
+/* jump_mismatch(): the flow instruction at @at must reach @target, either
+ * directly or through the two adds to IP of patch 0009 right after it.
+ */
+static const char *
+check_jump(const uint32_t *code, uint32_t size, uint32_t at, uint32_t target,
+           char *buf, size_t buf_size)
+{
+   if (code[at / 4] & (1u << 29))
+      return NULL;   /* compacted: not a flow instruction elk emits */
+   const int64_t dist = ((int64_t)target - (int64_t)at) / 16;
+   const int16_t field = (int16_t)(code[at / 4 + 3] & 0xffff);
+   if (target % 16 == 0 && dist == field)
+      return NULL;
+   /* Patch 0009's block: at + 16 skips the block on the fall-through
+    * path, at + 32 is where the field lands and branches to the target.
+    */
+   if (field == 2 && is_ip_add(code, size, at + 16) &&
+       code[(at + 16) / 4 + 3] == 32 && is_ip_add(code, size, at + 32) &&
+       (int64_t)at + 32 + (int32_t)code[(at + 32) / 4 + 3] == (int64_t)target)
+      return NULL;
+   snprintf(buf, buf_size, "a jump at 0x%x of %lld units encoded as %d "
+            "(16-bit Jump Count)", at, (long long)dist, field);
+   return buf;
+}
+
+/* The jumps of the generated code (open item 22).  The Jump Count of if,
+ * iff, else, while, break and cont is a signed 16-bit field (bits 111:96)
+ * counted in 16-byte units on G4X, compacted or not (elk_eu_compact.c
+ * update_gfx4_jump_count); halt and jmpi use the low 16 bits of their
+ * immediate (G45 PRM Vol 4, 14.2.20).  elk used to truncate a longer jump
+ * silently: a 43096-instruction FS whose while jumped 40712 units back
+ * hung the GM45 (hw-int12).  driver/patches/0009 routes such jumps through
+ * an add to IP; this check is the fence behind it.  The targets follow
+ * from the structure (if -> else, iff and else -> endif + 1, while ->
+ * do + 1, break -> while + 1, cont -> while of the innermost loop), and
+ * every encoded field must give exactly that target, or be the 2 of a
+ * patch 0009 block whose add to IP does.  Flow instructions are never
+ * compacted (they carry an immediate; 16 bytes, 16-byte aligned).
+ * Returns NULL if every jump is right, else a description in @buf.
+ */
+static const char *
+jump_mismatch(const uint32_t *code, uint32_t size, char *buf, size_t buf_size)
+{
+   const uint32_t max = size / 8 + 1;
+   uint32_t *off = malloc(max * sizeof(uint32_t));
+   uint32_t *stack = malloc(max * sizeof(uint32_t));
+   uint32_t *bc = malloc(max * sizeof(uint32_t));
+   const char *bad = NULL;
+   uint32_t n = 0, sp = 0, bcp = 0;
+   if (off == NULL || stack == NULL || bc == NULL) {
+      bad = "no memory for the jump check";
+      goto out;
+   }
+
+   for (uint32_t o = 0; o + 8 <= size;
+        o += (code[o / 4] & (1u << 29)) ? 8 : 16)
+      off[n++] = o;
+
+#define OPC(i) (code[off[i] / 4] & 0x7f)
+#define CHECK(i, t)                                                    \
+   do {                                                                \
+      if (bad == NULL)                                                 \
+         bad = check_jump(code, size, off[i], (t), buf, buf_size);     \
+   } while (0)
+#define OFF(i) ((i) < n ? off[i] : size)
+
+   for (uint32_t i = 0; i < n && bad == NULL; i++) {
+      switch (OPC(i)) {
+      case 34: /* if */
+      case 35: /* iff */
+      case 38: /* do */
+         stack[sp++] = i;
+         break;
+      case 36: /* else */
+         if (sp == 0 || OPC(stack[sp - 1]) != 34) {
+            bad = "an else without its if";
+            break;
+         }
+         CHECK(stack[sp - 1], off[i]);
+         stack[sp - 1] = i;
+         break;
+      case 37: /* endif */
+         if (sp == 0 || (OPC(stack[sp - 1]) != 35 &&
+                         OPC(stack[sp - 1]) != 36)) {
+            bad = "an endif without its if";
+            break;
+         }
+         sp--;
+         CHECK(stack[sp], OFF(i + 1));
+         break;
+      case 40: /* break */
+      case 41: /* cont */
+         bc[bcp++] = i;
+         break;
+      case 39: { /* while */
+         if (sp == 0 || OPC(stack[sp - 1]) != 38) {
+            bad = "a while without its do";
+            break;
+         }
+         const uint32_t d = stack[--sp];
+         CHECK(i, OFF(d + 1));
+         /* break leaves to the instruction after the while, after its
+          * patch 0009 block if it has one.
+          */
+         const bool block = (code[off[i] / 4 + 3] & 0xffff) == 2 &&
+                            is_ip_add(code, size, off[i] + 16) &&
+                            code[(off[i] + 16) / 4 + 3] == 32 &&
+                            is_ip_add(code, size, off[i] + 32);
+         const uint32_t after = OFF(i + (block ? 3 : 1));
+         while (bcp > 0 && bc[bcp - 1] > d) {
+            const uint32_t b = bc[--bcp];
+            CHECK(b, OPC(b) == 40 ? after : off[i]);
+         }
+         break;
+      }
+      case 32: /* jmpi */
+      case 42: { /* halt */
+         const int32_t imm = (int32_t)code[off[i] / 4 + 3];
+         if (imm < INT16_MIN || imm > INT16_MAX) {
+            snprintf(buf, buf_size, "a %s at 0x%x of %d units (16-bit field)",
+                     OPC(i) == 32 ? "jmpi" : "halt", off[i], imm);
+            bad = buf;
+         }
+         break;
+      }
+      default:
+         break;
+      }
+   }
+   if (bad == NULL && (sp != 0 || bcp != 0))
+      bad = "unbalanced control flow";
+#undef OPC
+#undef CHECK
+#undef OFF
+out:
+   free(off);
+   free(stack);
+   free(bc);
+   return bad;
 }
 
 static struct g4vk_variant *
@@ -732,22 +887,18 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
       if (!shader)
          break;
 
-      /* Kernel size bound (hw-int12): the Gen4 jump counts of if, else,
-       * while, break and cont are 16-bit fields (elk_inst.h
-       * gfx4_jump_count, bits 111:96) counted in instructions, and G4X
-       * code is compacted (8-byte units).  A kernel longer than 32767
-       * such units can hold a jump that does not fit.  The graphicsfuzz
-       * shaders that only compile with spilling (about 43000
-       * instructions) drew without ever finishing on the GM45 (GPU HANG,
-       * or a request timeout with a 60 s heartbeat).  Such kernels are
-       * refused; G4VK_DEBUG=xbigkernel lets them through (experiment).
+      /* Jumps beyond the 16-bit Jump Count (open item 22, jump_mismatch):
+       * patch 0009 reroutes them; a kernel whose jumps still do not
+       * match its structure is refused.  G4VK_DEBUG=xbigkernel lets it
+       * through (experiment).
        */
-      if (program_size > G4VK_MAX_KERNEL_BYTES &&
-          !(g4vk_debug & G4VK_DEBUG_XBIGKERNEL)) {
-         mesa_loge("g4vk: %s shader of %u bytes exceeds the %u bytes the "
-                   "Gen4 16-bit jump counts reach",
+      char jump_msg[128];
+      const char *jump_bad = jump_mismatch(program, program_size, jump_msg,
+                                           sizeof(jump_msg));
+      if (jump_bad != NULL && !(g4vk_debug & G4VK_DEBUG_XBIGKERNEL)) {
+         mesa_loge("g4vk: %s shader of %u bytes: %s",
                    job->kind == VARIANT_VS ? "vertex" : "fragment",
-                   program_size, G4VK_MAX_KERNEL_BYTES);
+                   program_size, jump_bad);
          goto out;
       }
       const struct elk_stage_prog_data *spd = prog_data;
