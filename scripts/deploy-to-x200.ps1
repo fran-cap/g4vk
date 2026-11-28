@@ -25,7 +25,15 @@
 
 .PARAMETER Artifact
     One or more tarballs. Default: the newest x200-mesa-*, x200-vktools-* and
-    x200-deqp-vk-* in <repo>\artifacts (whichever exist).
+    x200-deqp-vk-* in <repo>\artifacts (whichever exist). For Mesa the
+    default is the newest debugoptimized build (-Action mesa); with -Release
+    the newest release build (-Action mesa-release,
+    x200-mesa-...-g4vk-<hash>-release-<march>). EXPERIMENT builds are never
+    picked by default; pass them with -Artifact.
+
+.PARAMETER Release
+    Pick the newest release-type Mesa artifact instead of the newest
+    debugoptimized one. The laptop shows the build id with "-release".
 
 .PARAMETER ProbeOnly
     Do not deploy anything; only copy and run x200-probe.sh and fetch the report
@@ -33,6 +41,8 @@
 
 .EXAMPLE
     .\scripts\deploy-to-x200.ps1 -Target user@192.0.2.50
+.EXAMPLE
+    .\scripts\deploy-to-x200.ps1 -Target x200 -Release -Keep 10
 .EXAMPLE
     .\scripts\deploy-to-x200.ps1 -Target x200 -System
 .EXAMPLE
@@ -45,6 +55,7 @@ param(
     [string[]]$Artifact = @(),
     [string]$Prefix = '~/x200-mesa',
     [switch]$System,
+    [switch]$Release,
     [int]$Port = 22,
     [string]$IdentityFile = '',
     [int]$Keep = 3,
@@ -110,8 +121,13 @@ function Get-DefaultArtifacts {
     $found = @()
     if (-not (Test-Path $ArtifactDir)) { return $found }
     foreach ($pattern in 'x200-mesa-*.tar.*', 'x200-vktools-*.tar.*', 'x200-deqp-vk-*.tar.*') {
-        $newest = Get-ChildItem -Path $ArtifactDir -Filter $pattern -File -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $candidates = Get-ChildItem -Path $ArtifactDir -Filter $pattern -File -ErrorAction SilentlyContinue
+        if ($pattern -like 'x200-mesa-*') {
+            # Never an experiment build by default; the build type as asked.
+            $candidates = $candidates | Where-Object { $_.Name -notmatch '-EXPERIMENT-' } |
+                Where-Object { ($_.Name -match '-release-[^-]+\.tar\.') -eq [bool]$Release }
+        }
+        $newest = $candidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if ($newest) { $found += $newest.FullName }
     }
     return $found

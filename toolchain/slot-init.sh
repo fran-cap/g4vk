@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Creates private slots in the work volume: copies of the Mesa source tree,
-# the Mesa stage tree and the two shared Mesa build trees, which
+# the Mesa stage tree and the two shared Mesa build trees, plus empty
+# release-type stage and build trees, which
 # "run.ps1 -Slot <name>" mounts at the usual paths. Run without -Slot, while
 # no other toolchain container is running.
 #
@@ -28,5 +29,7 @@ for s in "$@"; do
   copy "$W/stage/mesa-$MARCH" stage-mesa
   copy "$W/build/mesa-$MARCH" build-mesa
   copy "$W/build/mesa-$MARCH-g4val" build-mesa-g4val
+  # Release build type (run.ps1 -Action mesa-release): empty until built.
+  for t in stage-mesa-release build-mesa-release build-mesa-release-g4val; do mkdir -p "$d/$t"; done
 done
 du -sh "$W"/slots/* 2>/dev/null || true

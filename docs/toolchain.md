@@ -152,6 +152,7 @@ instead of `auto`, and a reboot.
 .\toolchain\run.ps1 -Action check          # prerequisites only; changes nothing
 .\toolchain\run.ps1 -Action image          # docker build -t x200-toolchain:jammy
 .\toolchain\run.ps1 -Action mesa           # -> artifacts\x200-mesa-27.0.0-devel-bb986060e010-core2.tar.zst
+.\toolchain\run.ps1 -Action mesa-release   # shipped build type -> x200-mesa-...-g4vk-<hash>-release-core2.tar.zst
 .\toolchain\run.ps1 -Action vulkan-tools   # -> artifacts\x200-vktools-1.4.363.0-core2.tar.zst
 .\toolchain\run.ps1 -Action cts            # -> artifacts\x200-deqp-vk-1.4.7.1-core2.tar.zst
 .\toolchain\run.ps1 -Action all
@@ -324,6 +325,7 @@ libraries is only known after the first real build.
 ```
 .\scripts\deploy-to-x200.ps1 -Target user@<ip-or-ssh-alias>            # newest artifacts -> ~/x200-mesa
 .\scripts\deploy-to-x200.ps1 -Target x200 -Artifact .\artifacts\x200-mesa-...tar.zst
+.\scripts\deploy-to-x200.ps1 -Target x200 -Release -Keep 10                # newest release-type build
 .\scripts\deploy-to-x200.ps1 -Target x200 -System                      # /opt/x200-mesa, sudo prompt once
 .\scripts\deploy-to-x200.ps1 -Target x200 -ProbeOnly                   # inventory only
 .\scripts\deploy-to-x200.ps1 -Target x200 -DryRun                      # print the ssh/scp commands
@@ -331,6 +333,14 @@ libraries is only known after the first real build.
 
 `-Target` is mandatory: the script has no default host, so pass
 `user@address` or add a `Host` entry to `~/.ssh/config` and pass its alias.
+
+Without `-Artifact` the newest debugoptimized Mesa artifact is deployed,
+with `-Release` the newest release one; `-EXPERIMENT-` artifacts only go
+with `-Artifact`. `--keep` (`-Keep`) counts builds per kind on the laptop:
+raise it when an earlier build must stay installed for A/B. After
+`source x200-env.sh` the build id is in `X200_BUILD_ID` (for example
+`27.0.0-devel-bb986060e010-g4vk-<hash>-release-core2`) and the build type
+in `X200_BUILDTYPE`; `x200_status` prints both.
 
 Layout on the laptop (default prefix `~/x200-mesa`, no root involved):
 
@@ -696,14 +706,40 @@ for the open findings listed in its `summary.txt`.
   `x200-mesa-<version>-<sha>-g4vk-<hash>-EXPERIMENT-nopatches-<march>.tar.zst`.
   The next normal build re-applies the patches to the shared source tree.
 
+### Build types: debugoptimized (development) and release (shipped)
+
+- `debugoptimized` is the default and the development build: build
+  directory `/work/build/mesa-<march>`, stage tree `/work/stage/mesa-<march>`,
+  artifact `x200-mesa-<version>-<sha>-g4vk-<hash>-<march>.tar.zst`.
+- `release` (`run.ps1 -Action mesa-release`, the same as `-Action mesa
+  -ScriptArgs '--buildtype','release'`) is the shipped build, with the
+  patches and without LTO: build directory `/work/build/mesa-<march>-release`,
+  stage tree `/work/stage/mesa-<march>-release`, artifact
+  `x200-mesa-<version>-<sha>-g4vk-<hash>-release-<march>.tar.zst`,
+  `buildtype=release` in `X200-BUILD-INFO.txt`. The two types never share a
+  build directory, stage tree or artifact name.
+- The host test actions take `--release` to use the release trees:
+  `-Action simtest -ScriptArgs '--release'` (build directory
+  `mesa-<march>-release`), `-Action shim-gate -ScriptArgs '--release'`
+  (stage tree `mesa-<march>-release`), `-Action validate -ScriptArgs
+  '--release',...` (builds with `--buildtype release --tests` into
+  `/work/build/mesa-<march>-release-g4val`, stages into
+  `mesa-<march>-release`). Their result directories carry `-release`
+  after the driver hash.
+- `validate` builds with `--tests` and stages and packages that build, so
+  afterwards the stage tree and the artifact of its build type hold a
+  `--tests` build (for both types, as before): rebuild with `-Action mesa`
+  or `-Action mesa-release` before deploying.
+
 ### `build-mesa.sh` options for build-setting experiments
 
-- `--buildtype <type>` other than `debugoptimized` and `--lto` are
-  experiment builds: build directory `/work/build/mesa-<march>-<type>[-lto]`,
-  artifact name suffix `-EXPERIMENT-<type>[-lto]`, never the normal build
-  directory or artifact. `--lto` sets `-Db_lto=true -Dallow-broken-lto=true
-  -Db_lto_threads=<jobs>` (Mesa refuses LTO without the second option; LTO
-  builds are not supported upstream).
+- `--buildtype <type>` other than `debugoptimized` and `release`, `--lto`
+  (with any type) and `--skip-patches` are experiment builds: build
+  directory `/work/build/mesa-<march>-<type>[-lto]`, artifact name suffix
+  `-EXPERIMENT-<type>[-lto]`, never the normal build directory or artifact,
+  and a "not for deployment" warning. `--lto` sets `-Db_lto=true
+  -Dallow-broken-lto=true -Db_lto_threads=<jobs>` (Mesa refuses LTO without
+  the second option; LTO builds are not supported upstream).
 - `--driver-only`: builds only `libvulkan_intel_gen4.so` and copies it to
   `artifacts/libvulkan_intel_gen4-<version>-<sha>-g4vk-<hash>[-EXPERIMENT-...]-<march>.so`
   with the effective meson options in `<same>.options.txt`; no install, no
@@ -711,9 +747,10 @@ for the open findings listed in its `summary.txt`.
   `LD_LIBRARY_PATH` after sourcing `x200-env.sh` selects it (the ICD
   manifest names the bare soname), without deploying it.
 - `release` compiles with `-O3 -DNDEBUG` (meson `optimization=3`,
-  `debug=false`, Mesa's `b_ndebug=if-release` turns assertions off), the
-  deployed `debugoptimized` with `-O2 -g` and assertions on; both
-  `-DMESA_DEBUG=0 -march=core2`.
+  `debug=false`, Mesa's `b_ndebug=if-release` turns assertions off),
+  `debugoptimized` with `-O2 -g` and assertions on; both
+  `-DMESA_DEBUG=0 -march=core2`. With `--driver-only` a release build writes
+  `libvulkan_intel_gen4-<version>-<sha>-g4vk-<hash>-release-<march>.so`.
 
 ## 10. Lowering-equivalence harness: `texemu` (`toolchain/texemu.sh`)
 
@@ -837,21 +874,30 @@ What it shows and what it does not:
 ## Slots: several containers at once
 
 The trees in the work volume that every build writes (the Mesa source tree
-with the driver overlay, `stage/mesa-<march>`, `build/mesa-<march>` and
-`build/mesa-<march>-g4val`) exist once, so by default only one container may
-run. A slot is a private copy of those four trees, mounted over the usual
-paths:
+with the driver overlay, `stage/mesa-<march>`, `build/mesa-<march>`,
+`build/mesa-<march>-g4val` and their release counterparts
+`stage/mesa-<march>-release`, `build/mesa-<march>-release`,
+`build/mesa-<march>-release-g4val`) exist once, so by default only one
+container may run. A slot is a private copy of those seven trees, mounted
+over the usual paths (the three release trees start empty; `run.ps1`
+creates them in a slot that `slot-init.sh` made before they existed):
 
 ```powershell
 # once, while no toolchain container runs
-docker run --rm -v x200-work:/work -v <repo>	oolchain:/toolchain:ro x200-toolchain:jammy bash /toolchain/slot-init.sh <slot>...
+docker run --rm -v x200-work:/work -v <repo>\toolchain:/toolchain:ro x200-toolchain:jammy bash /toolchain/slot-init.sh <slot>...
 # then
-.	oolchainun.ps1 -Action mesa -Slot <slot> -Memory 4g
+.\toolchain\run.ps1 -Action mesa -Slot <slot> -Memory 4g
+.\toolchain\run.ps1 -Action mesa-release -Slot <slot> -Memory 4g
 ```
 
 Containers of different slots can run at the same time; one slot never runs
-two. Other build directories (`--build DIR`) are not private: give them a
-name of their own. Before starting a container, check that fewer than six
+two. Private in a slot: the source tree and the seven trees above. Not
+private: every other build directory or stage tree in the volume, among
+them `--build DIR`, the experiment trees (`mesa-<march>-<type>`, `-lto`,
+`-nopatches`), the texemu trees, `stage/cts-<march>` and
+`stage/vktools-<march>` (read only by the test actions), and the ccache;
+give an own `--build` directory a name of its own (for example with the
+slot in it). Before starting a container, check that fewer than six
 toolchain containers are running, that the build VM has 5 GiB available (`docker run --rm x200-toolchain:jammy free -g`, column "available") and that the host has 2 GiB free
 (each container is capped at 4 GiB and the WSL VM is limited to half of the
 host's memory). The lock directory `artifacts/build.lock` is only needed for

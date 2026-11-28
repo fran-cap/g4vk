@@ -26,8 +26,12 @@ usage: build-mesa.sh [options]
   --march ARCH       add -march=ARCH -mtune=ARCH to c_args/cpp_args (default: core2)
                      use "penryn" for SSE4.1 code generation, "none" for no flag
   --buildtype TYPE   meson buildtype                   (default: debugoptimized)
-                     any other type is an EXPERIMENT BUILD: own build dir, stage
-                     tree and artifact name suffix -<type>
+                     debugoptimized: the development build (-O2 -g, assertions on);
+                     release: the shipped build (-O3, NDEBUG), with its own build
+                     dir <build dir>-release, stage tree mesa-<march>-release and
+                     artifact ...-g4vk-<hash>-release-<march>; any other type (and
+                     release with --lto or --skip-patches) is an EXPERIMENT BUILD:
+                     own build dir, stage tree and artifact suffix -EXPERIMENT-<type>
   --lto              EXPERIMENT BUILD: -Db_lto=true (Mesa refuses LTO unless
                      -Dallow-broken-lto=true, which this sets; LTO link jobs =
                      --jobs); suffix -lto
@@ -106,14 +110,29 @@ if [ "$SKIP_PATCHES" = "1" ]; then
     die "--skip-patches must not build into the normal build directory $NORMAL_BUILD"
   warn "EXPERIMENT BUILD without $DRIVER/patches/*.patch: not for deployment"
 fi
-# Build settings other than the deployed ones (debugoptimized, no LTO).
-if [ "$BUILDTYPE" != "debugoptimized" ]; then EXPERIMENT="$EXPERIMENT-$BUILDTYPE"; fi
+# The two first-class build types: debugoptimized (development, the default)
+# and release (shipped). Both apply the patches and build without LTO.
+# release has a build directory, stage tree and artifact suffix of its own
+# ("-release"), so that it never replaces the development build.
+# Everything else is an experiment.
+VARIANT=""
+if [ "$BUILDTYPE" = "release" ] && [ "$LTO" = "0" ] && [ "$SKIP_PATCHES" = "0" ]; then
+  VARIANT="-release"
+elif [ "$BUILDTYPE" != "debugoptimized" ]; then
+  EXPERIMENT="$EXPERIMENT-$BUILDTYPE"
+fi
 if [ "$LTO" = "1" ]; then EXPERIMENT="$EXPERIMENT-lto"; fi
 if [ -n "$EXPERIMENT" ] && [ "$SKIP_PATCHES" = "0" ]; then
   BUILD="${BUILD:-$NORMAL_BUILD$EXPERIMENT}"
   [ "$(realpath -m "$BUILD")" != "$(realpath -m "$NORMAL_BUILD")" ] ||
     die "an experiment build must not build into the normal build directory $NORMAL_BUILD"
   warn "EXPERIMENT BUILD ($EXPERIMENT): not for deployment as current"
+fi
+if [ -n "$VARIANT" ]; then
+  BUILD="${BUILD:-$NORMAL_BUILD$VARIANT}"
+  [ "$(realpath -m "$BUILD")" != "$(realpath -m "$NORMAL_BUILD")" ] ||
+    die "the release build must not build into the debugoptimized build directory $NORMAL_BUILD"
+  log "release build (shipped build type): $BUILD"
 fi
 BUILD="${BUILD:-$NORMAL_BUILD}"
 JOBS="${JOBS:-$(default_jobs 2)}"
@@ -199,6 +218,7 @@ if [ "$OVERLAY" = "1" ]; then
   if [ -n "$EXPERIMENT" ]; then MESA_SHORT="${MESA_SHORT}-EXPERIMENT${EXPERIMENT}"; fi
   VK_DRIVERS="$VK_DRIVERS,intel_gen4"
 fi
+MESA_SHORT="${MESA_SHORT}${VARIANT}"
 
 ARCH_FLAGS=""
 if [ "$MARCH" != "none" ]; then ARCH_FLAGS="-march=$MARCH -mtune=$MARCH"; fi
@@ -312,7 +332,7 @@ if [ "$TESTS" = "1" ]; then
 fi
 
 log "install to staging"
-STAGE="$X200_STAGE_ROOT/mesa-$MARCH$EXPERIMENT"
+STAGE="$X200_STAGE_ROOT/mesa-$MARCH$EXPERIMENT$VARIANT"
 remove_tree "$STAGE"
 DESTDIR="$STAGE" meson install -C "$BUILD" --no-rebuild >"$BUILD/meson-logs/x200-install.log"
 ROOT="$STAGE$PREFIX"

@@ -16,7 +16,11 @@
 .PARAMETER Action
     check         only report the state of the prerequisites (default)
     image         build the toolchain image
-    mesa          build Mesa            (toolchain/build-mesa.sh)
+    mesa          build Mesa            (toolchain/build-mesa.sh), development
+                  build type (debugoptimized)
+    mesa-release  build Mesa, shipped build type (build-mesa.sh --buildtype
+                  release): own build dir mesa-<march>-release, own stage
+                  tree, artifact x200-mesa-...-g4vk-<hash>-release-<march>
     cts           build Vulkan CTS      (toolchain/build-cts.sh)
     vulkan-tools  build vkcube etc.     (toolchain/build-vulkan-tools.sh)
     all           image + mesa + vulkan-tools + cts
@@ -56,6 +60,8 @@
 .EXAMPLE
     .\toolchain\run.ps1 -Action mesa -ScriptArgs '--tests'
 .EXAMPLE
+    .\toolchain\run.ps1 -Action mesa-release -Slot hw -Memory 4g -Jobs 2
+.EXAMPLE
     .\toolchain\run.ps1 -Action simtest -ScriptArgs '--deqp','glsl.operator'
 .EXAMPLE
     .\toolchain\run.ps1 -Action shim-gate -ScriptArgs '--full'
@@ -75,7 +81,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('check', 'image', 'mesa', 'cts', 'vulkan-tools', 'all', 'simtest', 'shim-gate', 'validate', 'apps', 'apps-shim', 'texemu', 'shell')]
+    [ValidateSet('check', 'image', 'mesa', 'mesa-release', 'cts', 'vulkan-tools', 'all', 'simtest', 'shim-gate', 'validate', 'apps', 'apps-shim', 'texemu', 'shell')]
     [string]$Action = 'check',
     [string]$March = 'core2',
     [int]$Jobs = 0,
@@ -83,9 +89,10 @@ param(
     [string]$Image = 'x200-toolchain:jammy',
     [string]$Volume = 'x200-work',
     # Name of a private slot in the volume (see docs/toolchain.md, "Slots").
-    # With a slot the Mesa source tree, the Mesa stage tree and the two
-    # shared Mesa build trees are the slot's own copies, mounted at the usual
-    # paths, so containers of different slots can run at the same time.
+    # With a slot the Mesa source tree, the Mesa stage trees (debugoptimized
+    # and release) and the Mesa build trees (debugoptimized, release and
+    # their g4val --tests builds) are the slot's own copies, mounted at the
+    # usual paths, so containers of different slots can run at the same time.
     [string]$Slot = '',
     [switch]$NoCache,
     [string[]]$ScriptArgs = @()
@@ -230,7 +237,10 @@ function Get-RunArguments([switch]$Interactive) {
             @('src-mesa', '/work/src/mesa'),
             @('stage-mesa', "/work/stage/mesa-$March"),
             @('build-mesa', "/work/build/mesa-$March"),
-            @('build-mesa-g4val', "/work/build/mesa-$March-g4val")
+            @('build-mesa-g4val', "/work/build/mesa-$March-g4val"),
+            @('stage-mesa-release', "/work/stage/mesa-$March-release"),
+            @('build-mesa-release', "/work/build/mesa-$March-release"),
+            @('build-mesa-release-g4val', "/work/build/mesa-$March-release-g4val")
         )
         foreach ($p in $pairs) {
             $a += @('--mount', "type=volume,src=$Volume,dst=$($p[1]),volume-subpath=slots/$Slot/$($p[0])")
@@ -241,11 +251,24 @@ function Get-RunArguments([switch]$Interactive) {
     return $a
 }
 
-function Invoke-BuildScript([string]$Script) {
+function Initialize-SlotReleaseTrees {
+    # The release trees were added to the slots after slot-init.sh had
+    # created most of them, and a volume subpath must exist before it can be
+    # mounted. The source tree and the debugoptimized trees are not created
+    # here: a slot that slot-init.sh never initialised fails to mount.
+    if (-not $Slot) { return }
+    $d = "/work/slots/$Slot"
+    Invoke-Native docker @('run', '--rm', '-v', "${Volume}:/work", $Image, 'bash', '-c',
+        "if [ -d $d/src-mesa ]; then mkdir -p $d/stage-mesa-release $d/build-mesa-release $d/build-mesa-release-g4val; fi")
+}
+
+function Invoke-BuildScript([string]$Script, [string[]]$Extra = @()) {
     if (-not (Test-Image)) { Build-Image }
     Initialize-Volume
+    Initialize-SlotReleaseTrees
     $inner = @('bash', "/toolchain/$Script", '--march', $March)
     if ($Jobs -gt 0) { $inner += @('--jobs', "$Jobs") }
+    $inner += $Extra
     $inner += $ScriptArgs
     Write-Step "$Script $($inner[2..($inner.Count - 1)] -join ' ')"
     Invoke-Native docker ((Get-RunArguments) + $inner)
@@ -277,6 +300,7 @@ try {
 switch ($Action) {
     'image'        { Build-Image }
     'mesa'         { Invoke-BuildScript 'build-mesa.sh' }
+    'mesa-release' { Invoke-BuildScript 'build-mesa.sh' @('--buildtype', 'release') }
     'cts'          { Invoke-BuildScript 'build-cts.sh' }
     'vulkan-tools' { Invoke-BuildScript 'build-vulkan-tools.sh' }
     'apps'         { Invoke-BuildScript 'build-apps.sh' }
@@ -304,6 +328,7 @@ switch ($Action) {
     'shell' {
         if (-not (Test-Image)) { Build-Image }
         Initialize-Volume
+        Initialize-SlotReleaseTrees
         if ($ScriptArgs.Count -gt 0) {
             Invoke-Native docker ((Get-RunArguments) + @('bash', '-c', ($ScriptArgs -join ' ')))
         } else {
