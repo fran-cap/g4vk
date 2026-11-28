@@ -100,6 +100,17 @@ g4vk_state_addr(struct g4vk_cmd_buffer *cmd, uint32_t offset)
         ({ __genxml_cmd_pack(struct_name)(cmd, (void *)_dst, &name);        \
            _dst = NULL; }))
 
+/* perf-frame2: whether a flush that repeats the one just before it is left
+ * out: by default, unless G4VK_DEBUG=noflushtrim; @experiment (an x* bit,
+ * or 0) also leaves it out under noflushtrim, as before.
+ */
+static inline bool
+g4vk_flush_trim(uint64_t experiment)
+{
+   return (g4vk_debug & experiment) ||
+          likely(!(g4vk_debug & G4VK_DEBUG_NOFLUSHTRIM));
+}
+
 /* MI_FLUSH: flushes the render cache (not inhibited) and, with
  * @invalidate, the state and instruction caches.  On Gen4 this is also how
  * the BLT engine and the 3D pipeline are serialised (docs/research/07 D10).

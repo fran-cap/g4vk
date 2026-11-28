@@ -540,10 +540,14 @@ emit_state_base_address(struct g4vk_cmd_buffer *cmd, bool flush)
     * G4B_SETS=4 and the binding cache, whose surfaces stay at low offsets
     * and stay cached).  Only after PIPELINE_SELECT, which
     * emit_render_context has emitted before any of this.
-    * G4VK_DEBUG=xsbatexinv (experiment, off by default): left out right
-    * after the render context's own texture cache invalidate.
+    * Left out right after the render context's own texture cache
+    * invalidate (perf-frame2; the xsbatexinv experiment before): nothing
+    * has sampled since, so the caches hold nothing to drop.
+    * G4VK_DEBUG=noflushtrim emits it.
     */
-   if (likely(!(after_context && (g4vk_debug & G4VK_DEBUG_XSBATEXINV))))
+   if (after_context && g4vk_flush_trim(G4VK_DEBUG_XSBATEXINV))
+      g4vk_stat_cmd(cmd, flushes_trimmed, 1);
+   else
       g4vk_emit_texture_cache_invalidate(cmd);
    cmd->state.sba_valid = true;
    /* A2: PIPELINED_POINTERS and BINDING_TABLE_POINTERS follow every
@@ -617,11 +621,15 @@ emit_framebuffer(struct g4vk_cmd_buffer *cmd, bool after_context)
    const struct isl_device *isl_dev = &device->physical->isl_dev;
    const struct g4vk_rendering *r = &cmd->state.rendering;
 
-   /* G4VK_DEBUG=xfbflush (experiment, off by default): left out when the
-    * render context was emitted in the same prologue (@after_context):
-    * nothing has rendered since its MI_FLUSH.
+   /* Left out when the render context was emitted in the same prologue
+    * (@after_context; perf-frame2, the xfbflush experiment before): nothing
+    * has rendered since its MI_FLUSH, so the render cache holds nothing of
+    * another depth buffer or drawing rectangle.  G4VK_DEBUG=noflushtrim
+    * emits it.
     */
-   if (likely(!(after_context && (g4vk_debug & G4VK_DEBUG_XFBFLUSH))))
+   if (after_context && g4vk_flush_trim(G4VK_DEBUG_XFBFLUSH))
+      g4vk_stat_cmd(cmd, flushes_trimmed, 1);
+   else
       g4vk_emit_mi_flush(cmd, false);
 
    if (r->ds.image != NULL) {
@@ -1297,7 +1305,10 @@ emit_sf_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       sf.PointWidth = (float)sc;
       sf.PointWidthSource = State;
       sf.AALineDistanceMode = AALINEDISTANCE_TRUE;   /* G4X, A13 */
-      sf.ViewportTransformEnable = true;
+      /* RECTLIST: "Viewport Mapping must be DISABLED" (blorp); the clear's
+       * vertices are in screen space already.
+       */
+      sf.ViewportTransformEnable = !ds->rectlist;
       sf.FrontWinding = ds->front_ccw ? 1 : 0;
       sf.ScissorRectangleEnable = true;
       sf.CullMode = translate_cull_mode(ds->cull_mode);
@@ -1867,7 +1878,8 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       }
    }
 
-   uint32_t *dst = g4vk_cmd_buffer_state_alloc(cmd, ndw * 4, 64, &u->curbe);
+   uint32_t *dst = g4vk_cmd_buffer_state_alloc_raw(cmd, ndw * 4, 64,
+                                                   &u->curbe);
    if (dst == NULL)
       return false;
    memcpy(dst, curbe_map, ndw * 4);
@@ -1902,7 +1914,7 @@ alloc_draw_params(struct g4vk_cmd_buffer *cmd, const struct g4vk_draw *draw,
    u->params_vb = UINT32_MAX;
    if (!vs_needs_draw_params(p->vs_pd) && !vs_needs_derived(p->vs_pd))
       return true;
-   int32_t *params = g4vk_cmd_buffer_state_alloc(cmd, 16, 16, &u->params);
+   int32_t *params = g4vk_cmd_buffer_state_alloc_raw(cmd, 16, 16, &u->params);
    if (params == NULL)
       return false;
    params[0] = draw->indexed ? draw->vertex_offset : (int32_t)draw->first;
@@ -1945,8 +1957,8 @@ emit_constant_buffer(struct g4vk_cmd_buffer *cmd,
  * draw emitted before the cache.
  */
 static void
-emit_pointers(struct g4vk_cmd_buffer *cmd, const struct urb_layout *urb,
-              const struct curbe_layout *curbe,
+emit_pointers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+              const struct urb_layout *urb, const struct curbe_layout *curbe,
               const struct draw_bindings *b, const struct draw_units *u)
 {
    struct g4vk_gfx_emitted *e = &cmd->state.emitted;
@@ -1957,6 +1969,7 @@ emit_pointers(struct g4vk_cmd_buffer *cmd, const struct urb_layout *urb,
    key.vsize = urb->vsize;
    key.sfsize = urb->sfsize;
    key.csize = urb->csize;
+   key.no_clip = ds->rectlist;
 
    const bool need_psp = !(e->valid & G4VK_EMIT_PSP) || u->units_changed ||
                     memcmp(&key, &e->urb, sizeof(key)) != 0;
@@ -1974,7 +1987,10 @@ emit_pointers(struct g4vk_cmd_buffer *cmd, const struct urb_layout *urb,
          pp.PointertoVSState = g4vk_state_addr(cmd, u->vs);
          pp.GSEnable = false;
          pp.PointertoGSState = g4vk_state_addr(cmd, u->gs);
-         pp.ClipEnable = true;
+         /* A RECTLIST clear: the VUEs go from the VS straight to the SF
+          * (the rectangle lies inside the framebuffer, nothing to clip).
+          */
+         pp.ClipEnable = !ds->rectlist;
          pp.PointertoCLIPState = g4vk_state_addr(cmd, u->clip);
          pp.PointertoSFState = g4vk_state_addr(cmd, u->sf);
          pp.PointertoWMState = g4vk_state_addr(cmd, u->wm);
@@ -2673,7 +2689,7 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    /* ---- Commands ---- */
 
    if (g & (G_PROG | G_BIND | G_UNITS | G_CURBE))
-      emit_pointers(cmd, &c->urb, &c->curbe, &c->b, u);
+      emit_pointers(cmd, ds, &c->urb, &c->curbe, &c->b, u);
    if (g & G_CCOLOR)
       emit_constant_color(cmd, ds);
    if (g & G_CLAMP)
@@ -4065,7 +4081,7 @@ check_draw(struct g4vk_cmd_buffer *cmd, struct app_draw *a,
       dirty_check_failed("viewport offsets");
    emit_units(cmd, ds, &p, &urb, &curbe, &a->c.b, &d, &u);
    emit_curbe(cmd, ds, &p, &curbe, &a->c.b, &u, NULL);
-   emit_pointers(cmd, &urb, &curbe, &a->c.b, &u);
+   emit_pointers(cmd, ds, &urb, &curbe, &a->c.b, &u);
    emit_constant_color(cmd, ds);
    emit_depth_offset_clamp(cmd, ds, &d);
    uint32_t used_bindings;
@@ -4473,18 +4489,32 @@ genX(cmd_buffer_draw_indirect)(struct g4vk_cmd_buffer *cmd,
 }
 
 /* ------------------------------------------------------------------------
- * Clears: a driver draw of two triangles per rectangle with the internal
+ * Clears: a driver draw of one RECTLIST rectangle (perf-frame2; two
+ * triangles under G4VK_DEBUG=norectclear) per rectangle with the internal
  * clear shaders.  The colour goes through push constants (raw dwords, so
  * integer formats clear exactly); depth is the vertex z with the identity
- * depth range and an ALWAYS test, stencil an ALWAYS/REPLACE pass.  Not
- * RECTLIST: the SNA hazard of docs/research/07 F1 was seen with RECTLIST,
- * and a TRILIST needs nothing from the SF kernel the application path does
- * not.
+ * depth range and an ALWAYS test, stencil an ALWAYS/REPLACE pass.  The
+ * copy, resolve and blit draws below keep two triangles.  The SNA hazard of
+ * docs/research/07 F1 was seen with RECTLIST and SNA's own SF kernel;
+ * emit_rect_draw has why the clears take the risk.
  * ------------------------------------------------------------------------ */
 
 /* Draws @rect_count rectangles (framebuffer pixels of the current
  * rendering) at depth @z with the state of @proto, which supplies
  * everything but the topology, the vertex input and the draw.
+ *
+ * With @ds->rectlist (clears, perf-frame2): one RECTLIST rectangle of three
+ * vertices in screen space (physical pixels, so scaled for 4x) instead of
+ * two triangles in NDC, as blorp clears on Gen4 (crocus gen4_blorp_exec.h:
+ * CLIP off, SF viewport transform off, the elk SF kernel of triangles).
+ * The pixels written are the same: the edges lie on pixel boundaries and
+ * every pixel centre is half a pixel inside, so no fill rule decides; the
+ * scissor stays the framebuffer.  Two triangles cost a VS, CLIP and SF
+ * thread more per rectangle and split every tile on the diagonal between
+ * two primitives (the render cache writes those tiles twice).  The F1
+ * hazard above was seen with SNA's own SF kernel; blorp's RECTLIST clears
+ * have run on the GM45 under crocus since Gen4 blorp exists.
+ * G4VK_DEBUG=norectclear: the triangles.
  */
 static void
 emit_rect_draw(struct g4vk_cmd_buffer *cmd, struct draw_state *ds,
@@ -4492,18 +4522,39 @@ emit_rect_draw(struct g4vk_cmd_buffer *cmd, struct draw_state *ds,
 {
    const struct g4vk_rendering *r = &cmd->state.rendering;
 
-   /* Vertex data: pos.xyzw, 6 vertices a rect. */
+   /* Vertex data: pos.xyzw, 6 vertices a rect (3 for a RECTLIST). */
    const uint32_t stride = 16;
-   const uint32_t vb_size = rect_count * 6 * stride;
+   const uint32_t per_rect = ds->rectlist ? 3 : 6;
+   const uint32_t vb_size = rect_count * per_rect * stride;
    if (!g4vk_cmd_buffer_state_reserve(cmd, vb_size + DRAW_STATE_BYTES))
       return;
    uint32_t vb_off;
-   float *v = g4vk_cmd_buffer_state_alloc(cmd, vb_size, 64, &vb_off);
+   float *v = g4vk_cmd_buffer_state_alloc_raw(cmd, vb_size, 64, &vb_off);
    if (v == NULL)
       return;
 
    const float w = r->width, h = r->height;
-   for (uint32_t i = 0; i < rect_count; i++) {
+   if (ds->rectlist) {
+      const float sc = g4vk_rendering_scale(r);
+      for (uint32_t i = 0; i < rect_count; i++) {
+         const float x0 = (float)rects[i].offset.x * sc;
+         const float y0 = (float)rects[i].offset.y * sc;
+         const float x1 = ((float)rects[i].offset.x + rects[i].extent.width) *
+                          sc;
+         const float y1 = ((float)rects[i].offset.y + rects[i].extent.height) *
+                          sc;
+         /* blorp_emit_vertex_data's order: (x1,y1), (x0,y1), (x0,y0). */
+         const float corners[3][2] = { { x1, y1 }, { x0, y1 }, { x0, y0 } };
+         for (uint32_t k = 0; k < 3; k++) {
+            float *vtx = v + (i * 3 + k) * 4;
+            vtx[0] = corners[k][0];
+            vtx[1] = corners[k][1];
+            vtx[2] = z;
+            vtx[3] = 1.0f;
+         }
+      }
+   }
+   for (uint32_t i = 0; !ds->rectlist && i < rect_count; i++) {
       const float x0 = 2.0f * rects[i].offset.x / w - 1.0f;
       const float y0 = 2.0f * rects[i].offset.y / h - 1.0f;
       const float x1 = 2.0f * (rects[i].offset.x + rects[i].extent.width) /
@@ -4524,7 +4575,8 @@ emit_rect_draw(struct g4vk_cmd_buffer *cmd, struct draw_state *ds,
    }
 
    ds->vs = g4vk_cmd_buffer_device(cmd)->clear.vs;
-   ds->topology = _3DPRIM_TRILIST;
+   ds->topology = ds->rectlist ? _3DPRIM_RECTLIST : _3DPRIM_TRILIST;
+   /* The SF kernel of triangles either way (blorp: ELK_SF_PRIM_TRIANGLES). */
    ds->reduced = MESA_PRIM_TRIANGLES;
    ds->viewport = (VkViewport) { 0, 0, w, h, 0.0f, 1.0f };
    ds->scissor = (VkRect2D) { { 0, 0 }, { r->width, r->height } };
@@ -4545,7 +4597,7 @@ emit_rect_draw(struct g4vk_cmd_buffer *cmd, struct draw_state *ds,
       .stride = stride,
    };
    const struct g4vk_draw draw = {
-      .vertex_count = rect_count * 6,
+      .vertex_count = rect_count * per_rect,
       .instance_count = 1,
    };
    emit_internal_draw(cmd, ds, &draw);
@@ -4632,6 +4684,7 @@ genX(cmd_buffer_clear)(struct g4vk_cmd_buffer *cmd,
             .write_mask = { rt >= 0 ? 0xf : 0 },
             .push = rt_push,
             .desc = &no_desc,
+            .rectlist = !(g4vk_debug & G4VK_DEBUG_NORECTCLEAR),
          };
          emit_rect_draw(cmd, &ds, rect_count, rects,
                         depth ? CLAMP(c->depth, 0.0f, 1.0f) : 0.0f);
