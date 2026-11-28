@@ -418,6 +418,14 @@ Update hw-final (2026-11-28): the final tree (main 335540e, driver hash
 g4vk-9b82019f6a01) was deployed as the release build and checked on the
 X200s (items 3, 14 and 16; STATUS "Final tree check (hw-final)").
 
+Update rel-fin (2026-11-28, host only): the build name now hashes only
+the Mesa build input and is reproducible on any host
+(`docs/toolchain.md`, "Build name"). The same tree is
+g4vk-451024ca9ee2 under the new rule (9b82019f6a01 under the old); its
+release build from the current branch is byte-identical to the deployed
+library (sha256 b81aaf87da7e7d59...). Tool, documentation and baseline
+commits no longer rename the build. Licence decisions: 7.2.
+
 | # | Item | State | Evidence, and what is open |
 |---|---|---|---|
 | 1 | Criterion 1: every gap closed | done | Every row of section 1 closed in the driver and verified on the X200s, or waived with CTS source lines (rows H, J, P, Q: the 326 entries of `driver/ci/g4vk-gm45-waivers.txt`); hidden gaps 1-8 of section 2 closed or shown to be invalid usage; of STATUS "Vulkan 1.1 mandatory items still missing" only item 14 is open, an optional feature that is not claimed |
@@ -434,7 +442,7 @@ X200s (items 3, 14 and 16; STATUS "Final tree check (hw-final)").
 | 12 | Waived CTS issues reported upstream (rows H, J) | open (owner) | source evidence in sections 1.2 and 1.3 |
 | 13 | Upstream candidates (`docs/research/08-upstream-bug-candidates.md`) | open (owner) | not required for the tag |
 | 14 | User documentation and packaging (install and environment for users, known limitations, release notes) | prepared (rel-eng); install guide verified (hw-final) | `README.md`, `docs/install.md`, `CHANGELOG.md`; `docs/install.md` followed as written on the X200s into a scratch prefix and corrected (hw-final); open: packaging form and the gaps listed in `docs/install.md` (section 7.2) |
-| 15 | Licence and privacy scan of the repository | done (rel-eng), owner decisions open | `docs/release-privacy-scan.md`, `LICENSE` (proposal), `NOTICE.md`; section 7.2 |
+| 15 | Licence and privacy scan of the repository | done (rel-eng), owner decisions open | `docs/release-privacy-scan.md`, `LICENSE` (MIT, adopted 2026-11-28), `NOTICE.md`; section 7.2 |
 | 16 | Quake3e timedemo on the tagged build (section 5 item 1) | done, verified (hw-final) | final tree g4vk-9b82019f6a01 release: library byte-identical to the swept b7fcfef7dea3 release library (only `X200-BUILD-INFO.txt` differs in the tarball); 640x480 267.3 / 267.9 / 267.8 fps, 1440x900 74.8 fps; first contact (vkcube, vkmark 294, g4bench, mpv 0 dropped) and CTS guard (9 groups, 0 unexpected, all 48 W-H3 bind_point entries ExpectedFail) clean, no hang; STATUS "Final tree check (hw-final)". Commits after 335540e change only tools and docs; the `g4vk-<hash>` changes with the tools under `driver/tools/`, the library does not |
 | 17 | Conformance submission | not planned | W-P stays waived (`conformanceVersion` 0.0.0.0) |
 | 18 | Tag `1.0.0` | open | not created |
@@ -451,7 +459,7 @@ covered here.
 |---|---|---|
 | Privacy and secrets scan of the tree and of all 336 commits | `docs/release-privacy-scan.md` | no credential, key, e-mail address, user name, home path, MAC, serial or machine UUID anywhere; one host alias and one placeholder address removed from the tree, both still in the history |
 | Licence headers | 60 files under `driver/` | the header the other driver files carry; comments only, but the `g4vk-<hash>` build name changes (it hashes the whole `driver/` directory) |
-| `LICENSE` (MIT) and `NOTICE.md` | top level | proposal; `NOTICE.md` lists origin and licence per path and four open points |
+| `LICENSE` (MIT) and `NOTICE.md` | top level | adopted by the owner (2026-11-28); `NOTICE.md` lists origin and licence per path |
 | `README.md` | top level | new; every figure from `driver/STATUS.md` |
 | `docs/install.md` | | from `scripts/x200-install.sh`, `x200-env.sh`, `deploy-to-x200.ps1`; gaps listed there under "Open" |
 | `CHANGELOG.md` | top level | 1.0.0, marked "not tagged yet" |
@@ -460,20 +468,30 @@ covered here.
 
 ### 7.2 For the owner to decide or do
 
-1. **Licence.** Adopt `LICENSE` (MIT, copyright line "Yes_We_Vul-can_x200
-   contributors" as in the sources) or choose another holder line or
-   licence. Until then the repository has SPDX lines in the sources and no
-   licence grant for the scripts and documents.
-2. **Third-party material** (`NOTICE.md`, open points 2 to 4): the 21
-   GraphicsFuzz shader tests lack the copyright line of their Apache-2.0
-   source; three g4bench shaders are modelled on vkmark
-   (LGPL-2.1-or-later): keep with the licence text added, or replace;
-   whether files that follow crocus closely should also carry the Intel
-   copyright line.
-3. **History.** Rewrite it to remove the host alias and the placeholder
-   address (every hash changes; see `docs/release-privacy-scan.md` for
-   what it takes), or publish it as it is. Recommendation of this round:
-   publish as it is.
+Owner's decisions of 2026-11-28, carried out in the rel-fin round (host
+only): items 1, 2 and 9 below are decided, 11 is answered with a list;
+5 and 6 were settled before.
+Still open: 3 (being done separately by the lead), 7 and 8 (not
+requested yet), 12, and the Intel copyright question in 2.
+
+1. **Licence: decided.** MIT, `LICENSE` as it stands, copyright line
+   "Yes_We_Vul-can_x200 contributors" as in the source headers. The
+   licence texts are in `LICENSES/` (REUSE layout: `MIT.txt`,
+   `Apache-2.0.txt`, `LGPL-2.1-or-later.txt`).
+2. **Third-party material: decided.** The vkmark-derived g4bench shaders
+   stay under LGPL-2.1-or-later (licence verified against vkmark's
+   repository; SPDX header and "Copyright © 2017 Collabora Ltd." in the
+   six files). The GraphicsFuzz-derived simulator tests stay, with the
+   copyright line of their amber file in each `.g4t` and a
+   `.g4c.license` sidecar for the two `m14` captures. `NOTICE.md` maps
+   every file to its source. Open: whether files that follow crocus
+   closely should also carry the Intel copyright line (`NOTICE.md` open
+   point 4); no decision was given.
+3. **History: open, in hand.** The rewrite that removes the host alias and
+   the placeholder address (`docs/release-privacy-scan.md`) is being done
+   by the lead separately; this round did not touch the history. Every
+   commit hash in this document and in STATUS refers to the history
+   before that rewrite.
 4. **Commit identity.** All commits carry one author name and one e-mail
    address; stated as acceptable by the owner, listed here because it
    becomes public with the first push.
@@ -481,28 +499,43 @@ covered here.
    without changing the library. Merge it before the release build, or
    after the sweep and record that the tagged tree differs from the swept
    build by comments (STATUS has precedents for "differs by one comment").
+   Settled: merged in 98d0a7c; the release library of the merged tree is
+   byte-identical to the swept one (hw-final), and since rel-fin comment
+   changes outside the driver sources no longer rename the build.
 6. **Build type.** `debugoptimized` with assertions (every sweep so far)
    or `release` (faster or equal everywhere, CTS guard clean in hw-int14
-   and hw-int15). Undecided since hw-int13.
-7. **The tag.** `v1.0.0` on the merged tree, after the release sweep; then
+   and hw-int15). Settled in hw-release: `release` is shipped (section 6,
+   item 3).
+7. **The tag: not requested yet.** `v1.0.0` on the merged tree, after the release sweep; then
    replace "not tagged yet" in `CHANGELOG.md` with the date, and set the
    CTS paragraph of `README.md` to the release sweep's result (it
    describes the M6 sweep plus the per-round reruns now).
-8. **Pushing.** A remote is configured and nothing has been pushed. A push
+8. **Pushing: not requested yet.** A remote is configured and nothing has been pushed. A push
    publishes all 336 commits plus this round's, and the 42 other local
    branches if they are pushed too (push `main` and the tag only).
-9. **Binaries.** Whether to publish a tarball. If so: which build type; a
+9. **Binaries: decided, none for now.** No tarball is published; the
+   driver is built from source (`README.md`, `docs/install.md`). If that
+   changes, the questions stay as they were: which build type; a
    driver-only tarball or the whole Mesa build; the two scripts beside it;
    a checksum; Mesa's licence notices with it; a check of the tarball for
    build paths (`docs/install.md`, "Open").
 10. **CTS reports.** The waivers W-H1 to W-H7 and W-J are test-suite
     issues with source references
-    (`driver/ci/g4vk-gm45-waivers.txt`); reporting them to the CTS
-    project is the owner's to do.
-11. **Upstream bug candidates**: 7.3.
-12. **Cleanup** of merged branches and worktrees: 7.5.
+    (`driver/ci/g4vk-gm45-waivers.txt`); they are entries T1 to T8 of
+    `docs/upstream-candidates.md`. Filing them is the owner's to do.
+11. **Upstream: answered with a final list.** `docs/upstream-candidates.md`
+    (7.3). Nothing is posted.
+12. **Cleanup** of merged branches and worktrees: open, 7.5. Not done in
+    rel-fin (worktrees of running agents exist).
 
 ### 7.3 Upstream bug candidates
+
+**Superseded (rel-fin, 2026-11-28): the final list for the owner is
+`docs/upstream-candidates.md`**: 28 entries grouped by project (Mesa elk
+12, crocus 4, common code 2, kernel 1, VK-GL-CTS 8, loader 1), each with
+evidence, patch and readiness, affected hardware, the suggested form and
+the project's AI-disclosure rule. The table below is the earlier summary
+and keeps its numbering of `docs/research/08-upstream-bug-candidates.md`.
 
 From `docs/research/08-upstream-bug-candidates.md`, in its ranking. Agents
 do not post; Mesa requires a human submitter who writes the report and
