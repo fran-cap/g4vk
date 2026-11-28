@@ -92,10 +92,7 @@ if [ -d "$MESA_TREE" ] && ! diff -rq --exclude='*.py' --exclude=tests \
   die "the build in $BUILD was configured from a different driver tree than $DRIVER (another checkout built last): run toolchain/run.ps1 -Action mesa from this checkout first"
 fi
 
-BUILD_NAME="g4vk-$(cd "$DRIVER" && find . -type f ! -name STATUS.md \
-                \( ! -path './src/intel/vulkan_gen4/sim/*' \
-                   -o -path './src/intel/vulkan_gen4/sim/g4sim_capture_format.h' \) \
-                -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)"
+BUILD_NAME="g4vk-$(driver_tree_hash "$DRIVER")"
 OUT="${OUT:-$X200_OUT/sim/$BUILD_NAME$VARIANT}"
 # Per-test work directories stay on the volume (many small files); only
 # results and summaries go to $OUT.

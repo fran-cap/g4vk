@@ -116,10 +116,7 @@ fi
 [ -f "$SHIM" ] || die "no $SHIM (build-mesa.sh --tests builds the modelling shim)"
 [ -x "$CHECK" ] || die "no $CHECK (build with --tests)"
 BUILT_SHA="$(sed -n 's/^g4vk_driver_tree_sha256=//p' "$PREFIX/X200-BUILD-INFO.txt" 2>/dev/null || true)"
-TREE_SHA="$(cd "$DRIVER" && find . -type f ! -name STATUS.md \
-              \( ! -path './src/intel/vulkan_gen4/sim/*' \
-                 -o -path './src/intel/vulkan_gen4/sim/g4sim_capture_format.h' \) \
-              -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)"
+TREE_SHA="$(driver_tree_hash "$DRIVER")"
 if [ "$BUILT_SHA" != "$TREE_SHA" ]; then
   die "the stage tree holds g4vk-${BUILT_SHA:-unknown}, this checkout is g4vk-$TREE_SHA: run without --no-build"
 fi

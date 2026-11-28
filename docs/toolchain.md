@@ -11,7 +11,8 @@ line in section 3 predates the driver). Since then every script here has
 run many times: `build-mesa.sh` overlays `driver/src/intel/vulkan_gen4`
 onto the pinned Mesa tree, applies `driver/mesa-wiring.patch` and
 `driver/patches/*.patch`, adds `intel_gen4` to `-Dvulkan-drivers`, and
-names the tarball `x200-mesa-<version>-<commit>-g4vk-<driver hash>-<march>`.
+names the tarball `x200-mesa-<version>-<commit>-g4vk-<driver hash>-<march>`
+(section "Build name").
 Sections 9 and 10 and "Slots" are current.
 
 Legend used throughout:
@@ -881,6 +882,66 @@ What it shows and what it does not:
   explicit-LOD 2D-array lookups. So elk code generation, the Gen4
   sampler's `sample_l` and `ld` behaviour, TCM_CLAMP, the 16-level mask
   stack and GPU hangs are not covered. Those still need the X200s.
+
+## Build name: `g4vk-<hash>`
+
+Every artifact, stage tree and result directory of a driver build carries
+`g4vk-<hash>`, and `X200-BUILD-INFO.txt` records it as
+`g4vk_driver_tree_sha256`. Since 2026-11-28 (rel-fin) the hash covers
+exactly what `build-mesa.sh` puts into the Mesa tree
+(`driver_tree_hash` in `toolchain/common.sh`):
+
+- `driver/mesa-wiring.patch` and `driver/patches/*.patch`;
+- `driver/src/intel/vulkan_gen4/`, without the simulator `sim/` (built
+  beside the driver, not linked into it) except
+  `sim/g4sim_capture_format.h`, which the capture hook compiles in.
+
+Not in it: `driver/STATUS.md`, `driver/ci/`, `driver/tools/` and the
+editor, Python and patch leftovers `.gitignore` ignores (`__pycache__/`,
+`*.pyc`, `*.orig`, `*.rej`, `*~`, `*.swp`, `*.log`). A change to
+documentation, baselines, tools or simulator tests therefore keeps the
+name of a byte-identical library.
+
+Each file is hashed with its CR bytes removed and the listing
+(`<sha256>  <path>`, C locale order) is written by the function itself,
+so the name is the same on a CRLF or LF checkout, inside the container,
+in Git Bash on Windows and on a `git archive` of the driver directory:
+
+```
+bash toolchain/driver-hash.sh [driver dir]     # prints g4vk-<hash>
+```
+
+Untracked files that are not ignored are copied by the overlay and are
+part of the build, so they are part of the hash too; `run.ps1` warns
+about them before `-Action mesa` and `mesa-release` (the container has no
+`.git` to tell tracked from untracked).
+
+Why the old name could not be reproduced. Until rel-fin the hash was
+`find driver -type f ... | xargs sha256sum | sha256sum` over the whole
+`driver/` directory (STATUS.md and `sim/` aside). Two things made it
+unstable:
+
+- It covered `driver/tools/` and `driver/ci/`: the hw-final commit that
+  added `driver/tools/cts/` and `driver/tools/gldraws/` renamed the build
+  (9b82019f6a01 to cdb0dcdc81b2 with the old formula), and the licence
+  headers of three g4bench shaders renamed it again (21bc596e16f7),
+  without changing a byte of the library.
+- The inner `sha256sum` writes the file name into the listing that is
+  hashed, and Git for Windows' MSYS `sha256sum` writes `<sum> *<name>`
+  where GNU coreutils writes `<sum>  <name>`. The same files give
+  different hashes on the Windows host and in the container. This, not
+  line endings or untracked files, is why a `git archive` of 335540e
+  hashed on the host gave 8b936fb6e1b0 instead of 9b82019f6a01; the same
+  archive hashed in the container gives 9b82019f6a01. (The checkout has
+  no CRLF under `driver/`: `.gitattributes` pins LF there.)
+
+Old and new name of the same tree:
+
+| Tree | Old formula | New formula | Release library |
+|---|---|---|---|
+| 335540e (hw-final release build, `current` on the X200s) | g4vk-9b82019f6a01 | g4vk-451024ca9ee2 | sha256 b81aaf87da7e7d59... |
+| a2cf588 | g4vk-cdb0dcdc81b2 (111823f2e9a0 in Git Bash) | g4vk-451024ca9ee2 | not rebuilt |
+| the rel-fin commits (no build input changed) | g4vk-21bc596e16f7 | g4vk-451024ca9ee2 | rebuilt with `-Action mesa-release -Slot gap-misc`: byte-identical, b81aaf87da7e7d59...; of the 56 files of the tarball only `X200-BUILD-INFO.txt` differs (hash and `built_at`) |
 
 ## Slots: several containers at once
 

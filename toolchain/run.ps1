@@ -262,7 +262,24 @@ function Initialize-SlotReleaseTrees {
         "if [ -d $d/src-mesa ]; then mkdir -p $d/stage-mesa-release $d/build-mesa-release $d/build-mesa-release-g4val; fi")
 }
 
+function Show-UntrackedBuildInput {
+    # The build name g4vk-<hash> covers every file the overlay copies,
+    # tracked or not (docs/toolchain.md, "Build name"). Name untracked,
+    # not ignored files among them, so that a build of a tree that git
+    # cannot reproduce is noticed.
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return }
+    $paths = @('driver/mesa-wiring.patch', 'driver/patches', 'driver/src/intel/vulkan_gen4')
+    $out = & git -C $RepoRoot status --porcelain --untracked-files=all -- @paths 2>$null
+    if ($LASTEXITCODE -ne 0) { return }
+    $extra = @($out | Where-Object { $_ -like '`?`? *' -and $_ -notlike '*/vulkan_gen4/sim/*' })
+    if ($extra.Count -gt 0) {
+        Write-Warning ("untracked files in the driver overlay are part of the build and of its g4vk-<hash>: " +
+                       (($extra | ForEach-Object { $_.Substring(3) }) -join ', '))
+    }
+}
+
 function Invoke-BuildScript([string]$Script, [string[]]$Extra = @()) {
+    if ($Script -eq 'build-mesa.sh') { Show-UntrackedBuildInput }
     if (-not (Test-Image)) { Build-Image }
     Initialize-Volume
     Initialize-SlotReleaseTrees
