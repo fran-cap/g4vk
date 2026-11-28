@@ -82,9 +82,13 @@ struct g4vk_bo {
 #define G4VK_BO_CACHE_BUCKETS 35
 
 /* At most 16 MiB cached, and nothing idle in the cache for more than about
- * a second (crocus cleanup_bo_cache): the machine has 3.8 GiB of RAM, no
- * swap and a 2 GiB global GTT, and cached BOs keep their pages (no MADV at
- * this size) and stay in the GTT until the kernel evicts them.
+ * a second (crocus cleanup_bo_cache): the 2 GiB global GTT is shared with
+ * every client, RAM is a few GiB, often without swap (the development
+ * X200s: 3.8 GiB until 2026-11-28, 8 GiB since), and
+ * cached BOs keep their pages (no MADV at this size) and stay in the GTT
+ * until the kernel evicts them.  A fixed cap, not derived from the RAM
+ * size; the memory heap is sized at run time (min of 3/4 of the GTT and
+ * 3/4 of the RAM, g4vk_physical_device_init_memory).
  */
 #define G4VK_BO_CACHE_MAX_BYTES (16ull * 1024 * 1024)
 #define G4VK_BO_CACHE_IDLE_NS   (1000ll * 1000 * 1000)

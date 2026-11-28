@@ -66,6 +66,10 @@ static const struct debug_control debug_control[] = {
    { "norectclear", G4VK_DEBUG_NORECTCLEAR },
    { "noflushtrim", G4VK_DEBUG_NOFLUSHTRIM },
    { "nostateraw", G4VK_DEBUG_NOSTATERAW },
+   { "nowsicopy", G4VK_DEBUG_NOWSICOPY },
+   { "nowsiimplicit", G4VK_DEBUG_NOWSIIMPLICIT },
+   { "nopresubmitreset", G4VK_DEBUG_NOPRESUBMITRESET },
+   { "nolazyreset", G4VK_DEBUG_NOLAZYRESET },
    { NULL, 0 },
 };
 

@@ -6513,3 +6513,901 @@ GPU split shows the expected 0.002-0.004 ms; none costs beyond the run
 spread in the 1000-draw cases, vkmark or Quake3e, none changes an image or
 a CTS result, and no hang. Each switch alone gives back 0.001-0.005 ms in
 at least one case. No default changed, no driver change in this session.
+
+## Small frames, round 3 (perf-frame3; verified on the X200s, hw-int18, with two corrections)
+
+Round for 1.0.1, whose criterion is: ahead of crocus on every measured
+benchmark on the X200s. Input is hw-int17 (above): `draws 10 same` 0.212 /
+0.176 ms (0.163 / 0.155 with C3 blocked), the bare 800x600 clear 0.706 /
+0.682 ms with the gap in the CPU work before the execbuffer (0.051 against
+0.030 ms), vkmark blur in IMMEDIATE 91 against glmark2's 94-95 fps, and a
+present path of 2 execbuffers and about 14-18 ioctls per frame against
+crocus's 1 and 10. Every change is on by default and has a `G4VK_DEBUG`
+switch that restores the old behaviour. The hardware list is at the
+end, followed by the review that preceded the hardware run (two
+corrections: d63c775 and 10f35b9) and the results of hw-int18.
+
+### Present path (work item A)
+
+Why the common WSI asks for the extra work (`third_party/mesa`, read only):
+
+* `wsi_swapchain_init` calls `wsi_drm_init_swapchain_implicit_sync`. If
+  the driver can export SYNC_FD semaphores (`wsi_device::
+  semaphore_export_handle_types`, filled by `wsi_device_init` from
+  `vkGetPhysicalDeviceExternalSemaphoreProperties`) and the kernel has
+  dma-buf sync-file import/export (`wsi_drm_check_dma_buf_sync_file_import_export`,
+  a probe on a 4 KiB exported allocation), the swapchain gets a
+  `dma_buf_semaphore` and the WSI emulates implicit sync itself: at every
+  present `wsi_signal_dma_buf_from_semaphore` exports that semaphore as a
+  sync file and imports it into the image's dma-buf
+  (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`); at every acquire
+  `wsi_create_sync_for_dma_buf_wait` exports the dma-buf's fences
+  (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`) into a new syncobj for the acquire
+  semaphore and fence. Without it the images are allocated with
+  `wsi_memory_allocate_info::implicit_sync` and the driver is asked to
+  sync them implicitly; acquire semaphores and fences then get the
+  runtime's dummy (signalled) payload. This Mesa has no
+  `WSI_MEMORY_SIGNAL_SUBMIT_INFO_MESA` / `signal_semaphore_with_memory`
+  any more; `implicit_sync` is what replaced them. hasvk and anv take the
+  emulation on kernels with sync-file import/export and the
+  `implicit_sync` path (`ANV_BO_ALLOC_IMPLICIT_SYNC | IMPLICIT_WRITE`:
+  no `EXEC_OBJECT_ASYNC`, `EXEC_OBJECT_WRITE` on the image) on older ones.
+* Independently of that, `wsi_common_queue_present` always submits one
+  `wsi_queue_submit2_unordered` per present: it waits on the present's
+  wait semaphores and signals the image's throttle fence (and the
+  `dma_buf_semaphore`). It has no command buffers; with
+  `vk_device::copy_sync_payloads` set the runtime copies the wait
+  semaphores' payloads into the signals (`vk_device_copy_semaphore_payloads`)
+  instead of submitting. hasvk, anv, radv, v3dv, nvk and panvk set it
+  (`vk_drm_syncobj_copy_payloads`); g4vk did not, so every present was an
+  execbuffer of the trivial batch (one more ring request, flush and
+  interrupt).
+* Before the copy the runtime waits for the wait semaphores to have a
+  fence (`VK_SYNC_WAIT_PENDING`); for binary syncobjs that is a sync-file
+  export and close per call (`spin_wait_for_sync_file`: the kernel never
+  implemented `WAIT_AVAILABLE` for binary syncobjs), and it resets the
+  waited semaphores (one `SYNCOBJ_RESET`). The throttle fence is waited
+  for and reset (`SYNCOBJ_WAIT`, `SYNCOBJ_RESET`) at every present.
+
+Changes:
+
+| # | change | switch (undo) |
+|---|---|---|
+| A1 | Implicit sync by the kernel: SYNC_FD is removed from the WSI's copy of the semaphore export types (the application still sees it), so the swapchain has no `dma_buf_semaphore`; no sync-file export or import at present or acquire (`g4vk_wsi.c`) | `nowsiimplicit` (51) |
+| A2 | `copy_sync_payloads` = `g4vk_copy_sync_payloads`: one `SYNCOBJ_TRANSFER` per signal (binary to binary, point 0; the ioctl exists with `DRM_CAP_SYNCOBJ_TIMELINE`, which the provider reports when it has `timeline_wait`); the runtime's sync-file copy for several waits or without the cap; waits on dummy syncs (acquire semaphores under A1) left out. `VK_SYNC_WAIT_PENDING` on binary syncobjs returns at once in IMMEDIATE submit mode (`g4vk_syncobj_wait_many`), where every signal operation has its fence when its call returns | `nowsicopy` (50) |
+| A3 | Deferred binary syncobj reset: `vkResetFences` and the runtime's reset of waited semaphores only mark the handle (per-device bitset, 4096 handles); an execbuffer signal, a transfer, a CPU signal or an import replaces the fence and drops the mark; any other use (CPU wait or status query, export, move, execbuffer wait) carries the reset out first; a lock orders carrying a reset out against a submission that replaces the fence; shareable and shared syncs are reset at once (`g4vk_queue.c` "Binary syncobjs") | `nolazyreset` (53) |
+
+What guarantees that the X server or compositor never reads a frame before
+it is rendered (A1): every execbuffer that writes a swapchain image passes
+its BO with `EXEC_OBJECT_WRITE` (render target, copy and blit relocations:
+the invariant `I915_EXEC_NO_RELOC` already relies on, `g4vk_queue.c`
+execbuf_submit; storage writes reach an image through a GPU copy from the
+CPU job's linear copy, `g4vk_compute.c`), and g4vk never passes
+`EXEC_OBJECT_ASYNC`, so i915 installs the request's fence as the
+exclusive (write) fence of the BO's reservation object. The X server's
+execbuffer that reads the pixmap (glamor/crocus or SNA: implicitly synced
+on an imported BO) and a page flip of it wait for that fence. The CPU
+never writes a swapchain image. What guarantees that acquire never hands
+back an image still being read or scanned out (for GPU work): the X server
+returns an image (IdleNotify, then the image's xshmfence, which
+`x11_acquire_next_image` awaits) only once it has queued its last read of
+it or flipped away from it, and the next g4vk execbuffer that writes the
+image waits in the kernel for every fence in the reservation object,
+the X server's read among them (implicit sync of a written BO). The acquire
+semaphore and fence carry nothing (dummy payload), as with hasvk/anv on
+kernels without sync-file import/export: CPU-side, an application cannot
+reach a swapchain image's memory. A2: the image's throttle fence and the
+`dma_buf_semaphore` (under `nowsiimplicit`) get the fence of the
+present's wait semaphore, as the trivial batch gave them; the trivial
+batch also ordered them after every earlier execbuffer of the queue,
+which the WSI does not rely on (its helper is unordered by design).
+
+### X11 IMMEDIATE (work item B)
+
+What `wsi_common_x11.c` does in IMMEDIATE on Xorg (not Xwayland): the
+present thread (`x11_manage_present_queue`) sends `PresentPixmap` with
+`XCB_PRESENT_OPTION_ASYNC` (and `ASYNC_MAY_TEAR` if the server has the
+capability) and does not wait for the image's fence (it does so only for
+MAILBOX on Xorg, `need_fence_wait`, so that a queued image is complete);
+FIFO alone waits for COMPLETE events. The event thread hands images back
+through the acquire queue as IDLE events arrive; acquire awaits the
+image's xshmfence. The image count is the application's request
+(`x11_surface_create_swapchain`; `minImageCount` 3 from
+`x11_get_min_image_count`, vkmark asks for max(minImageCount, 3)); g4vk
+passes no driconf options (`dri_options` NULL), so no
+`vk_x11_override_min_image_count`, `strict_image_count` or
+`ensure_min_image_count` applies; `wsi_device::sw` is false; same-GPU
+legacy scanout images need no blit. Nothing in the driver's
+configuration makes an IMMEDIATE frame wait for the previous one. The
+driver-visible difference against crocus in that path was A1/A2:
+with the dma-buf semaphore the acquire fence vkmark waits for at the
+start of a frame (`next_vulkan_image`: `waitForFences` on the frame
+slot's acquire fence) carried the dma-buf's fences at acquire time,
+which include the X server's copy of the image's previous use; with A1
+it is the dummy payload, as crocus's DRI3 back buffers have no such wait
+on the client side (`loader_dri3_helper.c` waits for the buffer's
+xshmfence only). The remaining measured wait (hw-int17) was g4vk's own
+`GEM_WAIT` before the UBO-push copies of vkmark's SIMULTANEOUS_USE
+command buffers, which did not change fps when removed (`noubopush`),
+so the IMMEDIATE frame is GPU-bound there: the X server's copy of each
+async present runs on the same ring. Whether A1 changes the blur
+number is for the hardware list (step 3); no IMMEDIATE-specific change
+was made.
+
+### Work behind the execbuffer (work item C)
+
+Instructions between the return of the frame's `SYNCOBJ_WAIT` and the
+entry of its `EXECBUFFER2` ("pre", the CPU work the GPU waits for in a
+record-submit-wait loop) and from the return of the execbuffer to the
+next wait ("post", overlapped with the GPU), from callgrind with
+collection switched at the ioctls (`cgtoggle.so`, collection off inside
+every ioctl; (I(70) - I(20)) / 50):
+
+| case | pre / post, `nopresubmitreset,nolazyreset` (before) | `nopresubmitreset` | `nolazyreset` | default |
+|---|---|---|---|---|
+| draws 10 same | 35854 / 1038 | 35785 / 1068 | 35257 / 1654 | 35159 / 1684 |
+| fill 800 600 0 flat (bare clear) | 19327 / 910 | 19258 / 940 | 18724 / 1526 | 18663 / 1556 |
+| draws 1 same | 31351 / 1038 | 31300 / 1068 | 30764 / 1654 | 30684 / 1684 |
+| draws 1000 one | 31948 / 1038 | 31882 / 1068 | 31353 / 1654 | 31279 / 1684 |
+
+| # | change | switch (undo) |
+|---|---|---|
+| C1 | A ONE_TIME_SUBMIT primary (not SIMULTANEOUS_USE) gets the GPU-independent part of its next reset right after its submission's last execbuffer, while the GPU runs it (`g4vk_cmd_buffer_submitted`): the runtime's dynamic graphics state clear (about 2 KB of memset) and render-pass state reset, the driver's recording state (`cmd_buffer_reset_state`). The BOs stay until the reset (the kept first batch and state BOs are reused without a busy check, which needs the command buffer idle). A per-command-buffer lock is held from before the first execbuffer to the end of that work; every reset and the destruction take it (another thread may reset the command buffer once the GPU has finished, before vkQueueSubmit has returned) | `nopresubmitreset` (52) |
+
+C1 moves about 600 instructions per frame from before the execbuffer to
+after it (A3 another 60-100 plus one ioctl, below). What the "pre" part is
+made of after the round (bare clear, 18.7k): the recording 15.3k (the
+load-op clear draw 9.1k: unit state, bindings, viewport, CURBE, render
+context 0.4k; the runtime's render-pass begin/end 1.4k), `vkQueueSubmit`
+up to the ioctl 2.5k (the runtime's submit allocation and the driver's
+execbuffer building), `vkBeginCommandBuffer` 0.3k (was 0.9k). None of
+that depends on anything but the application's next calls: it cannot
+move behind the previous frame's execbuffer. Preparing the next batch
+(the render context) behind the execbuffer would need a second batch BO
+(the kept one is in flight until the wait) and its `GEM_BUSY`; the
+render context is 0.4k instructions: not done.
+
+### Remaining user CPU (work item D)
+
+* `vk_dynamic_graphics_state_copy` at the first pipeline bind (1.27k
+  instructions per frame) stays: the runtime copies field by field and
+  marks only changed fields; a whole-structure copy for a freshly reset
+  state would also copy the fields the pipeline does not set (the
+  pipeline's leftovers instead of the defaults), and the memo of
+  perf-frame2 measured no gain. Not changed.
+* Memsets: the dynamic-state clear (2 KB) now runs after the execbuffer
+  (C1). The render-pass state of `vk_common_CmdBeginRenderPass2` /
+  `CmdEndRenderPass2` (about 600 bytes each) is the runtime's; avoiding it
+  needs a runtime change or the driver's own render-pass layer: not done.
+
+### Wait and C3 (work item E)
+
+* Both drivers sleep in one `SYNCOBJ_WAIT` per frame. g4bench waits
+  with `vkWaitForFences` and then `vkResetFences` (one `SYNCOBJ_RESET` in
+  the serial part of the frame); `gldraws` calls `glFinish`, whose wait
+  is crocus's batch syncobj and needs no reset (crocus creates a new
+  syncobj after its execbuffer, overlapped). A3 removes that ioctl:
+  g4bench frames now have 2 ioctls (`EXECBUFFER2`, `SYNCOBJ_WAIT`).
+* hw-int17's split: the C3 effect is in the "request add to fence
+  signalled" segment (+0.018 ms for both drivers against no C3; the CPU
+  leaves C3 before the interrupt handler signals the fence); "fence
+  signalled to wait return" is 0.018 against 0.015. g4vk's frame does
+  not sleep longer than crocus's in a way the driver controls: the wait
+  begins 0.003 ms after the execbuffer (crocus: 0.015, its batch reset),
+  so the sleep is 0.012 ms longer, C1 and A3 shorten that.
+* A bounded spin before the blocking wait: the GPU part of these frames
+  is 0.11-0.13 ms (`draws 10`) and 0.6 ms (clear); a spin of tens of
+  microseconds ends before the GPU does and still sleeps, one of 0.13-0.6
+  ms busy-waits a core for most of the frame. The fence wait timeout of
+  `SYNCOBJ_WAIT` is jiffies-based (no short timed sleep to keep the CPU
+  out of C3). Not implemented: neither conservative nor effective for
+  the measured frames.
+
+### Host numbers
+
+No-op drm-shim (`INTEL_STUB_GPU_PLATFORM=g4x`), release-like
+debugoptimized build of the final tree (g4vk-146e19d45257), valgrind
+3.18 callgrind, slot ubopush2. Tools (git-ignored,
+`artifacts/perf-frame3/`): `cgtoggle.so` (collection between the return
+of `SYNCOBJ_WAIT` and the entry of `EXECBUFFER2`, or the reverse, off
+inside every ioctl), `ioctlcount.so` (ioctls by number, DRM and dma-buf),
+`hlpresent` (VK_EXT_headless_surface present loop: 2 frames in flight,
+ONE_TIME_SUBMIT clear of the acquired image, 800x600, fence wait and
+reset per frame), `fakeprime.so` (the shim has no PRIME export: memfd
+dma-bufs, dma-buf sync-file export/import and `SYNCOBJ_TRANSFER`
+emulated with the shim's own syncobj ioctls), `DRM_SHIM_SYNCOBJ=1`.
+Shim time is not a measure; instruction counts include the shim's ioctl
+emulation (about 17k instructions per ioctl) where marked.
+
+g4bench frames (per frame; "pre" and "post" as in work item C, ioctls
+excluded; `ioctls` from `ioctlcount.so`, (count(N2) - count(N1)) /
+(N2 - N1)):
+
+| case | `$OLD` pre / post | default pre / post | ioctls `$OLD` -> default |
+|---|---|---|---|
+| draws 10 same | 35854 / 1038 | 35159 / 1684 | 3 -> 2 |
+| draws 1 same | 31351 / 1038 | 30684 / 1684 | 3 -> 2 |
+| draws 1000 one | 31948 / 1038 | 31279 / 1684 | 3 -> 2 |
+| fill 800 600 0 flat | 19327 / 910 | 18663 / 1556 | 3 -> 2 |
+
+`$OLD` = `nowsicopy,nowsiimplicit,nopresubmitreset,nolazyreset` (the
+`$OLD` columns were measured as `nopresubmitreset,nolazyreset`: g4bench
+does not present, the WSI switches do not reach it). The
+default frame is `EXECBUFFER2` and `SYNCOBJ_WAIT`; `$OLD` adds
+`SYNCOBJ_RESET` (crocus under the same shim: `EXECBUFFER2`, `GEM_BUSY`
+2, `SET_DOMAIN` 4, `SYNCOBJ_CREATE`, `DESTROY`, `WAIT`; all but the wait
+after its execbuffer). Per change (each switch alone against default):
+C1 -626 / +616 instructions (draws 10 same; -595 / +616 for the clear),
+A3 -98 / +30 and one ioctl. Execbuffer contents are unchanged (same
+objects, relocations and batch length in every mode).
+
+Present loop (FIFO; IMMEDIATE gives the same counts on the headless
+surface), per presented frame:
+
+| mode (state) | ioctls | of which | instructions incl. shim |
+|---|---|---|---|
+| `nowsicopy,nowsiimplicit,nolazyreset` (before the round) | 13 | EXECBUFFER2 2, SYNCOBJ_CREATE 1, DESTROY 1, HANDLE_TO_FD 1, FD_TO_HANDLE 1, WAIT 2, RESET 3, DMABUF_EXPORT_SYNC_FILE 1, DMABUF_IMPORT_SYNC_FILE 1 | 216.3k |
+| `nowsicopy,nolazyreset` (A1) | 6 | EXECBUFFER2 2, WAIT 2, RESET 2 | 125.8k |
+| `nolazyreset` (A1, A2) | 7 | EXECBUFFER2 1, WAIT 2, RESET 3, TRANSFER 1 | 160.3k |
+| default (A1, A2, A3) | 4 | EXECBUFFER2 1, WAIT 2, TRANSFER 1 | 107.5k |
+| `nowsicopy` (A1, A3) | 4 | EXECBUFFER2 2, WAIT 2 | 90.7k |
+| `nowsiimplicit` (A2, A3) | 12 | EXECBUFFER2 1, CREATE, DESTROY, HANDLE_TO_FD, FD_TO_HANDLE, RESET, EXPORT, IMPORT 1 each, WAIT 2, TRANSFER 2 | 233.0k |
+| `nowsiimplicit,nolazyreset` (A2) | 15 | as above with RESET 4 | 285.7k |
+
+On the hardware the vkmark/vkcube frames of hw-int17 had about 18 ioctls
+(two acquire-side exports with vkmark's acquire fence, a `GEM_WAIT` of
+the UBO push); the same reductions apply there, the `GEM_WAIT` stays.
+A2 on the host: the trivial batch's execbuffer is a no-op in the shim
+while its replacement, `SYNCOBJ_TRANSFER`, is emulated by `fakeprime.so`
+with a wait and a signal, so the instruction count rises (125.8k ->
+160.3k, `nowsicopy` 90.7k against 107.5k with A3). What A2 removes is
+kernel and GPU work the shim does not model: the relocation of the
+trivial batch, a ring request with flush and interrupt, and a signal
+fence 0.04-0.10 ms behind the frame's (hw-int17 step 4). It stays the
+default on that measurement; whether it gains on the X200s is step 3 of
+the hardware list.
+
+Gates on g4vk-146e19d45257 (the four driver commits; each commit of the
+round built on its own, zero warnings in `vulkan_gen4` each:
+8129cca6339d, 46dfab547edf, 60253259e8d9, c5efab71ed0e, 146e19d45257):
+
+* `-Action mesa -Slot ubopush2 -Memory 4g -Jobs 2`: zero warnings in
+  `vulkan_gen4`.
+* simtest PASS 957 (none expected by the baseline, none outside it).
+* shim-gate PASS (same results per group as perf-frame2:
+  `api.smoke` Fail 6 and `draw.renderpass.simple_draw` Fail 4 are the
+  shim's no-op rendering, not compared).
+* g4val quick tier: CLEAN, 0 findings above WARN; A/B DATA 6 and A/N
+  DATA 5 in the same workloads as perf-frame2 (`copy-21`, `clear-17`,
+  `tex-3`-`5`, `shadowcube-0`: contents of GPU-written objects), glsl-2
+  UNSTABLE as before. `--debug-a $OLD` (mode A with the old behaviour):
+  CLEAN with the same DATA/UNSTABLE set, every command stream EQUAL: the
+  round changes no batch, state or relocation.
+
+### RAM
+
+`g4vk_bo.h`: the comment said the machine had 3.8 GiB; the X200s has
+8 GiB since 2026-11-28 (results before that date were measured with
+3.8 GiB). No heuristic or limit in the driver is derived from the RAM
+size at build time: the BO cache cap (16 MiB) and the kept-BO budget
+(16 MiB) are fixed constants sized by the 2 GiB GTT, and the memory heap
+is sized at run time (min of 3/4 of the GTT and 3/4 of the RAM from
+`intel_device_info` or `os_get_total_physical_memory`,
+`g4vk_physical_device_init_memory`; 1.5 GiB on the X200s with either RAM
+size).
+
+### Switches
+
+| switch (bit) | undoes | read |
+|---|---|---|
+| `nowsicopy` (50) | A2: the WSI's present submission is an execbuffer of the trivial batch; `VK_SYNC_WAIT_PENDING` through the runtime's sync-file spin | at device creation (copy_sync_payloads) and per wait |
+| `nowsiimplicit` (51) | A1: SYNC_FD stays in the WSI's semaphore export types (dma-buf semaphore, sync-file import at present and export at acquire) | at physical device creation |
+| `nopresubmitreset` (52) | C1: the whole reset at the next `vkBeginCommandBuffer` | at `vkBeginCommandBuffer` |
+| `nolazyreset` (53) | A3: every binary syncobj reset is a `SYNCOBJ_RESET` at once | per reset |
+
+`G4VK_DEBUG=nowsicopy,nowsiimplicit,nopresubmitreset,nolazyreset` is the
+driver before the round in every path the round touches (the command
+streams are equal anyway, g4val above).
+
+### Risks
+
+* A1 rests on i915's implicit sync of every written BO. A write that
+  reaches a swapchain image without `EXEC_OBJECT_WRITE` would let the X
+  server read it early (a torn or partly rendered frame). The invariant
+  is the one `I915_EXEC_NO_RELOC` already depends on; a CPU write of a
+  swapchain image would break it (none exists: no host-visible
+  swapchain memory, storage writes go through a GPU copy). Hardware
+  list step 4.
+* A1 (found in hw-int18's review, corrected by d63c775): implicit sync
+  covers only work that is in the kernel when the X server queues its
+  read. In DEFERRED submit mode a submission held back by a timeline
+  wait would let a present behind it reach the X server first;
+  `g4vk_QueuePresentKHR` now waits for the queue's deferred submissions
+  in that mode.
+* A1: an application that imports the image's dma-buf elsewhere is not
+  possible (WSI images are not exportable to the application), so the
+  missing acquire-side dma-buf fence only concerns the X server, which
+  implicit sync covers.
+* A2: the throttle fence of a present is signalled when the present's
+  wait semaphore signals, not after every earlier execbuffer of the
+  queue. A present without wait semaphores (invalid with work pending on
+  the image, but done by some applications that rely on queue order)
+  gets the throttle fence signalled at once; the X server still waits
+  for the image's write fence (A1), so the image is not shown early,
+  only the throttle is looser. Under `nowsiimplicit` the dma-buf
+  semaphore gets the same fence. Hardware list steps 4 and 5
+  (`wsi.xlib.*`).
+* A2: `VK_SYNC_WAIT_PENDING` returns at once only in IMMEDIATE submit
+  mode; a device with `timelineSemaphore` enabled is DEFERRED and keeps
+  the runtime's wait.
+* A3: a syncobj whose reset is deferred still holds its old (signalled)
+  fence in the kernel. Everything that reads it through this device
+  carries the reset out first; nothing outside can read it (shareable
+  and shared syncs are excluded; the X server never sees a syncobj
+  without explicit sync, which g4vk does not offer). A status query or
+  wait of a fence with a deferred reset can block while another thread
+  submits the last execbuffer of a submission that signals a deferred
+  sync (the lock). Until 10f35b9 (hw-int18's review) the lock was held
+  from the first execbuffer on, across the CPU jobs between segments,
+  including a `vkCmdWaitEvents` wait of up to 10 s for a host
+  `vkSetEvent`. Handles of 4096 and above are reset at once.
+* C1: a ONE_TIME_SUBMIT command buffer submitted again without a reset
+  (invalid usage) still executes its batches, which stay until the
+  reset; only its recording state (not used by a submission) is already
+  reset. A reset from another thread while the submission runs is
+  ordered by the command buffer's lock; a secondary or SIMULTANEOUS_USE
+  command buffer is not affected. `api.command_buffers.*` in the
+  hardware list.
+
+### Not improved, and why
+
+* The 15-19k instructions of recording before the execbuffer (bare
+  clear): the application's own calls; nothing of it can be done earlier.
+* `vk_dynamic_graphics_state_copy` at the first bind and the runtime's
+  render-pass memsets: runtime code (work item D).
+* The X11 IMMEDIATE frame (work item B): no driver configuration makes
+  it wait; A1 removes the acquire-fence wait on the X server's copy,
+  whether that moves blur from 91 is for the hardware.
+* The C3 wake-up (work item E): not addressable by a spin of defensible
+  length.
+
+### Hardware list (perf-frame3)
+
+Build: this branch's tree (release and debugoptimized), `X200_VK=gen4
+source ~/x200-mesa/x200-env.sh`, `DISPLAY=:0`, screen unblanked
+(xscreensaver off), crocus the same day. `OLD=nowsicopy,nowsiimplicit,nopresubmitreset,nolazyreset`.
+After every step: `/sys/class/drm/card0/error` clear and no `GPU HANG`
+in `dmesg`.
+
+1. **g4bench A/B**, normal idle policy and C3 blocked, 5 runs each,
+   default, `$OLD`, and each switch alone, against crocus `gldraws`:
+   `draws 10 same`, `draws 1 same`, `draws 1000 one`, `draws 1000 same`,
+   `fill 800 600 0 flat`, `fill 256 256 0 flat`. Expected direction:
+   `nopresubmitreset` and `nolazyreset` each give back a few µs in the
+   small cases (one `SYNCOBJ_RESET` and about 600 instructions before
+   the execbuffer); `strace -c -f -e trace=ioctl` of a 2000-frame run:
+   2 ioctls per frame in default against 3 with `nolazyreset`.
+2. **ftrace split** (as hw-int17 step 2) of `draws 10 same` and the bare
+   clear, default and `$OLD`: the "wait return to execbuffer" segment
+   should shrink; "fence signalled to wait return" and the C3 segment
+   are the reference for whether a spin is worth reconsidering.
+3. **Present path**: vkmark (blur, clear, gouraud) in IMMEDIATE, MAILBOX
+   and FIFO, default, `nowsiimplicit`, `nowsicopy` and `$OLD`, and
+   glmark2-es2 blur with swap interval 0 the same day; `strace -c -f`
+   or `G4VK_PERF` of 300 frames of `vkcube --present_mode 0` and of
+   vkmark blur IMMEDIATE: ioctls per presented frame (expected default
+   EXECBUFFER2 1, SYNCOBJ_WAIT 2, SYNCOBJ_TRANSFER 1 and no
+   `DMA_BUF_IOCTL_*`; `$OLD` 2 execbuffers and about 13-18). Quake3e
+   640x480 and 1440x900 timedemo, default and `$OLD`.
+4. **Tearing and black frames** (A1 changes what orders the X server's
+   read after the render; A2 what signals the throttle fence):
+   * vkcube in FIFO, MAILBOX and IMMEDIATE for 60 s each, default and
+     `nowsiimplicit`: watched, and screenshots every second
+     (`import -window root` of the vkcube window, or `xwd`); no black,
+     partly cleared or torn frame in FIFO/MAILBOX (IMMEDIATE may tear
+     by definition: `PRESENT_OPTION_ASYNC`).
+   * No frame shown before it is rendered. The check needs a frame whose
+     early read is visible: vkmark `-b blur` fullscreen at 1440x900 in
+     FIFO, MAILBOX and IMMEDIATE (about 11 ms of GPU time per frame,
+     load-op clear to the background colour first, so an image read
+     before its render finishes shows the plain clear colour or a
+     partly blurred image). Watch for flicker to the clear colour, and
+     take 200 root-window screenshots during each run (`xwd -root -silent
+     | convert xwd:- -format '%[fx:mean]\n' info:` per shot, or `import
+     -window root`): with A1 the per-shot mean must stay in the band of
+     the `nowsiimplicit` reference run (no shot at the clear colour's
+     mean, no black shot). Repeat with vkcube (FIFO and IMMEDIATE) and
+     with `G4VK_DEBUG=nowsicopy` (A1 alone), since A2 changes when the
+     throttle fence signals, not what the X server waits for.
+   * `glxgears` or a crocus client running next to vkcube (the X server's
+     own reads of both): no corruption in either.
+5. **CTS guard** (debugoptimized, `hw-group.sh`, fresh copy of the
+   baseline):
+   * `wsi.xlib.*` complete (A1, A2): every swapchain, present and acquire
+     case, including `wsi.xlib.swapchain.simulate_oom.*`,
+     `wsi.xlib.present_fence.*`, `wsi.xlib.maintenance1.*` where
+     supported;
+   * `synchronization.basic.*`, `synchronization.op.single_queue.*` @1/4,
+     `synchronization.signal_order.*`, `synchronization.cross_instance.*`,
+     `synchronization.internally_synchronized_objects.*` (A3: fences and
+     binary semaphores reset, waited, signalled, exported and imported);
+   * `api.external.fence.*` and `api.external.semaphore.*` complete (A3:
+     shareable syncs are reset at once; opaque-fd and sync-fd export of a
+     reset fence; A1: the application still sees SYNC_FD export);
+   * `api.fence*` and `api.object_management.*fence*`, `*semaphore*`;
+   * `api.command_buffers.*` complete (C1: ONE_TIME_SUBMIT reset after
+     submission, resets from other threads, pool resets, secondaries
+     untouched);
+   * `memory.pipeline_barrier.*` complete and `draw.*` @1/4 as a general
+     regression guard.
+
+### Review before the hardware run (hw-int18)
+
+An independent reading of the three changes against the code and the
+runtime (`third_party/mesa`, read only), before any measurement:
+
+* A1 (`nowsiimplicit`). Every GPU write of a swapchain image is a
+  relocation with the write flag, so its BO carries `EXEC_OBJECT_WRITE`
+  in the execbuffer that writes it (`execbuf_add_bo` ORs the flag in when
+  a BO is listed twice): render targets (`genX_draw_bindings.c`, the RT
+  SURFACE_STATE relocation), depth, the BLT destinations (`g4vk_rw`,
+  `genX_blt.c`: copies, clears and blits) and PIPE_CONTROL writes; resolves
+  and the load-op/RECTLIST clears go through the same RT and BLT paths.
+  g4val's rule K-08 checks the flag on every written object of every
+  captured stream. No code path passes `EXEC_OBJECT_ASYNC`. The CPU
+  writes through a map only into temporary BOs (vertex repack), query BOs,
+  BC-emulated images and the CPU compute job's staging BOs; a storage
+  image a compute shader writes is copied back by the GPU
+  (`g4vk_compute.c`, "Image shadows"), and swapchain memory is not
+  host-visible. The WSI blit path (prime / linear scanout copy) is not
+  taken on the same GPU. One hole: implicit sync covers only work that is
+  in the kernel when the X server queues its read. In IMMEDIATE submit
+  mode (no `timelineSemaphore`) every `vkQueueSubmit` has made its
+  execbuffers when it returns. A device with `timelineSemaphore` enabled
+  (the CTS default device, mpv/libplacebo) is DEFERRED: a submission
+  that waits for a timeline value not yet signalled stays in the
+  runtime's queue, and a present behind it reached the X server before
+  the image's writer had attached its fence, without wait semaphores in
+  the default, with or without them under `nowsicopy` (the WSI's own
+  submission is then deferred as well). The dma-buf semaphore path
+  blocked there, in the sync-file export of the semaphore signalled
+  behind the queue's earlier work. Fixed (d63c775): `g4vk_QueuePresentKHR`
+  waits until the queue has handed every earlier submission to the
+  kernel (the loop of `vk_queue_drain`; `vk_queue_flush` broadcasts the
+  condition), in DEFERRED mode and only without `nowsiimplicit`.
+* A2 (`nowsicopy`). With wait semaphores the present's signals get the
+  waited semaphore's fence (`SYNCOBJ_TRANSFER`), which is what the X11
+  WSI's MAILBOX fence wait and the throttle need. A present without wait
+  semaphores after rendering on the same queue: the specification orders
+  the presentation engine's read after the rendering only through a
+  semaphore (submission order alone is no execution dependency), so the
+  application relies on the driver. The throttle fence is then signalled
+  on the CPU at once (the trivial batch signalled it behind the queue's
+  earlier work); it gates only the WSI's reuse of the image and the
+  MAILBOX fence wait, and every later write of the image is ordered behind
+  the X server's read by implicit sync. The X server's read itself waits
+  for the image's write fence, which is attached in IMMEDIATE mode before
+  `vkQueueSubmit` returns and in DEFERRED mode before the present returns
+  from d63c775 on. So implicit sync covers it; kept on. The
+  `VK_SYNC_WAIT_PENDING` short cut applies to IMMEDIATE mode only, where
+  every signal operation has its fence when its call returns; DEFERRED
+  keeps the runtime's wait.
+* A3 (`nolazyreset`). `vkResetFences` followed by `vkGetFenceStatus` or
+  `vkWaitForFences`: both reach `wait_many`, which carries the reset out
+  first, so the fence reads unsignalled at once. Export and import:
+  shareable and shared syncs (every fence created with export info, every
+  imported payload) are reset at once; `export_*` carries a deferred reset
+  out, `import_*` and `init` drop the bit (a reused handle number cannot
+  inherit one). A reset fence racing a `vkQueueSubmit` that signals it
+  from another thread is invalid usage (the fence is externally
+  synchronised in the submit). One liveness hole: the submission took the
+  lock before its first execbuffer and held it across every earlier
+  segment's CPU jobs and GEM waits; a CPU job can run for long (a compute
+  dispatch) or wait up to 10 s for a `vkSetEvent` from another thread, and
+  that thread blocked on the lock in a status query or wait of any other
+  fence whose reset was deferred: a legal program (host-set event after
+  submission, outside a render pass) stalled for 10 s and lost the
+  device. Fixed (10f35b9): the claim is made for the last execbuffer
+  only, after its segment's CPU jobs and UBO pushes.
+
+### Verification on the X200s (hw-int18, 2026-11-28)
+
+Same boot as hw-int17 (up since 10:41, 8 GiB, kernel 6.8.12-x200s-slim,
+`GPU HANG` count 0 at the start and after every step, error state
+clear). Tree: this branch with the two review fixes (d63c775, 10f35b9),
+driver hash g4vk-8990566de823. Both build types built in slot `hw`, zero
+warnings in `vulkan_gen4` (66 objects each), `simtest -Slot hw` PASS
+(957). Release (library sha256 1694864ad26c) as `current` for the
+session; debugoptimized (20862526d26f) through a private prefix for the
+CTS guard; `ref` = the 1.0 build g4vk-9b82019f6a01 release (b81aaf87da7e)
+and the round as delivered (g4vk-146e19d45257 release, a4f0cf0269d2,
+`unfix` below) and hw-int17's g4vk-0e2a01fb2c68 release (df255d555770)
+through private prefixes. The library of every mode was checked
+(`LD_DEBUG=libs`, `/proc/<pid>/maps`). X: Xorg modesetting with glamor
+(crocus), openbox, no compositor. `OLD` =
+`nowsicopy,nowsiimplicit,nopresubmitreset,nolazyreset`. Laptop time
+about 75 minutes; `current` is the 1.0 build again afterwards.
+
+#### First contact
+
+One process per step, watchdog sysctls, screen kept unblanked:
+`cleartest` (the 14 cases of hw-int17) in default, debugoptimized and
+`OLD`: 0 texels off the model, dumps byte-identical to `ref`'s; vkcube
+600 frames in FIFO, MAILBOX and IMMEDIATE rc 0; vkmark every scene in its
+default mode (MAILBOX) score 617; g4bench `fill` 800x600 and 256x256,
+blur, 3-layer tex, `draws 1|10 same`, `draws 1000 same|pc|ubo|tex|one`,
+`toggle all` and `G4B_DEPTH=1` fill and `draws 10`: 42 of 42 images of
+default, debugoptimized and `OLD` identical to `ref`'s, `toggle all` on
+the debugoptimized build without an assertion or error line; Quake3e
+timedemo 640x480 267.4 fps and 60 s of normal demo playback rc 0, no
+driver message; mpv (the hw-int12 720p clip; a DEFERRED-mode device,
+hw-int16) 434 frames, 0 dropped.
+
+#### Wrong frames (hardware list step 4)
+
+`driver/tools/presentcheck` (new): frame N is a load-op clear to a poison
+colour followed by one full-window triangle whose pixel shader loops
+over math-unit work and writes a colour encoding N; a second X client
+reads the window back with `GetImage` as fast as it can and checks that
+every grab shows one valid frame on every row (IMMEDIATE: two frames
+one apart split at one row allowed) and never one older than a frame
+seen before. 640x480 windowed (copy path, 13 ms of GPU per frame) and
+1440x900 fullscreen (override-redirect, flip-capable), 12 s per run, 9 s
+of grabs (220-3270 grabs per run, 292-697 frames advanced):
+
+| runs | modes | result |
+|---|---|---|
+| IMMEDIATE, MAILBOX, FIFO x windowed, fullscreen | default, `nowsiimplicit`, `nowsicopy` (18 runs) | 0 bad, 0 older, 0 torn grabs |
+| the same without wait semaphores (`-n`) | default, `nowsicopy` (12 runs) | 0 / 0 / 0 |
+| DEFERRED mode (`timelineSemaphore` enabled), every render waits for a timeline value another thread signals 2 ms or 30 ms later, with and without wait semaphores, FIFO and IMMEDIATE | default, `nowsicopy`, `unfix` (24 runs) | 0 / 0 / 0 |
+| next to glxgears (crocus, 46-47 fps), FIFO, IMMEDIATE, MAILBOX | default | 0 / 0 / 0; glxgears window mean 0.0809-0.0811 in 5 shots |
+
+The `xwd`-brightness method of the list (root window, 100 shots per
+run): vkmark blur fullscreen in FIFO, MAILBOX and IMMEDIATE under
+default, `nowsiimplicit` and `nowsicopy`, every one of the 900 shots at
+mean 0.927991 (the blurred image; no shot at the clear colour, no black
+shot); vkcube 60 shots per run, FIFO and IMMEDIATE: default 0.2366-0.2377,
+`nowsiimplicit` FIFO the same, `nowsiimplicit` IMMEDIATE one shot at
+0.1919 (shot 12, mid-run; the pre-round path, not seen in presentcheck's
+`nowsiimplicit` runs). No hang. The DEFERRED-mode hole of the review was
+not reproduced by the delivered build either (`unfix`, 30 ms signal
+delay): the fix rests on the code reading and restores what the dma-buf
+semaphore path did; it costs nothing measured (the `-t -w` runs give the
+same rate in every build, 32.5-33.2 fps, set by the signalling thread).
+
+#### g4bench A/B (hardware list step 1)
+
+ms per frame, mean of the run, median of 5 interleaved runs (1000 frames
+for `draws 1`/`draws 10`, 100 for the 1000-draw cases, blur and 3-layer
+tex, 300 for the clears), `G4B_SETS=2`, counters off, release build.
+"Normal" is the default idle policy, "no C3" holds `/dev/cpu_dma_latency`
+at 0. The WSI switches do not reach g4bench (no present). crocus =
+`gldraws`, the distribution's crocus, same day (`pc` and `ubo` against
+`uni`: a `glUniform4f` per draw).
+
+| case | default | `OLD` | `nopresubmitreset` | `nolazyreset` | `ref` (1.0) | crocus |
+|---|---|---|---|---|---|---|
+| draws 10 same, normal | 0.210 | 0.214 | 0.211 | 0.212 | 0.215 | 0.175 |
+| draws 10 same, no C3 | 0.160 | 0.164 | 0.161 | 0.162 | 0.165 | 0.154 |
+| draws 1 same, normal | 0.206 | 0.211 | 0.208 | 0.210 | 0.213 | 0.179 |
+| draws 1 same, no C3 | 0.158 | 0.161 | 0.165 | 0.161 | 0.163 | 0.151 |
+| draws 1000 one, normal / no C3 | 0.273 / 0.245 | 0.278 / 0.250 | 0.273 / 0.247 | 0.274 / 0.250 | 0.278 / 0.251 | 0.274 / 0.248 |
+| draws 1000 same, normal / no C3 | 0.394 / 0.363 | 0.394 / 0.367 | 0.393 / 0.361 | 0.395 / 0.361 | 0.395 / 0.362 | 0.454 / 0.433 |
+| draws 1000 pc, normal / no C3 | 1.282 / 1.238 | 1.279 / 1.243 | 1.271 / 1.226 | 1.280 / 1.250 | 1.242 / 1.197 | 1.884 / 1.845 (`uni`) |
+| draws 1000 ubo, normal / no C3 | 1.309 / 1.262 | 1.308 / 1.263 | 1.306 / 1.263 | 1.301 / 1.264 | 1.278 / 1.238 | 1.884 / 1.845 (`uni`) |
+| draws 1000 tex, normal / no C3 | 1.583 / 1.558 | 1.611 / 1.557 | 1.598 / 1.561 | 1.607 / 1.560 | 1.553 / 1.520 | 2.328 / 2.243 |
+| fill 800 600 0 flat (bare clear), normal | 0.701 | 0.707 | 0.703 | 0.705 | 0.711 | 0.683 |
+| fill 800 600 0 flat, no C3 | 0.674 | 0.682 | 0.676 | 0.679 | 0.685 | 0.660 |
+| fill 256 256 0 flat, normal / no C3 | 0.177 / 0.159 | 0.183 / 0.161 | 0.180 / 0.160 | 0.183 / 0.159 | 0.186 / 0.164 | 0.161 / 0.144 |
+| fill 800 600 3 tex, normal / no C3 | 5.304 / 5.248 | 5.319 / 5.274 | 5.320 / 5.268 | 5.317 / 5.269 | 5.330 / 5.275 | 5.530 / 5.475 |
+| fill 800 600 1 blur, normal / no C3 | 12.644 / 12.588 | 12.650 / 12.593 | 12.644 / 12.596 | 12.646 / 12.595 | 12.653 / 12.607 | - |
+| `G4B_DEPTH=1` draws 10 same, normal / no C3 | 0.214 / 0.166 | 0.219 / 0.167 | 0.215 / 0.166 | 0.217 / 0.166 | 0.220 / 0.169 | - |
+| `G4B_DEPTH=1` fill 800 600 0 flat, normal / no C3 | 0.707 / 0.681 | 0.715 / 0.689 | 0.708 / 0.684 | 0.713 / 0.686 | 0.717 / 0.692 | - |
+
+Run spreads (normal policy, the five runs): draws 10 same default
+0.207-0.212, `OLD` 0.213-0.214, `ref` 0.213-0.216, crocus 0.175-0.176;
+draws 1 same default 0.206-0.208, `OLD` 0.210-0.213, crocus 0.171-0.185;
+bare clear default 0.701-0.703, `OLD` 0.704-0.708, `ref` 0.709-0.712,
+crocus 0.681-0.685; 256x256 clear default 0.176-0.178, `OLD`
+0.181-0.184, crocus 0.159-0.167; draws 1000 one default 0.270-0.274,
+crocus 0.273-0.275.
+
+* The round gains 0.004-0.008 ms per frame in every case with few draws
+  under both policies (draws 10 same 0.214 -> 0.210 and 0.164 -> 0.160,
+  bare clear 0.707 -> 0.701 and 0.682 -> 0.674, 256x256 clear 0.183 ->
+  0.177, `draws 1000 one` 0.278 -> 0.273); default's and `OLD`'s run
+  values do not overlap in those cases. Each switch alone gives back
+  part of it: `nolazyreset` 0.002-0.006 (the `SYNCOBJ_RESET`, ftrace
+  below), `nopresubmitreset` 0.001-0.003; the two add up.
+* Against the 1.0 build (`ref`), today: draws 10 same -0.005, bare clear
+  -0.010, 256x256 clear -0.009 ms (rounds 2 and 3).
+* `draws 1000 pc|ubo|tex` are 2-3 % slower than `ref` in default and in
+  `OLD` alike (the recording part: pc 0.621 against 0.572 ms): not this
+  round; see the perf-frame2 switches below.
+
+#### ftrace split (step 2)
+
+`sys_enter/exit_ioctl`, `i915_request_add`, `dma_fence_signaled`; 300
+frames, median of the last 250, ms:
+
+| segment | default 10 same | `OLD` 10 same | `ref` 10 same | crocus 10 same | default clear | `OLD` clear | `ref` clear | crocus clear |
+|---|---|---|---|---|---|---|---|---|
+| frame period, normal | 0.202 | 0.206 | 0.207 | 0.178 | 0.707 | 0.709 | 0.716 | 0.689 |
+| user CPU: wait return to execbuffer | 0.033 | 0.036 | 0.036 | 0.028 | 0.043 | 0.051 | 0.052 | 0.030 |
+| execbuffer entry to `i915_request_add` | 0.015 | 0.015 | 0.015 | 0.016 | 0.026 | 0.026 | 0.026 | 0.027 |
+| `i915_request_add` to fence signalled (GPU) | 0.128 | 0.129 | 0.130 | 0.125 | 0.604 | 0.604 | 0.607 | 0.601 |
+| fence signalled to wait return | 0.018 | 0.018 | 0.018 | 0.010 | 0.023 | 0.023 | 0.023 | 0.023 |
+| work after the execbuffer, before the wait | 0.004 | 0.003 | 0.003 | 0.015 | 0.007 | 0.005 | 0.004 | 0.031 |
+| frame period, no C3 | 0.164 | 0.167 | 0.170 | 0.159 | 0.683 | 0.691 | 0.694 | 0.669 |
+| user CPU, no C3 | 0.031 | 0.035 | 0.034 | 0.026 | 0.039 | 0.047 | 0.047 | 0.027 |
+| GPU, no C3 | 0.110 | 0.110 | 0.113 | 0.108 | 0.601 | 0.601 | 0.604 | 0.597 |
+| fence signalled to wait return, no C3 | 0.008 | 0.008 | 0.009 | 0.008 | 0.016 | 0.016 | 0.016 | 0.017 |
+
+ioctls per frame (same traces): default `EXECBUFFER2` 1 and
+`SYNCOBJ_WAIT` 1; `OLD` and `ref` add `SYNCOBJ_RESET` 0.99 (0.003-0.004
+ms); crocus `EXECBUFFER2` 1, `SYNCOBJ_WAIT` 1, `SYNCOBJ_CREATE` and
+`DESTROY` 1 each, `GEM_BUSY` 2, `SET_DOMAIN` 4.
+
+* The round shows where expected: the CPU part before the execbuffer
+  shrinks by 0.003 ms in `draws 10 same` and by 0.008 ms in the bare clear
+  (0.051 -> 0.043; the deferred reset and the reset after submission),
+  and 0.001-0.003 ms moves behind the execbuffer. GPU and kernel submit
+  are unchanged.
+* What is left against crocus, `draws 10 same`, normal policy (traced
+  0.024 ms): user CPU +0.005, GPU +0.003, wake-up after the fence +0.008
+  (0.018 against 0.010), and crocus overlaps 0.015 ms of its work with the
+  GPU where g4vk does 0.004. Without C3 the wake-up is equal (0.008) and
+  the gap is 0.005 ms: user CPU +0.005, GPU +0.002, overlap -0.011.
+* Bare clear (traced 0.018 ms behind): GPU level (0.604 / 0.601) and
+  kernel submit level; user CPU before the execbuffer 0.043 against
+  0.030, and crocus does another 0.031 ms after its execbuffer while the
+  GPU clears (g4vk 0.007). The total CPU per frame is about equal (g4vk
+  0.050, crocus 0.061); g4bench records the next frame only after the
+  wait, so g4vk's recording (about 0.035 ms of the 0.043) is serial with
+  the GPU. A spin before the wait is still not indicated: the wake-up
+  segment is level in the clear and 0.008 ms in `draws 10` only at the
+  normal policy, where a spin of that length would have to busy-wait the
+  whole 0.13 ms GPU part.
+
+#### vkmark against glmark2-es2 (step 3)
+
+800x600 window both (vkmark's and glmark2's default size), 3 s per scene,
+5 runs, median fps (run spread in brackets where it is more than 1).
+glmark2-es2 on the distribution's crocus sets swap interval 0 itself: on
+DRI3 that is an asynchronous present of every frame, X copies each one,
+the counterpart of IMMEDIATE (hw-int17: the same fps with and without
+`vblank_mode=0`). vkmark's default is MAILBOX: the WSI replaces queued
+images and the X server copies at most one per refresh (50 Hz), so its
+fps is not like for like with glmark2 and is information only.
+
+| vkmark scene | MAILBOX (vkmark default) | IMMEDIATE | glmark2-es2 scene | crocus | ahead (IMMEDIATE against crocus) |
+|---|---|---|---|---|---|
+| vertex device-local=true / false | 763 / 765 | 364 / 364 | build use-vbo=false / true | 318 / 319 | g4vk +14 % |
+| texture anisotropy=0 / 16 | 727 (726-731) / 698 | 356 / 348 | texture nearest / linear | 322 / 320 | g4vk +9-11 % |
+| shading gouraud | 501 | 296 | shading gouraud | 262 (260-263) | g4vk +13 % |
+| shading blinn-phong-inf | 386 | 255 | shading blinn-phong-inf | 233 | g4vk +9 % |
+| shading phong | 283 | 208 | shading phong | 195 | g4vk +7 % |
+| shading cel | 265 | 199 | shading cel | 187 | g4vk +6 % |
+| effect2d edge | 271 | 202 | effect2d 3x3 laplace | 171 | g4vk +18 % |
+| effect2d blur | 99 | 92 | effect2d 5x3 box | 95 | crocus +3 % |
+| desktop | 355 | 241 | desktop (blur / shadow, 4 windows) | 82 / 157 | - (different scenes) |
+| cube | 1310 | 446 | - | - | - |
+| clear | 1588 | 472 | - | - | - |
+| score | 616 | 295 | - | - | - |
+
+Present path A/B, blur and clear (4 s each), 3 runs interleaved, median
+fps (all runs within 1 fps unless shown):
+
+| mode | blur IMMEDIATE | clear IMMEDIATE | blur MAILBOX | clear MAILBOX |
+|---|---|---|---|---|
+| default | 92 | 473 (472-473) | 99 | 1588 (1586-1588) |
+| `OLD` | 92 | 470 (469-470) | 99 | 1560 (1559-1561) |
+| `nowsicopy` | 92 | 469 (469-471) | 99 | 1560 (1560-1561) |
+| `nowsiimplicit` | 92 | 472 | 99 | 1588 |
+| `nolazyreset` | 92 | 472 | 99 | 1588 |
+| `nopresubmitreset` | 92 | 473 | 99 | 1588 (1587-1588) |
+| default, no C3 / `OLD`, no C3 | 92 / 92 | 472 / 470 | 99 / 98 | 1588 / 1560 |
+| FIFO default / `OLD` (1 run) | 50 / 50 | 49 / 49 | - | - |
+| glmark2-es2 blur (5 runs) | 94-95 | - | - | - |
+
+* `nowsicopy` (A2) is the whole gain of the round in vkmark: clear 1560
+  -> 1588 fps in MAILBOX (+1.8 %, 0.641 -> 0.630 ms per frame) and 469-470
+  -> 472-473 in IMMEDIATE (+0.6 %); the run values do not overlap. It
+  removes the trivial batch's ring request behind every frame.
+* `nowsiimplicit` (A1), `nolazyreset` (A3) and `nopresubmitreset` (C1)
+  do not move vkmark beyond 1 fps in any scene or mode.
+* Blur stays 92 in IMMEDIATE in every mode (crocus 94-95): the X11
+  IMMEDIATE path, as hw-int17 found; MAILBOX gives 99. Not changed by
+  any switch of this round.
+
+#### Quake3e
+
+Timedemo `bench1` (OpenArena 0.8.8, the hw-app1/hw-int13 method:
+`q3-run.sh`, windowed, `com_maxfps 1000`, `r_swapInterval 0`; library
+and `G4VK_DEBUG` checked per run in `/proc`), against the same engine's
+OpenGL renderer (`quake3e-gl`) on the distribution's crocus, same day:
+
+| configuration | default | `OLD` | crocus | ahead |
+|---|---|---|---|---|
+| 640x480 (3 runs) | 267.3, 267.9, 267.4 | 266.8, 266.6, 267.2 | 201.0, 201.0, 200.6 | g4vk +33 % |
+| 1440x900 (2 runs) | 74.6, 74.7 | - | 55.7, 55.6 | g4vk +34 % |
+
+The round gives 0.3 % at 640x480 (no run of default below one of
+`OLD`); no driver message.
+
+#### The present path (step 3)
+
+ioctls per frame, `strace -f` (vkmark: frames = fps x 5 s; vkcube 300
+frames; g4bench (2000 - 200 frames) / 1800):
+
+| per frame | default | `OLD` | `nowsicopy` | `nowsiimplicit` | `nolazyreset` | crocus |
+|---|---|---|---|---|---|---|
+| g4bench / gldraws `draws 10 same` | 2.0 (`EXECBUFFER2`, `SYNCOBJ_WAIT`) | 3.0 | - | - | 3.0 | 10.0 |
+| vkmark blur IMMEDIATE / glmark2-es2 blur | 4.1: `EXECBUFFER2` 1.02, `SYNCOBJ_WAIT` 1.02, `GEM_WAIT` 1.00, `SYNCOBJ_TRANSFER` 1.00 | 18.3 | 4.2 (`EXECBUFFER2` 2.04, no transfer) | 17.1 | 7.1 (`SYNCOBJ_RESET` 3) | 10.2: `EXECBUFFER2` 1, `SYNCOBJ_CREATE`, `DESTROY`, `WAIT` 1 each, `GEM_BUSY` 2, 4 domain/madvise |
+| vkcube IMMEDIATE | 5.1 (`SYNCOBJ_WAIT` 2) | 14.1 | 5.1 | 13.1 | 8.1 | - |
+
+The hardware list's expectation holds: one execbuffer, one transfer, no
+`DMA_BUF_IOCTL_*` per presented frame in default; X requests are one
+`writev` per frame (1.09-1.14) in every mode. A1 removes 9-13 ioctls per
+frame (sync-file export and import, two syncobjs created and destroyed,
+the dma-buf semaphore's transfer and reset), A2 the second execbuffer,
+A3 three resets.
+
+#### CTS guard (step 5)
+
+Debugoptimized build (assertions on) through its prefix, `hw-group.sh`
+with a fresh copy of the 326-entry `driver/ci/g4vk-gm45-fails.txt`; the
+submit mode per group from uprobes on the runtime (hw-int16 method:
+`vk_queue_flush` is reached only in DEFERRED mode) and on
+`g4vk_QueuePresentKHR`:
+
+| group | Pass | Skip | submit mode (flushes / submits) | reached by |
+|---|---|---|---|---|
+| `wsi.xlib.*` (complete) | 50 | 3979 | IMMEDIATE (0 / 10921; 7321 presents) | A1, A2, A3, d63c775 |
+| `api.external.fence.*` (complete) | 4 | 87 | no submissions | A3 |
+| `api.external.semaphore.*` (complete) | 8 | 100 | no submissions | A3 |
+| `api.object_management.*(fence\|semaphore\|event)*` | 36 | 4 | no submissions | A3 |
+| `api.command_buffers.*` (complete) | 52 | 79 | DEFERRED (1432 / 713) | C1, A3, 10f35b9 |
+| `synchronization.*` @1/4 | 558 | 15713 | DEFERRED (4131 / 1840) | A3, 10f35b9 |
+| `synchronization.*timeline*` @1/2 | 157 | 13395 | DEFERRED (6109 / 2770) | A3 (timeline points are binary syncobjs) |
+| `memory.pipeline_barrier.*` (complete) | 104 | 80 | DEFERRED (14466 / 4059) | C1, A3 |
+| `draw.*` @1/4 | 239 | 7088 | DEFERRED (3404 / 1631) | general |
+| g4bench `run-toggle.sh`, default and `checkdirty` | 54 of 54 images same in each | | IMMEDIATE | C1 |
+| g4bench `run-bindcache.sh`, default and `checkdirty` | 16 of 16 same in each | | IMMEDIATE | C1 |
+
+0 unexpected results (no `failures.csv` line), rc 0 in every group, no
+hang, error state clear; baseline unchanged (326 entries). The CTS
+default device enables `timelineSemaphore` (DEFERRED), the WSI group
+creates its own device without it (IMMEDIATE). So the fence and
+semaphore changes are exercised in DEFERRED mode by the CTS and in
+IMMEDIATE mode by `wsi.xlib` and every application above (g4bench resets
+and waits a fence per frame; vkmark, vkcube, Quake3e, presentcheck); the
+WSI changes in IMMEDIATE mode by `wsi.xlib` and the applications, and in
+DEFERRED mode by presentcheck `-t` (24 runs above) and mpv (first
+contact; libplacebo's device is DEFERRED, hw-int16's uprobes). The external fence and semaphore groups are mostly
+NotSupported on g4vk (few handle types): their coverage of A3's
+export/import paths is thin.
+
+#### Present cost per frame and vkcube
+
+vkcube, 2000 frames, wall-clock fps including start-up, median of 5
+interleaved runs (spread in brackets), and the CPU time (user + system
+of the process, start-up included) per presented frame, 3 runs:
+
+| mode | vkcube IMMEDIATE | vkcube MAILBOX | CPU per frame: vkmark clear MAILBOX | vkmark clear IMMEDIATE | vkcube IMMEDIATE |
+|---|---|---|---|---|---|
+| default | 447.8 (446.1-452.1) | 682.4 (680.1-684.7) | 0.182-0.183 ms | 0.261 ms | 0.300-0.310 ms |
+| `OLD` | 446.7 (444.7-448.8) | 675.1 (671.7-678.1) | 0.248-0.249 | 0.380-0.385 | 0.385-0.390 |
+| `nowsicopy` | 447.8 (444.5-448.1) | 675.9 (674.0-679.5) | 0.199 | 0.283-0.294 | 0.330 |
+| `nowsiimplicit` | 448.4 (446.8-450.0) | 682.3 (679.2-684.7) | 0.220-0.224 | 0.345-0.346 | 0.360-0.365 |
+| `nolazyreset` | 448.7 (446.5-449.8) | 683.5 (680.5-686.2) | - | - | - |
+| `nopresubmitreset` | 449.4 (445.7-451.7) | 681.5 (677.9-686.0) | - | - | - |
+| `ref` (1.0) | 447.5 (445.1-448.8) | 675.9 (672.6-681.5) | - | - | - |
+
+vkcube in IMMEDIATE is bound by the X server's copy of every frame
+(level in every mode). A2 gives MAILBOX vkcube 1 % (as vkmark clear
+1.8 %). A1 does not move a frame rate here or in vkmark, but it removes
+17-25 % of the CPU time per presented frame (vkmark clear MAILBOX 0.220
+-> 0.182 ms, IMMEDIATE 0.346 -> 0.261, vkcube 0.36 -> 0.30): CPU the
+application gets back and that a CPU-bound frame would gain. The
+round as a whole takes 27-32 % less CPU per presented frame (`OLD`
+0.248 -> 0.182 ms in MAILBOX, 0.383 -> 0.261 ms in IMMEDIATE).
+
+#### A cost found on the side: `draws 1000 pc|ubo|tex`
+
+These cases are 2-4 % slower than the 1.0 build in default and in `OLD`
+alike. The perf-frame2 switches do not explain it (`norectclear`,
+`noflushtrim`, `nostateraw`: pc 1.288-1.318, ubo 1.298-1.307, tex
+1.595-1.603 against default 1.292 / 1.298 / 1.596 and `ref` 1.239 /
+1.281 / 1.560). The installed builds side by side, `draws 1000 pc`, 5
+runs: this tree 1.267-1.277 (one run 1.409), perf-frame3 as delivered
+(`unfix`) 1.248-1.278, hw-int17's perf-frame2 build 1.204-1.223, the 1.0
+build 1.239-1.251; the difference is in the recording (0.533-0.555 ms
+for perf-frame2, 0.586-0.614 for perf-frame3). So round 3 costs about
+0.04-0.05 ms per 1000 push-constant draws, and none of its switches
+removes it: code that is not behind a switch, or code placement in the
+release library (the record path is sensitive to it by about 5 %, hw-int14
+"draws 1000 tex: code placement"; the instruction count and the L1
+instruction-cache misses under `perf stat` would tell the two apart,
+not measured). Open; it needs a build per commit of the round. g4vk
+stays 31-32 % ahead of crocus in these cases.
+
+#### Defaults
+
+All four changes stay on, and the two corrections are kept:
+
+* A2 (`nowsicopy`): +1.8 % vkmark clear MAILBOX, +0.6 % IMMEDIATE, +1 %
+  vkcube MAILBOX (runs do not overlap), 8-11 % less CPU per presented
+  frame; no wrong frame in 30 presentcheck runs of it alone; the review
+  found no ordering hole beyond d63c775's.
+* A1 (`nowsiimplicit`): 17-25 % less CPU per presented frame, 9-13 fewer
+  ioctls; no frame rate moves; no wrong frame in any presentcheck run;
+  correct with d63c775 (reviewed above; `wsi.xlib.*` complete clean).
+* A3 (`nolazyreset`): 0.002-0.006 ms per small frame, one ioctl per
+  frame; CTS clean in DEFERRED and the applications in IMMEDIATE mode;
+  correct with 10f35b9.
+* C1 (`nopresubmitreset`): 0.001-0.003 ms per small frame (the median
+  is lower in 11 of 12 small-frame cells, at the edge of the run
+  spread); `api.command_buffers.*` and the image compares clean.
+
+No hang and no wrong image in the session. Baseline unchanged.
+
+#### Who is ahead (hw-int18, release builds, crocus the same day)
+
+g4vk = this tree's release build with its defaults; crocus = the
+distribution's crocus (Mesa 23.2.1; GL_RENDERER Mobile Intel GM45 in
+Quake3e's log). The deciding column
+is the normal idle policy (what users have); "no C3" (deep idle states
+blocked through `/dev/cpu_dma_latency`) is information. "Level" means
+the medians are within the run spread of each other.
+
+| benchmark | like for like | g4vk, normal (spread) | crocus, normal (spread) | g4vk / crocus, no C3 | ahead |
+|---|---|---|---|---|---|
+| draws 10 same (ms) | offscreen 256x256, one wait per frame (fence / `glFinish`) | 0.210 (0.207-0.212) | 0.175 (0.175-0.176) | 0.160 / 0.154 | crocus (0.035; no C3 0.006) |
+| draws 1 same (ms) | as above | 0.206 (0.206-0.208) | 0.179 (0.171-0.185) | 0.158 / 0.151 | crocus (0.027; no C3 0.007) |
+| draws 1000 one (ms) | one draw of 1000 triangles | 0.273 (0.270-0.274) | 0.274 (0.273-0.275) | 0.245 / 0.248 | level |
+| draws 1000 same (ms) | 1000 draws, no state change | 0.394 (0.388-0.397) | 0.454 (0.453-0.458) | 0.363 / 0.433 | g4vk (13 %) |
+| draws 1000 pc (ms) | push constant per draw against `glUniform4f` per draw | 1.282 (1.269-1.303) | 1.884 (1.881-1.894) | 1.238 / 1.845 | g4vk (32 %) |
+| draws 1000 ubo (ms) | dynamic UBO offset per draw against `glUniform4f` | 1.309 (1.300-1.318) | 1.884 | 1.262 / 1.845 | g4vk (31 %) |
+| draws 1000 tex (ms) | two textures alternated | 1.583 (1.575-1.614) | 2.328 (2.316-2.359) | 1.558 / 2.243 | g4vk (32 %) |
+| bare clear 800x600 (ms) | load-op clear / `glClear`, one wait per frame | 0.701 (0.701-0.703) | 0.683 (0.681-0.685) | 0.674 / 0.660 | crocus (0.018; no C3 0.014) |
+| bare clear 256x256 (ms) | as above | 0.177 (0.176-0.178) | 0.161 (0.159-0.167) | 0.159 / 0.144 | crocus (0.016; no C3 0.015) |
+| fill 800x600, 3 textured layers (ms) | 3 full-screen textured quads | 5.304 | 5.530 (5.516-5.536) | 5.248 / 5.475 | g4vk (4 %) |
+| vkmark vertex / glmark2 build (fps) | IMMEDIATE against swap interval 0, 800x600 | 364 | 318-319 | - | g4vk (14 %) |
+| vkmark texture / glmark2 texture | as above | 348-356 | 320-322 | - | g4vk (9-11 %, aniso 16 against linear 9 %) |
+| vkmark shading gouraud, blinn-phong-inf, phong, cel / glmark2 shading | as above | 296, 255, 208, 199 | 262, 233, 195, 187 | - | g4vk (6-13 %) |
+| vkmark effect2d edge / glmark2 3x3 laplace | as above | 202 | 171 | - | g4vk (18 %) |
+| vkmark effect2d blur / glmark2 5x3 box | as above | 92 (92-92) | 95 (94-95) | 92 / - | crocus (3 %) |
+| vkmark blur, vkmark's default MAILBOX / glmark2 | not like for like (MAILBOX: X copies at most one frame per refresh) | 99 | 95 | - | (g4vk, information) |
+| vkmark blur FIFO / - | both sides capped by the 50 Hz panel | 50 | - | - | not measured for crocus (glmark2-es2 2021.02 always sets swap interval 0) |
+| Quake3e timedemo 640x480 (fps) | same engine, Vulkan against OpenGL renderer, windowed | 267.3-267.9 | 200.6-201.0 | - | g4vk (33 %) |
+| Quake3e timedemo 1440x900 (fps) | as above | 74.6-74.7 | 55.6-55.7 | - | g4vk (34 %) |
+
+Not ahead everywhere: the 1.0.1 criterion is not met. The rows not won,
+with the measured reason:
+
+* `draws 1|10 same`: traced, normal policy (`draws 10`, 0.024 ms behind
+  traced): user CPU before the execbuffer +0.005 ms (g4vk 0.033: the
+  application's recording, `vkQueueSubmit` and the execbuffer build),
+  GPU +0.003 (0.128 against 0.125: the batch's state packets), wake-up
+  after the fence +0.008 (0.018 against 0.010), and crocus overlaps 0.011
+  ms more of its own CPU work with the GPU (after the execbuffer: its
+  batch reset). Without C3 the wake-up is level and 0.005-0.007 ms remain
+  (CPU +0.005, GPU +0.002). The driver's to fix: the recording cost and
+  the GPU packets (a few µs each); the larger wake-up at the normal
+  policy follows from g4vk entering its wait 0.004 ms after the
+  execbuffer (crocus 0.015) and sleeping deeper, which only a busy wait
+  would avoid (rejected in work item E).
+* Bare clears 800x600 and 256x256: the GPU part is level (0.604 /
+  0.601 ms); g4vk's CPU work before the execbuffer is 0.043 ms against
+  crocus's 0.030, and crocus does another 0.031 ms after its execbuffer
+  while the GPU clears. g4bench records the next frame only after the
+  fence wait, so g4vk's recording of the load-op clear (about 15k
+  instructions, of it the clear draw's unit state and bindings 9k and
+  the runtime's render-pass begin/end 1.4k) is serial with the GPU. The
+  driver's to fix (cheaper clear state; the runtime's render pass is not
+  the driver's); the application could hide it by recording ahead.
+* vkmark blur in IMMEDIATE: every mode of this round gives 92; the
+  frame waits for the X11 IMMEDIATE path to return an image (hw-int17:
+  not the driver's wait); the same program in MAILBOX gives 99. Not the
+  driver's to fix in the driver as measured so far.

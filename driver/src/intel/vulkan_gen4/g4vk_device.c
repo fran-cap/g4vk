@@ -849,6 +849,8 @@ g4vk_physical_device_try_create(struct vk_instance *vk_instance,
     * g4vk_queue_submit still only ever sees binary waits and signals.
     */
    pdevice->sync_syncobj_type.features &= ~VK_SYNC_FEATURE_TIMELINE;
+   /* perf-frame3: g4vk_queue.c "Binary syncobjs". */
+   g4vk_syncobj_type_init(pdevice);
    pdevice->sync_timeline_type =
       vk_sync_timeline_get_type(&pdevice->sync_syncobj_type);
    pdevice->sync_types[0] = &pdevice->sync_syncobj_type;
@@ -1060,9 +1062,26 @@ g4vk_CreateDevice(VkPhysicalDevice physicalDevice,
       device->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
    }
 
+   /* perf-frame3: the WSI's per-present submission has no command buffers
+    * (it waits on the present's wait semaphores and signals the image's
+    * fence, wsi_queue_submit2_unordered); with copy_sync_payloads it
+    * copies the wait semaphores' fences into those syncobjs
+    * (g4vk_copy_sync_payloads: DRM_IOCTL_SYNCOBJ_TRANSFER) instead of an
+    * execbuf of the trivial batch through the queue, as hasvk, anv and the
+    * other syncobj drivers do: no ring request, batch flush and interrupt
+    * per present.  The trivial batch also ordered the signal after every
+    * earlier execbuf of the queue; the WSI does not rely on that (its
+    * helper is unordered by design: only the present's wait semaphores
+    * order it, as the specification has it).  G4VK_DEBUG=nowsicopy
+    * submits it through the queue as before.
+    */
+   if (!(g4vk_debug & G4VK_DEBUG_NOWSICOPY))
+      device->vk.copy_sync_payloads = g4vk_copy_sync_payloads;
+
    device->physical = pdevice;
    g4vk_stats_device_init(device);
    g4vk_bo_cache_init(device);
+   simple_mtx_init(&device->lazy_reset_lock, mtx_plain);
    g4vk_cpu_device_init(device);
    device->vk.command_buffer_ops = &g4vk_cmd_buffer_ops;
    device->vk.shader_ops = &g4vk_device_shader_ops;
