@@ -59,8 +59,10 @@
 #include "drm-uapi/i915_drm.h"
 #include "util/cache_ops.h"
 #include "util/os_time.h"
+#include "util/stack_array.h"
 #include "util/u_math.h"
 #include "vk_drm_syncobj.h"
+#include "vk_sync_dummy.h"
 
 /* struct g4vk_execbuf lives in the queue (g4vk_private.h): its arrays keep
  * their storage from one execbuf and one submission to the next, so a
@@ -718,6 +720,118 @@ run_ubo_pushes(struct g4vk_queue *queue, struct g4vk_cmd_buffer *cmd,
    g4vk_stat_dev(device, ubo_push_ns, os_time_get_nano() - start);
    return VK_SUCCESS;
 }
+
+/* ------------------------------------------------------------------------
+ * Binary syncobjs (perf-frame3)
+ *
+ * g4vk's syncobj type is the runtime's (vk_drm_syncobj_get_type) with some
+ * operations wrapped; the originals are in pdevice->syncobj_base.  The
+ * type is still recognised as a DRM syncobj (vk_sync_type_is_drm_syncobj
+ * compares finish, which is not wrapped).
+ * ------------------------------------------------------------------------ */
+
+static inline struct g4vk_physical_device *
+sync_pdevice(struct vk_device *vk)
+{
+   return container_of(vk->physical, struct g4vk_physical_device, vk);
+}
+
+static VkResult
+g4vk_syncobj_wait_many(struct vk_device *vk, uint32_t wait_count,
+                       const struct vk_sync_wait *waits,
+                       enum vk_sync_wait_flags wait_flags,
+                       uint64_t abs_timeout_ns)
+{
+   /* VK_SYNC_WAIT_PENDING (until the sync has a fence, not until it
+    * signals) on binary syncobjs: the runtime spins on a sync-file export
+    * (SYNCOBJ_HANDLE_TO_FD and a close per call; the kernel never
+    * implemented WAIT_AVAILABLE for binary syncobjs).  A device in
+    * IMMEDIATE submit mode (g4vk_CreateDevice: no timeline semaphores)
+    * attaches the fence of every signal operation inside the vkQueueSubmit
+    * that requests it, and the other signal operations (CPU signal,
+    * sync-file import, transfer) are immediate as well, so whatever may
+    * legally be waited on has its fence already.  The WSI's present asks
+    * for it once per frame (vk_device_copy_semaphore_payloads).
+    * G4VK_DEBUG=nowsicopy goes to the runtime's function, as does DEFERRED
+    * mode.
+    */
+   if ((wait_flags & VK_SYNC_WAIT_PENDING) &&
+       vk->submit_mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
+       !(g4vk_debug & G4VK_DEBUG_NOWSICOPY))
+      return VK_SUCCESS;
+   return sync_pdevice(vk)->syncobj_base.wait_many(vk, wait_count, waits,
+                                                   wait_flags,
+                                                   abs_timeout_ns);
+}
+
+void
+g4vk_syncobj_type_init(struct g4vk_physical_device *pdevice)
+{
+   struct vk_sync_type *t = &pdevice->sync_syncobj_type;
+   pdevice->syncobj_base = *t;
+   t->wait_many = g4vk_syncobj_wait_many;
+}
+
+/* vk_device::copy_sync_payloads (perf-frame3, g4vk_CreateDevice).  The
+ * runtime calls it for the WSI's present submission, which has no command
+ * buffers, after waiting for the wait syncs to have a fence
+ * (vk_device_copy_semaphore_payloads: VK_SYNC_WAIT_PENDING); it resets the
+ * waited binary syncs itself.  Binary syncobjs only (the sync type has no
+ * TIMELINE feature; emulated timeline points are binary syncobjs too).
+ *
+ * One wait, the usual present (the application's render-done
+ * semaphore): DRM_IOCTL_SYNCOBJ_TRANSFER of its fence into each signal
+ * syncobj, one ioctl each, point 0 to point 0 (binary to binary).  The
+ * ioctl exists with timeline syncobj support (DRM_CAP_SYNCOBJ_TIMELINE,
+ * which the sync provider has when it offers timeline_wait; i915 on the
+ * kernels g4vk runs on has it), independently of whether g4vk uses
+ * timeline points.  Otherwise, and for several waits, the runtime's
+ * vk_drm_syncobj_copy_payloads (sync-file export, merge and import).
+ *
+ * A wait on a dummy sync (an acquire semaphore whose temporary payload the
+ * WSI made already signalled, g4vk_wsi.c) is left out: it has no fence
+ * and nothing to copy.
+ */
+VkResult
+g4vk_copy_sync_payloads(struct vk_device *vk_device, uint32_t wait_count,
+                        const struct vk_sync_wait *waits,
+                        uint32_t signal_count,
+                        const struct vk_sync_signal *signals)
+{
+   if (signal_count == 0)
+      return VK_SUCCESS;
+
+   STACK_ARRAY(struct vk_sync_wait, real, wait_count);
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < wait_count; i++) {
+      if (!vk_sync_type_is_dummy(waits[i].sync->type))
+         real[n++] = waits[i];
+   }
+
+   VkResult result = VK_SUCCESS;
+   if (n == 1 && vk_device->sync->timeline_wait != NULL) {
+      struct vk_drm_syncobj *src = vk_sync_as_drm_syncobj(real[0].sync);
+      assert(src != NULL && real[0].wait_value == 0);
+      for (uint32_t i = 0; i < signal_count; i++) {
+         struct vk_drm_syncobj *dst = vk_sync_as_drm_syncobj(signals[i].sync);
+         assert(dst != NULL && signals[i].signal_value == 0);
+         if (dst == src)
+            continue;
+         if (vk_device->sync->transfer(vk_device->sync, dst->syncobj, 0,
+                                       src->syncobj, 0, 0)) {
+            result = vk_errorf(vk_device, VK_ERROR_UNKNOWN,
+                               "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+            break;
+         }
+      }
+   } else {
+      result = vk_drm_syncobj_copy_payloads(vk_device, n, real,
+                                            signal_count, signals);
+   }
+   STACK_ARRAY_FINISH(real);
+   return result;
+}
+
 static bool
 cmd_seen_before(const struct vk_queue_submit *submit, uint32_t c)
 {

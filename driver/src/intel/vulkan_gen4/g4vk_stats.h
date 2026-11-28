@@ -398,6 +398,11 @@ extern uint64_t g4vk_debug;
  * first anyway, as before (g4vk_cmd_buffer_state_alloc_raw).
  */
 #define G4VK_DEBUG_NOSTATERAW   (1ull << 49)
+/* perf-frame3: the WSI's present submission without command buffers is
+ * an execbuf of the trivial batch through the queue (no copy_sync_payloads),
+ * as before.
+ */
+#define G4VK_DEBUG_NOWSICOPY    (1ull << 50)
 /* perf-frame3: the WSI emulates implicit sync with sync files (SYNC_FD in
  * its semaphore export types: a dma-buf semaphore per swapchain, sync-file
  * import at present and export at acquire), as before, instead of leaving
