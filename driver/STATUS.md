@@ -2064,7 +2064,7 @@ Counters `dirty_fast`, `dirty_partial`.
   cache. Every application draw after a rendering change already runs every
   group (rendering begin/end mark everything dirty), so narrowing it would
   only save compares in a draw that runs every group anyway, and it would
-  touch the ordering that 427acdc and 07e5fd6 rely on. Hot/cold code
+  touch the ordering that b56a248 and b973a8d rely on. Hot/cold code
   layout (the B regression of 0.2 ms per 1000 draws on the Core 2), per-draw
   3DPRIMITIVE and vertex-buffer work, and relocation bookkeeping under
   NO_RELOC were not changed: no host measurement isolates a gain, and the
@@ -2227,7 +2227,7 @@ the cases where crocus was still ahead after the dirty tracking (hw-int5:
   the render context and STATE_BASE_ADDRESS stay once per execbuf (no
   hardware contexts on Gen4).
 * Host record time, noop drm-shim, g4bench `draws 1000`, 300 frames,
-  median of five, ns per draw (main da1fcb9 / this round /
+  median of five, ns per draw (main d81b24c / this round /
   `nosamplershare,nodynskip`): `same` 20 / 20 / 20; `pc` 50 / 50 / 50;
   `ubo` 215 / 108 / 108; `vb` 39 / 40 / 40; `pipe` 550 / 470 / 530; `tex`
   300 / 134 / 326; `texsame` 20 / 20 / 20; `all` 630 / 569 / 620;
@@ -2462,7 +2462,7 @@ one` 10.74 against 8.22-9.11 ms). Same simple draw on the no-op shim
 
 #### Verification on the X200s (hw-int7, 2026-11-26)
 
-Build g4vk-e4ad3d0fc82d (main a22f760), zero warnings in vulkan_gen4,
+Build g4vk-e4ad3d0fc82d (main 97c783b), zero warnings in vulkan_gen4,
 simtest PASS, g4val quick tier CLEAN (A/B EQUAL 280 DATA 6, A/N EQUAL 281
 DATA 5). Deployed as current; 8fbc90a9face kept for A/B. dmesg GPU HANG
 count 10 (all older) and the error state clear after every step.
@@ -2742,7 +2742,7 @@ pulled draws of the ordering classes (not replayable in g4sim).
 
 #### Verification on the X200s (hw-int8, 2026-11-27)
 
-Build g4vk-3e4586bfe77d (main 0cd4418), zero warnings in vulkan_gen4,
+Build g4vk-3e4586bfe77d (main af67a30), zero warnings in vulkan_gen4,
 simtest PASS, g4val quick tier CLEAN (A/B DATA 5 EQUAL 283, A/N DATA 4
 EQUAL 284; glsl-2 UNSTABLE as above). Deployed as current; e4ad3d0fc82d
 (the build before the push) kept for A/B. dmesg GPU HANG count 0 (new boot)
@@ -2977,7 +2977,7 @@ so the per-run medians were bimodal and are not used):
 | draws all | 0.641 | 0.630 | 0.662 | 0.614 |
 | mix 1000 | - | 0.151 | 0.256 | 0.144 |
 
-("before": c179f9c, whose `noubopush` column read 0.057 / 0.107 / 0.129
+("before": 38babba, whose `noubopush` column read 0.057 / 0.107 / 0.129
 for pc / ubo / tex in the same run; `geom` cases are below the timer's
 resolution on the shim.) Counters, `draws 1000 ubo` (55 frames): before
 55055 CURBEs and 55000 copies; now 111 CURBEs, 1 copy, 54999 draws pulled,
@@ -2999,7 +2999,7 @@ debug mode applies to run A only. Run on the X200s in hw-int10 (below).
 
 #### Verification on the X200s (hw-int10, 2026-11-27)
 
-Builds: g4vk-eaab11965050 (main e50e1da: gap-misc + this round), then
+Builds: g4vk-eaab11965050 (main 429763e: gap-misc + this round), then
 g4vk-637f1328c18b (the correction of rule 2 above and the vb_repack mask
 test, item 12); both 0 warnings in `vulkan_gen4`. g4bench ms per frame,
 median of 5 interleaved runs of 100 frames (1000 for `draws 10`),
@@ -3496,7 +3496,7 @@ itself works on the hardware.
 
 #### Verification on the X200s (hw-int12, 2026-11-27)
 
-Builds: g4vk-a0d990e158b5 (integrate fd06af9, the merged round), then
+Builds: g4vk-a0d990e158b5 (integrate 5333e70, the merged round), then
 g4vk-28f76f6dfd92 (the kernel size bound of open item 22), each with zero
 warnings in vulkan_gen4 and `simtest` PASS (943); A/B against
 g4vk-c1ae3efc46b5 (hw-int11). CTS with `BASELINE=` a fresh copy of the
@@ -3687,7 +3687,7 @@ process under the watchdog, `spv-copy-object` first; then
 
 ### Verification on the X200s (hw-int15, 2026-11-27)
 
-Build g4vk-696e564aaff0 (integrate 94c172d: main plus every finished
+Build g4vk-696e564aaff0 (integrate 688f440: main plus every finished
 round), debugoptimized, deployed as `current` (loaded library checked in
 every `deqp-vk` process); 0 warnings in vulkan_gen4; simtest PASS 957.
 GPU HANG count 10 before and after the session (no new hang), error state
@@ -3974,7 +3974,7 @@ After each group, check `/sys/class/drm/card0/error` and dmesg for
 
 ### Verification on the X200s (hw-int11, 2026-11-27)
 
-Build g4vk-f682315a0949 (main 5bb62bf, zero warnings), then
+Build g4vk-f682315a0949 (main 4a5aba4, zero warnings), then
 g4vk-c1ae3efc46b5 with the one correction below. Baseline: a fresh copy of
 `g4vk-gm45-fails.txt` with 755 entries. `deqp-runner -j 1`, 120 s timeout,
 the watchdog settings of `hw-group.sh`. No GPU hang in the whole session
@@ -4213,8 +4213,8 @@ Answered in hw-int14: it does (same Pass set both ways).
 
 ### Hardware result (hw-int14)
 
-Build g4vk-a09ea26d6586 (main 8c27578, the round as merged), then
-g4vk-a1e787fb043e (the correction, commit 2ab30e4), on the X200s, with
+Build g4vk-a09ea26d6586 (main e8988b2, the round as merged), then
+g4vk-a1e787fb043e (the correction, commit 813f4d0), on the X200s, with
 `BASELINE=` a fresh copy of the 314-entry baseline. No GPU hang in the
 session (count 10 since boot throughout), error state clear after every
 step.
@@ -4418,7 +4418,7 @@ Host evidence (2026-11-26):
 * Validator: rule K-05 now takes the reach of a buffer surface from the
   messages the stage's kernel sends to it (sampler: (entries - 1) x pitch
   + element size; OWord block / dual block read: entries x 16). On main
-  (66399e4) with that model the quick tier gives 72 K-05 findings
+  (3408aa4) with that model the quick tier gives 72 K-05 findings
   (`ubo.2_level_array.std140.*`: VS and WM surfaces of [+0, +0x2400) in a
   4 KiB object) and `g4bench uboedge 8` 960 (VS and WM surfaces of
   [+0, +0x10000) in 4 KiB objects); on the fixed driver none. Quick tier
@@ -4458,11 +4458,11 @@ performance milestone"):
 ## Verification after the performance milestone
 
 Hardware round for the changes made after the performance milestone:
-ca9cb9c (input-attachment template of cube views, the regression found by
+9408e77 (input-attachment template of cube views, the regression found by
 the independent verification), the clamp of the 3D view `array_len`,
-d4cf69c (null render target of a cube-face depth buffer), 07e5fd6
+97e504a (null render target of a cube-face depth buffer), b973a8d
 (MI_FLUSH with ISC invalidate before a mid-segment STATE_BASE_ADDRESS),
-0c4dfa1, 1c3898d and patch 0003 (open items 18 and 19), the capture hook
+777aef0, d7a780b and patch 0003 (open items 18 and 19), the capture hook
 and the `noidivlower` / `nofpowlower` switches, and the new g4bench toggle
 classes. Run on build g4vk-95c4d504bcd4; deployed as current:
 g4vk-158a1d148871 (main with this round's commits), whose
@@ -4500,11 +4500,11 @@ g4vk-10953065dd2c and its full sweep of the independent verification.
   (including the cube view of an image with INPUT_ATTACHMENT usage and 3D
   images 1024 and 2048 deep): 0 failed. `views` aborts on 10953065dd2c.
   `depthfilter`: see missing item 9.
-* 07e5fd6: g4bench `draws 4096 all` and `pc` with `G4B_SETS=4` and 16:
+* b973a8d: g4bench `draws 4096 all` and `pc` with `G4B_SETS=4` and 16:
   images identical to `nostatecache,noprogcache,nobindcache`. Whether the
-  MI_FLUSH alone would have cured the bug that 427acdc fixed (texture
+  MI_FLUSH alone would have cured the bug that b56a248 fixed (texture
   cache invalidate after STATE_BASE_ADDRESS): an experiment build with
-  427acdc's invalidate removed and 07e5fd6's MI_FLUSH kept passed perfvfy
+  b56a248's invalidate removed and b973a8d's MI_FLUSH kept passed perfvfy
   ksweep 400 (seed 1201) and 800 (seed 4242) with 0 failures and gave the
   `nobindcache` image for `draws 1000 all` with 4 and 6 sets; the build
   with neither (7147723d6c4d) failed 30 and 71 configurations of the same
@@ -4525,7 +4525,7 @@ g4vk-10953065dd2c and its full sweep of the independent verification.
   all with 4 sets 38.91 / 38.87, with 16 sets 46.46 / 46.27; pc with 4
   sets 13.89 / 14.56, with 16 sets 13.87 / 14.53. vkcube IMMEDIATE
   1280x800 138.8 / 138.5 fps; vkmark IMMEDIATE 261 / 260, MAILBOX 507 /
-  506. No slowdown above noise. 07e5fd6 adds one MI_FLUSH per state-BO
+  506. No slowdown above noise. b973a8d adds one MI_FLUSH per state-BO
   switch (all with 16 sets: 453 against 318 per run of 10 frames at 150
   switches) with an unchanged GPU wait (10.88 ms).
 
@@ -4659,11 +4659,11 @@ phong: 3.8 ms "per draw", the 11 ms of compiles over three command
 buffers), so it does not measure per-frame work there.
 ## Gap closure (gap-misc): open items 12, 16, 17 (verified on the X200s, hw-int10)
 
-Verified on the X200s in hw-int10 (results at the end of this section). Commits: 701a422 (item 17), f9ff5ec (item 12),
-2f344ac (item 16), 75c4abb (validator tiers), 67cf41a (`cfnote`), and
-5892405 (the simulator tests below), the fix of the null render target of
-a redirected draw (S-11, below). The two intermediate commits 701a422 and
-f9ff5ec were each built on their own (exit 0, 0 warnings in
+Verified on the X200s in hw-int10 (results at the end of this section). Commits: 7062bef (item 17), 9567162 (item 12),
+c7dce90 (item 16), d8cac1f (validator tiers), 85adbe6 (`cfnote`), and
+5881f7b (the simulator tests below), the fix of the null render target of
+a redirected draw (S-11, below). The two intermediate commits 7062bef and
+9567162 were each built on their own (exit 0, 0 warnings in
 `vulkan_gen4`); they were not squashed. Every result below was taken in
 one lock hold with a build of this tree and the driver hash checked
 against the worktree (g4vk-00b9e4df5eaf for the final runs).
@@ -4767,7 +4767,7 @@ HANG'` (none expected except in step 3 `--direct`).
 
 ### Verification on the X200s (hw-int10, 2026-11-27)
 
-Steps 1-4 on g4vk-eaab11965050 (main e50e1da), one process per step under
+Steps 1-4 on g4vk-eaab11965050 (main 429763e), one process per step under
 the watchdog sysctls, fresh baseline copies; first contact before them
 (vkcube, g4bench `draws 1000 same|ubo|pc|one`, `geom 1000` all eleven
 cases, `mix 1000`): every run exit 0 except `geom vue5|vue6|vue6line`,
@@ -5007,7 +5007,7 @@ gates show none).
 
 ### Verification on the X200s (hw-int13, 2026-11-27)
 
-Build g4vk-155a4a3a6f5d (integrate 061135b: main plus every finished
+Build g4vk-155a4a3a6f5d (integrate 979c1e3: main plus every finished
 round, this one included), zero warnings in `vulkan_gen4`, `simtest`
 PASS (943); deployed as `current`. Release experiment library of the same
 tree (`--buildtype release --driver-only`, zero warnings in
@@ -5434,7 +5434,7 @@ shader (`shaders/blur.frag`).
 No-op shim, record+submit, ms per frame, median of 5 interleaved runs of
 the per-run minimum, 300 frames (`mins.py`); "before" is this tree with
 all five switches (`nosubmitimm,nobeginfast,nocmdkeep,nokernelheap,noappprogkeep`),
-which restores the behaviour of main 8c27578.
+which restores the behaviour of main e8988b2.
 
 | case | before | after | after, release build type |
 |---|---|---|---|
@@ -5559,7 +5559,7 @@ Baseline: unchanged (no conformance result is expected to move).
 
 ### Verification on the X200s (hw-int16, 2026-11-28)
 
-Build g4vk-b7fcfef7dea3 (integrate d61511b), zero warnings in
+Build g4vk-b7fcfef7dea3 (integrate 0e50f19), zero warnings in
 `vulkan_gen4`, `simtest` PASS (957); deployed as `current` (library
 sha256 d7de2323f294). Release-type library of the same tree
 (`--buildtype release --driver-only`, zero warnings, sha256 b81aaf87da7e)
@@ -5777,7 +5777,7 @@ entries).
 
 ## Release candidate: full sweep on the release build (hw-release)
 
-Session of 2026-11-28 on the X200s. Tree: main 96bbf09 plus the change
+Session of 2026-11-28 on the X200s. Tree: main 2cb3249 plus the change
 that makes the release build type the shipped one (`run.ps1 -Action
 mesa-release`; `docs/toolchain.md` "Build types"). Driver tree
 g4vk-b7fcfef7dea3, the tree of hw-int16; both build types built in slot
@@ -5854,7 +5854,7 @@ every group now). Every group has the reference's case count.
 | binding_model | 150294 | 14085 / 124 / 136085 | same | none (124 = W-H2) |
 | glsl | 28399 | 15943 / 2 / 12454 | 15775 / 170 / 12454 | +168 Fail -> Pass: `texture_gather` cube 98, `derivate.*` msaa4 66, `texture_functions.texture{lod,grad}` cube in the VS 4 (baseline entries removed in hw-int9 and hw-int11); 2 = W-H7 |
 | graphicsfuzz | 757 | 749 / 0 / 8 | 735 / 14 / 8 | +14 Fail -> Pass: the 7 mask-stack cases (hw-int10), `cov-global-...` (hw-int12), the six `spv-*` (hw-int15); wall 240 s against 900 |
-| image | 105646 | 12825 / 104 / 92717 | 13174 / 194 + 1 Crash / 92277 | `sample_cubemap.write_face_0` Crash -> Pass (perf-verify defect 1, fixed in ca9cb9c); `sample_texture.*two_samplers_cubemap` 2 Fail -> Pass (row O); `texel_view_compatible.graphic.*.3d_image` 88 Fail -> Skip (W-H1, NotSupported since gap-rest2); `texel_view_compatible.compute.{basic,extended}.3d_image` 352 Pass -> Skip (see below); 104 = W-H1 88 + W-H4 16 |
+| image | 105646 | 12825 / 104 / 92717 | 13174 / 194 + 1 Crash / 92277 | `sample_cubemap.write_face_0` Crash -> Pass (perf-verify defect 1, fixed in 9408e77); `sample_texture.*two_samplers_cubemap` 2 Fail -> Pass (row O); `texel_view_compatible.graphic.*.3d_image` 88 Fail -> Skip (W-H1, NotSupported since gap-rest2); `texel_view_compatible.compute.{basic,extended}.3d_image` 352 Pass -> Skip (see below); 104 = W-H1 88 + W-H4 16 |
 | multiview | 838 | 406 / 32 / 400 | 214 / 128 / 496 | +96 Fail -> Pass (`*queries*` without timestamps, W2, hw-int9); +96 Skip -> Pass (`*_and_timestamps`, run since timestamps exist); 32 = W-J |
 | pipeline (1/2) | 585494 | 28778 / 21 / 556695 | 28669 / 21 / 556804 | +109 Skip -> Pass: `monolithic.timestamp.*` (W2); 21 = W-H3 18 + W-H6 3 (the other 4 W-H6 entries are in the second half) |
 | query_pool | 19276 | 402 / 0 / 18874 | 400 / 0 / 18876 | +2 Skip -> Pass: `concurrent_queries.{primary,secondary}_command_buffer` (timestamps) |
@@ -5955,7 +5955,7 @@ demo of a process is the slowest by 1-2 fps). Error state clear and
 
 ## Final tree check (hw-final)
 
-Session of 2026-11-28 on the X200s, main 335540e (hw-release and rel-eng
+Session of 2026-11-28 on the X200s, main 9465e1e (hw-release and rel-eng
 merged). The final tree differs from the swept g4vk-b7fcfef7dea3 by
 licence-header comments in driver files, the `Generated-by` trailer of
 `mesa-wiring.patch` and docs/scripts; driver hash g4vk-9b82019f6a01.

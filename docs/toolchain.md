@@ -930,7 +930,7 @@ unstable:
   hashed, and Git for Windows' MSYS `sha256sum` writes `<sum> *<name>`
   where GNU coreutils writes `<sum>  <name>`. The same files give
   different hashes on the Windows host and in the container. This, not
-  line endings or untracked files, is why a `git archive` of 335540e
+  line endings or untracked files, is why a `git archive` of 9465e1e
   hashed on the host gave 8b936fb6e1b0 instead of 9b82019f6a01; the same
   archive hashed in the container gives 9b82019f6a01. (The checkout has
   no CRLF under `driver/`: `.gitattributes` pins LF there.)
@@ -939,8 +939,8 @@ Old and new name of the same tree:
 
 | Tree | Old formula | New formula | Release library |
 |---|---|---|---|
-| 335540e (hw-final release build, `current` on the X200s) | g4vk-9b82019f6a01 | g4vk-451024ca9ee2 | sha256 b81aaf87da7e7d59... |
-| a2cf588 | g4vk-cdb0dcdc81b2 (111823f2e9a0 in Git Bash) | g4vk-451024ca9ee2 | not rebuilt |
+| 9465e1e (hw-final release build, `current` on the X200s) | g4vk-9b82019f6a01 | g4vk-451024ca9ee2 | sha256 b81aaf87da7e7d59... |
+| d389397 | g4vk-cdb0dcdc81b2 (111823f2e9a0 in Git Bash) | g4vk-451024ca9ee2 | not rebuilt |
 | the rel-fin commits (no build input changed) | g4vk-21bc596e16f7 | g4vk-451024ca9ee2 | rebuilt with `-Action mesa-release -Slot gap-misc`: byte-identical, b81aaf87da7e7d59...; of the 56 files of the tarball only `X200-BUILD-INFO.txt` differs (hash and `built_at`) |
 
 ## Slots: several containers at once

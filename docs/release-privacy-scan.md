@@ -1,7 +1,7 @@
 # Release privacy and secrets scan
 
 State on 2026-11-28 (rel-eng round, host only), tree and history of `main`
-at `96bbf09` plus every local branch (336 commits reachable from all refs,
+at `2cb3249` plus every local branch (336 commits reachable from all refs,
 549 tracked files, no tag, no stash entry). Personal values are described
 here, never reproduced.
 
@@ -42,7 +42,7 @@ tracked now), so the history holds no removed file to examine.
 ## Hits in the tree
 
 Counts are matching lines before this round's fix; line numbers refer to
-`96bbf09`.
+`2cb3249`.
 
 | Class | Lines | Personal | Harmless hardware or project information | False positive |
 |---|---|---|---|---|
@@ -61,7 +61,7 @@ Counts are matching lines before this round's fix; line numbers refer to
 
 ### Personal (2 lines, both fixed in commit `fb23771`)
 
-| File:line (at `96bbf09`) | What | Fix |
+| File:line (at `2cb3249`) | What | Fix |
 |---|---|---|
 | `docs/toolchain.md:332` | the SSH host alias once used for the laptop, a name chosen by the owner | sentence reworded without the alias |
 | `scripts/deploy-to-x200.ps1:35` | an example address in a private IPv4 range in the script's help text. It is a placeholder, not the laptop's address, but it is in the same class of value the rules exclude | replaced by a documentation address (RFC 5737) |
@@ -111,7 +111,7 @@ address, the container name of the host) appears in any tracked file.
 
 | Commits | File | What | Class |
 |---|---|---|---|
-| `7efb36b` (first commit) to `96bbf09`: every commit before `fb23771` | `docs/toolchain.md` | the SSH host alias | personal (a host name) |
+| `a49e3df` (first commit) to `2cb3249`: every commit before `fb23771` | `docs/toolchain.md` | the SSH host alias | personal (a host name) |
 | the same range | `scripts/deploy-to-x200.ps1` | the placeholder address in a private range | placeholder |
 
 No other class has a history-only hit: the history scans return exactly the

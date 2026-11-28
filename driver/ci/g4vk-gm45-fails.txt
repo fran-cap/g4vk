@@ -50,7 +50,7 @@
 # entries (pass on the X200s, about 31 to 45 s each, no GPU hang). Every
 # entry left is also in g4vk-gm45-waivers.txt.
 # Removed 2026-11-27 (hw-int14, g4vk-a1e787fb043e, gap-tex2 round with
-# the weight rounding of 2ab30e4, STATUS.md "Gap closure (gap-tex2)"): the
+# the weight rounding of 813f4d0, STATUS.md "Gap closure (gap-tex2)"): the
 # 10 texture.explicit_lod.2d.sizes.*_repeat entries (row G) and the 2
 # image.sample_texture.*two_samplers_cubemap entries (row O). No texture
 # entry is left: toolchain/texemu.sh --baseline has nothing to select.

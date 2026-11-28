@@ -202,7 +202,7 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 | Rows H, J | 382 | waiver with the source evidence above; CTS reports are the owner's to file | gap-rest: `driver/ci/g4vk-gm45-waivers.txt` (W-H1..W-H7, W-J); CTS reports owner |
 | Rows P, Q | 2 | waiver | gap-rest: W-P, W-Q (Q confirmed on the X200s with the bundled loader, hw-int9) |
 | Row Q | 1 | CTS run with the bundled loader | done (hw-int9): passes with `X200_BUNDLED_LOADER=1` |
-| Rows F, G | 11 | probe on hardware | hw-int11: F closed (max-level views filtered in the shader), removed; G open. gap-tex2: G closed in the driver (wrap-edge `ld` filter, `lower_npot_wrap`); hw-int14: 8 of 10 still failed until the filter weights were rounded to the reported 4-bit precision (2ab30e4), then all 10 pass, removed |
+| Rows F, G | 11 | probe on hardware | hw-int11: F closed (max-level views filtered in the shader), removed; G open. gap-tex2: G closed in the driver (wrap-edge `ld` filter, `lower_npot_wrap`); hw-int14: 8 of 10 still failed until the filter weights were rounded to the reported 4-bit precision (813f4d0), then all 10 pass, removed |
 | `VK_KHR_timeline_semaphore` | mpv (secondary application) | driver: emulated timeline over the binary syncobj type | gap-rest2: enabled; the gap-rest crash was the no-op shim (waits that succeeded at once), fixed in the shim (patch 0007 syncobj model). Verified on the X200s (hw-int12): `synchronization.*timeline*` 1/4 69 Pass, `synchronization.*` 1/16 135 Pass, mpv plays (STATUS "Applications") |
 
 ## 4. Application plan
@@ -408,13 +408,13 @@ features). The vkQuake fallback and PPSSPP are not built.
 
 ## 6. Release candidate checklist (hw-release, 2026-11-28)
 
-State after the hw-release session: build g4vk-b7fcfef7dea3 (main 96bbf09
+State after the hw-release session: build g4vk-b7fcfef7dea3 (main 2cb3249
 plus the release-build-type change), release build type shipped as
 `current` on the X200s; STATUS "Release candidate: full sweep on the
 release build (hw-release)". "Verified" means run on the X200s. Anything
 not listed as verified is not verified.
 
-Update hw-final (2026-11-28): the final tree (main 335540e, driver hash
+Update hw-final (2026-11-28): the final tree (main 9465e1e, driver hash
 g4vk-9b82019f6a01) was deployed as the release build and checked on the
 X200s (items 3, 14 and 16; STATUS "Final tree check (hw-final)").
 
@@ -443,12 +443,12 @@ commits no longer rename the build. Licence decisions: 7.2.
 | 13 | Upstream candidates (`docs/research/08-upstream-bug-candidates.md`) | open (owner) | not required for the tag |
 | 14 | User documentation and packaging (install and environment for users, known limitations, release notes) | prepared (rel-eng); install guide verified (hw-final) | `README.md`, `docs/install.md`, `CHANGELOG.md`; `docs/install.md` followed as written on the X200s into a scratch prefix and corrected (hw-final); open: packaging form and the gaps listed in `docs/install.md` (section 7.2) |
 | 15 | Licence and privacy scan of the repository | done (rel-eng), owner decisions open | `docs/release-privacy-scan.md`, `LICENSE` (MIT, adopted 2026-11-28), `NOTICE.md`; section 7.2 |
-| 16 | Quake3e timedemo on the tagged build (section 5 item 1) | done, verified (hw-final) | final tree g4vk-9b82019f6a01 release: library byte-identical to the swept b7fcfef7dea3 release library (only `X200-BUILD-INFO.txt` differs in the tarball); 640x480 267.3 / 267.9 / 267.8 fps, 1440x900 74.8 fps; first contact (vkcube, vkmark 294, g4bench, mpv 0 dropped) and CTS guard (9 groups, 0 unexpected, all 48 W-H3 bind_point entries ExpectedFail) clean, no hang; STATUS "Final tree check (hw-final)". Commits after 335540e change only tools and docs; the `g4vk-<hash>` changes with the tools under `driver/tools/`, the library does not |
+| 16 | Quake3e timedemo on the tagged build (section 5 item 1) | done, verified (hw-final) | final tree g4vk-9b82019f6a01 release: library byte-identical to the swept b7fcfef7dea3 release library (only `X200-BUILD-INFO.txt` differs in the tarball); 640x480 267.3 / 267.9 / 267.8 fps, 1440x900 74.8 fps; first contact (vkcube, vkmark 294, g4bench, mpv 0 dropped) and CTS guard (9 groups, 0 unexpected, all 48 W-H3 bind_point entries ExpectedFail) clean, no hang; STATUS "Final tree check (hw-final)". Commits after 9465e1e change only tools and docs; the `g4vk-<hash>` changes with the tools under `driver/tools/`, the library does not |
 | 17 | Conformance submission | not planned | W-P stays waived (`conformanceVersion` 0.0.0.0) |
 | 18 | Tag `1.0.0` | open | not created |
 ## 7. Release engineering (rel-eng)
 
-Round of 2026-11-28, host only, on `main` at `96bbf09`. Nothing was built,
+Round of 2026-11-28, host only, on `main` at `2cb3249`. Nothing was built,
 run on the X200s, tagged, pushed, published or posted. The release sweep
 and the release build are a separate, concurrent piece of work and are not
 covered here.
@@ -499,7 +499,7 @@ requested yet), 12, and the Intel copyright question in 2.
    without changing the library. Merge it before the release build, or
    after the sweep and record that the tagged tree differs from the swept
    build by comments (STATUS has precedents for "differs by one comment").
-   Settled: merged in 98d0a7c; the release library of the merged tree is
+   Settled: merged in 78cf7a1; the release library of the merged tree is
    byte-identical to the swept one (hw-final), and since rel-fin comment
    changes outside the driver sources no longer rename the build.
 6. **Build type.** `debugoptimized` with assertions (every sweep so far)
