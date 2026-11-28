@@ -5318,3 +5318,217 @@ computed depth into layers, spilled kernels) are all runtime lowerings or
 refusals. elk's own asserts (for example the jump-target checks in
 `elk_eu_emit.c`) are also gone in release; the kernel size bound covers
 the one known hang behind them.
+
+## Frame floor (perf-frame; host-verified only)
+
+Round against the fixed per-frame cost that keeps g4vk behind crocus in
+the small frames on the X200s (hw-int13): `draws 10 same` 0.213 against
+0.177 ms, `draws 1000 one` 0.305 against 0.280, the bare 800x600 clear
+0.736 against 0.682, and vkmark blur 92 against 95 fps. The hw-int13
+ftrace split puts the gap in userspace CPU between the fence wait's
+return and the next execbuffer (0.052 against 0.0275 ms), then kernel
+submit (0.021 against 0.016) and wakeup.
+
+### Profile (host, no-op shim, callgrind)
+
+Instructions per frame from two runs of 20 and 70 frames, (I(70) -
+I(20)) / 50, record + submit + wait; the no-op shim resolves every ioctl
+with `dlsym` (about 17.2k instructions per ioctl, measured), which is
+subtracted for the driver-only figure. crocus is `gldraws` on the same
+shim.
+
+| case | g4vk before | g4vk after | crocus |
+|---|---|---|---|
+| draws 1 same | 141.3k (5 ioctls) | 84.1k (3 ioctls) | 205.6k (10 ioctls) |
+| draws 10 same | 145.8k | 88.5k | 215.6k |
+| fill 800 600 0 flat (bare clear) | 124.0k | 71.9k | 193.7k |
+| driver only, draws 10 same | about 60k | about 37k | about 44k |
+
+Where the 60k of `draws 10 same` went before this round:
+
+* `vkBeginCommandBuffer` about 14k: the recording state was reset twice
+  (implicit reset, then again in Begin), each time clearing the pipeline
+  dynamic-state tracking (four whole `vk_dynamic_graphics_state` deltas)
+  and the `G4VK_PERF` counters with memsets (5.9k per reset), plus the
+  BO-cache round trip of the batch and state BOs (two `GEM_BUSY` ioctls).
+* The load-op clear draw about 15k and the first application draw 13-16k
+  (unit state, program lookup with four variant hash lookups, binding
+  tables, relocations); the other draws about 0.5k each.
+* Relocation arrays of fresh batch BOs grown by `realloc` each frame:
+  3.9k.
+* `vkQueueSubmit` about 5k, 1.3k of it the DEFERRED submit mode of the
+  emulated timeline (`vk_sync_timeline` bookkeeping, queue thread
+  machinery) that a binary-only application never uses.
+
+Per execbuf (ioctl wrapper in front of the shim): g4vk 13 objects and 33
+relocations (batch 32K, state 256K, vertex buffer, render target, a UBO
+and one 4K BO per kernel: VS, FS, CLIP and SF of the clear and of the
+application draw); crocus 8 objects and 29 relocations. ioctls per
+frame: g4vk `EXECBUFFER2`, `SYNCOBJ_WAIT`, `SYNCOBJ_RESET` and 2
+`GEM_BUSY`; crocus `EXECBUFFER2`, `SYNCOBJ_WAIT`, `SYNCOBJ_CREATE`,
+`SYNCOBJ_DESTROY`, 2 `GEM_BUSY` and 4 `SET_DOMAIN`.
+
+### Changes (each with a G4VK_DEBUG switch for A/B)
+
+| change | switch (undo) | effect on the host |
+|---|---|---|
+| IMMEDIATE submit mode when the application does not enable `timelineSemaphore` (the runtime then needs no emulated timeline; binary semaphores and fences are plain syncobjs) | `nosubmitimm` (42) | about 1.3k instructions less per submit |
+| One recording-state reset per `vkBeginCommandBuffer`; the dynamic-state tracking clears only its in-use fields; the counters are cleared only with `G4VK_PERF` | `nobeginfast` (43) | about 11.9k instructions less per frame |
+| The first batch BO (32 KiB) and the first state BO (256 KiB) stay with the command buffer across a reset without `RELEASE_RESOURCES` (device-wide budget 16 MiB; `RELEASE_RESOURCES`, destruction and device loss release them); counter `cmd_bo_kept_hits` | `nocmdkeep` (44) | 2 `GEM_BUSY` ioctls less per frame (0 left), no relocation-array regrowth |
+| Kernels suballocated from 64 KiB heap BOs (64-byte aligned, 256-byte prefetch padding kept, space not reused; heap and variants hold references); kernels above 32 KiB keep their own BO | `nokernelheap` (45) | 6 instead of 13 objects per execbuf in the draws cases (crocus 8); relocations unchanged |
+| Application entries of the program signature cache survive the reset of a recording; shaders and samplers carry a device-unique serial, which the signature and the descriptor words compare instead of the reusable address | `noappprogkeep` (46) | about 4k instructions less per frame (no variant lookups in steady state) |
+
+`g4bench fill W H layers blur` (new) draws vkmark's effect2d blur
+shader (`shaders/blur.frag`).
+
+### Bare clear and vkmark blur
+
+* Bare clear (`fill 800 600 0 flat`): per frame g4vk sends 344 bytes / 25
+  commands, crocus 256 bytes / 12. The difference is the render context
+  that g4vk emits at the start of every batch (PIPELINE_SELECT,
+  STATE_SIP, AA line, stipple offset, VF statistics; correct without
+  hardware contexts, which Gen4 does not have, so it stays), 4 MI_FLUSH
+  and 4 PIPE_CONTROL against none (the hw-int10 exclusion runs of the
+  five flush experiments measured 0.001-0.002 ms each: not the gap), and
+  a 6-vertex TRILIST clear draw against blorp's RECTLIST, whose
+  pixel work is the same (one SIMD16 FS writing a CURBE colour). The 0.054
+  ms are the same per-frame CPU floor as `draws 10 same` (this round's
+  target), not the clear's GPU cost; no clear-specific change.
+* vkmark blur: elk compiles the blur FS (`INTEL_DEBUG=fs`, g4bench
+  `fill 800 600 1 blur` under the shim) SIMD16 only, 115 instructions, no
+  spills, 18 sends: 15 plain `sample` messages (msg_type 0; no texture
+  emulation: implicit-LOD `texture()` is not a wrap-edge candidate), the
+  1/w math message and the render target write; the steps are pushed
+  into CURBE (no pull loads). crocus compiles the same GLSL through the
+  same elk; nothing in the FS explains 3 %. The remaining candidates are
+  the per-frame floor (two passes per frame in that scene) and texture
+  layout; `fill 800 600 1 blur` against `nocmdkeep,...` and vkmark give
+  the A/B on hardware.
+
+### Host numbers
+
+No-op shim, record+submit, ms per frame, median of 5 interleaved runs of
+the per-run minimum, 300 frames (`mins.py`); "before" is this tree with
+all five switches (`nosubmitimm,nobeginfast,nocmdkeep,nokernelheap,noappprogkeep`),
+which restores the behaviour of main 8c27578.
+
+| case | before | after | after, release build type |
+|---|---|---|---|
+| draws 1 same | 0.006 | 0.004 | 0.004 |
+| draws 10 same | 0.006 | 0.004 | 0.004 |
+| draws 1000 one | 0.006 | 0.004 | 0.004 |
+| draws 1000 same | 0.024 | 0.022 | 0.018 |
+| draws 1000 ubo | 0.116 | 0.115 | 0.100 |
+| draws 1000 pc | 0.062 | 0.059 | 0.053 |
+| draws 1000 tex | 0.144 | 0.142 | 0.129 |
+| fill 800 600 0 flat | 0.005 | 0.003 | 0.003 |
+| fill 256 256 0 flat | 0.005 | 0.003 | 0.003 |
+| fill 800 600 1 blur | 0.006 | 0.004 | 0.004 |
+| `G4B_DEPTH=1` draws 10 same | 0.006 | 0.004 | 0.004 |
+| `G4B_DEPTH=1` fill 800 600 0 flat | 0.005 | 0.003 | 0.003 |
+
+Every small frame loses about 0.002 ms on the host (a third), and the
+1000-draw cases 0.001-0.003 ms (the fixed part only; nothing per draw
+changed). ioctls and execbuf contents per frame (difference of a 100-
+and a 300-frame run, ioctl wrapper in front of the shim):
+
+| case | before | after | crocus |
+|---|---|---|---|
+| draws 1 / 10 same, draws 1000 one | 5 ioctls (2 `GEM_BUSY`); 13 objects, 33 relocations | 3 ioctls; 6 objects, 33 relocations | 10 ioctls; 8 objects, 29 relocations |
+| fill 800 600 0 flat | 5; 7 objects, 17 relocations | 3; 4 objects, 17 relocations | 10; 5 objects, 11 relocations |
+| `G4B_DEPTH=1` draws 10 same | 5; 14 objects, 35 relocations | 3; 7 objects, 35 relocations | - |
+
+The relocation counts are unchanged; on the X200s almost all
+execbuffers go with `NO_RELOC` (116 of 120 in hw-int13's counters), so
+the kernel only validates them. Under the shim the presumed offsets are
+0 and `NO_RELOC` is not used.
+
+### Verification on the host
+
+Driver tree g4vk-b1fc150a7d50 (the commits of this round; the gates and
+the measurements above ran on it):
+
+* Zero warnings in `vulkan_gen4`, debugoptimized and release build
+  types.
+* simtest PASS (943 results, none expected by the baseline, none
+  outside it).
+* shim-gate PASS.
+* g4val quick tier: default CLEAN, `--debug-a checkdirty` CLEAN. With
+  `--debug-a` set to all five switches: 0 findings above WARN; verdict DIFF
+  from one A/N group in `clear-17` only. The diff is in the contents and identity of a
+  256 KiB linear scratch object used as a sampled surface and a BLT
+  source/destination: object n84 in A, n92 in N, with different
+  contents. `--debug-a` changes modes A and E only, so N ran with the
+  kept command-buffer BOs and A without, and the BO cache gave the
+  temporary a different BO. In default mode the same workload shows
+  DATA for that object (contents only, not counted): it reads bytes that
+  it never wrote. The single-switch runs place it:
+  `--debug-a nocmdkeep` gives the same DIFF (`clear-17` only, 4 groups),
+  and `--debug-a nokernelheap` is CLEAN. The read of unwritten scratch
+  bytes in `clear-17` is older than this round (DATA on main as well);
+  it is recorded here, not investigated.
+* g4bench toggle classes (12 classes) in default, `checkdirty` and all
+  five switches plus `checkdirty`: 36 of 36 runs rc 0, no refusal,
+  assertion or checkdirty message.
+* Not done on the host: a crocus compile of the blur shader (`gldraws`
+  has no GLSL blur; the comparison is by compiler, see above).
+
+### Expected effect on the X200s
+
+* `draws 10 same`, `draws 1000 one`, the bare clear and every small
+  frame: the userspace part (0.052 ms) shrinks with the driver
+  instructions (about 60k to 37k per frame on the host, -38 %) and by two
+  syscalls (`GEM_BUSY`, each a KPTI round trip on the Core 2): expected
+  0.030-0.036 ms, against 0.0275 for crocus. Kernel submit shrinks with
+  7 objects less per execbuf (validation, locking and fencing per
+  object): expected 0.002-0.004 ms. Together `draws 10 same` from 0.213
+  to about 0.19 ms, the bare clear from 0.736 to about 0.71; crocus 0.177
+  / 0.682. On the host the driver-only count is now below crocus's
+  (about 37k against 44k); whether the Core 2 shows the same order
+  (cache misses, the WC-mapped batch writes and syscalls weigh more there)
+  is for the hardware to show.
+* 1000-draw cases: unchanged to slightly faster (the per-frame part is
+  small there; host medians equal).
+* vkmark: every scene gains the per-frame floor (a few microseconds per
+  frame, about 1 fps at 300 fps); blur is not expected to reach crocus
+  from this alone.
+
+### Hardware list (perf-frame)
+
+Build of this branch as current (debugoptimized), environment as in
+hw-int13 (`source ~/g4vk-test/perf/g4bench/env.sh gen4`, `DISPLAY=:0`,
+screen unblanked), g4bench rebuilt from this tree (`VK_INC=~/g4vk-test/verify-hand/inc
+./build.sh`, it has `fill ... blur`). `OLD=nosubmitimm,nobeginfast,nocmdkeep,nokernelheap,noappprogkeep`.
+After each step `/sys/class/drm/card0/error` and `dmesg | grep -c "GPU HANG"`.
+
+1. g4bench, 5 interleaved runs, 300 frames (1000 for `draws 10`), median:
+   `draws 10 same`, `draws 1 same`, `draws 1000 one`, `same`, `pc`, `ubo`,
+   `tex`, `fill 800 600 0 flat`, `fill 800 600 1 blur`, `G4B_DEPTH=1
+   draws 10 same`, `G4B_DEPTH=1 fill 800 600 0 flat`; modes default,
+   `$OLD` and each of the five switches alone. Expected: `draws 10 same`
+   about 0.19 (0.213 under `$OLD`), the bare clear about 0.71 (0.736),
+   1000-draw cases equal or better; crocus same day with `gldraws` (0.177,
+   0.280, 0.682). Images identical across the modes.
+2. ftrace split of hw-int13 (`draws 10 same`, 300 frames) default and
+   `$OLD`: user CPU from wait return to execbuffer expected 0.030-0.036
+   ms (0.052), execbuffer to `i915_request_add` 0.002-0.004 less; ioctls
+   per frame 3 (`EXECBUFFER2`, `SYNCOBJ_WAIT`, `SYNCOBJ_RESET`).
+3. vkmark default / `$OLD`, then 3 runs of `effect2d:kernel=blur`
+   (target crocus 95 fps) and `shading`.
+4. Guard against a fresh baseline copy: `api.command_buffers.*`,
+   `synchronization.basic.*`, `api.object_management.*` 1/4,
+   `pipeline.monolithic.*` 1/16, `binding_model.*` 1/8, `draw.*` 1/4,
+   `renderpasses.*` 1/16, `wsi.xlib.*` 1/2, g4bench `run-toggle.sh` and
+   `run-bindcache.sh` in default and `checkdirty`; 0 unexpected, HANG count
+   unchanged.
+
+Risks: the kernel heap puts a new kernel into a BO that the GPU may be
+executing other kernels from (disjoint bytes, CPU writes drained before
+the execbuf that first uses them, instruction cache invalidated at every
+batch start): a wrong kernel or a hang there would show in step 1 or 4;
+`nokernelheap` is the undo. IMMEDIATE submit changes when the execbuf
+happens for an application that waits on a semaphore before its signal
+is submitted (invalid for binary semaphores; timeline users keep
+DEFERRED). Kept BOs: a pool reset with `RELEASE_RESOURCES` and command
+buffer destruction return them; the budget caps the idle memory at 16 MiB.
+Baseline: unchanged (no conformance result is expected to move).

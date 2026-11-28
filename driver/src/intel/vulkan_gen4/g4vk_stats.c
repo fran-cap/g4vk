@@ -58,6 +58,11 @@ static const struct debug_control debug_control[] = {
    { "xbltclear", G4VK_DEBUG_XBLTCLEAR },
    { "noprogkeep", G4VK_DEBUG_NOPROGKEEP },
    { "xbigkernel", G4VK_DEBUG_XBIGKERNEL },
+   { "nosubmitimm", G4VK_DEBUG_NOSUBMITIMM },
+   { "nobeginfast", G4VK_DEBUG_NOBEGINFAST },
+   { "nocmdkeep", G4VK_DEBUG_NOCMDKEEP },
+   { "nokernelheap", G4VK_DEBUG_NOKERNELHEAP },
+   { "noappprogkeep", G4VK_DEBUG_NOAPPPROGKEEP },
    { NULL, 0 },
 };
 

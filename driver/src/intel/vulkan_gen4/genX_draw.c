@@ -1166,7 +1166,7 @@ emit_vs_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    const struct elk_vue_prog_data *vue = &p->vs_pd->base;
 
    g4vk_pack(cmd, GENX(VS_STATE), pack_scratch(cmd), vs) {
-      vs.KernelStartPointer = g4vk_ro(p->vs->bo, 0);
+      vs.KernelStartPointer = g4vk_ro(p->vs->bo, p->vs->offset);
       vs.GRFRegisterCount = DIV_ROUND_UP(vue->total_grf, 16) - 1;
       vs.FloatingPointMode = vue->base.use_alt_mode;
       vs.BindingTableEntryCount = MIN2(b->vs_bt_count, 255);
@@ -1218,7 +1218,7 @@ emit_clip_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                const struct curbe_layout *curbe, struct draw_units *u)
 {
    g4vk_pack(cmd, GENX(CLIP_STATE), pack_scratch(cmd), clip) {
-      clip.KernelStartPointer = g4vk_ro(p->clip->bo, 0);
+      clip.KernelStartPointer = g4vk_ro(p->clip->bo, p->clip->offset);
       clip.FloatingPointMode = FLOATING_POINT_MODE_Alternate;
       clip.SingleProgramFlow = true;
       clip.GRFRegisterCount = DIV_ROUND_UP(p->clip_pd->total_grf, 16) - 1;
@@ -1273,7 +1273,7 @@ emit_sf_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    const uint32_t sc = g4vk_rendering_scale(&cmd->state.rendering);
 
    g4vk_pack(cmd, GENX(SF_STATE), pack_scratch(cmd), sf) {
-      sf.KernelStartPointer = g4vk_ro(p->sf->bo, 0);
+      sf.KernelStartPointer = g4vk_ro(p->sf->bo, p->sf->offset);
       sf.FloatingPointMode = FLOATING_POINT_MODE_Alternate;
       sf.GRFRegisterCount = DIV_ROUND_UP(p->sf_pd->total_grf, 16) - 1;
       sf.DispatchGRFStartRegisterForURBData = 3;
@@ -1374,7 +1374,7 @@ emit_wm_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       wm._32PixelDispatchEnable = fs->dispatch_32;
       /* Gen4: one kernel only (A12). */
       if (elk_wm_state_has_ksp(wm, 0)) {
-         wm.KernelStartPointer0 = g4vk_ro(p->fs->bo, 0);
+         wm.KernelStartPointer0 = g4vk_ro(p->fs->bo, p->fs->offset);
          wm.GRFRegisterCount0 = elk_fs_prog_data_reg_blocks(fs, wm, 0);
          wm.DispatchGRFStartRegisterForConstantSetupData0 =
             fs->base.dispatch_grf_start_reg;

@@ -179,13 +179,16 @@ struct g4vk_queue {
 };
 
 /* ------------------------------------------------------------------------
- * Compiled kernels.  A variant is one elk compilation for one key; each
- * kernel lives in its own BO (KSP is a relocated graphics address on Gen4,
- * docs/research/07 A12, with General State Base Address = 0).
+ * Compiled kernels.  A variant is one elk compilation for one key; the
+ * kernels are suballocated from the device's kernel heap BOs (KSP is a
+ * relocated graphics address on Gen4, docs/research/07 A12, with General
+ * State Base Address = 0; g4vk_shader.c kernel_alloc).
  * ------------------------------------------------------------------------ */
 
 struct g4vk_variant {
-   struct g4vk_bo *bo;          /* the kernel at offset 0; mapped */
+   struct g4vk_bo *bo;          /* holds the kernel at @offset; mapped; a
+                                 * reference of this variant's own */
+   uint32_t offset;             /* 64-byte aligned */
    uint32_t program_size;
    void *prog_data;             /* elk_{vs,fs,sf,clip}_prog_data, ralloc */
    void *key;                   /* [uint32_t size][size bytes], ralloc */
@@ -424,6 +427,11 @@ struct g4vk_shader {
     */
    struct elk_ubo_range ubo_cand[4];
    uint32_t ubo_cand_count;
+   /* Unique for the device's life (g4vk_device::object_serial): the
+    * program signature cache tells shaders apart by it across recordings,
+    * where an address may be reused (struct g4vk_prog_sig).
+    */
+   uint64_t serial;
 };
 
 /* g4vk_nir_lower.c: the UBO ranges worth pushing into CURBE for @nir, at
@@ -505,6 +513,25 @@ struct g4vk_device {
 
    /* Batch, state and temporary BOs of command buffers (g4vk_bo.h). */
    struct g4vk_bo_cache bo_cache;
+   /* Bytes of the idle BOs command buffers keep across a reset
+    * (g4vk_cmd_buffer.c cmd_buffer_keep), atomic.
+    */
+   int64_t cmd_kept_bytes;
+
+   /* The last serial given to a shader or sampler (g4vk_shader::serial),
+    * atomic; never reused.
+    */
+   uint64_t object_serial;
+
+   /* The kernel heap BO new kernels are suballocated from (g4vk_shader.c
+    * kernel_alloc), with its fill level; the heap holds one reference,
+    * each variant one more.
+    */
+   struct {
+      simple_mtx_t lock;
+      struct g4vk_bo *bo;
+      uint32_t used;
+   } kernel_heap;
 
    /* Bumped for every execbuf; see g4vk_bo::exec_serial. */
    uint64_t exec_serial;
@@ -872,6 +899,10 @@ struct g4vk_sampler {
    VkCompareOp compare_op;
    bool unnormalized_coordinates;
    struct g4vk_sampler_key key;
+   /* As g4vk_shader::serial (the program signature cache's descriptor
+    * words name a sampler by it).
+    */
+   uint64_t serial;
 };
 
 /* g4vk_objects.c */
@@ -1365,6 +1396,10 @@ struct g4vk_gfx_emitted {
  */
 struct g4vk_prog_sig {
    const struct g4vk_shader *vs, *fs;
+   /* Their serials: application entries outlive a recording (perf-frame),
+    * and a destroyed shader's address may come back for a new one.
+    */
+   uint64_t vs_serial, fs_serial;
    uint32_t reduced;              /* enum mesa_prim */
    uint32_t polygon_mode;         /* VkPolygonMode */
    uint32_t cull_mode;            /* VkCullModeFlags */
@@ -1628,6 +1663,12 @@ struct g4vk_cmd_buffer {
    struct util_dynarray state_bos;
    struct g4vk_batch_bo *state_bo;
 
+   /* The first batch BO and the first state BO of the last recording,
+    * kept idle at its reset for the next one (g4vk_cmd_buffer.c
+    * cmd_buffer_keep); NULL: none.
+    */
+   struct g4vk_batch_bo *kept_batch, *kept_state;
+
    /* Scratch BOs of this recording (temporaries of depth/stencil
     * copies), struct g4vk_bo *, released at reset.
     */
@@ -1653,6 +1694,11 @@ struct g4vk_cmd_buffer {
     * pending when submitted again (the UBO copies wait for it).
     */
    bool simultaneous_use;
+   /* The recording state is as cmd_buffer_reset_state() left it: set by a
+    * reset, cleared by vkBeginCommandBuffer (which then skips running it a
+    * second time).
+    */
+   bool state_fresh;
    /* Batch position right after the last host operation's commands: a
     * host operation recorded when nothing has been recorded since needs no
     * new split.
@@ -1870,15 +1916,28 @@ g4vk_cmd_dyn_fold(struct g4vk_cmd_buffer *cmd)
 static inline void
 g4vk_cmd_buffer_invalidate_programs(struct g4vk_cmd_buffer *cmd)
 {
-   for (uint32_t i = 0; i < G4VK_PROG_CACHE_APP_ENTRIES; i++)
-      cmd->state.prog_cache.app[i].valid = false;
+   /* The application entries stay valid across recordings too
+    * (perf-frame): an entry hits only for the same shaders (by serial; a
+    * destroyed shader's address may be reused, its serial never is), equal
+    * samplers (by serial) and equal values of everything else the variants
+    * depend on (signature and descriptor words, genX_draw_programs.c);
+    * the variants it names belong to those shaders, which are alive while
+    * a draw binds them, and the CLIP/SF kernels to the device.  An entry
+    * of a destroyed shader is never dereferenced, only compared and
+    * replaced.  The serial entry of G4VK_DEBUG=nobindcache also checks
+    * state.desc_serial, which is never reset.  G4VK_DEBUG=noappprogkeep
+    * drops the application entries at every reset (as before).
+    */
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NOAPPPROGKEEP)) {
+      for (uint32_t i = 0; i < G4VK_PROG_CACHE_APP_ENTRIES; i++)
+         cmd->state.prog_cache.app[i].valid = false;
+   }
    /* The internal entry names only device-owned objects (the internal
     * shaders, their variants and the device's CLIP/SF kernels, all freed
     * with the device) and state the signature holds, so it stays valid
     * across recordings: a frame's load-op clear finds the programs of the
-    * previous recording's (perf-small).  The application entries name
-    * shaders the application may destroy between recordings.
-    * G4VK_DEBUG=noprogkeep drops it too.
+    * previous recording's (perf-small).  G4VK_DEBUG=noprogkeep drops it
+    * too.
     */
    if (g4vk_debug & G4VK_DEBUG_NOPROGKEEP)
       cmd->state.prog_cache.internal.valid = false;

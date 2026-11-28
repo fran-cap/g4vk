@@ -212,6 +212,9 @@
  *                       the device's BO cache, and those that created a BO
  *   bo_cached_bytes     bytes handed out from the cache (GEM_CREATE bytes
  *                       saved), not the bytes currently cached
+ *   cmd_bo_kept_hits    batch and state BOs a recording took from those its
+ *                       command buffer kept at its last reset (no BO-cache
+ *                       get, no GEM_BUSY)
  *   execbufs
  *   exec_objects        validation-list entries, summed;
  *   exec_objects_max    the largest list (a maximum: the delta line shows
@@ -246,6 +249,7 @@
    X(variant_lookups) X(variant_compiles) X(compile_ns) X(cf_flattened)     \
    X(gem_creates) X(gem_create_bytes) X(mmaps)                              \
    X(bo_cache_hits) X(bo_cache_misses) X(bo_cached_bytes)                   \
+   X(cmd_bo_kept_hits)                                                      \
    X(execbufs) X(exec_objects) X(exec_objects_max) X(exec_relocs)           \
    X(exec_presumed_mismatch) X(exec_no_reloc) X(exec_no_reloc_refused)      \
    X(exec_moved) X(exec_no_reloc_moved)                                     \
@@ -353,6 +357,29 @@ extern uint64_t g4vk_debug;
  * back) never finished drawing on the GM45 (hw-int12).
  */
 #define G4VK_DEBUG_XBIGKERNEL   (1ull << 41)
+/* perf-frame: a device without the timelineSemaphore feature enabled
+ * submits in the runtime's DEFERRED mode anyway (as every device did since
+ * timeline semaphores were added), not in IMMEDIATE mode.
+ */
+#define G4VK_DEBUG_NOSUBMITIMM  (1ull << 42)
+/* perf-frame: vkBeginCommandBuffer runs the full recording-state reset a
+ * second time after the implicit reset, and clears the pipeline dynamic
+ * state tracking and the counters with whole-structure memsets.
+ */
+#define G4VK_DEBUG_NOBEGINFAST  (1ull << 43)
+/* perf-frame: a command buffer reset returns its first batch BO and its
+ * first state BO to the device's BO cache (GEM_BUSY on the next get), as
+ * before, instead of keeping them for the next recording.
+ */
+#define G4VK_DEBUG_NOCMDKEEP    (1ull << 44)
+/* perf-frame: every kernel in a BO of its own (offset 0), as before the
+ * kernel heap (g4vk_shader.c kernel_alloc).
+ */
+#define G4VK_DEBUG_NOKERNELHEAP (1ull << 45)
+/* perf-frame: the application entries of the program signature cache
+ * are dropped at every reset (as before), not kept across recordings.
+ */
+#define G4VK_DEBUG_NOAPPPROGKEEP (1ull << 46)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
                                   G4VK_DEBUG_CUBESOFT)

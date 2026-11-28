@@ -250,9 +250,11 @@ kern_common(struct cbuf *c, struct g4c_kern *k, const struct g4vk_variant *v,
             const uint32_t *param, uint32_t nr_params)
 {
    k->program_size = v->program_size;
-   if (v->bo != NULL && v->bo->map != NULL) {
-      k->code_size = MIN2(v->program_size, (uint32_t)v->bo->size);
-      k->code_offset = cbuf_put(c, v->bo->map, k->code_size);
+   if (v->bo != NULL && v->bo->map != NULL && v->offset < v->bo->size) {
+      k->code_size = MIN2(v->program_size,
+                          (uint32_t)(v->bo->size - v->offset));
+      k->code_offset = cbuf_put(c, (const char *)v->bo->map + v->offset,
+                                k->code_size);
    }
    const uint32_t *key = v->key;
    if (key != NULL && key[0] >= 4) {
