@@ -466,9 +466,37 @@ g4vk_cmd_buffer_state_reserve(struct g4vk_cmd_buffer *cmd, uint32_t size)
    return true;
 }
 
+static void *
+state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size, uint32_t alignment,
+            uint32_t *offset);
+
 void *
 g4vk_cmd_buffer_state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size,
                             uint32_t alignment, uint32_t *offset)
+{
+   void *p = state_alloc(cmd, size, alignment, offset);
+   if (p != NULL)
+      memset(p, 0, size);
+   return p;
+}
+
+/* perf-frame2: for callers that write every byte (CURBE, draw parameters,
+ * clear vertices): the state BO is written through its write-combined map,
+ * where the zeroing was a second write of the same bytes.
+ * G4VK_DEBUG=nostateraw zeroes them as before.
+ */
+void *
+g4vk_cmd_buffer_state_alloc_raw(struct g4vk_cmd_buffer *cmd, uint32_t size,
+                                uint32_t alignment, uint32_t *offset)
+{
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NOSTATERAW))
+      return g4vk_cmd_buffer_state_alloc(cmd, size, alignment, offset);
+   return state_alloc(cmd, size, alignment, offset);
+}
+
+static void *
+state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size, uint32_t alignment,
+            uint32_t *offset)
 {
    if (vk_command_buffer_has_error(&cmd->vk))
       return NULL;
@@ -487,10 +515,8 @@ g4vk_cmd_buffer_state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size,
 
    s->used = start + size;
    *offset = start;
-   void *p = (char *)s->bo->map + start;
-   memset(p, 0, size);
    g4vk_stat_cmd(cmd, state_bytes, size);
-   return p;
+   return (char *)s->bo->map + start;
 }
 
 bool

@@ -380,6 +380,10 @@ extern uint64_t g4vk_debug;
  * are dropped at every reset (as before), not kept across recordings.
  */
 #define G4VK_DEBUG_NOAPPPROGKEEP (1ull << 46)
+/* perf-frame2: state allocations that the caller writes in full are zeroed
+ * first anyway, as before (g4vk_cmd_buffer_state_alloc_raw).
+ */
+#define G4VK_DEBUG_NOSTATERAW   (1ull << 49)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
                                   G4VK_DEBUG_CUBESOFT)

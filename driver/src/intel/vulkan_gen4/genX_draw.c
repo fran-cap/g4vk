@@ -1867,7 +1867,8 @@ emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       }
    }
 
-   uint32_t *dst = g4vk_cmd_buffer_state_alloc(cmd, ndw * 4, 64, &u->curbe);
+   uint32_t *dst = g4vk_cmd_buffer_state_alloc_raw(cmd, ndw * 4, 64,
+                                                   &u->curbe);
    if (dst == NULL)
       return false;
    memcpy(dst, curbe_map, ndw * 4);
@@ -1902,7 +1903,7 @@ alloc_draw_params(struct g4vk_cmd_buffer *cmd, const struct g4vk_draw *draw,
    u->params_vb = UINT32_MAX;
    if (!vs_needs_draw_params(p->vs_pd) && !vs_needs_derived(p->vs_pd))
       return true;
-   int32_t *params = g4vk_cmd_buffer_state_alloc(cmd, 16, 16, &u->params);
+   int32_t *params = g4vk_cmd_buffer_state_alloc_raw(cmd, 16, 16, &u->params);
    if (params == NULL)
       return false;
    params[0] = draw->indexed ? draw->vertex_offset : (int32_t)draw->first;

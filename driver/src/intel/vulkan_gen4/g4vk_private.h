@@ -1845,6 +1845,10 @@ bool g4vk_cmd_buffer_state_reserve(struct g4vk_cmd_buffer *cmd,
                                    uint32_t size);
 void *g4vk_cmd_buffer_state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size,
                                   uint32_t align, uint32_t *offset);
+/* The same, without zeroing: for a caller that writes all @size bytes. */
+void *g4vk_cmd_buffer_state_alloc_raw(struct g4vk_cmd_buffer *cmd,
+                                      uint32_t size, uint32_t align,
+                                      uint32_t *offset);
 
 /* Copies @size bytes packed at @scratch (inside cmd->pack.scratch) into
  * the current state BO at @align, which the caller has reserved space in,
