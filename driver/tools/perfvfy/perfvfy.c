@@ -2290,7 +2290,7 @@ test_depthfilter(void)
          VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
    VkDescriptorSetLayoutCreateInfo li = {
       VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-   li.bindingCount = 7;
+   li.bindingCount = 4;
    li.pBindings = lb;
    VkDescriptorSetLayout dsl;
    CHECK(vkCreateDescriptorSetLayout(c->dev, &li, NULL, &dsl));
