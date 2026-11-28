@@ -1,8 +1,18 @@
 # Build toolchain
 
-Status: 2026-11-22, first (research) pass. No driver code yet; this document
-covers how Mesa, the Vulkan CTS and the Vulkan demo tools get built for the
-ThinkPad X200 and how a build reaches the laptop.
+This document covers how Mesa with the g4vk driver, the Vulkan CTS and the
+Vulkan demo tools get built for the ThinkPad X200 and how a build reaches
+the laptop. End-user installation is in `docs/install.md`.
+
+Sections 1 to 8 were written on 2026-11-22, before the driver existed, and
+keep that state where they say so (section 2 and the legend-marked parts of
+section 7 describe the first set-up of the build host; the meson command
+line in section 3 predates the driver). Since then every script here has
+run many times: `build-mesa.sh` overlays `driver/src/intel/vulkan_gen4`
+onto the pinned Mesa tree, applies `driver/mesa-wiring.patch` and
+`driver/patches/*.patch`, adds `intel_gen4` to `-Dvulkan-drivers`, and
+names the tarball `x200-mesa-<version>-<commit>-g4vk-<driver hash>-<march>`.
+Sections 9 and 10 and "Slots" are current.
 
 Legend used throughout:
 
@@ -354,7 +364,8 @@ so and `--comp xz` at build time avoids it).
 Using it, per shell:
 
 ```
-source ~/x200-mesa/x200-env.sh          # hasvk + lavapipe ICDs, GL via the private build
+source ~/x200-mesa/x200-env.sh          # every ICD of the build (gen4, hasvk, lavapipe), GL via the private build
+X200_VK=gen4 source ~/x200-mesa/x200-env.sh   # g4vk only: what every test run uses
 X200_VK=lvp source ~/x200-mesa/x200-env.sh
 X200_GL=llvmpipe source ~/x200-mesa/x200-env.sh
 x200_status
@@ -844,9 +855,9 @@ paths:
 
 ```powershell
 # once, while no toolchain container runs
-docker run --rm -v x200-work:/work -v <repo>	oolchain:/toolchain:ro x200-toolchain:jammy bash /toolchain/slot-init.sh <slot>...
+docker run --rm -v x200-work:/work -v <repo>\toolchain:/toolchain:ro x200-toolchain:jammy bash /toolchain/slot-init.sh <slot>...
 # then
-.	oolchainun.ps1 -Action mesa -Slot <slot> -Memory 4g
+.\toolchain\run.ps1 -Action mesa -Slot <slot> -Memory 4g
 ```
 
 Containers of different slots can run at the same time; one slot never runs
