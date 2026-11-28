@@ -234,7 +234,11 @@ features). The vkQuake fallback and PPSSPP are not built.
    error state, `dmesg`, timedemo against crocus, `r_fbo 1` with 4x,
    bloom, HDR). mpv done 2026-11-27 (hw-int12). Left: the
    Quake3e timedemo once more on the release build
-   (`scripts/apps/q3-timedemo.sh`).
+   (`scripts/apps/q3-timedemo.sh`). Ran on g4vk-155a4a3a6f5d (hw-int13,
+   main plus every round to the perf-small round), with the
+   debugoptimized and the release-type library: 640x480 266 / 267 fps,
+   1440x900 74.6 / 74.6 (crocus 201.3 / 55.9); to repeat only on the
+   tagged build.
 2. (done in hw-int11, 2026-11-27) NPOT probe for rows A and G and row F
    alone: A holds (63x63 passes on the 2D-array path, 64x64 natively and
    with `nocubelayout`); F closed; G open (STATUS Textures table).
@@ -313,3 +317,13 @@ features). The vkQuake fallback and PPSSPP are not built.
      1 Pass as in hw-int9). Hang risk: medium: the view-volume-only CLIP
      kernel (patch 0008), a CLIP GRF Register Count of 7 (113 to 128
      GRFs) and 6-unit VUE entries have not run on hardware.
+10. (done in hw-int13, 2026-11-27; results in STATUS "Small frames and
+    clears") perf-small round on g4vk-155a4a3a6f5d: open item 21 closed
+    (`draws 1000 pc` 1.295 ms against 1.274 under `noubopush`), the clear
+    merge saves 0.38 ms per 800x600 frame with a depth attachment and
+    lifts vkmark from 276 to 294 (ahead of crocus in every comparable
+    scene but blur), Quake3e 266 / 74.6 fps; `xbltclear` correct and
+    hang-free but slower, left off; the release build type is faster or
+    equal everywhere and clean in the CTS guard (the shipped build type
+    is the lead's decision). Small-frame gap to crocus split: mostly
+    userspace CPU of the frame, not the GPU. Baseline unchanged (314).

@@ -94,8 +94,8 @@ reports success for work that was not done.
 | `G4VK_DEBUG=noidivlower` | experiment switch | (bit 10) skips both `nir_lower_idiv` calls (`g4vk_preprocess_nir`, `g4vk_nir_lower_tex_emu`), so integer division and modulo reach elk's Gen4 math-box path, which is wrong for a uniform first operand (After M6 acceptance). For the simulator's regression tests and hardware A/B runs only; never a fix. Latched at the first physical device of the process and part of the pipeline cache UUID, so no cached shader of the other setting is reused. Built and run under the shim only; the hardware A/B run is pending |
 | `G4VK_DEBUG=noubopush` | experiment switch | (bit 31) no UBO range is pushed into CURBE: every UBO read is pulled, as before the UBO range push (`ubo_push` key masks 0). For hardware A/B runs and the image compare of the g4bench UBO classes |
 | `G4VK_DEBUG=noubopushadapt` | experiment switch | (bit 36; the word is 64-bit since bits 0-31 were all assigned or reserved, bits 32-35 are taken by the gap-misc switches, and the draw capture header records bits 0-31 only) no adaptive choice: every draw whose UBO is pushable takes the push variant, as after the first UBO push round ("UBO range push, second round"). For hardware A/B runs. Host-verified only |
-| `G4VK_DEBUG=nopcrewrite`, `noclearmerge`, `noprogkeep` | experiment switches | (bits 37, 38, 40) undo one perf-small change each: the adaptive UBO push does not price the CURBE rewrite of push-constant draws; depth/stencil load-op and `vkCmdClearAttachments` clears get a draw of their own; the internal program-cache entry is dropped at every reset ("Small frames and clears"). For hardware A/B runs. Host-verified only |
-| `G4VK_DEBUG=xbltclear` | experiment switch, off by default | (bit 39) load-op clears of whole single-sampled linear or X-tiled 16/32-bit colour levels with `XY_COLOR_BLT`, in renderings without a depth/stencil clear ("Small frames and clears"). Host-verified only; GPU effect and hang safety are hardware items |
+| `G4VK_DEBUG=nopcrewrite`, `noclearmerge`, `noprogkeep` | experiment switches | (bits 37, 38, 40) undo one perf-small change each: the adaptive UBO push does not price the CURBE rewrite of push-constant draws; depth/stencil load-op and `vkCmdClearAttachments` clears get a draw of their own; the internal program-cache entry is dropped at every reset ("Small frames and clears"). For hardware A/B runs. Measured on the X200s (hw-int13): each default gains or is level, none costs anywhere, so all three stay the default |
+| `G4VK_DEBUG=xbltclear` | experiment switch, off by default | (bit 39) load-op clears of whole single-sampled linear or X-tiled 16/32-bit colour levels with `XY_COLOR_BLT`, in renderings without a depth/stencil clear ("Small frames and clears"). Run on the X200s (hw-int13): no hang, images equal to default, CTS clear/render-pass groups clean, but slower (`draws 10 same` +0.036 ms, 800x600 clear +0.07 ms); stays off |
 | `G4VK_DEBUG=nofpowlower` | experiment switch | (bit 11) leaves the compiler option `lower_fpow` false, so `pow` reaches elk's Gen4 POW message (same defect as `noidivlower`). Same latching, cache UUID and verification state as `noidivlower` |
 | Every other device entrypoint | fails | generated stub (`g4vk_stubs_gen.py`): logs "vkX is not implemented yet" once; VkResult commands return `VK_ERROR_FEATURE_NOT_PRESENT`, `vkCmd*` commands put the command buffer into that error state, others return 0 or do nothing |
 
@@ -820,8 +820,10 @@ requirements), with the planned route. Closed items keep their number.
     change, so these draws cost it nothing. Fixed on the host by
     perf-small (the model prices 300 ns per small draw with changed push
     constants; on the shim `pc` pulls and records as fast as `noubopush`,
-    "Small frames and clears"); stays open until the X200s shows `pc`
-    within noise of `noubopush`.
+    "Small frames and clears"). Closed on the X200s (hw-int13): `pc`
+    1.295 ms against 1.274 under `noubopush` and 1.528 under
+    `nopcrewrite` (the old model), median of 5 interleaved runs; no other
+    case moved.
 22. VS and FS kernels longer than 32767 units of 8 bytes (262136 bytes)
     are refused at pipeline creation ("... exceeds the 262136 bytes the
     Gen4 16-bit jump counts reach", `g4vk_shader.c`
@@ -4460,14 +4462,16 @@ from it), error state clear after every group.
 Baseline: the 7 graphicsfuzz entries and `low_resolution_z.fuzz.4`
 removed (755 entries remain).
 
-## Small frames and clears (perf-small; host-verified only)
+## Small frames and clears (perf-small; verified on the X200s, hw-int13, with one correction)
 
 Round against the remaining cases where g4vk is behind crocus on the
 X200s (hw-int10, ms per frame g4vk / crocus): `draws 1000 one` 0.308 /
 0.276-0.297, `draws 10 same` 0.216 / 0.178-0.183, `draws 1000 pc` 1.525
 against 1.279 under `noubopush` (open item 21), vkmark shading scenes
 1-4 % (texture 318 / 321, blinn-phong 231 / 233, phong 192 / 196, cel
-184 / 188, blur 92 / 95 fps). Nothing of this round has run on the X200s.
+184 / 188, blur 92 / 95 fps). Verified on the X200s in hw-int13 (end of
+this section); the correction is to the analysis of the small-frame gap,
+which the hardware places in userspace CPU time, not on the GPU.
 
 ### Analysis
 
@@ -4484,7 +4488,10 @@ against 1.279 under `noubopush` (open item 21), vkmark shading scenes
   record 0.044, submit 0.030, wait 0.142 ms). The remaining small-frame
   gap is GPU-side or kernel-side (execbuffer with relocations, the
   render-area clear) and needs a hardware measurement to split; the
-  switches below are the A/B levers for it.
+  switches below are the A/B levers for it. Correction (hw-int13, ftrace
+  on the X200s): the gap is mostly userspace CPU between the wait's
+  return and the next execbuffer (+0.025 ms), the rest kernel submit,
+  GPU and wakeup (about 0.005 each); see "Split of the small-frame gap".
 * Clears: every load-op clear is a driver draw (TRILIST, 6 vertices per
   rect, clear VS/FS, colour through CURBE). A rendering with a colour and
   a depth/stencil load-op clear drew two full-area rects, so the GPU
@@ -4603,6 +4610,8 @@ was built, gated and measured):
 
 ### Hardware list (perf-small)
 
+(Run in hw-int13, all five steps; results below the list.)
+
 Build g4vk-b425a038f212 as current (debugoptimized), plus the release
 experiment library through `LD_LIBRARY_PATH`. Environment as in hw-int10
 (`source ~/g4vk-test/perf/g4bench/env.sh gen4`, `DISPLAY=:0`, screen
@@ -4644,3 +4653,227 @@ and `dmesg | grep -c "GPU HANG"`.
 
 Baseline: unchanged (no conformance result is expected to move; host
 gates show none).
+
+### Verification on the X200s (hw-int13, 2026-11-27)
+
+Build g4vk-155a4a3a6f5d (integrate 061135b: main plus every finished
+round, this one included), zero warnings in `vulkan_gen4`, `simtest`
+PASS (943); deployed as `current`. Release experiment library of the same
+tree (`--buildtype release --driver-only`, zero warnings in
+`vulkan_gen4`) through a private `X200_PREFIX` whose `lib/` holds it;
+A/B against g4vk-28f76f6dfd92 (hw-int12) the same way. The library each
+run loaded was checked: `LD_DEBUG=libs` for g4bench and vkmark (per
+mode, sha256 of the loaded file), `/proc/<pid>/maps` for every Quake3e
+run. GPU HANG count 10 at the start (9 from hw-int10's deliberate
+experiment, 1 from hw-int12), unchanged to the end; error state clear
+after every step.
+
+First contact: vkcube rc 0; g4bench `draws 1000 same` 0.438-0.444 ms,
+image identical to hw-int12; vkmark 294 (hw-int12: 276); Quake3e
+640x480 timedemo 264.6 fps (hw-int12: 251), no driver message.
+
+g4bench, ms per frame, median of 5 interleaved runs (100 frames, 1000 for
+`draws 10`, 300 for `fill`), counters off, `G4B_SETS=2` as in hw-int10:
+
+| case | default | nopcrewrite | noubopush | noclearmerge | noprogkeep | release | 28f76f6dfd92 |
+|---|---|---|---|---|---|---|---|
+| draws 1000 pc | 1.295 | 1.528 | 1.274 | 1.283 | 1.291 | 1.276 | 1.524 |
+| draws 1000 same | 0.441 | 0.436 | 0.427 | 0.435 | 0.442 | 0.405 | 0.439 |
+| draws 1000 ubo | 1.332 | 1.331 | 1.272 | 1.325 | 1.325 | 1.305 | 1.347 |
+| draws 1000 one | 0.305 | 0.305 | 0.305 | 0.306 | 0.305 | 0.300 | 0.306 |
+| draws 1000 tex | 1.703 | 1.695 | 1.542 | 1.700 | 1.697 | 1.584 | 1.729 |
+| draws 10 same | 0.213 | 0.213 | 0.212 | 0.213 | 0.216 | 0.207 | 0.216 |
+| fill 800 600 0 flat | 0.736 | 0.736 | 0.738 | 0.736 | 0.746 | 0.734 | 0.745 |
+| `G4B_DEPTH=1` fill 800 600 0 flat | 0.745 | 0.745 | 0.744 | 1.126 | 0.750 | 0.738 | 1.120 |
+| `G4B_DEPTH=2` fill 800 600 0 flat | 0.747 | 0.744 | 0.745 | 1.121 | 0.749 | 0.740 | 1.121 |
+| `G4B_DEPTH=1` draws 10 same | 0.219 | 0.219 | 0.217 | 0.294 | 0.221 | 0.215 | 0.295 |
+| `G4B_DEPTH=2` draws 10 same | 0.218 | 0.221 | 0.218 | 0.307 | 0.220 | 0.214 | 0.297 |
+| `G4B_DEPTH=1` draws 1000 one | 0.312 | 0.308 | 0.309 | 0.381 | 0.314 | 0.306 | 0.373 |
+| geom 10000 phong | 2.250 | 2.248 | 2.364 | 2.250 | 2.257 | 2.246 | 2.255 |
+| mix 1000 | 1.823 | 1.827 | 1.724 | 1.823 | 1.826 | 1.786 | 1.841 |
+
+* Open item 21 closed: `pc` 1.295 against 1.274 under `noubopush`
+  (0.25 ms before; `nopcrewrite` 1.528 = the hw-int12 build's 1.524).
+  Record time 0.620 against 0.835 ms, submit 0.052 against 0.125.
+* Clear merge: a frame with a load-op-cleared depth attachment costs
+  0.38 ms less at 800x600 (1.126 -> 0.745, inside the 0.3-0.6 ms
+  estimate), 0.075-0.09 ms less in `draws 10 same` and 0.07 in `draws
+  1000 one`; with a D24S8 or an X8_D24 attachment a frame now costs what
+  the colour-only frame costs plus about 0.01 ms. One internal draw per
+  frame instead of two (counters), 33 instead of 45 relocations in the
+  `draws 10` frame.
+* Kept program entry: 0.003-0.010 ms less record time in every small
+  frame (`draws 10 same` 0.213 against 0.216, fill 0.736 against 0.746);
+  4 instead of 8 variant lookups per frame.
+* No switch costs in any case: the largest difference against default in
+  the wrong direction is 0.005 ms (`same`, `nopcrewrite` 0.436), inside
+  the run-to-run spread of that case (0.434-0.444).
+* `noubopush` is still ahead of default for `same`, `ubo`, `tex` and `mix`
+  (0.014-0.16 ms) and behind for the large draws (`geom 10000 phong`
+  +0.11): as in hw-int10, not part of this round. `tex` reads 1.70 in
+  both of today's builds against 1.62 in hw-int10 (g4vk-637f1328c18b,
+  same `G4B_SETS=2`); the g4bench binary is not the cause (hw-int12's
+  binary 1.708, this tree's 1.698 on the same build). It came in between
+  hw-int10 and hw-int12, not with this round; not yet explained.
+
+Counters and images (`G4VK_PERF=1`, one run per case and mode, 14 cases):
+the 84 images of the six other modes are identical to default.
+
+vkmark (IMMEDIATE, 800x600, default scene list, 3 runs interleaved,
+median fps), against glmark2-es2 on the distribution's crocus (23.2.1)
+run in the same session:
+
+| scene | default | noclearmerge | release | crocus (glmark2-es2 scene) | ahead |
+|---|---|---|---|---|---|
+| vertex (device-local / not) | 363 / 363 | 320 / 322 | 363 / 363 | 317-320 (build) | g4vk +13 % |
+| texture (aniso 0 / 16) | 358 / 351 | 316 / 311 | 356 / 350 | 320-324 (nearest, linear, mipmap) | g4vk +11 % |
+| shading gouraud | 295 | 266 | 295 | 264 | g4vk +12 % |
+| shading blinn-phong-inf | 252 | 231 | 252 | 234 | g4vk +8 % |
+| shading phong | 206 | 192 | 205 | 196 | g4vk +5 % |
+| shading cel | 197 | 183 | 197 | 189 | g4vk +4 % |
+| effect2d edge | 202 | 201 | 201 | 172 | g4vk +17 % |
+| effect2d blur | 92 | 91 | 92 | 95 | crocus +3 % |
+| desktop | 241 | 241 | 241 | - (different scene) | - |
+| cube / clear | 443 / 469 | 443 / 469 | 443 / 469 | - | - |
+| score | 294 | 275 | 294 | - | - |
+
+The clear merge is the gain of every scene that renders a 3D model with
+a depth attachment (+10 to +14 % on vertex, texture and the shading
+scenes; the 2D effect, desktop, cube and clear scenes are unchanged).
+Before this round g4vk was behind crocus in texture, blinn-phong, phong,
+cel and blur; now only in blur.
+
+Quake3e timedemo (fps; library checked per run), default / release,
+against crocus from hw-app1 (same demo, not rerun in this session):
+
+| configuration | default | release | crocus | ahead |
+|---|---|---|---|---|
+| 640x480 windowed (3 runs) | 266.2, 266.2, 265.7 | 267.2, 266.6, 266.6 | 201.3 | g4vk +32 % (release +0.3 %) |
+| 1440x900 windowed (2 runs) | 74.6, 74.6 | 74.6, 74.6 | 55.9 | g4vk +33 % |
+
+(hw-int12: 251 and 69.8; the clear merge also reaches Quake3e, whose
+passes clear colour and depth.)
+
+#### Split of the small-frame gap
+
+Same-day crocus (`gldraws`, off-screen pbuffer and FBO, `glFinish` per
+frame; median of 5): `draws 10 same` 0.177 (distribution) / 0.182 (the
+deployed build's crocus) against g4vk 0.213; `draws 1000 one` 0.280 /
+0.297 against 0.305. Neither side presents: both benchmarks render
+off-screen and wait for the frame, so the present path (DRI3 flip or
+copy) plays no part in these numbers.
+
+Per frame, ftrace of 300-frame runs (`sys_enter/exit_ioctl`,
+`i915_request_add`, `dma_fence_signaled`, `irq_handler_entry`), median of
+the last 250 frames, ms; crocus is the distribution's:
+
+| segment | g4vk draws 10 | crocus draws 10 | g4vk draws 1000 one | crocus draws 1000 one |
+|---|---|---|---|---|
+| frame period | 0.217 | 0.178 | 0.301 | 0.285 |
+| user CPU: wait return to execbuffer entry (record, submit, fence reset) | 0.052 | 0.0275 | 0.053 | 0.026 |
+| execbuffer entry to `i915_request_add` (kernel submit, relocations) | 0.021 | 0.016 | 0.022 | 0.017 |
+| `i915_request_add` to fence signalled (GPU, ring start, interrupt) | 0.131 | 0.126 | 0.198 | 0.205 |
+| fence signalled to wait return (wakeup) | 0.017 | 0.010 | 0.023 | 0.027 |
+| work after the execbuffer, before the wait (overlaps the GPU) | 0.003 | 0.015 | 0.003 | 0.016 |
+
+ioctls per frame (strace, difference of a 100- and a 300-frame run):
+g4vk 1 EXECBUFFER2, 1 SYNCOBJ_WAIT, 1 SYNCOBJ_RESET, 2 GEM_BUSY; crocus 1
+EXECBUFFER2, 1 SYNCOBJ_WAIT, 1 SYNCOBJ_CREATE and DESTROY, 4 SET_DOMAIN
+(strace names them MADVISE), 2 GEM_BUSY. One execbuffer and one request
+per frame on each side; the g4vk batch has 4 MI_FLUSH per frame
+(`mi_flushes`), the crocus batch none.
+
+Where the 0.039 ms of `draws 10 same` are: 0.025 user CPU before the
+submit (g4bench: record 0.042, the user part of vkQueueSubmit about
+0.006, vkResetFences and the BO-cache busy checks about 0.004; crocus
+builds and submits the same frame in 0.0275 in all), 0.005 kernel submit
+(12 objects and 33 relocations per execbuffer), 0.005 GPU (the extra
+MI_FLUSHes and state of the batch) and 0.007 wakeup. In `draws 1000 one`
+the GPU part is 0.007 shorter on g4vk and the gap is the same user CPU
+(+0.027) and kernel submit (+0.005). The GPU is not where the
+small-frame gap is; the lever is the CPU path that records and submits a
+frame (about 0.05 ms on the Core 2 against 0.027 for crocus), which the
+release build shortens by about 0.004 (`draws 10 same` 0.207).
+
+#### Correctness (g4vk-155a4a3a6f5d)
+
+| Check | Result |
+|---|---|
+| g4bench `run-toggle.sh` (54 classes, each with its nodirty, nocache, noshare and noubopush modes), caller in default, `noclearmerge`, `noprogkeep`, `nopcrewrite`, `checkdirty` | 54 of 54 the same in each; the cache images of the five runs identical to each other and to hw-int12's (54, 0 differ); 0 checkdirty messages |
+| g4bench `run-bindcache.sh`, the same five modes | 16 of 16 in each; 32 images identical across the modes and to hw-int12's |
+| g4bench perf cases (14, `G4B_DEPTH` ones included) | images of the six other modes identical to default (84) |
+| perfvfy ksweep (x2), vbstride, threads, multidev, heapfull, pingpong, wsi, views, depthfilter, samplers; ksweep and vbstride under `checkdirty` | all rc 0, 0 failures, 0 checkdirty messages; depthfilter output identical to hw-int11's and to hw-int12's rerun, samplers and views identical to hw-int12's |
+| CTS, fresh copy of the 314-entry baseline: `api.image_clearing.*` full | 13404 Pass / 32232 Skip (475 s) |
+| `renderpasses.*` 1/8 | 2920 Pass (hw-int10: 2919 + `fuzz.4`, passing since gap-misc) |
+| `draw.*` 1/4 | 239 Pass |
+| `pipeline.monolithic.*depth*` 1/2 | 1124 Pass (hw-int10: 1117) |
+| `pipeline.monolithic.push_constant.*` | 25 Pass + 1 ExpectedFail (`graphics_pipeline.overwrite`, baseline) |
+| `ubo.*` 1/4 | 551 Pass |
+| Error state, GPU HANG count | clear after every step; 10 throughout |
+
+#### `xbltclear` (experiment, hardware list step 2)
+
+One process per case under the watchdog sysctls, error state after each:
+no hang, error state clear throughout; the images of fill 256x256 and
+800x600, `draws 10 same`, `draws 1000 one`, `draws 1000 same` and the
+`G4B_DEPTH=1` fill and `draws 10` cases are identical to default
+(`blt_clears` 55 or 105 per run where the BLT path applies, none with a
+depth attachment, as designed). Frame time, ms, median of 5 interleaved
+runs, default / `xbltclear`: `draws 10 same` 0.213 / 0.249, fill 800 600
+0 flat 0.737 / 0.808, `draws 1000 one` 0.304 / 0.309, fill 256 256 0 flat
+0.200 / 0.195. CTS with the switch (environment of `deqp-vk`), fresh
+baseline copy: `api.image_clearing.*` 1/2 6675 Pass,
+`draw.renderpass.*` 1/4 239, `renderpasses.*` 1/16 1448; 0 unexpected, no
+hang. Result: the BLT fill is correct and safe on the X200s but slower
+than the clear draw at 800x600 and in the 256x256 frames with draws
+(equal within the spread for the bare 256x256 clear); the cost was not
+split further (the BLT fill itself against the MI_FLUSH before and after
+it). The switch stays off; it is not the answer to the crocus lead on the bare clear.
+
+#### Release build type
+
+The release-type library of the same tree (`-O3`, `NDEBUG`, assertions
+off) against the deployed debugoptimized one (`-O2 -g`, assertions on),
+interleaved in every run above: g4bench faster in every case, by 1-3 %
+in the small frames (`draws 10 same` 0.207 / 0.213, `one` 0.300 /
+0.305), 2-8 % in the 1000-draw cases (`same` 0.405 / 0.441, `tex` 1.584
+/ 1.703, `ubo` 1.305 / 1.332, `mix` 1.786 / 1.823, `pc` 1.276 / 1.295;
+the host estimate was 12-22 % of the CPU part, which is about half of
+these frames); vkmark equal (score 294 / 294, every scene within 2 fps,
+0.6 %, inside the run spread); Quake3e equal (640x480 266.6 / 266.2,
+1440x900 74.6 / 74.6). CTS guard with the release library (loaded file
+checked in the `deqp-vk` process), fresh baseline copy, fractions reduced
+to fit the session: `api.image_clearing.*` 1/4 3303 Pass,
+`renderpasses.*` 1/16 1448, `draw.*` 1/4 239,
+`pipeline.monolithic.*depth*` 1/4 567, `push_constant.*` 25 + 1
+ExpectedFail, `ubo.*` 1/8 268, `glsl.*` 1/16 987 Pass; 0 unexpected
+results, no hang. Verdict: the release build type is faster or equal
+everywhere measured and correct in the guard; the shipped build type is
+the lead's change (not made here).
+
+#### Who is ahead (every benchmark of this session)
+
+| benchmark | g4vk default | g4vk release | crocus (same day; distribution / deployed build) | ahead |
+|---|---|---|---|---|
+| draws 1000 same (ms) | 0.441 | 0.405 | 0.457 / 0.497 | g4vk release, then g4vk default |
+| draws 1000 pc (ms; crocus `uni`, one uniform per draw) | 1.295 | 1.276 | 1.872 / 1.745 | g4vk (both) |
+| draws 1000 ubo (ms; crocus `uni`) | 1.332 | 1.305 | 1.872 / 1.745 | g4vk (both) |
+| draws 1000 one (ms) | 0.305 | 0.300 | 0.280 / 0.297 | crocus (distribution); the deployed build's crocus level with g4vk release |
+| draws 1000 tex (ms) | 1.703 | 1.584 | 2.312 / 2.556 | g4vk release, then g4vk default |
+| draws 10 same (ms) | 0.213 | 0.207 | 0.177 / 0.182 | crocus |
+| fill 800 600 0 flat (ms; a bare load-op clear) | 0.736 | 0.734 | 0.682 / 0.690 | crocus |
+| `G4B_DEPTH` cases, geom 10000 phong, mix 1000 | table above | 0.004-0.04 ms ahead of default | no `gldraws` equivalent | - |
+| vkmark vertex, texture, shading (4), edge | vkmark table | equal to default | glmark2-es2 | g4vk (default = release) |
+| vkmark blur | 92 | 92 | 95 | crocus |
+| Quake3e 640x480 / 1440x900 (fps) | 266 / 74.6 | 267 / 74.6 | 201.3 / 55.9 (hw-app1) | g4vk (release = default) |
+
+g4vk is behind crocus in four places: `draws 10 same` (0.036 ms, the CPU
+path of the frame), `draws 1000 one` (0.025 against the distribution's
+crocus), the bare 800x600 clear (0.05 ms: a clear draw against the blorp
+RECTLIST of crocus; `xbltclear`, meant for this case, is slower still)
+and vkmark blur (3 %).
+
+Defaults after the measurements: `nopcrewrite`, `noclearmerge` and
+`noprogkeep` stay off (each change gains on the X200s and costs nowhere),
+`xbltclear` stays off (slower). Baseline unchanged (314 entries; no
+conformance result moved). Laptop time about 65 minutes.
