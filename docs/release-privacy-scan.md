@@ -41,7 +41,8 @@ tracked now), so the history holds no removed file to examine.
 
 ## Hits in the tree
 
-Counts are matching lines before this round's fix.
+Counts are matching lines before this round's fix; line numbers refer to
+`96bbf09`.
 
 | Class | Lines | Personal | Harmless hardware or project information | False positive |
 |---|---|---|---|---|
@@ -153,7 +154,10 @@ names the hosting account.
 
 - Git-ignored material (`artifacts/`, `reference/`, `third_party/`,
   `CLAUDE.local.md`) was not scanned: it is not published by a push. A
-  binary release built from `artifacts/` needs its own check (build paths
-  and host names inside `X200-BUILD-INFO.txt` and the debug information of
-  the libraries).
+  binary release built from `artifacts/` needs its own check. By
+  construction `X200-BUILD-INFO.txt` holds versions, hashes, the build
+  date and the meson options, no host or user name
+  (`toolchain/build-mesa.sh`), and the build runs in a container under
+  `/work`, so the debug information should carry container paths only;
+  neither was verified on a tarball in this round.
 - Images: none are tracked.

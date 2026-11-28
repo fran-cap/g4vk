@@ -402,3 +402,176 @@ features). The vkQuake fallback and PPSSPP are not built.
     default-on; baseline unchanged (296). Still behind crocus: `draws 10
     same` (0.042 ms, 0.012 with the idle state fixed), the bare clear
     (0.028), vkmark blur (91 / 95).
+
+## 6. Release engineering (rel-eng)
+
+Round of 2026-11-28, host only, on `main` at `96bbf09`. Nothing was built,
+run on the X200s, tagged, pushed, published or posted. The release sweep
+and the release build are a separate, concurrent piece of work and are not
+covered here.
+
+### 6.1 Prepared
+
+| Item | Where | State |
+|---|---|---|
+| Privacy and secrets scan of the tree and of all 336 commits | `docs/release-privacy-scan.md` | no credential, key, e-mail address, user name, home path, MAC, serial or machine UUID anywhere; one host alias and one placeholder address removed from the tree, both still in the history |
+| Licence headers | 60 files under `driver/` | the header the other driver files carry; comments only, but the `g4vk-<hash>` build name changes (it hashes the whole `driver/` directory) |
+| `LICENSE` (MIT) and `NOTICE.md` | top level | proposal; `NOTICE.md` lists origin and licence per path and four open points |
+| `README.md` | top level | new; every figure from `driver/STATUS.md` |
+| `docs/install.md` | | from `scripts/x200-install.sh`, `x200-env.sh`, `deploy-to-x200.ps1`; gaps listed there under "Open" |
+| `CHANGELOG.md` | top level | 1.0.0, marked "not tagged yet" |
+| `.gitattributes`, `.gitignore` | top level | three attribute entries, six ignore patterns; no renormalisation |
+| `docs/toolchain.md` | | two mangled commands repaired, the dated parts marked |
+
+### 6.2 For the owner to decide or do
+
+1. **Licence.** Adopt `LICENSE` (MIT, copyright line "Yes_We_Vul-can_x200
+   contributors" as in the sources) or choose another holder line or
+   licence. Until then the repository has SPDX lines in the sources and no
+   licence grant for the scripts and documents.
+2. **Third-party material** (`NOTICE.md`, open points 2 to 4): the 21
+   GraphicsFuzz shader tests lack the copyright line of their Apache-2.0
+   source; three g4bench shaders are modelled on vkmark
+   (LGPL-2.1-or-later): keep with the licence text added, or replace;
+   whether files that follow crocus closely should also carry the Intel
+   copyright line.
+3. **History.** Rewrite it to remove the host alias and the placeholder
+   address (every hash changes; see `docs/release-privacy-scan.md` for
+   what it takes), or publish it as it is. Recommendation of this round:
+   publish as it is.
+4. **Commit identity.** All commits carry one author name and one e-mail
+   address; stated as acceptable by the owner, listed here because it
+   becomes public with the first push.
+5. **Merge order.** The licence-header commit changes the driver hash
+   without changing the library. Merge it before the release build, or
+   after the sweep and record that the tagged tree differs from the swept
+   build by comments (STATUS has precedents for "differs by one comment").
+6. **Build type.** `debugoptimized` with assertions (every sweep so far)
+   or `release` (faster or equal everywhere, CTS guard clean in hw-int14
+   and hw-int15). Undecided since hw-int13.
+7. **The tag.** `v1.0.0` on the merged tree, after the release sweep; then
+   replace "not tagged yet" in `CHANGELOG.md` with the date, and set the
+   CTS paragraph of `README.md` to the release sweep's result (it
+   describes the M6 sweep plus the per-round reruns now).
+8. **Pushing.** A remote is configured and nothing has been pushed. A push
+   publishes all 336 commits plus this round's, and the 42 other local
+   branches if they are pushed too (push `main` and the tag only).
+9. **Binaries.** Whether to publish a tarball. If so: which build type; a
+   driver-only tarball or the whole Mesa build; the two scripts beside it;
+   a checksum; Mesa's licence notices with it; a check of the tarball for
+   build paths (`docs/install.md`, "Open").
+10. **CTS reports.** The waivers W-H1 to W-H7 and W-J are test-suite
+    issues with source references
+    (`driver/ci/g4vk-gm45-waivers.txt`); reporting them to the CTS
+    project is the owner's to do.
+11. **Upstream bug candidates**: 6.3.
+12. **Cleanup** of merged branches and worktrees: 6.5.
+
+### 6.3 Upstream bug candidates
+
+From `docs/research/08-upstream-bug-candidates.md`, in its ranking. Agents
+do not post; Mesa requires a human submitter who writes the report and
+any patch personally, the kernel a disclosure and a sign-off. Each needs a
+reproducer without g4vk before it is reported.
+
+| # | Component | One line | Evidence |
+|---|---|---|---|
+| 1 | elk, Gen4/5 FS | `pow` and integer divide/remainder sent in scalar mode when the first operand is a uniform: wrong for 3 of 4 pixels of a subspan | source and PRM; hardware symptom matches; reproducible with a piglit shader test on crocus |
+| 2 | crocus, Gen4/5 | the URB_FENCE cacheline padding never runs (byte count tested against a dword mask) and would pad wrongly if it did | source; visible effect unverified |
+| 3 | crocus + elk CLIP kernel | `clip_halfz`: the CLIP kernel still clips at z = -w | source; a case in crocus's own CI failure list; g4vk's handling of the same kernel works on hardware |
+| 4 | Mesa intel/dev, i915 | `has_bit6_swizzle()` asserts X tiling where i915 returns `TILING_NONE` for an unknown swizzle | source on both sides; needs a machine with mismatched DIMMs |
+| 5 | elk vec4 (VS) | `load_ubo` at a non-constant offset ignores the component inside the vec4 | source and a g4vk measurement; reachability from GL unverified |
+| 6 | crocus, G4X/ILK | no sampler-cache invalidation after render-to-texture | plausible; needs a GL reproducer |
+| 7 | elk / crocus, Gen4 | shadow compare on array surfaces is emitted unguarded and hangs the GM45 | source and a g4vk hang; GL reachability unverified |
+| 8 | elk, Gen4-6 | `textureSize` of a one-layer 1D array reports 0 layers | source and a measurement; GL-visible only on Gen6 |
+| 9 | elk, Gen4-6 FS | compute-to-MRF moves a varying-pull offset across a uniform pull that reuses m14 | source and a hardware dump; carried here as patch 0002 |
+| 10 | i915 | "failed to set rcs0 head to zero" on every hang reset on a GM45 | one log on 6.8.12; re-test on a current kernel first |
+| 12 | elk, Gen4 | `isinf()` false and `isnan()` true for an infinity | measured; accepted here as crocus behaves the same |
+| 13 | elk, Gen4/5 | jumps beyond the 16-bit jump count are truncated silently; GPU hang | source, generated code and a hang; carried here as patch 0009 |
+| 11 | crocus G41 CI | known cube failures that g4vk measurements corroborate | supporting data only, no report |
+
+The elk patches carried in `driver/patches/` (0002 to 0006, 0008, 0009)
+and the drm-shim patch 0007 are candidates for upstreaming in substance;
+as AI-generated text they cannot be submitted as they are.
+
+### 6.4 Repository hygiene
+
+- **Large files:** no tracked file exceeds 1 MiB. The largest are
+  `driver/STATUS.md` (424 KiB) and `genX_draw.c` (215 KiB). The 53
+  simulator captures and images (`*.g4c`, `*.g4i`) total 0.66 MiB. No
+  build output, archive, object file or SPIR-V binary is tracked.
+- **Generated files that are tracked:** the SPIR-V arrays of the tools
+  (`driver/tools/*/*.h`, 45 files). Regenerated with `regen-spv.sh` in
+  `depthlayer` and `perfvfy`; `g4bench` has no such script, only the
+  `glslangValidator` command in the comment of `build.sh`. The
+  `gf-*.g4t` and `cf-*.g4t` simulator tests are regenerated with the
+  `gen-*.py` scripts next to them (the GraphicsFuzz ones need a CTS
+  checkout).
+- **Referenced but not in the repository:** `hw-group.sh`, the CTS group
+  runner named in `CLAUDE.md`, in section 5 above and in STATUS, exists
+  only under `~/g4vk-test` on the laptop; `gldraws`, the OpenGL
+  counterpart of g4bench behind every crocus figure of the draw loops, is
+  not tracked either. Both are needed to reproduce the results and should
+  be added (the laptop was not available to this round).
+- **Stale or inconsistent text, not changed here** (`driver/STATUS.md` is
+  being edited by the release sweep):
+  - STATUS title "milestone M6"; the introduction has a broken sentence
+    ("Pipeline statistics and M6 claims ...");
+  - STATUS Features, the "not claimed" row for stores and atomics, ends
+    with "no secondary command buffers", which are implemented;
+  - STATUS "Count" still counts the stride-2048 limit as claimed and not
+    implemented;
+  - `driver/ci/g4vk-gm45-waivers.txt`: the header says every entry is
+    also in the fails file "until the release sweep", and W-Q says "to be
+    confirmed on the X200s", which hw-int9 did;
+  - `driver/ci/g4vk-gm45-fails.txt`: the header describes the M6 sweep;
+  - `CLAUDE.md` says to run one build container at a time; slots allow
+    several (`docs/toolchain.md`, "Slots"). `docs/design/batch-validator.md`
+    section on constraints repeats the old rule as a record of its time;
+  - `docs/research/06-testing-conformance-devloop.md` plans a deployment
+    to `/opt/x200vk`; the scripts use `~/x200-mesa` or `/opt/x200-mesa`;
+  - `.gitignore` suggests `git add -f` for probe reports, which
+    `CLAUDE.md` forbids;
+  - session names (`hw-int5` to `hw-int16`, `hw-app1`) and paths under
+    `artifacts/` are cited throughout STATUS as evidence; that material is
+    git-ignored and not published.
+- **Line endings:** `.gitattributes` pins LF for `driver/**`, shell,
+  Python, patches and the Dockerfile and CRLF for PowerShell; all tracked
+  text is stored with LF. `docs/toolchain.md` was treated as binary
+  because of a stray carriage return (repaired).
+
+### 6.5 Branches and worktrees merged into `main`
+
+`git branch --merged main` on 2026-11-28 lists every local branch but the
+one of this round; `git branch --no-merged main` is empty. Nothing was
+deleted. Worktrees marked "locked" belonged to agents running at the time:
+check again before removing them (`git worktree list`,
+`git branch --merged main`).
+
+Named branches: `integrate` (worktree `.claude/worktrees/integrate`),
+`sim-p5-rulings` (worktree `agent-a8197a63ffec999b4`), `val-p5-progcache`
+(worktree `agent-a8c3e74a8229d5225`), `triage-val` (worktree outside the
+repository directory, `../x200-triage-val`). A second outside worktree,
+`../x200-exp-noinval`, is on a detached commit that is an ancestor of
+`main`.
+
+Agent branches `worktree-agent-<id>`, each with the worktree
+`.claude/worktrees/agent-<id>` unless noted:
+
+| | | | |
+|---|---|---|---|
+| a0092cfc4e6e8ae1b (locked) | a093920b46f49ba16 | a0a688de1bc987a1a (locked) | a0ce6b89e61039d05 (locked) |
+| a0d7dfb480ac4c9a4 | a0dfec5856afc892f | a133a796db44a62ab | a242e0fcb726091f8 (locked) |
+| a2a7b4e0027d885cd | a32715398ce48f7fb (locked) | a3be60bc822b31780 | a42a8fdfb5bc120f2 |
+| a447ab8e4bd1bb417 | a4a3f895080649646 | a50596cf9b7675ecd | a60bcefaac46c1c84 |
+| a67b5d5e55cac0f9e | a758ba389eff3b166 | a7f2ae6cdedf29833 | a8197a63ffec999b4 (branch only) |
+| a881d7200bc3ff0e8 | a8c3e74a8229d5225 (branch only) | a8cb10586dc504a65 | a94f24a145f889069 |
+| a95b7c26a212dfe5e | aa372e7c71e5bd090 | aa3a37b6ccf960dee | ad81a2e6fbb0efafa |
+| adf4cb2da5431f034 | adfbcb8f7997b7bc2 | ae4b93112b9ed7889 | ae87bafc10631c62a |
+| aed657aa7282efbd0 (locked) | af09b92a3e670f7b2 | af8624132334b282e | af9ddfe1ae035360e |
+| afe4fb84c7157660b | | | |
+
+Not merged: `worktree-agent-a197801d0774eff34` (this round, locked).
+
+Removal, once the owner agrees: `git worktree remove <path>` per worktree,
+then `git branch -d <branch>` (`-d` refuses an unmerged branch).
