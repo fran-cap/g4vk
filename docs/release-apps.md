@@ -12,7 +12,7 @@ crocus; full results in `driver/STATUS.md`, "Applications").
 | Role | Application | Why |
 |---|---|---|
 | Primary | Quake3e (Vulkan renderer) with OpenArena 0.8.8 data | A complete 3D game on libre data. Vulkan 1.0, one required feature (`fillModeNonSolid`), `VK_KHR_swapchain` only; adapts by itself to 4 descriptor sets, missing `wideLines` and missing VS/FS stores. Default path is one pass to the swapchain |
-| Light secondary | mpv 0.34.1 with libplacebo 4.192.1 (the jammy packages), `--vo=gpu --gpu-api=vulkan` | An everyday use. Blocked on one driver item: `VK_KHR_timeline_semaphore` (see below) |
+| Light secondary | mpv 0.34.1 with libplacebo 4.192.1 (the jammy packages), `--vo=gpu --gpu-api=vulkan` | An everyday use. Runs on the X200s since hw-int12 (timeline semaphores enabled in gap-rest2; STATUS "Applications") |
 | Fallback (3D) | vkQuake 1.13.1 with LibreQuake | Older release line that still fits 4 descriptor sets; exercises input attachments, storage-usage colour buffers and CPU compute. Recipe present, not built or run |
 | Emulator option | PPSSPP 1.20.4 | Vulkan 1.0, every feature optional, picks D24S8, builds with jammy's toolchain. No recipe yet |
 
@@ -37,7 +37,7 @@ line at the revision named). "Lacks" lists only what is fatal at start-up.
 | DuckStation (030a6179) | 1.0 | none at device creation; CC-BY-NC-ND code | non-free | no | no |
 | PCSX2 2.8.2 | 1.1 | `VK_KHR_push_descriptor` (`GSDeviceVK.cpp:82`) | GPL-3 | 1.6.0 without Vulkan | no |
 | RetroArch 1.22.2 | 1.0 | none (`gfx/common/vulkan_common.c:527`) | GPL-3 / cores and homebrew | 1.7.3 built with `--disable-vulkan` | possible, only the presentation is Vulkan |
-| mpv 0.34.1 + libplacebo 4.192.1 | 1.1 | timeline semaphores (`src/vulkan/context.c:1140`) | GPL-2+ / any video | yes | secondary, one extension away |
+| mpv 0.34.1 + libplacebo 4.192.1 | 1.1 | timeline semaphores (`src/vulkan/context.c:1140`) | GPL-2+ / any video | yes | secondary, runs on the X200s (hw-int12) |
 | mpv with libplacebo >= 6.292 | 1.2 | version | | no | no |
 | SDL3 GPU 3.4.20 | 1.0 | `independentBlend`, `imageCubeArray`, `depthClamp` (`src/gpu/vulkan/SDL_gpu_vulkan.c:12668-12676`) | zlib | no | no |
 | SDL3 2D renderer | 1.0 | none | zlib | no | trivial load |
