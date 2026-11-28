@@ -846,7 +846,7 @@ docker run --rm -v x200-work:/work -v <repo>	oolchain:/toolchain:ro x200-toolcha
 Containers of different slots can run at the same time; one slot never runs
 two. Other build directories (`--build DIR`) are not private: give them a
 name of their own. Before starting a container, check that fewer than six
-toolchain containers are running and that the host has 4 GiB of free memory
+toolchain containers are running, that the build VM has 5 GiB available (`docker run --rm x200-toolchain:jammy free -g`, column "available") and that the host has 2 GiB free
 (each container is capped at 4 GiB and the WSL VM is limited to half of the
 host's memory). The lock directory `artifacts/build.lock` is only needed for
 runs without a slot.
