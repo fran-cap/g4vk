@@ -754,9 +754,10 @@ cube_query_lod(nir_builder *b, struct tex_emu *st, nir_tex_instr *tex,
  * cube layout (g4vk_image.c g4vk_image_native_cube), and full cube views
  * of them are sampled by the hardware, seamless, one message per lookup.
  * Two lookups on them are emulated: gathers (no gather4 on Gen4) and
- * filtered lookups of a view with a base level > 0 (G4VK_TX_CUBE_BASE:
- * Surface Min LOD gives wrong linear filtering across the face edges,
- * docs/research/07 D8).  Both read texels by direction: sample_l at the
+ * filtered lookups of a view with a base level > 0 or fewer levels than
+ * the image (G4VK_TX_CUBE_BASE: Surface Min LOD and a reduced MIP count
+ * give wrong linear filtering across the face edges, docs/research/07 D8,
+ * measured on the X200s).  Both read texels by direction: sample_l at the
  * direction of the texel's centre, through a fetch-class SAMPLER_STATE
  * (NEAREST, no LOD bias or clamp, genX_draw_bindings.c pack_sampler), so
  * the hardware selects the texel's face; the footprint and its corner are

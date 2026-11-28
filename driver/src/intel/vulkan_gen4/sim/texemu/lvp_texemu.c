@@ -142,7 +142,8 @@ lvp_texemu_note_view(const void *functions, const struct vk_image_view *view)
       return;
    uint32_t bits = G4VK_TX_CUBE_ARRAY;
    if (lvp_texemu_native_cube(view->image))
-      bits = view->base_mip_level > 0 ? G4VK_TX_CUBE_BASE : 0;
+      bits = view->base_mip_level > 0 ||
+             view->level_count < view->image->mip_levels ? G4VK_TX_CUBE_BASE : 0;
    simple_mtx_lock(&view_lock);
    if (view_bits == NULL)
       view_bits = _mesa_pointer_hash_table_create(NULL);
