@@ -414,11 +414,15 @@ plus the release-build-type change), release build type shipped as
 release build (hw-release)". "Verified" means run on the X200s. Anything
 not listed as verified is not verified.
 
+Update hw-final (2026-11-28): the final tree (main 335540e, driver hash
+g4vk-9b82019f6a01) was deployed as the release build and checked on the
+X200s (items 3, 14 and 16; STATUS "Final tree check (hw-final)").
+
 | # | Item | State | Evidence, and what is open |
 |---|---|---|---|
 | 1 | Criterion 1: every gap closed | done | Every row of section 1 closed in the driver and verified on the X200s, or waived with CTS source lines (rows H, J, P, Q: the 326 entries of `driver/ci/g4vk-gm45-waivers.txt`); hidden gaps 1-8 of section 2 closed or shown to be invalid usage; of STATUS "Vulkan 1.1 mandatory items still missing" only item 14 is open, an optional feature that is not claimed |
 | 2 | Criterion 2: a real application | done, verified | Quake3e/OpenArena (hw-app1) and mpv (hw-int12); on the release build of this tree: Quake3e 640x480 267.5 fps, 60 timedemos in the soak, mpv 720p with 0 dropped frames, no driver message, no hang |
-| 3 | Shipped build type = release | done on the hw-release branch (the lead merges) | `run.ps1 -Action mesa-release`, artifact `...-g4vk-<hash>-release-core2.tar.zst`, `deploy-to-x200.ps1 -Release`; `current` on the X200s is the release build (`x200_status`: `buildtype=release`); debugoptimized stays the development build and is kept installed |
+| 3 | Shipped build type = release | done (merged into main) | `run.ps1 -Action mesa-release`, artifact `...-g4vk-<hash>-release-core2.tar.zst`, `deploy-to-x200.ps1 -Release`; `current` on the X200s is the release build of the final tree, g4vk-9b82019f6a01 (`X200_BUILDTYPE=release`, hw-final); debugoptimized stays the development build and is kept installed (b7fcfef7dea3 and 9b82019f6a01) |
 | 4 | Zero warnings in `vulkan_gen4`, both build types | done | release 68 objects, debugoptimized 66 objects, 0 warnings |
 | 5 | Host gates on the release build | done (host) | `simtest --release` PASS 957, `shim-gate --release` PASS and per case equal to debugoptimized, `validate --release --tier quick` CLEAN |
 | 6 | Hang fences in the release build | done | every refusal that replaces an assert-only protection is a runtime check whose message is in the release library (STATUS "Release build type: broader CTS pass (hw-int14)", re-checked in hw-release) |
@@ -429,9 +433,9 @@ not listed as verified is not verified.
 | 11 | Capability change found by the sweep | recorded, not changed | 352 `image.texel_view_compatible.compute.*.3d_image` cases that passed before are NotSupported since gap-rest2 (optional format combination; STATUS hw-release section); refinement possible after 1.0 |
 | 12 | Waived CTS issues reported upstream (rows H, J) | open (owner) | source evidence in sections 1.2 and 1.3 |
 | 13 | Upstream candidates (`docs/research/08-upstream-bug-candidates.md`) | open (owner) | not required for the tag |
-| 14 | User documentation and packaging (install and environment for users, known limitations, release notes) | prepared (rel-eng) | `README.md`, `docs/install.md`, `CHANGELOG.md`; open: packaging form and the gaps listed in `docs/install.md` (section 7.2) |
+| 14 | User documentation and packaging (install and environment for users, known limitations, release notes) | prepared (rel-eng); install guide verified (hw-final) | `README.md`, `docs/install.md`, `CHANGELOG.md`; `docs/install.md` followed as written on the X200s into a scratch prefix and corrected (hw-final); open: packaging form and the gaps listed in `docs/install.md` (section 7.2) |
 | 15 | Licence and privacy scan of the repository | done (rel-eng), owner decisions open | `docs/release-privacy-scan.md`, `LICENSE` (proposal), `NOTICE.md`; section 7.2 |
-| 16 | Quake3e timedemo on the tagged build (section 5 item 1) | done if the tag is this tree | 267.5 fps on g4vk-b7fcfef7dea3 release; a tag on a later tree needs it again |
+| 16 | Quake3e timedemo on the tagged build (section 5 item 1) | done, verified (hw-final) | final tree g4vk-9b82019f6a01 release: library byte-identical to the swept b7fcfef7dea3 release library (only `X200-BUILD-INFO.txt` differs in the tarball); 640x480 267.3 / 267.9 / 267.8 fps, 1440x900 74.8 fps; first contact (vkcube, vkmark 294, g4bench, mpv 0 dropped) and CTS guard (9 groups, 0 unexpected, all 48 W-H3 bind_point entries ExpectedFail) clean, no hang; STATUS "Final tree check (hw-final)". Commits after 335540e change only tools and docs; the `g4vk-<hash>` changes with the tools under `driver/tools/`, the library does not |
 | 17 | Conformance submission | not planned | W-P stays waived (`conformanceVersion` 0.0.0.0) |
 | 18 | Tag `1.0.0` | open | not created |
 ## 7. Release engineering (rel-eng)
