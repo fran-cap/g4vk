@@ -2,7 +2,8 @@
 
 A Vulkan driver (`g4vk`, library `libvulkan_intel_gen4.so`) for the Intel GM45 / GMA 4500MHD
 (Gen4.5, PCI 8086:2a42), developed against one ThinkPad X200s (Lubuntu 22.04, kernel 6.8, Core 2
-Duo, 3.8 GiB RAM, no swap). It is a userspace Vulkan ICD only: the kernel `i915` driver, Xorg and
+Duo, 8 GiB RAM since an upgrade on 2026-11-28, after all recorded results, which ran with 3.8 GiB;
+no swap). It is a userspace Vulkan ICD only: the kernel `i915` driver, Xorg and
 the OpenGL driver (crocus) are untouched, and an application selects it per process through the
 Vulkan loader.
 

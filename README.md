@@ -94,7 +94,7 @@ each workload.
 |---|---|
 | Machine | Lenovo ThinkPad X200s |
 | GPU | Intel GM45 Express (Mobile 4 Series), GMA 4500MHD, PCI 8086:2a42, revision 07 |
-| CPU, memory | Core 2 Duo L9400 (1.86 GHz, Penryn), 3.8 GiB RAM, no swap |
+| CPU, memory | Core 2 Duo L9400 (1.86 GHz, Penryn), 8 GiB RAM (upgraded on 2026-11-28, after all recorded results, which ran with 3.8 GiB), no swap |
 | Panel | 1440x900 |
 | System | Lubuntu 22.04 (Ubuntu 22.04.5, glibc 2.35), kernel 6.8, Xorg with the modesetting driver |
 | Mesa | 27.0.0-devel at the commit pinned in `toolchain/versions.env` |
