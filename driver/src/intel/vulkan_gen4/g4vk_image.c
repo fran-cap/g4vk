@@ -43,6 +43,37 @@ vk_to_isl_surf_dim(VkImageType type)
    }
 }
 
+/* Whether @image (laid out from @info) is a block-compressed image that can
+ * have block-texel views, and a level or layer of it starts at an X/Y
+ * offset inside its tile that SURFACE_STATE cannot express (X Offset in
+ * units of 4 texels, Y Offset in units of 2 rows).
+ */
+static bool
+block_texel_needs_linear(const struct g4vk_image *image,
+                         const struct isl_surf_init_info *info)
+{
+   const struct isl_surf *surf = &image->surf;
+   if (!(image->vk.create_flags &
+         VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) ||
+       !isl_format_is_compressed(surf->format) ||
+       surf->tiling == ISL_TILING_LINEAR ||
+       g4vk_get_bc_emulated_format(image->vk.format) != ISL_FORMAT_UNSUPPORTED ||
+       image->vk.image_type == VK_IMAGE_TYPE_3D ||
+       !(info->tiling_flags & ISL_TILING_LINEAR_BIT))
+      return false;
+   for (uint32_t l = 0; l < image->vk.mip_levels; l++) {
+      for (uint32_t a = 0; a < image->vk.array_layers; a++) {
+         uint64_t offset_B;
+         uint32_t x, y, z;
+         isl_surf_get_image_offset_B_tile_el(surf, l, a, 0, &offset_B,
+                                             &x, &y, &z);
+         if (x % 4 != 0 || y % 2 != 0)
+            return true;
+      }
+   }
+   return false;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 g4vk_CreateImage(VkDevice _device,
                  const VkImageCreateInfo *pCreateInfo,
@@ -206,6 +237,25 @@ g4vk_CreateImage(VkDevice _device,
       vk_image_destroy(&device->vk, pAllocator, &image->vk);
       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "g4vk: ISL cannot lay out this image");
+   }
+   /* Uncompressed (block-texel) views of a block-compressed image sample
+    * one level and layer as a single-image surface at its tile with the
+    * SURFACE_STATE X/Y Offset, which counts 4 texels and 2 rows
+    * (g4vk_image_view_fill_surface).  With X tiling the layers of a
+    * multi-layer or multi-level image can start on an odd row or at an
+    * unaligned column (the faces of the 80x80 BC1/BC3 cubes of
+    * dEQP-VK.image.sample_texture.*two_samplers_cubemap were refused).
+    * Such an image is laid out linear, where every subresource starts at a
+    * byte address.  BC6H/BC7 keep their blocks in a linear surface already.
+    */
+   if (block_texel_needs_linear(image, &init_info)) {
+      struct isl_surf_init_info linear_info = init_info;
+      linear_info.tiling_flags = ISL_TILING_LINEAR_BIT;
+      if (!isl_surf_init_s(&pdevice->isl_dev, &image->surf, &linear_info)) {
+         vk_image_destroy(&device->vk, pAllocator, &image->vk);
+         return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "g4vk: ISL cannot lay out this image");
+      }
    }
 
    if (block_format != ISL_FORMAT_UNSUPPORTED) {
