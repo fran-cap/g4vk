@@ -1788,6 +1788,7 @@ struct g4vk_cmd_buffer {
       struct {
          const struct g4vk_batch_bo *batch;
          uint32_t start, end;
+         bool tex;      /* with the texture cache invalidate */
       } barrier_at;
    } state;
 

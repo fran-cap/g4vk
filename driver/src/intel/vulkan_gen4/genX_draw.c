@@ -540,10 +540,14 @@ emit_state_base_address(struct g4vk_cmd_buffer *cmd, bool flush)
     * G4B_SETS=4 and the binding cache, whose surfaces stay at low offsets
     * and stay cached).  Only after PIPELINE_SELECT, which
     * emit_render_context has emitted before any of this.
-    * G4VK_DEBUG=xsbatexinv (experiment, off by default): left out right
-    * after the render context's own texture cache invalidate.
+    * Left out right after the render context's own texture cache
+    * invalidate (perf-frame2; the xsbatexinv experiment before): nothing
+    * has sampled since, so the caches hold nothing to drop.
+    * G4VK_DEBUG=noflushtrim emits it.
     */
-   if (likely(!(after_context && (g4vk_debug & G4VK_DEBUG_XSBATEXINV))))
+   if (after_context && g4vk_flush_trim(G4VK_DEBUG_XSBATEXINV))
+      g4vk_stat_cmd(cmd, flushes_trimmed, 1);
+   else
       g4vk_emit_texture_cache_invalidate(cmd);
    cmd->state.sba_valid = true;
    /* A2: PIPELINED_POINTERS and BINDING_TABLE_POINTERS follow every
@@ -617,11 +621,15 @@ emit_framebuffer(struct g4vk_cmd_buffer *cmd, bool after_context)
    const struct isl_device *isl_dev = &device->physical->isl_dev;
    const struct g4vk_rendering *r = &cmd->state.rendering;
 
-   /* G4VK_DEBUG=xfbflush (experiment, off by default): left out when the
-    * render context was emitted in the same prologue (@after_context):
-    * nothing has rendered since its MI_FLUSH.
+   /* Left out when the render context was emitted in the same prologue
+    * (@after_context; perf-frame2, the xfbflush experiment before): nothing
+    * has rendered since its MI_FLUSH, so the render cache holds nothing of
+    * another depth buffer or drawing rectangle.  G4VK_DEBUG=noflushtrim
+    * emits it.
     */
-   if (likely(!(after_context && (g4vk_debug & G4VK_DEBUG_XFBFLUSH))))
+   if (after_context && g4vk_flush_trim(G4VK_DEBUG_XFBFLUSH))
+      g4vk_stat_cmd(cmd, flushes_trimmed, 1);
+   else
       g4vk_emit_mi_flush(cmd, false);
 
    if (r->ds.image != NULL) {

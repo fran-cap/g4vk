@@ -121,6 +121,9 @@
  *   relocs              relocations recorded
  *   state_bos, batch_bos, segments (execbufs added by host operations),
  *   host_ops, mi_flushes, barriers (genX(cmd_buffer_emit_barrier))
+ *   barriers_trimmed    barriers left out right after an equal one
+ *   flushes_trimmed     MI_FLUSH and texture invalidates left out right after
+ *                       the render context's (perf-frame2, noflushtrim)
  *
  *   emit_* / skip_*     per emit group of a draw: written, and reused
  *                       because unchanged (the draw state cache in
@@ -182,7 +185,7 @@
    X(draws) X(internal_draws) X(state_bytes) X(batch_bytes) X(relocs)       \
    X(dirty_fast) X(dirty_partial)                                           \
    X(state_bos) X(batch_bos) X(segments) X(host_ops) X(mi_flushes)          \
-   X(barriers)                                                              \
+   X(barriers) X(barriers_trimmed) X(flushes_trimmed)                       \
    X(emit_viewports) X(emit_vs) X(emit_gs) X(emit_clip) X(emit_sf)          \
    X(emit_wm) X(emit_cc) X(emit_psp) X(emit_btp) X(emit_curbe)              \
    X(emit_curbe_only) X(emit_cc_color) X(emit_bias_clamp) X(emit_ve)        \
@@ -380,6 +383,12 @@ extern uint64_t g4vk_debug;
  * are dropped at every reset (as before), not kept across recordings.
  */
 #define G4VK_DEBUG_NOAPPPROGKEEP (1ull << 46)
+/* perf-frame2: every flush as before: a barrier right after an equal one,
+ * the framebuffer's MI_FLUSH and STATE_BASE_ADDRESS's texture cache
+ * invalidate right after the render context's (the last two are what the
+ * xfbflush and xsbatexinv experiments left out; g4vk_flush_trim).
+ */
+#define G4VK_DEBUG_NOFLUSHTRIM  (1ull << 48)
 /* perf-frame2: state allocations that the caller writes in full are zeroed
  * first anyway, as before (g4vk_cmd_buffer_state_alloc_raw).
  */
