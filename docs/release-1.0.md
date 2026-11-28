@@ -475,7 +475,7 @@ Still open: 3 (being done separately by the lead), 7 and 8 (not
 requested yet), 12, and the Intel copyright question in 2.
 
 1. **Licence: decided.** MIT, `LICENSE` as it stands, copyright line
-   "Yes_We_Vul-can_x200 contributors" as in the source headers. The
+   "g4vk contributors" as in the source headers. The
    licence texts are in `LICENSES/` (REUSE layout: `MIT.txt`,
    `Apache-2.0.txt`, `LGPL-2.1-or-later.txt`).
 2. **Third-party material: decided.** The vkmark-derived g4bench shaders

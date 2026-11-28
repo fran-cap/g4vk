@@ -1,5 +1,5 @@
 #version 450
-// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// Copyright © 2026 g4vk contributors
 // SPDX-License-Identifier: MIT
 /* views: layer (x mod layers) of a 2D-array view, at its centre. */
 layout(set = 0, binding = 1) uniform sampler2DArray t;

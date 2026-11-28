@@ -1,5 +1,5 @@
 #version 450
-// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// Copyright © 2026 g4vk contributors
 // SPDX-License-Identifier: MIT
 // b.vert with the colour channels rotated: the same interface and
 // descriptors, a different program (toggle vsswap).

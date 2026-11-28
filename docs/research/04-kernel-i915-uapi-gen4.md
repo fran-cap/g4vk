@@ -593,7 +593,7 @@ unless written out in full. Anything not confirmed from source is marked **UNVER
 - Downloaded but not cited: `include/uapi/drm/i915_drm.h`, `intel_uncore.c`, `gt/intel_ggtt.c`,
   `gt/intel_gtt.c`, `gem/i915_gem_busy.c`, `gem/i915_gem_wait.c`, and several other i915 files.
 
-### Mesa (local, `C:\code\GIT\Yes_We_Vul-can_x200\third_party\mesa`)
+### Mesa (local, `<checkout>\third_party\mesa`)
 
 - `src/gallium/drivers/crocus/crocus_batch.c`, `crocus_bufmgr.c`, `crocus_fence.c`, `crocus_screen.c`,
   `crocus_query.c`, `crocus_state.c`, `crocus_context.c`

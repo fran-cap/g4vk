@@ -1,5 +1,5 @@
 /*
- * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * Copyright © 2026 g4vk contributors
  * SPDX-License-Identifier: MIT
  *
  * The per-variant texture lowering of g4vk_nir_tex.c and the key it reads.

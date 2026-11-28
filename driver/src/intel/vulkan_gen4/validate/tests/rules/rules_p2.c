@@ -1,5 +1,5 @@
 /*
- * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * Copyright © 2026 g4vk contributors
  * SPDX-License-Identifier: MIT
  *
  * Owner: P2.  Mutations for the dereference rules K-03, K-05 and K-06: one

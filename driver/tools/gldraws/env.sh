@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# Copyright © 2026 g4vk contributors
 # SPDX-License-Identifier: MIT
 #
 # Source this: env.sh gen4|lvp.  Selects the Vulkan driver of the deployed

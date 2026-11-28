@@ -1,5 +1,5 @@
 /*
- * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * Copyright © 2026 g4vk contributors
  * SPDX-License-Identifier: MIT
  *
  * g4sim: host-side simulator of the Gen4.5 (G45/GM45) execution unit.

@@ -888,7 +888,7 @@ Windows 10 desktop                                   X200s (Lubuntu 22.04, kerne
 
 ## 10. Sources
 
-### Local tree (`C:\code\GIT\Yes_We_Vul-can_x200\third_party\mesa`, Mesa 27.0.0-devel)
+### Local tree (`<checkout>\third_party\mesa`, Mesa 27.0.0-devel)
 
 - `VERSION`
 - `meson.build` (l.9, 116-140, 694, 739-768, 770-822, 937-971, 1024-1049, 1157-1238, 1792,

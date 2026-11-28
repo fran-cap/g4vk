@@ -1,5 +1,5 @@
 #version 450
-// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// Copyright © 2026 g4vk contributors
 // SPDX-License-Identifier: MIT
 // ubos toggle classes: writes uniform-buffer slots of 256 bytes (colour,
 // then offset/scale as in b.vert's block U) through a storage buffer.

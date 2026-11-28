@@ -252,7 +252,7 @@ Consequences a reader should know:
 
 ## Licence
 
-MIT, as Mesa; see [`LICENSE`](LICENSE) (copyright "Yes_We_Vul-can_x200
+MIT, as Mesa; see [`LICENSE`](LICENSE) (copyright "g4vk
 contributors"). Two groups of files keep the licence of their source,
 and none of them is part of the driver library:
 

@@ -1,5 +1,5 @@
 #version 450
-// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// Copyright © 2026 g4vk contributors
 // SPDX-License-Identifier: MIT
 // g4bench uboedge: modes 3-6 read the buffer in the FS.
 #extension GL_EXT_scalar_block_layout : require

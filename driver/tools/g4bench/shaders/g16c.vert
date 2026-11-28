@@ -1,5 +1,5 @@
 #version 450
-// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// Copyright © 2026 g4vk contributors
 // SPDX-License-Identifier: MIT
 // geom vue6 / vue6line: sixteen vec4 outputs (maxVertexOutputComponents 64)
 // plus eight clip distances.  With the 3-slot Gen4 VUE header that is 21

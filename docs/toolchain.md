@@ -272,10 +272,10 @@ WSL2 needs the same hypervisor fix (section 2). From inside the WSL distro:
 
 ```
 sudo apt-get install -y debootstrap
-bash /mnt/c/code/GIT/Yes_We_Vul-can_x200/toolchain/run-wsl.sh chroot setup
-bash /mnt/c/code/GIT/Yes_We_Vul-can_x200/toolchain/run-wsl.sh chroot mesa --march core2
-bash /mnt/c/code/GIT/Yes_We_Vul-can_x200/toolchain/run-wsl.sh chroot all
-bash /mnt/c/code/GIT/Yes_We_Vul-can_x200/toolchain/run-wsl.sh chroot shell
+bash /mnt/c/<checkout>/toolchain/run-wsl.sh chroot setup
+bash /mnt/c/<checkout>/toolchain/run-wsl.sh chroot mesa --march core2
+bash /mnt/c/<checkout>/toolchain/run-wsl.sh chroot all
+bash /mnt/c/<checkout>/toolchain/run-wsl.sh chroot shell
 ```
 
 - `chroot`: `debootstrap --variant=minbase jammy` into

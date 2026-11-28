@@ -1,6 +1,6 @@
 #version 450
 // SPDX-FileCopyrightText: 2017 Collabora Ltd.
-// SPDX-FileCopyrightText: 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-FileCopyrightText: 2026 g4vk contributors
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // Derived from vkmark (https://github.com/vkmark/vkmark), Copyright ©
 // 2017 Collabora Ltd., LGPL-2.1-or-later (LICENSES/LGPL-2.1-or-later.txt).

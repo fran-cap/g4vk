@@ -8,9 +8,9 @@
 # scripts are read from there; sources and build trees live on the WSL ext4
 # filesystem under $X200_WSL_HOME):
 #
-#   bash /mnt/c/code/GIT/Yes_We_Vul-can_x200/toolchain/run-wsl.sh chroot setup
-#   bash /mnt/c/code/GIT/Yes_We_Vul-can_x200/toolchain/run-wsl.sh chroot mesa --march core2
-#   bash /mnt/c/code/GIT/Yes_We_Vul-can_x200/toolchain/run-wsl.sh docker mesa
+#   bash /mnt/c/<checkout>/toolchain/run-wsl.sh chroot setup
+#   bash /mnt/c/<checkout>/toolchain/run-wsl.sh chroot mesa --march core2
+#   bash /mnt/c/<checkout>/toolchain/run-wsl.sh docker mesa
 #
 # WSL2 itself needs the Windows hypervisor; see docs/toolchain.md if
 # `wsl -d Ubuntu` fails with "virtualization is not enabled".

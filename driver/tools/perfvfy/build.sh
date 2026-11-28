@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# Copyright © 2026 g4vk contributors
 # SPDX-License-Identifier: MIT
 #
 # Builds perfvfy with the system gcc (on the laptop or any x86-64 Linux).
