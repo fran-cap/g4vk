@@ -17,9 +17,9 @@
  *                                   the X server's read after it)
  *     -t                            enable timelineSemaphore (a device in
  *                                   g4vk's DEFERRED submit mode)
- *     -w                            with -t: every render submission waits
+ *     -w ms                         with -t: every render submission waits
  *                                   for a timeline value that another thread
- *                                   signals 2 ms after the submission
+ *                                   signals that many ms after the submission
  *     -o file                       write the window id there once mapped
  *   presentcheck grab <window> [-s seconds] [-x strip] [-T] [-d file]
  *                                   read the window back (GetImage) as fast
@@ -105,6 +105,7 @@ struct signaller {
    pthread_cond_t cond;
    uint64_t requested, signalled;
    bool quit;
+   unsigned delay_us;
    VkDevice device;
    VkSemaphore timeline;
    PFN_vkSignalSemaphoreKHR signal;
@@ -122,7 +123,7 @@ signaller_main(void *data)
          break;
       const uint64_t v = s->requested;
       pthread_mutex_unlock(&s->lock);
-      usleep(2000);
+      usleep(s->delay_us);
       const VkSemaphoreSignalInfoKHR info = {
          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO_KHR,
          .semaphore = s->timeline,
@@ -169,11 +170,11 @@ render_main(int argc, char **argv)
 {
    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
    bool fullscreen = false, nowait = false, timeline = false, tlwait = false;
-   uint32_t ww = 640, wh = 480, iters = 64;
+   uint32_t ww = 640, wh = 480, iters = 64, delay_ms = 2;
    double seconds = 20;
    const char *idfile = NULL;
    int o;
-   while ((o = getopt(argc, argv, "m:fW:H:s:i:ntwo:")) != -1) {
+   while ((o = getopt(argc, argv, "m:fW:H:s:i:ntw:o:")) != -1) {
       switch (o) {
       case 'm':
          if (!strcmp(optarg, "immediate"))
@@ -192,7 +193,7 @@ render_main(int argc, char **argv)
       case 'i': iters = atoi(optarg); break;
       case 'n': nowait = true; break;
       case 't': timeline = true; break;
-      case 'w': tlwait = true; break;
+      case 'w': tlwait = true; delay_ms = atoi(optarg); break;
       case 'o': idfile = optarg; break;
       default: return 2;
       }
@@ -530,6 +531,7 @@ render_main(int argc, char **argv)
       };
       CHECK(vkCreateSemaphore(dev, &semci, NULL, &sig.timeline));
       sig.device = dev;
+      sig.delay_us = delay_ms * 1000;
       sig.signal = (PFN_vkSignalSemaphoreKHR)
          vkGetDeviceProcAddr(dev, "vkSignalSemaphoreKHR");
       if (sig.signal == NULL)
@@ -545,6 +547,8 @@ render_main(int argc, char **argv)
           nowait ? ", no wait semaphores" : "",
           timeline ? ", timelineSemaphore enabled" : "",
           tlwait ? ", render waits for a host-signalled timeline value" : "");
+   if (tlwait)
+      printf("presentcheck render: timeline signalled %u ms after each submission\n", delay_ms);
    fflush(stdout);
 
    volatile float zero = 0.0f;
@@ -877,7 +881,7 @@ main(int argc, char **argv)
    if (argc >= 3 && !strcmp(argv[1], "grab"))
       return grab_main(argc - 1, argv + 1);
    fprintf(stderr, "usage: presentcheck render [-m immediate|mailbox|fifo] "
-           "[-f] [-W w -H h] [-s s] [-i iters] [-n] [-t [-w]] [-o idfile]\n"
+           "[-f] [-W w -H h] [-s s] [-i iters] [-n] [-t [-w ms]] [-o idfile]\n"
            "       presentcheck grab <window> [-s s] [-x strip] [-T] "
            "[-d file.ppm]\n");
    return 2;
