@@ -1,5 +1,5 @@
 /*
- * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * Copyright © 2026 g4vk contributors
  * SPDX-License-Identifier: MIT
  *
  * GEM buffer objects.  Modelled on crocus_bufmgr.c (GEM_CREATE, GEM_CLOSE,

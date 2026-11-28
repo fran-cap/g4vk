@@ -344,7 +344,7 @@ Options considered, in order of preference.
 ### Suggested repo layout for this project
 
 ```
-Yes_We_Vul-can_x200/
+g4vk/
   docs/research/...            (this document and siblings)
   third_party/mesa/            (pristine upstream reference, read-only)
   mesa/                        (the fork: git subtree or separate clone on a release branch,
@@ -378,7 +378,7 @@ Keeping `third_party/mesa` pristine alongside a working fork makes "what did ups
 
 ## 9. Sources
 
-All sources are files in the local checkout `C:\code\GIT\Yes_We_Vul-can_x200\third_party\mesa` at commit `bb986060e01093a611b962b32fcc90b8d961b706`. No URLs were fetched by the original author; the URLs fetched by the verification pass are listed in the verification log below.
+All sources are files in the local checkout `<checkout>\third_party\mesa` at commit `bb986060e01093a611b962b32fcc90b8d961b706`. No URLs were fetched by the original author; the URLs fetched by the verification pass are listed in the verification log below.
 
 Build / top level
 - `VERSION`, `meson.build`, `meson.options`, `src/meson.build`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CODEOWNERS`, `licenses/` (listing), `subprojects/` (listing)

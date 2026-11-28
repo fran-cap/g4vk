@@ -1,5 +1,5 @@
 #version 450
-// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// Copyright © 2026 g4vk contributors
 // SPDX-License-Identifier: MIT
 /* views: slice ((x + 32 y) * 37) & (depth - 1) of a 3D view, NEAREST. */
 layout(push_constant) uniform PC { int depth; } pc;

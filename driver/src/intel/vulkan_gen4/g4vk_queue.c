@@ -1,5 +1,5 @@
 /*
- * Copyright © 2026 Yes_We_Vul-can_x200 contributors
+ * Copyright © 2026 g4vk contributors
  * SPDX-License-Identifier: MIT
  *
  * Queue submission: DRM_IOCTL_I915_GEM_EXECBUFFER2 on the render ring with

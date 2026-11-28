@@ -1,4 +1,10 @@
 #version 450
+// SPDX-FileCopyrightText: 2017 Collabora Ltd.
+// SPDX-FileCopyrightText: 2026 g4vk contributors
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from vkmark (https://github.com/vkmark/vkmark), Copyright ©
+// 2017 Collabora Ltd., LGPL-2.1-or-later (LICENSES/LGPL-2.1-or-later.txt).
+// A g4bench benchmark shader, not part of the driver library.
 /* vkmark effect2d blur (5x3 kernel, steps from a UBO), with g4bench's
  * bindings: the steps are the first two floats of the set's UBO.
  */

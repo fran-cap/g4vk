@@ -164,7 +164,7 @@ the hardware would read through every pointer in force at the draw. A bug
 that leaves the resolved state equal is invisible to it:
 
 - **Hardware caches keyed by address or offset.** The real-world analogue of
-  fault 2, commit 427acdc, was not a driver cache at all: the sampler
+  fault 2, commit b56a248, was not a driver cache at all: the sampler
   caches binding-table entries and SURFACE_STATEs by their offset from
   Surface State Base Address, and a new STATE_BASE_ADDRESS does not drop
   them. After a state-BO switch the new BO handed out the offsets the old

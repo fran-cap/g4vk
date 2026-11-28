@@ -57,9 +57,11 @@ Overlay: after the pinned commit is checked out, the three Mesa build files
 touched by <driver>/mesa-wiring.patch are reset to the commit, the patch is
 applied and <driver>/src/intel/vulkan_gen4 is copied into the tree. This is
 repeated on every run, so builds are idempotent; the artifact name carries
-"-g4vk-<hash of the driver directory>". The hash leaves out STATUS.md and
-the simulator (src/intel/vulkan_gen4/sim/, not part of the driver library)
-except sim/g4sim_capture_format.h, which the driver's capture hook compiles.
+"-g4vk-<hash>", the hash of what the overlay puts into the Mesa tree:
+mesa-wiring.patch, patches/*.patch and src/intel/vulkan_gen4 without the
+simulator (sim/, not part of the driver library) except
+sim/g4sim_capture_format.h, with CR bytes removed (common.sh,
+driver_tree_hash; docs/toolchain.md, "Build name").
 EOF
 }
 
@@ -205,14 +207,9 @@ VK_DRIVERS=intel_hasvk,swrast
 DRIVER_SHA="" WIRING_SHA=""
 if [ "$OVERLAY" = "1" ]; then
   overlay_apply
-  # Content hash of the driver directory. Excluded: STATUS.md (not built)
-  # and the simulator under sim/ (built beside the driver, not linked into
-  # it), except sim/g4sim_capture_format.h, which the driver's capture hook
-  # compiles in (docs/design/eu-simulator.md, ruling 2 / C14).
-  DRIVER_SHA="$(cd "$DRIVER" && find . -type f ! -name STATUS.md \
-                  \( ! -path './src/intel/vulkan_gen4/sim/*' \
-                     -o -path './src/intel/vulkan_gen4/sim/g4sim_capture_format.h' \) \
-                  -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-12)"
+  # Build name: hash of what the overlay puts into the Mesa tree
+  # (driver_tree_hash in common.sh; docs/toolchain.md, "Build name").
+  DRIVER_SHA="$(driver_tree_hash "$DRIVER")"
   WIRING_SHA="$(sha256sum "$DRIVER/mesa-wiring.patch" | cut -c1-12)"
   MESA_SHORT="${MESA_SHORT}-g4vk-${DRIVER_SHA}"
   if [ -n "$EXPERIMENT" ]; then MESA_SHORT="${MESA_SHORT}-EXPERIMENT${EXPERIMENT}"; fi

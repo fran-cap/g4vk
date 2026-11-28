@@ -1,5 +1,5 @@
 #version 450
-// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// Copyright © 2026 g4vk contributors
 // SPDX-License-Identifier: MIT
 /* Computed depth and a colour output (the form that hung the G45 at
  * Minimum Array Element 1, STATUS item 16).

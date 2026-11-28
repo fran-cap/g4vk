@@ -8,6 +8,40 @@ log()  { printf '\n==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+# The g4vk build name: driver_tree_hash <driver dir> prints the 12-digit
+# hash in "g4vk-<hash>". Input is exactly what build-mesa.sh puts into the
+# Mesa tree: mesa-wiring.patch, patches/*.patch and the overlaid
+# src/intel/vulkan_gen4/, minus the simulator (sim/, built beside the
+# driver and not linked into it) except sim/g4sim_capture_format.h, which
+# the capture hook compiles in (docs/design/eu-simulator.md, ruling 2 /
+# C14). Not in it: STATUS.md, ci/, tools/ (they never reach the build) and
+# editor, Python and patch leftovers that .gitignore ignores. Per file the
+# content is hashed with CR bytes removed, so a CRLF checkout gives the
+# LF hash; the listing is "<sha256>  <path>" lines in C locale order
+# written by this function itself, so GNU coreutils on Linux and the
+# MSYS coreutils of Git for Windows (whose sha256sum marks every name
+# with "*") agree. Untracked files that are not ignored are part of the
+# overlay and therefore of the hash. docs/toolchain.md, "Build name".
+driver_tree_hash() {
+  local d="$1" f
+  [ -f "$d/mesa-wiring.patch" ] && [ -d "$d/src/intel/vulkan_gen4" ] ||
+    { printf 'driver_tree_hash: %s is not a driver directory\n' "$d" >&2; return 1; }
+  (
+    cd "$d" || exit 1
+    {
+      printf '%s\0' mesa-wiring.patch
+      if [ -d patches ]; then find patches -maxdepth 1 -type f -name '*.patch' -print0; fi
+      find src/intel/vulkan_gen4 -type f \
+        \( ! -path 'src/intel/vulkan_gen4/sim/*' \
+           -o -path 'src/intel/vulkan_gen4/sim/g4sim_capture_format.h' \) \
+        ! -path '*/__pycache__/*' ! -name '*.pyc' ! -name '*.orig' ! -name '*.rej' \
+        ! -name '*~' ! -name '*.swp' ! -name '*.log' -print0
+    } | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+      printf '%s  %s\n' "$(tr -d '\r' < "$f" | sha256sum | cut -c1-64)" "$f"
+    done | sha256sum | cut -c1-12
+  )
+}
+
 # Load pins from versions.env without overriding values already in the
 # environment.
 load_versions() {

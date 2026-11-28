@@ -1,0 +1,61 @@
+# Copyright © 2026 g4vk contributors
+# SPDX-License-Identifier: MIT
+#
+# Plan of the full sweeps (M6, perf-verify, hw-release): "<group> <fraction>",
+# one deqp-runner run per top-level dEQP-VK group; pipeline at 1/2 (the
+# other half was run separately in hw-release).  Used by sweep.sh.
+pipeline 2
+api 1
+shader_object 1
+binding_model 1
+transform_feedback 1
+fragment_shading_rate 1
+image 1
+robustness 1
+renderpasses 1
+synchronization2 1
+spirv_assembly 1
+ycbcr 1
+compute 1
+synchronization 1
+cooperative_vector 1
+ray_query 1
+subgroups 1
+wsi 1
+draw 1
+glsl 1
+mesh_shader 1
+texture 1
+ray_tracing_pipeline 1
+fragment_shading_barycentric 1
+sparse_resources 1
+query_pool 1
+memory_model 1
+rasterization 1
+ubo 1
+data_graph 1
+ssbo 1
+video 1
+memory 1
+reconvergence 1
+protected_memory 1
+dgc 1
+tensor 1
+drm_format_modifiers 1
+image_processing 1
+tessellation 1
+conditional_rendering 1
+multiview 1
+dynamic_state 1
+fragment_shader_interlock 1
+clipping 1
+geometry 1
+fragment_operations 1
+descriptor_indexing 1
+postmortem 1
+info 1
+device_group 1
+imageless_framebuffer 1
+shader_abort 1
+depth 1
+graphicsfuzz 1

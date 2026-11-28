@@ -1,4 +1,10 @@
 #version 450
+// SPDX-FileCopyrightText: 2017 Collabora Ltd.
+// SPDX-FileCopyrightText: 2026 g4vk contributors
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from vkmark (https://github.com/vkmark/vkmark), Copyright ©
+// 2017 Collabora Ltd., LGPL-2.1-or-later (LICENSES/LGPL-2.1-or-later.txt).
+// A g4bench benchmark shader, not part of the driver library.
 // geom phong: the vkmark shading=phong FS (reconstructed from its NIR):
 // one UBO vec4, a specular pow.
 layout(location = 0) in vec3 vnormal;

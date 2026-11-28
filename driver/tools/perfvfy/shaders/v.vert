@@ -1,5 +1,5 @@
 #version 450
-// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// Copyright © 2026 g4vk contributors
 // SPDX-License-Identifier: MIT
 layout(push_constant) uniform PC { vec2 cell; float grid; float pad; vec4 add; } pc;
 layout(set = 0, binding = 0) uniform VU { vec4 v; } vu;

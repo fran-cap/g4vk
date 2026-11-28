@@ -1,4 +1,4 @@
-// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// Copyright © 2026 g4vk contributors
 // SPDX-License-Identifier: MIT
 /* samplers: lookup k (0..56) of 16 separate samplers with 2D, 1D, cube,
  * NPOT cube and depth images in one shader: more (sampler, lookup class)

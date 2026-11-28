@@ -1,5 +1,5 @@
 #version 450
-// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// Copyright © 2026 g4vk contributors
 // SPDX-License-Identifier: MIT
 // geom var8x1 / var8x8: eight interpolated vec4 outputs, each a function
 // of the vertex (not draw-uniform), in separate variables so that a linker

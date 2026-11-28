@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# Copyright © 2026 g4vk contributors
 # SPDX-License-Identifier: MIT
 #
 # Hand-assembled SIMD8 fragment kernels of the g4sim hardware probes, for
