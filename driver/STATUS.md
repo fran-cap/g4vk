@@ -5952,3 +5952,69 @@ budget) and the BO cache (16 MiB) do not grow the total. The last fps of
 each process equals the first within 1-2 fps (noise; Quake3e's first
 demo of a process is the slowest by 1-2 fps). Error state clear and
 `GPU HANG` 10 at the end.
+
+## Final tree check (hw-final)
+
+Session of 2026-11-28 on the X200s, main 335540e (hw-release and rel-eng
+merged). The final tree differs from the swept g4vk-b7fcfef7dea3 by
+licence-header comments in driver files, the `Generated-by` trailer of
+`mesa-wiring.patch` and docs/scripts; driver hash g4vk-9b82019f6a01.
+
+Same code: the two release tarballs (b7fcfef7dea3 as deployed in
+hw-release, 9b82019f6a01 from the integrate gate) hold 56 files each, and
+55 are byte-identical, `lib/libvulkan_intel_gen4.so` included (sha256
+b81aaf87da7e, ELF build id f0ad6c35f351, `.text` 0x742202, `.rodata`
+0x2f8ce4 bytes). The release library embeds neither the driver hash nor
+any `__LINE__`/`__FILE__` value that the header lines shifted, so no
+disassembly diff was needed. The only differing file is
+`X200-BUILD-INFO.txt`: `g4vk_driver_tree_sha256`,
+`g4vk_wiring_patch_sha256` (5f14694adee4 -> f488722f7767, the trailer)
+and `built_at`. The debugoptimized libraries differ as files (d7de2323f294
+-> 8c77132311c1, debug line information) but have byte-identical `.text`,
+`.rodata` and `.data.rel.ro`.
+
+Deployed with `deploy-to-x200.ps1 -Keep 10` (debugoptimized 9b82019f6a01
+installed, then release 9b82019f6a01 as `current`; b7fcfef7dea3 release
+and debugoptimized kept). `X200_BUILD_ID`
+`27.0.0-devel-bb986060e010-g4vk-9b82019f6a01-release-core2`,
+`X200_BUILDTYPE=release`; every process below mapped b81aaf87da7e.
+
+| step (one process each, watchdog sysctls, screen unblanked) | result | hw-release / hw-int16 |
+|---|---|---|
+| vkcube | rc 0 | rc 0 |
+| vkmark (default scenes, immediate) | 294, every scene within 2 fps, blur 91 | 294, blur 92 |
+| g4bench `draws 1000 same`, 3 runs | 0.394 / 0.397 / 0.392 ms, image identical to hw-release's | 0.395 / 0.398 / 0.398 |
+| g4bench `draws 10 same` (1000 frames), 3 runs | 0.216 / 0.215 / 0.213 ms, image identical to hw-int16's release image | |
+| Quake3e timedemo 640x480, 3 runs | 267.3 / 267.9 / 267.8 fps, 0 driver messages | 267.5 / 267.5 |
+| Quake3e timedemo 1440x900 | 74.8 fps | 74.8 (hw-int16 release) |
+| mpv, hw-int12 720p clip | 433 frames at t = 14.4 s, drop 0 and vo-drop 0 at every tick | 0 dropped |
+
+`GPU HANG` 10 (the count since boot, all older) after every step, error
+state clear.
+
+CTS guard, `hw-group.sh` with a fresh copy of the 326-entry
+`driver/ci/g4vk-gm45-fails.txt`: 0 unexpected in every group, no hang.
+
+| group | Pass | ExpectedFail | Skip |
+|---|---|---|---|
+| `api.smoke.*` | 8 | 0 | 0 |
+| `api.info.*` | 5937 | 0 | 4550 |
+| `pipeline.monolithic.bind_point.*` (complete) | 0 | 48 (all W-H3 entries) | 1248 |
+| `draw.*` @1/8 | 125 | 0 | 3537 |
+| `glsl.*` @1/32 | 466 | 0 | 350 |
+| `texture.*` @1/16 | 324 | 0 | 1249 |
+| `renderpasses.*` @1/32 | 739 | 0 | 1747 |
+| `wsi.xlib.*` @1/4 | 18 | 0 | 967 |
+| `image.texel_view_compatible.*` @1/16 | 25 | 2 | 515 |
+
+The CTS runner (`hw-group.sh`, `deqp-hw-wrap.sh`), the sweep runner and
+plan, and `gldraws` are now tracked under `driver/tools/cts/` and
+`driver/tools/gldraws/`; run from those copies on the laptop they gave
+the same results (`api.smoke` 8 Pass, `bind_point` 48 ExpectedFail,
+`sweep.sh` on `synchronization2` Pass 2 as in hw-release). Adding them
+under `driver/` changes the `g4vk-<hash>` of a build from the tagged tree
+again; the library is not affected (the tools are not compiled into it).
+
+`docs/install.md` followed as written into a scratch prefix: install,
+`vulkaninfo --summary` (GM45, 1.1.368, conformanceVersion 0.0.0.0) and
+`vkcube` work; the document was corrected where it was wrong or silent.
