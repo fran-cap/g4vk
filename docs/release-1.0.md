@@ -445,7 +445,7 @@ commits no longer rename the build. Licence decisions: 7.2.
 | 15 | Licence and privacy scan of the repository | done (rel-eng), owner decisions open | `docs/release-privacy-scan.md`, `LICENSE` (MIT, adopted 2026-11-28), `NOTICE.md`; section 7.2 |
 | 16 | Quake3e timedemo on the tagged build (section 5 item 1) | done, verified (hw-final) | final tree g4vk-9b82019f6a01 release: library byte-identical to the swept b7fcfef7dea3 release library (only `X200-BUILD-INFO.txt` differs in the tarball); 640x480 267.3 / 267.9 / 267.8 fps, 1440x900 74.8 fps; first contact (vkcube, vkmark 294, g4bench, mpv 0 dropped) and CTS guard (9 groups, 0 unexpected, all 48 W-H3 bind_point entries ExpectedFail) clean, no hang; STATUS "Final tree check (hw-final)". Commits after 9465e1e change only tools and docs; the `g4vk-<hash>` changes with the tools under `driver/tools/`, the library does not |
 | 17 | Conformance submission | not planned | W-P stays waived (`conformanceVersion` 0.0.0.0) |
-| 18 | Tag `1.0.0` | open | not created |
+| 18 | Tag `v1.0.0` | done | 2026-11-28, on the tree whose build is g4vk-b48363507486 (release library sha256 b81aaf87da7e…, byte-identical to the swept build) |
 ## 7. Release engineering (rel-eng)
 
 Round of 2026-11-28, host only, on `main` at `2cb3249`. Nothing was built,

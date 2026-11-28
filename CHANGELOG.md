@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 (not tagged yet)
+## 1.0.0 (2026-11-28)
 
 First release: a Vulkan 1.1 driver for the Intel GM45 (Gen4.5), with
 `VK_KHR_swapchain` and `VK_KHR_vulkan_memory_model`, developed and
