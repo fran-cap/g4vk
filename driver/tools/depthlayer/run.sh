@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
 # usage: run.sh [--direct] [case ...]
 # Runs each depthlayer case (default: all of `depthlayer list`) in its own
 # process under a timeout, on the X200s, with the lockup watchdog sysctls

@@ -1,4 +1,6 @@
 #version 450
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 // geom vue6 / vue6line: sixteen vec4 outputs (maxVertexOutputComponents 64)
 // plus eight clip distances.  With the 3-slot Gen4 VUE header that is 21
 // slots, 22 with the edge flag of polygon mode LINE: a 6-unit VUE, beyond

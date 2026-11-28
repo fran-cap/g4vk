@@ -1,4 +1,6 @@
 #version 450
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 /* views: face (x mod 6) of a cube view, at its centre. */
 layout(set = 0, binding = 1) uniform samplerCube t;
 layout(location = 0) out vec4 o;

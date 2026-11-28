@@ -1,4 +1,6 @@
 #version 450
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 /* depthfilter: an 8x8 0/1 column pattern (odd columns 1).  R and G: the
  * plain 2D-array and cube lookups at u = 4/8 (texel boundary), 3.5/8 (a
  * 1-texel centre), 4.5/8 (a 0-texel centre), 3.75/8 (bilinear: 0.75) for

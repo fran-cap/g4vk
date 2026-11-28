@@ -1,3 +1,5 @@
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 /* samplers: lookup k (0..56) of 16 separate samplers with 2D, 1D, cube,
  * NPOT cube and depth images in one shader: more (sampler, lookup class)
  * SAMPLER_STATE entries than the 16 of a Gen4 message's Sampler Index,

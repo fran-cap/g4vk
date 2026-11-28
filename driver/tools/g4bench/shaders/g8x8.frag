@@ -1,4 +1,6 @@
 #version 450
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 // geom var8x8: reads all eight of g8.vert's outputs.
 layout(location = 0) in vec4 o0;
 layout(location = 1) in vec4 o1;

@@ -8,6 +8,8 @@ no blorp and needs no CLC.
 Applied by toolchain/build-mesa.sh on top of the pinned commit.
 SPDX-License-Identifier: MIT
 
+Generated-by: LLM
+
 --- a/meson.build
 +++ b/meson.build
 @@ -303,6 +303,7 @@

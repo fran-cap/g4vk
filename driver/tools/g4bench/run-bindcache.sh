@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
 # usage: run-bindcache.sh <outdir> [draws] [frames]
 #
 # The binding cache test (package D): the descriptor-heavy cases once with

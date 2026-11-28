@@ -1,4 +1,6 @@
 #version 450
+// Copyright © 2026 Yes_We_Vul-can_x200 contributors
+// SPDX-License-Identifier: MIT
 /* views: slice ((x + 32 y) * 37) & (depth - 1) of a 3D view, NEAREST. */
 layout(push_constant) uniform PC { int depth; } pc;
 layout(set = 0, binding = 2) uniform sampler3D t;

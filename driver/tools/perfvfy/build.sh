@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
 # Builds perfvfy with the system gcc (on the laptop or any x86-64 Linux).
 #   VK_INC  directory that holds vulkan/vulkan.h (default: the system headers;
 #           on a machine without libvulkan-dev, a copy of the Vulkan-Headers

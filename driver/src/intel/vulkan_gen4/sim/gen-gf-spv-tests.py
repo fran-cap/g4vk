@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright © 2026 Yes_We_Vul-can_x200 contributors
+# SPDX-License-Identifier: MIT
+#
 # Writes tests/shaders/gf-*.g4t from the GraphicsFuzz amber files of the
 # dEQP-VK.graphicsfuzz cases whose fragment shaders compile to Gen4 kernels
 # of more than 32767 instructions (STATUS open item 22: a while 40712
