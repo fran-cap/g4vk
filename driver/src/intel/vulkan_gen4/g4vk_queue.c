@@ -1223,18 +1223,22 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    /* Deferred syncobj resets ("Binary syncobjs" above): a wait carries its
     * reset out first (waiting on a reset binary sync is invalid usage, so
     * this is not expected to happen); the signals replace the fence, so
-    * their deferred resets are dropped, under the lock until the execbufs
-    * are in.
+    * their deferred resets are dropped, under the lock until the execbuf
+    * that carries the signals is in.  The claim is made only for that last
+    * execbuf, after the CPU jobs and waits of the earlier segments: a CPU
+    * job may run for long or wait for a vkSetEvent from another thread,
+    * and that thread must not block meanwhile on the lock in a status
+    * query or wait of an unrelated fence whose reset is deferred.
     */
    for (uint32_t i = 0; i < submit->wait_count && result == VK_SUCCESS; i++)
       result = lazy_reset_materialize(&device->vk, submit->waits[i].sync);
    STACK_ARRAY(struct vk_sync *, signal_syncs, submit->signal_count);
    STACK_ARRAY(bool, signal_claimed, submit->signal_count);
-   for (uint32_t i = 0; i < submit->signal_count; i++)
+   for (uint32_t i = 0; i < submit->signal_count; i++) {
       signal_syncs[i] = submit->signals[i].sync;
-   const bool lazy_locked =
-      lazy_reset_claim(device, submit->signal_count, signal_syncs,
-                       signal_claimed);
+      signal_claimed[i] = false;
+   }
+   bool lazy_locked = false;
 
    /* Set once an execbuf of this submission has reached the kernel: from
     * then on the wait semaphores are consumed and part of the work has run,
@@ -1331,6 +1335,8 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          }
       }
       if (e == exec_count - 1) {
+         lazy_locked = lazy_reset_claim(device, submit->signal_count,
+                                        signal_syncs, signal_claimed);
          for (uint32_t i = 0; ok && i < submit->signal_count; i++) {
             assert(submit->signals[i].signal_value == 0);
             ok = execbuf_add_fence(eb, submit->signals[i].sync,
