@@ -319,6 +319,10 @@ extern uint64_t g4vk_debug;
  * levels with XY_COLOR_BLT (genX_blt.c).
  */
 #define G4VK_DEBUG_XBLTCLEAR    (1ull << 39)
+/* perf-small: the internal program-cache entry is dropped at every reset
+ * (as before), not kept across recordings.
+ */
+#define G4VK_DEBUG_NOPROGKEEP   (1ull << 40)
 /* Bits from 32 on: g4vk_debug is 64 bits wide; a capture
  * header records the low 32 (g4sim_capture_format.h).
  */

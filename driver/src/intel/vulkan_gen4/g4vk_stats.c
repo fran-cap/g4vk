@@ -56,6 +56,7 @@ static const struct debug_control debug_control[] = {
    { "nopcrewrite", G4VK_DEBUG_NOPCREWRITE },
    { "noclearmerge", G4VK_DEBUG_NOCLEARMERGE },
    { "xbltclear", G4VK_DEBUG_XBLTCLEAR },
+   { "noprogkeep", G4VK_DEBUG_NOPROGKEEP },
    { NULL, 0 },
 };
 

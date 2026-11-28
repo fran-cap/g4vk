@@ -1785,7 +1785,16 @@ g4vk_cmd_buffer_invalidate_programs(struct g4vk_cmd_buffer *cmd)
 {
    for (uint32_t i = 0; i < G4VK_PROG_CACHE_APP_ENTRIES; i++)
       cmd->state.prog_cache.app[i].valid = false;
-   cmd->state.prog_cache.internal.valid = false;
+   /* The internal entry names only device-owned objects (the internal
+    * shaders, their variants and the device's CLIP/SF kernels, all freed
+    * with the device) and state the signature holds, so it stays valid
+    * across recordings: a frame's load-op clear finds the programs of the
+    * previous recording's (perf-small).  The application entries name
+    * shaders the application may destroy between recordings.
+    * G4VK_DEBUG=noprogkeep drops it too.
+    */
+   if (g4vk_debug & G4VK_DEBUG_NOPROGKEEP)
+      cmd->state.prog_cache.internal.valid = false;
 }
 
 /* Invalid usage (or a driver bug) detected while recording: logged with
