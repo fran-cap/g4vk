@@ -350,3 +350,11 @@ features). The vkQuake fallback and PPSSPP are not built.
       with `G4VK_DEBUG=nocubelayout,cubesoft`: the same Pass count as by
       default.
     Hang risk: low throughout (`ld`, BLT copies, linear surfaces).
+12. (done in hw-int14, 2026-11-27; STATUS "Release build type: broader
+    CTS pass") the release-type library through `api` 1/8, `pipeline`
+    1/32, `glsl` 1/8, `texture` 1/8, `renderpasses` 1/16,
+    `binding_model` 1/8, `draw` 1/4, `spirv_assembly` 1/16,
+    `synchronization` 1/16, `ubo` 1/4, `image` 1/16: no unexpected
+    result, no hang; the one Warn is the same on the debugoptimized
+    build. No hang fence depends on an assert. Switching the shipped
+    build type remains the lead's change.

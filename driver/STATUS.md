@@ -4887,7 +4887,9 @@ g4bench, ms per frame, median of 5 interleaved runs (100 frames, 1000 for
   both of today's builds against 1.62 in hw-int10 (g4vk-637f1328c18b,
   same `G4B_SETS=2`); the g4bench binary is not the cause (hw-int12's
   binary 1.708, this tree's 1.698 on the same build). It came in between
-  hw-int10 and hw-int12, not with this round; not yet explained.
+  hw-int10 and hw-int12, not with this round. Explained in hw-int14 (see
+  "draws 1000 tex: code placement" below): instruction-cache misses of
+  that link layout, not more work.
 
 Counters and images (`G4VK_PERF=1`, one run per case and mode, 14 cases):
 the 84 images of the six other modes are identical to default.
@@ -5050,3 +5052,91 @@ Defaults after the measurements: `nopcrewrite`, `noclearmerge` and
 `noprogkeep` stay off (each change gains on the X200s and costs nowhere),
 `xbltclear` stays off (slower). Baseline unchanged (314 entries; no
 conformance result moved). Laptop time about 65 minutes.
+
+#### draws 1000 tex: code placement (hw-int14)
+
+Bisect over the builds still installed on the X200s, one private prefix
+per build (loaded library checked), the hw-int13 g4bench binary,
+`G4B_SETS=2`, 5 interleaved runs, median ms/frame:
+
+| build | round | tex | record | same |
+|---|---|---|---|---|
+| 637f1328c18b | hw-int10 (gap-misc, ubopush2) | 1.619 | 1.097 | 0.439 |
+| f682315a0949 | gap-tex | 1.616 | 1.094 | 0.439 |
+| c1ae3efc46b5 | gap-tex + row F | 1.608 | 1.087 | 0.445 |
+| a0d990e158b5 | gap-rest2 (96 sampler entries, header pointer, deferred submit) | 1.635 | 1.114 | 0.441 |
+| f67d9500b981 | a0d9 + FS spilling off (compiler only) | 1.705 | 1.180 | 0.439 |
+| 28f76f6dfd92 | a0d9 + kernel size bound | 1.707 | 1.183 | 0.443 |
+| 155a4a3a6f5d | perf-small | 1.704 | 1.181 | 0.440 |
+| a09ea26d6586 | gap-tex2 | 1.618-1.630 (first contact) | 1.10 | 0.438-0.445 |
+
+The step is between a0d9 and f67d, which differ only in the compiler
+configuration (no draw-path code), and it goes away again with gap-tex2.
+The `G4VK_PERF` counters of a0d9 and f67d are identical (samplers emitted
+105 / reused 104790 / shared 105, state 122860 bytes, batch 5086032
+bytes per 105 frames, the same binding, surface and program counts); 155a
+differs only by the item-21 change. The whole difference is in
+`record` (CPU). `perf stat` (user space, 300 frames, 3 runs each):
+instructions 1.016-1.048 G in every build, cycles 612-632 M on a0d9, a09e
+and a1e7 against 645-662 M on f67d and 155a, L1 instruction-cache misses
+1.07-1.23 M against 3.30-3.49 M; iTLB, branch and data-cache misses equal.
+So the gap-rest2 candidates (sampler classes, 96-entry accounting, header
+pointer, deferred submit) do not cost here: the same work ran from a link
+layout whose hot record functions conflict in the 32 KiB L1 instruction
+cache of the Core 2. No driver change. The release-type library is not
+affected (1.589 ms, 0.87-0.96 M misses). Open performance note: the record
+path is sensitive to code placement by about 5 % of `draws 1000 tex`;
+grouping the hot record functions (section attributes or a linker
+ordering) would make it stable; not done.
+
+#### Release build type: broader CTS pass (hw-int14)
+
+The release-type library of g4vk-a09ea26d6586 (driver-only experiment
+build, `-O3 -DNDEBUG`, sha256 641c7c4e25b3) through a private prefix whose
+`lib/` holds it; the loaded file was checked in the `deqp-vk` process of
+every group. Fresh copy of the 314-entry baseline:
+
+| group | fraction | result | debugoptimized, same fraction |
+|---|---|---|---|
+| `api.*` | 1/8 | 6998 Pass + 1 Warn / 26560 Skip | (not run at 1/8) |
+| `pipeline.*` | 1/32 | 1823 Pass + 2 ExpectedFail | (not run at 1/32) |
+| `glsl.*` | 1/8 | 1999 Pass | 1999 (hw-int12) |
+| `texture.*` | 1/8 | 644 Pass | 644 (hw-int12) |
+| `renderpasses.*` | 1/16 | 1448 Pass | 1448 (hw-int12, hw-int13) |
+| `binding_model.*` | 1/8 | 1663 Pass + 11 ExpectedFail | the same (hw-int12) |
+| `draw.*` | 1/4 | 239 Pass | 239 (hw-int12, hw-int13) |
+| `spirv_assembly.*` | 1/16 | 109 Pass | (not run at 1/16) |
+| `synchronization.*` | 1/16 | 135 Pass | 135 (hw-int12) |
+| `ubo.*` | 1/4 | 551 Pass | 551 (hw-int13) |
+| `image.*` | 1/16 | 787 Pass + 2 ExpectedFail | (not run at 1/16) |
+
+No unexpected result, no hang, error state clear. The one Warn,
+`api.object_management.alloc_callback_fail.pipeline_layout_empty`, is the
+same on the debugoptimized build (rerun three times on each, interleaved:
+Warn every time),
+so not a build-type difference. With the perf-small numbers (release
+faster or equal everywhere) the release build type stays recommended for
+shipping (the lead's change).
+
+Assertions off. The asserts of the driver (about 40 in vulkan_gen4,
+outside the simulator and validator) check internal invariants; none of
+them is the only guard against a GPU hang. The case of hw-int9 was not a
+driver assert but genxml's field-range assert (`genX_helpers.h`,
+`#ifndef NDEBUG`): with NDEBUG a value too large for a state field wraps
+silently. The fields that a shader or the application can drive out of
+range have explicit runtime checks that hold in both build types:
+VS/CLIP/SF GRF Register Count above 128 GRFs (`compute_layouts`,
+"a CLIP or SF kernel needs more than 128 registers"), CURBE above 32
+units and VUE/URB entries beyond the `urb_limits` table ("the VUE or the
+constants do not fit in the URB"; the asserts in the CLIP and CURBE
+emission behind it are backed by these refusals and by `MIN2` clamps),
+scratch above 2 MiB per thread (`variant_get`, "cannot allocate ...
+scratch"), kernels beyond the 16-bit jump counts (open item 22, refused at
+creation), mask-stack depth (refused or flattened, item 17), binding table
+entries and sampler counts (`MIN2` clamps in VS_STATE/WM_STATE), and the
+UBO range push (`continue` after the assert). The hang fences of the
+hardware facts (cube/array shadow compare, logic ops on non-UNORM targets,
+computed depth into layers, spilled kernels) are all runtime lowerings or
+refusals. elk's own asserts (for example the jump-target checks in
+`elk_eu_emit.c`) are also gone in release; the kernel size bound covers
+the one known hang behind them.
