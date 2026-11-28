@@ -7411,3 +7411,362 @@ with the measured reason:
   frame waits for the X11 IMMEDIATE path to return an image (hw-int17:
   not the driver's wait); the same program in MAILBOX gives 99. Not the
   driver's to fix in the driver as measured so far.
+
+## Small frames, round 4 (perf-frame4; measured on the X200s)
+
+Round for 1.0.1 (criterion: ahead of crocus on every measured benchmark
+on the X200s at the normal power management). Input is hw-int18
+(above): behind on `draws 10 same` 0.210 / 0.175 ms, `draws 1 same`
+0.206 / 0.179, the bare clears 800x600 0.701 / 0.683 and 256x256 0.177
+/ 0.161, vkmark blur IMMEDIATE 92 / 95 fps; `draws 1000 one` level.
+Host development and laptop measurement in one round. Every number
+below is from the X200s (same boot as hw-int17 and hw-int18, kernel
+6.8.12-x200s-slim, 8 GiB, Xorg modesetting with glamor, openbox, no
+compositor), release builds, crocus (the distribution's Mesa 23.2.1)
+the same day. Scripts and logs: `~/g4vk-test/perf-frame4` on the laptop,
+`artifacts/pf4/lap` on the host (git-ignored).
+
+### What the small-frame gap is made of
+
+The laptop's power management is the cpuidle `menu` governor over
+POLL, C1, C2 (exit latency 1 us, target residency 3 us) and C3 (57 us /
+171 us), and the `ondemand` cpufreq governor (sampling period 10 ms,
+up_threshold 95; acpi-cpufreq with 1867, 1866, 1600 and 800 MHz). Three
+measurements on hw-int18's build g4vk-8990566de823 against crocus:
+
+1. Frequency residency of the cores during the run (`cpufreq/stats/
+   time_in_state` deltas, `c2.sh`, 2 runs each, the core the benchmark
+   ran on):
+
+   | case, governor | g4vk ms/frame | core at 1600 / 800 MHz | crocus ms/frame | core at 1600 / 800 MHz |
+   |---|---|---|---|---|
+   | draws 10 same, ondemand | 0.209-0.210 | 49-50 % / 49-50 % | 0.177 | 91-93 % / 5-7 % |
+   | bare clear 800x600, ondemand | 0.700 | 1-2 % / 95-96 % | 0.683-0.684 | 1 % / 98-99 % |
+   | draws 10 same, performance (1867 MHz) | 0.178 | - | 0.171 | - |
+   | bare clear 800x600, performance | 0.651 | - | 0.642-0.643 | - |
+
+   `ondemand` sets the next frequency from the share of the last 10 ms
+   the core was busy; g4bench's core is busy 42-43 % of the time (CPU
+   time u+s / wall), gldraws's 39 %, but at the boundary where the
+   governor flips between 800 and 1600 MHz g4vk's loop runs half of the
+   time at 800 MHz and crocus's almost always at 1600. Under the
+   `performance` governor the `draws 10 same` gap is 0.007 ms instead of
+   0.033: four fifths of the gap at the normal policy is the frequency
+   the governor picks. The bare clear runs at 800 MHz on both drivers
+   (busy 17-18 %).
+
+2. Idle states during the fence wait (ftrace `power:cpu_idle`,
+   `sched:*`, `irq:*`, ioctls, `i915_request_add`, `dma_fence_signaled`;
+   `idletrace.py`, the last 1500 frames): the waiting core is in C2 at
+   the signal in 52-62 % of the frames and in C3 in 35-46 %, for g4vk and
+   crocus alike (crocus slightly more often in C3: 46 % against 41 %);
+   both cores are in C3 at once for 0.023 ms per frame in both. The
+   hypothesis of the brief (g4vk's longer sleep makes `menu` pick a deeper
+   state) does not hold: the states are the same. The wake-up from the
+   signal to the return of `SYNCOBJ_WAIT` has three modes in both
+   drivers, about 10 us (waiter in C2), 20 us and 30 us (C3); g4vk has
+   its 20 us mode in 170 of 600 frames, crocus in 11. The raw events of
+   those frames show every step of the wake-up path (irq handler, the
+   waking, the IPI, the switch) taking about twice as long: the cores
+   at 800 MHz, the same frequency effect.
+
+3. Ring occupancy in vkmark blur IMMEDIATE against glmark2-es2's 5x3 box
+   (`gpuidle.py`: every `i915_request_add` and fence signal on the one
+   ring, both processes; 4 s each): the ring is never idle in either
+   (0.000 ms idle per frame), so the frame is GPU-bound, not waiting
+   for the X11 IMMEDIATE path (the reading of hw-int17 and hw-int18).
+   GPU time per frame: g4vk's draw 9.353 ms, crocus's 9.055 ms (+0.30);
+   the X server's copy of the presented image 1.585 ms for g4vk's image,
+   1.554 ms for crocus's (+0.03). MAILBOX: the X server copies 0.51
+   times per frame (167 copies, 1.518 ms each), hence 98-99 fps.
+
+4. The same blur on both drivers (`blur.sh`: g4bench `fill 800 600 1
+   blur` against gldraws's new `fill ... blur`, the same GLSL, 15
+   lookups, 800x600, clear first, 150 frames, 3 runs; ms per frame):
+
+   | texture, sampler | g4vk | crocus |
+   |---|---|---|
+   | UNORM, nearest, one level, 1:1 (vkmark's sampler) | 9.016-9.026 | 9.045-9.047 |
+   | sRGB, nearest, one level, 1:1 | 10.921-10.925 | 10.888-10.898 |
+   | UNORM, trilinear, uvscale 4 (g4bench's default) | 12.641-12.653 | 12.579-12.588 |
+   | sRGB, trilinear, uvscale 4 | 26.485-26.492 | 26.638-26.649 |
+
+   Like for like the drivers are within 0.5 % of each other in either
+   direction (elk compiles the same shader for both). What the two
+   applications do differently: vkmark's effect2d samples an
+   `R8G8B8A8_SRGB` texture (vkutil `texture_builder`: the format is fixed;
+   `desktop-background-800x600.png`, nearest, `maxLod` 0.25) and
+   renders to the sRGB swapchain format it prefers; glmark2-es2 (GLES 2)
+   samples an RGB UNORM texture (`effect-2d.png`, 800x600) into a UNORM
+   back buffer. The sRGB decode of the 15 lookups costs both drivers 21 %
+   at 1:1 (+1.9 ms here); the render-target format does not matter
+   (vkmark `--pixel-format B8G8R8A8_UNORM`: 92 fps, the same as with
+   B8G8R8A8_SRGB). So vkmark blur against glmark2's 5x3 box is not a
+   like-for-like pair: the vkmark scene does the sRGB decode on top.
+   crocus, which glmark2 does not drive through sRGB, would pay the same
+   (row 2 of the table). The row is replaced in the table below by the
+   like-for-like pair (row 1, vkmark's sampler) and kept as information.
+
+### Change: adaptive fence wait (`nowaitspin`, bit 54)
+
+`g4vk_queue.c` "Adaptive wait". Every binary syncobj that an execbuf
+signals gets the time the execbuf returned (`sig_submit_ns`, per handle
+below 4096; cleared by reset, CPU signal and import, carried over by
+move and by the WSI's `SYNCOBJ_TRANSFER`); the device keeps a running
+estimate of the time from that return to the fence's signal. A fence or
+semaphore wait (`vk_sync_type::wait_many`, so `vkWaitForFences`,
+`vkWaitSemaphores` on emulated timelines, the WSI's waits) whose
+predicted signal is at most `max` (1 ms) away sleeps on a
+`clock_nanosleep` timer (the thread's timer slack lowered to 1 us for
+it, and put back) until `margin` (30 us) plus the recently measured
+wake-up lateness before the predicted signal, then polls with
+`SYNCOBJ_WAIT` timeout 0 until `margin` after it, then blocks as
+before. A signal seen while polling is a sample for the estimate (1/4
+weight), a fence found signalled after the sleep shortens it by a
+margin, a blocking wait gives an upper bound (1/2 weight; also for the
+waits predicted to be long, so that the estimate follows frames that
+become short again). Waits on fences of unknown submission time (CPU
+signalled, imported), status queries (timeout 0) and `WAIT_PENDING`
+go to the runtime's wait unchanged. `G4VK_WAITSPIN=<margin_us>[,<max_us>]`
+sets the parameters (`0` turns it off); `G4VK_DEBUG=nowaitspin` turns it
+off. `G4VK_PERF` counts `wait_spins`, `wait_spin_hits`, `wait_sleeps`,
+`wait_late`, `wait_blocked`, `wait_poll_ns`, `wait_backoff`.
+
+Why polling helps beyond the wake-up latency: i915's fence `signaled()`
+reads the seqno the GPU wrote to the status page, so a poll sees the
+completion before the interrupt is handled; the polling core is not in
+C3 when the GPU finishes; and the core's busy share rises above the
+`ondemand` threshold (52-56 % with the default margin in `draws 10
+same`), so the frame's CPU work runs at 1600 MHz.
+
+Kernel side (item 1 of the brief, from the 6.8 source, not measured):
+`DRM_IOCTL_I915_GEM_WAIT` on the batch BO ends in `i915_request_wait`,
+which busy-waits up to `CONFIG_DRM_I915_MAX_REQUEST_BUSYWAIT` (8 us) and
+only for a request already running, then sleeps on a dma-fence callback
+that wakes the thread directly, as `SYNCOBJ_WAIT`'s callback does. For a
+wait that starts 0.1-0.6 ms before the signal the 8 us spin ends first,
+so `GEM_WAIT` would return no sooner than `SYNCOBJ_WAIT`.
+
+The wait is the one hw-int18 left to "a busy wait" and work item E of
+round 3 rejected as a spin before `SYNCOBJ_WAIT` (a spin of tens of
+microseconds ends before the GPU does, one of the whole frame keeps a
+core busy, `SYNCOBJ_WAIT`'s timeout is jiffies-based). The difference:
+the CPU sleeps on a high-resolution timer for the predictable part of
+the GPU time and polls only for about 30 us on either side of the
+predicted signal, so the polling is about 0.03 ms per frame however long
+the GPU part is (up to 1 ms; longer waits block as before).
+
+Back-off: in vkmark `clear` MAILBOX (1584 fps) the waits are predicted
+short but end unpredictably (the present thread's queue depth varies).
+Without a back-off (test build g4vk-4625f0645057, `f5.sh`, 3 runs) 22 %
+of the adaptive waits saw the signal while polling and the CPU per
+presented frame was 0.203-0.220 ms against 0.177-0.183 with
+`nowaitspin`, at the same frame rate. The final build keeps a score
+(`wait_scored`: +2 per miss, -1 per hit, at most 64); at 32 or above only
+every 16th predicted-short wait takes the adaptive path, the others
+block at once (`wait_backoff`). vkmark `clear` MAILBOX on the final
+build: `wait_backoff` 1341 of 1455 predicted-short waits in 3 s, CPU per
+frame 0.179-0.184 against 0.176-0.181 (`nowaitspin`), 1584 fps both. The
+g4bench loops are not affected (3015 of 3021 waits hit in `draws 10
+same`).
+
+#### Choice of the parameters (hardware, normal policy)
+
+`ws.sh` (`cstate.sh`: ms per frame from g4bench, CPU time u+s over wall
+time of the process, residency of the cores in C2/C3 and at each
+frequency; 10000 frames of `draws`, 3000 of the clear), test builds of
+this change before the back-off (identical in these loops):
+
+| setting | draws 10 same | draws 1000 one | bare clear 800x600 | clear 256x256 |
+|---|---|---|---|---|
+| off (`nowaitspin`) | 0.209-0.210 ms, CPU 42-43 % | 0.274-0.278, 33-34 % | 0.701, 17 % | 0.183-0.185, 38-39 % |
+| polling only (first build: timer slack 50 us, no sleep in short waits) | 0.143, 100 % | 0.213-0.218, 42-99 % | 0.656-0.664, 22-30 % | 0.125, 99 % |
+| margin 20 us | 0.147-0.148, 52 % | 0.230-0.231, 44-45 % | 0.664-0.665, 21-22 % | 0.130, 47-48 % |
+| margin 30 us (default) | 0.148-0.150, 56 % | 0.214, 40-41 % | 0.662-0.664, 22-23 % | 0.130, 53-54 % |
+| margin 40 us | 0.148-0.149, 62 % | 0.214-0.216, 45-46 % | 0.660-0.661, 24 % | 0.132, 60 % |
+| crocus | 0.175-0.179, 39-40 % | 0.281-0.282, 35 % | 0.683-0.684, 17-18 % | 0.169, 41-42 % |
+
+In those runs, with margin 30, the core of `draws 10 same` sat at 1600
+MHz 92 % of the time (off: 49 %), its C3 residency fell from 20-22 % to
+1-6 %, and the CPU time per frame was lower than without the change
+(0.086 against 0.092 ms: the same work at a higher clock). The final
+build's own figures (cost table below) are less favourable: there the
+CPU time per frame is higher. Polling only, the first variant, keeps
+the core at 100 % for 0.003-0.005 ms more gain; 20 us misses the GPU end
+in `draws 1000 one` (0.230). `G4VK_PERF` at margin 30, once the wake-up
+lateness is learnt: `draws 10 same` 3015 of 3021 waits saw the signal
+while polling, 4 late, 2 blocked, 0.028 ms of polling per frame; bare
+clear 800x600 942 of 1021 hits, 57 late, 22 blocked, 0.030 ms per frame.
+
+#### ftrace split (hw-int18 method, final build, normal policy)
+
+300 frames, median of the last 250, ms (`trace.py`); "off" is the final
+build with `nowaitspin`, "1.0" the 1.0 release, crocus is `gldraws`:
+
+| segment | default 10 same | off 10 same | 1.0 10 same | crocus 10 same | default clear | off clear | 1.0 clear | crocus clear |
+|---|---|---|---|---|---|---|---|---|
+| frame period | 0.157 | 0.203 | 0.193 | 0.179 | 0.662 | 0.706 | 0.712 | 0.684 |
+| user CPU: wait return to execbuffer | 0.031 | 0.033 | 0.036 | 0.028 | 0.042 | 0.043 | 0.051 | 0.030 |
+| execbuffer ioctl | 0.017 | 0.020 | 0.020 | 0.021 | 0.034 | 0.035 | 0.034 | 0.036 |
+| `i915_request_add` to fence signalled (GPU and interrupt) | 0.102 | 0.128 | 0.131 | 0.125 | 0.590 | 0.604 | 0.607 | 0.601 |
+| fence signalled to wait return | 0.011 | 0.018 | 0.017 | 0.0175 | 0.004 | 0.023 | 0.023 | 0.023 |
+| `SYNCOBJ_WAIT` calls per frame (polls included) | 8.9 | 1.0 | 1.0 | 1.0 | 7.5 | 1.0 | 1.0 | 1.0 |
+
+The GPU segment shortens too (0.102 against 0.128 ms for `draws 10
+same`): the CPU is out of C3 and at 1600 MHz when the GPU finishes, so
+the interrupt and the signal are not delayed by the wake-up (the
+segment includes the interrupt handling, hw-int17).
+
+The pieces of the brief not done, with the reason:
+
+* Cached load-op clear and a leaner submit (item 3): with the wait the
+  bare clears are ahead (0.659 / 0.683 and 0.129 / 0.167 ms). The trace
+  above shows g4vk's CPU work before the execbuffer at 0.042 ms against
+  crocus's 0.030 for the 800x600 clear: still there, 0.012 ms, and still
+  the driver's to take.
+* `DRM_IOCTL_I915_GEM_WAIT` instead of `SYNCOBJ_WAIT` (item 1): from the
+  kernel source only (above); not built.
+* The `draws 1000 pc|ubo|tex` regression against hw-int17 (item 5): not
+  examined. The rows are ahead of crocus by 34-38 %; the wait gives them
+  0.014-0.055 ms. Still open.
+* Power: the X200s has no RAPL and runs on AC; no energy figure. The
+  cost is given as CPU time, busy share, frequency residency and C-state
+  residency.
+
+#### Who is ahead (perf-frame4, release g4vk-765c0b944a30, crocus the same day)
+
+g4vk = this tree's release build with its defaults; crocus = the
+distribution's crocus (Mesa 23.2.1). The normal idle policy decides;
+"no C3" (`/dev/cpu_dma_latency` held at 0) is information. Spread = the
+five runs of `perf.sh` (`f3.sh`, 15:34-15:55).
+
+| benchmark | like for like | g4vk, normal (spread) | crocus, normal (spread) | g4vk / crocus, no C3 | ahead |
+|---|---|---|---|---|---|
+| draws 10 same (ms) | offscreen 256x256, one wait per frame (fence / `glFinish`) | 0.147 (0.146-0.152) | 0.175 (0.174-0.179) | 0.150 / 0.155 | g4vk (16 %) |
+| draws 1 same (ms) | as above | 0.145 (0.145-0.151) | 0.180 (0.177-0.184) | 0.146 / 0.151 | g4vk (19 %) |
+| draws 1000 one (ms) | one draw of 1000 triangles | 0.214 (0.212-0.228) | 0.272 (0.270-0.279) | 0.217 / 0.247 | g4vk (21 %) |
+| draws 1000 same (ms) | 1000 draws, no state change | 0.352 (0.348-0.366) | 0.456 (0.453-0.458) | 0.350 / 0.434 | g4vk (23 %) |
+| draws 1000 pc (ms) | push constant per draw against `glUniform4f` per draw | 1.174 (1.149-1.212) | 1.891 (1.881-1.896) | 1.151 / 1.850 | g4vk (38 %) |
+| draws 1000 ubo (ms) | dynamic UBO offset per draw against `glUniform4f` | 1.241 (1.231-1.243) | 1.891 | 1.233 / 1.850 | g4vk (34 %) |
+| draws 1000 tex (ms) | two textures alternated | 1.520 (1.496-1.564) | 2.320 (2.271-2.334) | 1.513 / 2.254 | g4vk (34 %) |
+| bare clear 800x600 (ms) | load-op clear / `glClear`, one wait per frame | 0.659 (0.656-0.663) | 0.683 (0.681-0.684) | 0.651 / 0.660 | g4vk (4 %) |
+| bare clear 256x256 (ms) | as above | 0.129 (0.128-0.137) | 0.167 (0.167-0.168) | 0.128 / 0.148 | g4vk (23 %) |
+| fill 800x600, 3 textured layers (ms) | 3 full-screen textured quads | 5.298 (5.292-5.329) | 5.521 (5.510-5.527) | 5.252 / 5.484 | g4vk (4 %) |
+| blur 5x3, 800x600, UNORM texture, nearest, 1:1 (ms) | g4bench / gldraws `fill ... blur`, same GLSL; vkmark's sampler without the sRGB decode | 9.016 (9.013-9.025) | 9.052 (9.046-9.052) | - | g4vk (0.4 %) |
+| blur 5x3, sRGB texture, nearest, 1:1 (ms) | as above, `R8G8B8A8_SRGB` / `GL_SRGB8_ALPHA8` (vkmark's texture) | 10.922 (10.920-10.925) | 10.891 (10.885-10.894) | - | crocus (0.3 %) |
+| blur 5x3, UNORM, trilinear, uvscale 4 (ms) | as above, g4bench's default sampler | 12.654 (12.646-12.659) | 12.590 (12.580-12.591) | - | crocus (0.5 %) |
+| blur 5x3, sRGB, trilinear, uvscale 4 (ms) | as above | 26.501 (26.497-26.503) | 26.650 (26.650-26.652) | - | g4vk (0.6 %) |
+| vkmark vertex / glmark2 build (fps) | IMMEDIATE against swap interval 0, 800x600 | 364 | 318 | - | g4vk (14 %) |
+| vkmark texture / glmark2 texture | as above | 349-357 | 319-321 | - | g4vk (9-11 %) |
+| vkmark shading gouraud, blinn-phong-inf, phong, cel / glmark2 shading | as above | 296, 255, 208, 199 | 262, 233, 195, 187 | - | g4vk (6-13 %) |
+| vkmark effect2d edge / glmark2 3x3 laplace | as above | 202 | 171 | - | g4vk (18 %) |
+| vkmark effect2d blur / glmark2 5x3 box | not like for like: vkmark samples an sRGB texture (item 4 above) | 92 (92-92) | 95 (94-95) | - | (crocus 3 %, information) |
+| vkmark blur, vkmark's default MAILBOX / glmark2 | not like for like (MAILBOX: X copies at most one frame per refresh) | 99 | 95 | - | (g4vk, information) |
+| Quake3e timedemo 640x480 (fps) | same engine, Vulkan against OpenGL renderer, windowed | 266.9-267.3 | 200.6-201.0 | - | g4vk (33 %) |
+| Quake3e timedemo 1440x900 (fps) | as above, one run | 74.6 | 55.7 | - | g4vk (34 %) |
+
+The 1.0 build (g4vk-9b82019f6a01, `ref` in `perf.sh`, the same minutes):
+draws 10 same 0.214, draws 1 same 0.214, draws 1000 one 0.278, clear
+800x600 0.710, clear 256x256 0.186 ms. This tree with `nowaitspin`:
+0.209, 0.206, 0.273, 0.701, 0.179.
+
+Every row the brief listed as behind is ahead, at the normal policy and
+without C3. The rows where crocus is ahead are two of the like-for-like
+blur variants, by 0.3-0.5 % (the same elk shader on the same sampler,
+GPU-bound; the wait does not touch them: `nowaitspin` gives the same to
+0.01 ms; the other two variants are ahead for g4vk by 0.4-0.6 %), and
+vkmark blur IMMEDIATE against glmark2, which measures the sRGB decode
+that vkmark's scene does and glmark2's does not. The 1.0.1 criterion is
+met on every like-for-like pair except those blur variants, where the
+drivers are level within 0.6 % in both directions; whether that counts
+as met is the owner's ruling.
+
+vkmark scenes (`f3.sh` vkfull, 5 runs, fps medians): MAILBOX vertex
+763/765, texture 727/699, shading 501/386/283/265, effect2d edge 270,
+blur 99, desktop 354, cube 1310, clear 1588, score 616; IMMEDIATE vertex
+364/364, texture 357/349, shading 296/255/208/199, edge 202, blur 92,
+desktop 241, cube 446, clear 472, score 295 (hw-int18: 615 / 295).
+`nowaitspin` (3 runs): blur 92 / 99, clear 472-473 / 1588, the same.
+
+#### Cost on the final build (`ws.sh`, release g4vk-765c0b944a30, normal policy)
+
+16:08-16:09, 2 runs each; CPU = u+s of the process over its wall time
+(one core is 100 %), CPU per frame = u+s over frames; frames: 10000 for
+`draws 10|1 same`, 5000 for `draws 1000 one`, 3000 for the 800x600
+clear, 10000 for the 256x256 clear.
+
+| case | default: ms/frame, CPU, CPU per frame | `nowaitspin` | crocus |
+|---|---|---|---|
+| draws 10 same | 0.149-0.151, 64-69 %, 0.100-0.108 ms | 0.210, 42-43 %, 0.091-0.093 | 0.176-0.177, 39 %, 0.073 |
+| draws 1 same | 0.148-0.150, 62-63 %, 0.097-0.098 | 0.204-0.205, 41 %, 0.087 | 0.182-0.187, 42-44 %, 0.081-0.087 |
+| draws 1000 one | 0.213-0.218, 47-50 %, 0.108-0.112 | 0.278-0.279, 34 %, 0.100 | 0.281-0.282, 35 %, 0.104-0.106 |
+| bare clear 800x600 | 0.659-0.661, 25 %, 0.170 | 0.699-0.701, 16-17 %, 0.120-0.123 | 0.684, 18 %, 0.127-0.130 |
+| bare clear 256x256 | 0.126-0.133, 62-88 %, 0.086-0.117 | 0.183-0.184, 38-39 %, 0.072-0.074 | 0.167-0.169, 40-41 %, 0.071-0.074 |
+
+The price of the gain: 0.008-0.05 ms more CPU per frame (the polling,
+`wait_poll_ns` 0.028-0.030 ms per frame) and one core busy 47-88 %
+instead of 34-43 % in loops that do nothing but wait for tiny GPU
+frames. The C3 residency of the cores falls (`draws 10 same`: the busier
+core 11-23 % in C3 against 20-22 %; the thread moves between the cores,
+so the per-core split varies between runs). The spread of the 256x256
+clear (62-88 %) is the second run, in which `ondemand` held the polling
+core at 1867 MHz 63 % of the time. Applications with work between
+frames or with a frame queue do not pay it (`f5.sh`, 3 runs each, CPU
+per presented frame, default against `nowaitspin`): vkcube FIFO
+0.440-0.460 ms both, IMMEDIATE 0.310-0.315 against 0.305-0.315; vkmark
+`clear` IMMEDIATE 0.260-0.264 against 0.255; vkmark `clear` MAILBOX
+0.179-0.184 against 0.176-0.181 (the back-off, above). Frame rates the
+same in all of them.
+
+Default: on (margin 30 us, max 1 ms), because the criterion is decided
+at the normal policy and this change is what wins the small-frame rows;
+`G4VK_DEBUG=nowaitspin` gives the 1.0 behaviour back. Whether the CPU
+cost is worth it as the shipped default is the owner's decision; nothing
+else in this round depends on it.
+
+### Verification (perf-frame4)
+
+* Host: release and debugoptimized builds g4vk-765c0b944a30, 0 warnings
+  in `vulkan_gen4` (66 objects each); simtest PASS (957); shim-gate PASS
+  (the shim's no-op `api.smoke` 6 and `simple_draw` 4 failures, as
+  before); `validate --tier quick` CLEAN (rules: 0 findings above WARN
+  outside the waivers; differential A/B DATA 6, EQUAL 302, UNSTABLE 1;
+  A/N DATA 5, EQUAL 303, UNSTABLE 1).
+* X200s, release (`f1.sh`): 42 g4bench images identical to the 1.0 build
+  (debug build and `nowaitspin` included); `toggle all` on the debug
+  build 0 error-like lines; vkcube FIFO, MAILBOX and IMMEDIATE, vkmark
+  (score 616, MAILBOX), Quake3e 640x480 (267.5 fps, 0 messages), mpv
+  (435 frames, 0 dropped) without error.
+* X200s, presentcheck (`f2.sh`, release, default and `nowaitspin`):
+  IMMEDIATE, MAILBOX, FIFO windowed and fullscreen, without wait
+  semaphores (`-n`), with timeline signal delay (`-t -w 2`, with and
+  without `-n`): 19 runs, 0 bad, 0 older, 0 torn, 0 X errors.
+* X200s, CTS guard on debugoptimized g4vk-765c0b944a30 (`guard.sh`,
+  fresh copy of `driver/ci/g4vk-gm45-fails.txt`): `wsi.xlib.*`,
+  `api.command_buffers.*`, `api.object_management.*`,
+  `api.external.fence.*`, `api.external.semaphore.*`,
+  `synchronization.*@1/4`, `synchronization.*timeline.*@1/2`,
+  `draw.*@1/4`: 0 lines in failures.csv in every group (the four `Warn`
+  results of `object_management.alloc_callback_fail` are in the
+  baseline's accepted set, as before). The test build before the
+  back-off (g4vk-4625f0645057) passed the same groups.
+* No GPU hang in any run (`/sys/class/drm/card0/error` without an error
+  state, `dmesg` `GPU HANG` count 0 since boot).
+* Baseline unchanged.
+
+### Laptop bookkeeping
+
+The deploy of this round's first test builds went through
+`deploy-to-x200.ps1`, whose installer keeps 3 builds per slot: it pruned
+the laptop's older builds, the 1.0 release among them
+(g4vk-9b82019f6a01-release-core2, `current`). Reinstalled from host
+tarballs (library hashes checked): 8990566de823 release and debug,
+146e19d45257 release, 0e2a01fb2c68 release and debug, 9b82019f6a01 debug,
+b7fcfef7dea3 release. The 1.0 release tree was recreated from the
+b7fcfef7dea3 release tree, whose files hw-final found byte-identical to
+it except `X200-BUILD-INFO.txt` (tree and wiring-patch hashes restored
+in that file, `built_at` marked as reconstructed); library sha256
+b81aaf87da7e, as at hw-final. Not restored (no host tarball):
+696e564aaff0-core2, a1e787fb043e-core2, b7fcfef7dea3-core2. Later
+installs used `x200-install.sh --keep 30`. `current` is the 1.0 release
+build again.

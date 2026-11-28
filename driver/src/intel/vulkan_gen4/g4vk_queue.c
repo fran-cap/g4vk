@@ -49,7 +49,10 @@
 #include "g4vk_private.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <time.h>
 
 #include "common/i915/intel_gem.h"
 #include "common/intel_gem.h"
@@ -58,6 +61,7 @@
 #include "dev/intel_debug.h"
 #include "drm-uapi/i915_drm.h"
 #include "util/cache_ops.h"
+#include "util/os_misc.h"
 #include "util/os_time.h"
 #include "util/stack_array.h"
 #include "util/u_math.h"
@@ -864,6 +868,286 @@ lazy_reset_release(struct g4vk_device *device, uint32_t count,
       simple_mtx_unlock(&device->lazy_reset_lock);
 }
 
+/* ------------------------------------------------------------------------
+ * Adaptive wait (perf-frame4)
+ *
+ * A wait in SYNCOBJ_WAIT sleeps until the fence's interrupt.  On the
+ * X200s, a frame that waits for its own submission each time (a benchmark
+ * loop, an application that renders one frame at a time) pays for that
+ * sleep three times: the interrupt finds the waiting core in C2 or C3
+ * (exit latency up to 57 us declared, 10-30 us measured from the fence's
+ * signal to the return of the ioctl); the sleeping core's deep C-state
+ * also delays the GPU's completion interrupt; and the ondemand cpufreq
+ * governor sees a core that is busy less than 40 % of the time and runs it
+ * at 800 MHz, so the CPU work of every frame (recording, submission) takes
+ * up to twice as long.  STATUS.md "Small frames, round 4" has the traces.
+ *
+ * A wait that is predicted to end soon is therefore done in two steps: a
+ * timed sleep (clock_nanosleep on CLOCK_MONOTONIC with the thread's timer
+ * slack lowered to 1 us for it; it ends before the fence is expected, by
+ * the margin and by how late recent sleeps woke up), then polling
+ * (SYNCOBJ_WAIT with timeout 0: i915's fence signalled() callback reads the
+ * seqno the GPU wrote, so polling sees the completion before the interrupt
+ * is handled) from wait_margin_ns before to wait_margin_ns after the
+ * predicted signal; if the fence has not signalled by then, the blocking
+ * wait as before.  The prediction is the time the execbuf that attached the
+ * fence returned (sig_submit_ns, per handle) plus a running estimate of how
+ * long such fences take to signal (wait_est_ns), learnt from the waits
+ * themselves: a signal seen while polling is a sample, a fence that had
+ * signalled before the timed sleep ended means the estimate is at least a
+ * margin too long, a wait that had to block gives an upper bound.  A wait
+ * predicted to last longer than wait_max_ns blocks at once (no polling at
+ * display rates or for long frames); so does a wait on a fence whose
+ * submission time is unknown (signalled on the CPU, imported, a handle
+ * beyond the table).  The polling is bounded by twice the margin per wait
+ * plus the prediction's error (on the X200s about 0.03 ms per frame at the
+ * default margin of 30 us), and each poll is one ioctl.  When most recent
+ * adaptive waits missed (the estimate does not predict when the fences
+ * signal), the waits block as before apart from a probe now and then
+ * (wait_scored, wait_try).
+ *
+ * G4VK_WAITSPIN=<margin_us>[,<max_us>] sets the two parameters, margin 0
+ * turns it off; G4VK_DEBUG=nowaitspin turns it off.
+ * ------------------------------------------------------------------------ */
+
+#define G4VK_WAIT_MARGIN_US 30
+#define G4VK_WAIT_MAX_US    1000
+/* A timed sleep shorter than this is not worth its system calls. */
+#define G4VK_WAIT_MIN_SLEEP_NS 20000
+/* The timer slack during the timed sleep. */
+#define G4VK_WAIT_SLACK_NS 1000
+
+void
+g4vk_wait_init(struct g4vk_device *device)
+{
+   int64_t margin_us = G4VK_WAIT_MARGIN_US, max_us = G4VK_WAIT_MAX_US;
+   const char *s = os_get_option("G4VK_WAITSPIN");
+   if (s != NULL && *s != '\0') {
+      char *end;
+      margin_us = strtoll(s, &end, 10);
+      if (*end == ',')
+         max_us = strtoll(end + 1, NULL, 10);
+   }
+   device->wait_margin_ns = MAX2(margin_us, 0) * 1000;
+   device->wait_max_ns = MAX2(max_us, 0) * 1000;
+   if (g4vk_debug & G4VK_DEBUG_NOWAITSPIN)
+      device->wait_margin_ns = 0;
+}
+
+/* The table index of a syncobj of this device, or 0. */
+static inline uint32_t
+sig_handle(struct vk_sync *sync)
+{
+   if (!vk_sync_type_is_drm_syncobj(sync->type))
+      return 0;
+   const uint32_t h =
+      container_of(sync, struct vk_drm_syncobj, base)->syncobj;
+   return h < G4VK_LAZY_RESET_HANDLES ? h : 0;
+}
+
+static inline void
+sig_set(struct g4vk_device *device, struct vk_sync *sync, int64_t t)
+{
+   const uint32_t h = sig_handle(sync);
+   if (h != 0)
+      p_atomic_set(&device->sig_submit_ns[h], t);
+}
+
+static inline int64_t
+sig_get(struct g4vk_device *device, struct vk_sync *sync)
+{
+   const uint32_t h = sig_handle(sync);
+   return h != 0 ? p_atomic_read(&device->sig_submit_ns[h]) : 0;
+}
+
+static inline void
+wait_est_set(struct g4vk_device *device, int64_t est)
+{
+   p_atomic_set(&device->wait_est_ns, MAX2(est, 0));
+}
+
+/* Back-off: wait_miss rises by 2 for every adaptive wait that missed (the
+ * fence had signalled before the timed sleep ended, or had not signalled
+ * by the end of the polling) and falls by 1 for every hit.  At or above
+ * G4VK_WAIT_MISS_OFF (recent hit rate below about two thirds: waits whose
+ * end the estimate does not predict, e.g. a present loop whose queue depth
+ * varies) only every G4VK_WAIT_PROBE-th wait takes the adaptive path; the
+ * others block as before.
+ */
+#define G4VK_WAIT_MISS_MAX 64
+#define G4VK_WAIT_MISS_OFF 32
+#define G4VK_WAIT_PROBE    16
+
+static inline void
+wait_scored(struct g4vk_device *device, bool hit)
+{
+   const int32_t m = p_atomic_read(&device->wait_miss);
+   p_atomic_set(&device->wait_miss,
+                hit ? MAX2(m - 1, 0) : MIN2(m + 2, G4VK_WAIT_MISS_MAX));
+}
+
+static inline bool
+wait_try(struct g4vk_device *device)
+{
+   if (p_atomic_read(&device->wait_miss) < G4VK_WAIT_MISS_OFF)
+      return true;
+   return p_atomic_inc_return(&device->wait_probe) % G4VK_WAIT_PROBE == 0;
+}
+
+static inline VkResult
+wait_poll(struct vk_device *vk, uint32_t wait_count,
+          const struct vk_sync_wait *waits, enum vk_sync_wait_flags flags)
+{
+   return sync_pdevice(vk)->syncobj_base.wait_many(vk, wait_count, waits,
+                                                   flags, 0);
+}
+
+/* The timed sleep and the polling of a wait predicted to end at @due (the
+ * fence's execbuf returned at @sub).  Returns VK_NOT_READY if the window
+ * closed without a signal.
+ */
+static VkResult
+sleep_and_poll(struct g4vk_device *device, uint32_t wait_count,
+               const struct vk_sync_wait *waits,
+               enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns,
+               int64_t sub, int64_t est, int64_t now)
+{
+   struct vk_device *vk = &device->vk;
+   const int64_t margin = device->wait_margin_ns;
+   const int64_t due = sub + est;
+   VkResult result;
+
+   /* The timer fires up to the thread's timer slack after the requested
+    * time (50 us by default for SCHED_OTHER threads), so the slack is set
+    * to G4VK_WAIT_SLACK_NS for the sleep and put back after it (a
+    * per-thread setting; the application never sees the change).
+    * wait_wake_ns is how late the timed sleeps woke up recently: the exit
+    * latency of the idle state the core went to (about 60 us from C3).
+    */
+   const int64_t wake_lat = p_atomic_read(&device->wait_wake_ns);
+   const int64_t wake_ns = due - margin - G4VK_WAIT_SLACK_NS - wake_lat;
+   if (wake_ns - now >= G4VK_WAIT_MIN_SLEEP_NS &&
+       (uint64_t)wake_ns < abs_timeout_ns) {
+      const int slack = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
+      const bool set = slack > G4VK_WAIT_SLACK_NS &&
+                       prctl(PR_SET_TIMERSLACK, G4VK_WAIT_SLACK_NS, 0, 0,
+                             0) == 0;
+      /* Without the setting, wake earlier by the slack. */
+      const int64_t t = set ? wake_ns :
+                        wake_ns - MAX2(slack, 0) + G4VK_WAIT_SLACK_NS;
+      const struct timespec ts = {
+         .tv_sec = t / 1000000000,
+         .tv_nsec = t % 1000000000,
+      };
+      while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) ==
+             EINTR)
+         ;
+      if (set)
+         prctl(PR_SET_TIMERSLACK, slack, 0, 0, 0);
+      const int64_t late = os_time_get_nano() - (t + wake_lat);
+      p_atomic_set(&device->wait_wake_ns,
+                   CLAMP(wake_lat + late / 4, 0, margin * 4));
+      g4vk_stat_dev(device, wait_sleeps, 1);
+      result = wait_poll(vk, wait_count, waits, wait_flags);
+      if (result != VK_TIMEOUT) {
+         /* Signalled before the sleep ended: the estimate is at least a
+          * margin too long.
+          */
+         if (result == VK_SUCCESS) {
+            g4vk_stat_dev(device, wait_late, 1);
+            wait_scored(device, false);
+            wait_est_set(device,
+                         MIN2(est, os_time_get_nano() - sub) - margin);
+         }
+         return result;
+      }
+   }
+
+   const int64_t poll_start = os_time_get_nano();
+   const int64_t end = MAX2(due, poll_start) + margin;
+   for (;;) {
+      result = wait_poll(vk, wait_count, waits, wait_flags);
+      now = os_time_get_nano();
+      if (result != VK_TIMEOUT) {
+         g4vk_stat_dev(device, wait_poll_ns, now - poll_start);
+         if (result == VK_SUCCESS) {
+            g4vk_stat_dev(device, wait_spin_hits, 1);
+            wait_scored(device, true);
+            const int64_t e = p_atomic_read(&device->wait_est_ns);
+            wait_est_set(device, e + (now - sub - e) / 4);
+         }
+         return result;
+      }
+      if (now >= end || (uint64_t)now >= abs_timeout_ns)
+         break;
+#if defined(__i386__) || defined(__x86_64__)
+      for (unsigned i = 0; i < 16; i++)
+         __builtin_ia32_pause();
+#endif
+   }
+   g4vk_stat_dev(device, wait_poll_ns, now - poll_start);
+   g4vk_stat_dev(device, wait_blocked, 1);
+   wait_scored(device, false);
+   return VK_NOT_READY;
+}
+
+/* Returns VK_NOT_READY when the caller is to block as before. */
+static VkResult
+adaptive_wait(struct vk_device *vk, uint32_t wait_count,
+              const struct vk_sync_wait *waits,
+              enum vk_sync_wait_flags wait_flags, uint64_t abs_timeout_ns)
+{
+   struct g4vk_device *device = to_g4vk_device(vk);
+   if (device->wait_margin_ns == 0 || wait_count == 0 ||
+       (wait_flags & VK_SYNC_WAIT_PENDING))
+      return VK_NOT_READY;
+
+   /* The submission the wait is for: the last one of the waited syncs, or
+    * the first for a wait on any of them.
+    */
+   int64_t sub = 0;
+   for (uint32_t i = 0; i < wait_count; i++) {
+      const int64_t t = sig_get(device, waits[i].sync);
+      if (t == 0)
+         return VK_NOT_READY;
+      if (i == 0 || ((wait_flags & VK_SYNC_WAIT_ANY) ? t < sub : t > sub))
+         sub = t;
+   }
+   const int64_t est = p_atomic_read(&device->wait_est_ns);
+   const int64_t now = os_time_get_nano();
+   if ((uint64_t)now >= abs_timeout_ns)
+      return VK_NOT_READY;
+
+   VkResult result = wait_poll(vk, wait_count, waits, wait_flags);
+   if (result != VK_TIMEOUT)
+      return result;
+   if (sub + est - now <= device->wait_max_ns) {
+      if (!wait_try(device)) {
+         g4vk_stat_dev(device, wait_backoff, 1);
+         goto block;
+      }
+      g4vk_stat_dev(device, wait_spins, 1);
+      result = sleep_and_poll(device, wait_count, waits, wait_flags,
+                              abs_timeout_ns, sub, est, now);
+      if (result != VK_NOT_READY)
+         return result;
+   }
+
+block:
+   /* Also the waits predicted to be long, so that the estimate follows
+    * frames that become short again.
+    */
+   result = sync_pdevice(vk)->syncobj_base.wait_many(vk, wait_count, waits,
+                                                     wait_flags,
+                                                     abs_timeout_ns);
+   if (result == VK_SUCCESS) {
+      /* An upper bound (it includes the wake-up): half weight. */
+      const int64_t e = p_atomic_read(&device->wait_est_ns);
+      wait_est_set(device, e + (os_time_get_nano() - sub - e) / 2);
+   }
+   return result;
+}
+
 static VkResult
 g4vk_syncobj_init(struct vk_device *vk, struct vk_sync *sync,
                   uint64_t initial_value)
@@ -874,8 +1158,10 @@ g4vk_syncobj_init(struct vk_device *vk, struct vk_sync *sync,
       /* A handle number freed by an earlier syncobj may come back. */
       const uint32_t h =
          container_of(sync, struct vk_drm_syncobj, base)->syncobj;
-      if (h < G4VK_LAZY_RESET_HANDLES)
+      if (h < G4VK_LAZY_RESET_HANDLES) {
          lazy_clear(to_g4vk_device(vk), h);
+         p_atomic_set(&to_g4vk_device(vk)->sig_submit_ns[h], 0);
+      }
    }
    return result;
 }
@@ -883,6 +1169,7 @@ g4vk_syncobj_init(struct vk_device *vk, struct vk_sync *sync,
 static VkResult
 g4vk_syncobj_reset(struct vk_device *vk, struct vk_sync *sync)
 {
+   sig_set(to_g4vk_device(vk), sync, 0);
    const uint32_t h = lazy_handle(sync);
    if (h != 0) {
       lazy_set(to_g4vk_device(vk), h);
@@ -898,6 +1185,7 @@ g4vk_syncobj_reset_many(struct vk_device *vk, uint32_t count,
    STACK_ARRAY(struct vk_sync *, eager, count);
    uint32_t n = 0;
    for (uint32_t i = 0; i < count; i++) {
+      sig_set(to_g4vk_device(vk), syncs[i], 0);
       const uint32_t h = lazy_handle(syncs[i]);
       if (h != 0)
          lazy_set(to_g4vk_device(vk), h);
@@ -916,6 +1204,7 @@ g4vk_syncobj_signal(struct vk_device *vk, struct vk_sync *sync,
 {
    struct g4vk_device *device = to_g4vk_device(vk);
    bool claimed;
+   sig_set(device, sync, 0);
    const bool locked = lazy_reset_claim(device, 1, &sync, &claimed);
    VkResult result = sync_pdevice(vk)->syncobj_base.signal(vk, sync, value);
    lazy_reset_release(device, 1, &sync, &claimed, locked,
@@ -932,8 +1221,10 @@ g4vk_syncobj_signal_many(struct vk_device *vk, uint32_t count,
       return VK_SUCCESS;
    STACK_ARRAY(struct vk_sync *, syncs, count);
    STACK_ARRAY(bool, claimed, count);
-   for (uint32_t i = 0; i < count; i++)
+   for (uint32_t i = 0; i < count; i++) {
       syncs[i] = signals[i].sync;
+      sig_set(device, syncs[i], 0);
+   }
    const bool locked = lazy_reset_claim(device, count, syncs, claimed);
    VkResult result =
       sync_pdevice(vk)->syncobj_base.signal_many(vk, count, signals);
@@ -953,6 +1244,8 @@ g4vk_syncobj_move(struct vk_device *vk, struct vk_sync *dst,
    if (result != VK_SUCCESS)
       return result;
    lazy_clear(to_g4vk_device(vk), lazy_handle(dst));
+   sig_set(to_g4vk_device(vk), dst, sig_get(to_g4vk_device(vk), src));
+   sig_set(to_g4vk_device(vk), src, 0);
    return sync_pdevice(vk)->syncobj_base.move(vk, dst, src);
 }
 
@@ -984,6 +1277,10 @@ g4vk_syncobj_wait_many(struct vk_device *vk, uint32_t wait_count,
       if (result != VK_SUCCESS)
          return result;
    }
+   VkResult result = adaptive_wait(vk, wait_count, waits, wait_flags,
+                                   abs_timeout_ns);
+   if (result != VK_NOT_READY)
+      return result;
    return sync_pdevice(vk)->syncobj_base.wait_many(vk, wait_count, waits,
                                                    wait_flags,
                                                    abs_timeout_ns);
@@ -995,13 +1292,16 @@ g4vk_syncobj_import_opaque_fd(struct vk_device *vk, struct vk_sync *sync,
 {
    struct g4vk_device *device = to_g4vk_device(vk);
    lazy_clear(device, lazy_handle(sync));
+   sig_set(device, sync, 0);
    VkResult result =
       sync_pdevice(vk)->syncobj_base.import_opaque_fd(vk, sync, fd);
    if (result == VK_SUCCESS) {
       const uint32_t h =
          container_of(sync, struct vk_drm_syncobj, base)->syncobj;
-      if (h < G4VK_LAZY_RESET_HANDLES)
+      if (h < G4VK_LAZY_RESET_HANDLES) {
          lazy_clear(device, h);
+         p_atomic_set(&device->sig_submit_ns[h], 0);
+      }
    }
    return result;
 }
@@ -1022,6 +1322,7 @@ g4vk_syncobj_import_sync_file(struct vk_device *vk, struct vk_sync *sync,
 {
    struct g4vk_device *device = to_g4vk_device(vk);
    bool claimed;
+   sig_set(device, sync, 0);
    const bool locked = lazy_reset_claim(device, 1, &sync, &claimed);
    VkResult result =
       sync_pdevice(vk)->syncobj_base.import_sync_file(vk, sync, sync_file);
@@ -1121,6 +1422,7 @@ g4vk_copy_sync_payloads(struct vk_device *vk_device, uint32_t wait_count,
          assert(dst != NULL && signals[i].signal_value == 0);
          if (dst == src)
             continue;
+         sig_set(device, signals[i].sync, sig_get(device, real[0].sync));
          if (vk_device->sync->transfer(vk_device->sync, dst->syncobj, 0,
                                        src->syncobj, 0, 0)) {
             result = vk_errorf(vk_device, VK_ERROR_UNKNOWN,
@@ -1129,6 +1431,8 @@ g4vk_copy_sync_payloads(struct vk_device *vk_device, uint32_t wait_count,
          }
       }
    } else {
+      for (uint32_t i = 0; i < signal_count; i++)
+         sig_set(device, signals[i].sync, 0);
       result = vk_drm_syncobj_copy_payloads(vk_device, n, real,
                                             signal_count, signals);
    }
@@ -1353,6 +1657,12 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       if (result != VK_SUCCESS)
          break;
       submitted_any = true;
+      if (e == exec_count - 1 && submit->signal_count > 0) {
+         /* For the adaptive wait: when the fences were attached. */
+         const int64_t t = os_time_get_nano();
+         for (uint32_t i = 0; i < submit->signal_count; i++)
+            sig_set(device, submit->signals[i].sync, t);
+      }
    }
 
    /* A partial submission cannot be undone, and its signal semaphores and
