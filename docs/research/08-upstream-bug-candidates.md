@@ -65,6 +65,7 @@ Hardware manuals quoted: `reference/intel-prm-g45/Vol_4_G45_subsystem.pdf`
 | 8 | `textureSize` single-layer fix-up clamps only component 2; a 1D array with one layer reports 0 layers | elk (Gen4-6) | PLAUSIBLE: source + g4vk measurement on Gen4.5; GL-visible only on Gen6 | low-medium | needs Sandybridge hardware |
 | 9 | compute-to-MRF hoists a varying-pull offset into m14 above a uniform pull that reuses m14 (uniform pull gets its MRF only after the pass has run): one pull goes out with another pull's offsets | elk (Gen4-6 FS) | CONFIRMED in source; clobber visible in a GM45 `INTEL_DEBUG=fs` dump; intermittency of the test unexplained | medium-high | yes, once a GL shader_test on crocus shows it |
 | 10 | `*ERROR* failed to set rcs0 head to zero` logged on every hang reset on GM45 | i915 ring submission | CONFIRMED in a g4vk hang log on 6.8.12; code changed in mainline since | low | re-test on a current kernel first |
+| 13 | Gen4/5 jump fields (16 bits) truncated without a diagnostic for kernels over 32767 instructions; compaction then reads outside `compacted_counts[]` | elk (Gen4/5, all stages) | CONFIRMED in source and generated code; GPU hang on GM45 | high | yes: piglit shader_test with a large indexed local array |
 | 11 | crocus G41 CI expectations (`vertex.texturecubelod`, cube mipmap/filtering) match g4vk hardware measurements | crocus / hardware | KNOWN, root cause unknown | n/a | no patch; supporting data only |
 | - | Leads 4, 5, 6, 8, logic op, cube REPEAT, `cliprects_ptr`, elk asserts on Gen7-only opcodes | various | NOT A BUG / OURS | high | no |
 | - | Hard machine freeze during `draw.renderpass.*` | i915 / platform | UNVERIFIED, no concrete lead | - | no |
@@ -649,6 +650,46 @@ two compares. Whether Gen5 (Ironlake) behaves the same is UNVERIFIED.
 What a human has to do: rerun the probe on another Gen4 part if available,
 decide whether it is worth an upstream report (crocus `isinf`/`isnan`
 behaviour on G4x), and write it with the tool-assistance disclosure.
+
+---
+
+## 13. elk Gen4/5: jumps beyond the 16-bit Jump Count are truncated silently
+
+**Status: CONFIRMED in source and in the generated code (g4vk captures of
+six `dEQP-VK.graphicsfuzz.spv-*` fragment shaders); a GPU hang on the GM45
+from one of them (hw-int12); fixed in g4vk by `driver/patches/0009`
+(host-verified in g4sim). Affects crocus and i965 on Gen4/5 equally: the
+code is elk's.**
+
+`elk_inst_set_gfx4_jump_count()` takes an `int16_t` (`elk_inst.h`, macro
+`FJ`), and every Gen4/5 caller passes an `int` distance (`patch_IF_ELSE`,
+`elk_WHILE`, `elk_patch_break_cont`): a distance beyond +-32767 units
+(instructions on Gen4/G45, 64-bit chunks on Gen5) is truncated without an
+assert. `update_gfx4_jump_count()` (compaction) then indexes
+`compacted_counts[]` with the truncated target, outside the array, so the
+final field is not even the truncated value (true distance -40712, plain
+16-bit wrap 24824; encoded 24690, -3800 or 5224 in three of the shaders,
+none of which compacted a single instruction). The hardware fields are
+16 bits (G45 PRM Vol 4, 14.2.20 for jmpi: "hardware only uses lower 16
+bits").
+
+Reach: any Gen4/5 kernel over 32767 instructions with a loop or if around
+most of it. GLSL reaches it with a large indexed local array: on Gen4-7
+scalar stages `elk_nir_no_indirect_mask()` includes `nir_var_function_temp`
+and `nir_lower_indirect_derefs_to_if_else_trees(..., UINT32_MAX)` turns
+every access of a 256-element array into a tree of 256 leaves; six
+accesses in a loop are 43096 instructions.
+
+Fix sketch: the g4vk patch reroutes a long jump through `add(1) ip ip
+imm32` blocks inserted after it (the SPF branch form elk already emits);
+a minimal upstream fix would at least fail the compile instead of
+emitting a wrong jump. Reproducer: the GraphicsFuzz "stable maze" GLSL
+(`int map[256]` indexed in a `do ... while` walk) as a piglit shader_test
+on crocus G45 or Ironlake.
+
+What a human has to do: reproduce on crocus (expected: a GPU hang or wrong
+image, compile succeeds), decide between the failure and the rewrite, and
+write the report with the tool-assistance disclosure.
 
 ---
 

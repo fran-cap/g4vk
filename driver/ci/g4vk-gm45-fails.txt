@@ -41,7 +41,10 @@
 # condition-large-array-elements (compiles with spilling, passes). The six
 # graphicsfuzz.spv-* entries changed from Timeout to Fail: they compile
 # in about 15 s but their FS kernels exceed the Gen4 jump-count range and
-# are refused (STATUS open item 22).
+# are refused (STATUS open item 22). gap-bigkernel (host-verified only):
+# patch 0009 routes the long jumps through an add to IP, the refusal is
+# gone and the six are expected to pass; kept here until the X200s
+# confirms them.
 # Format: <test>,<Fail|Crash|Timeout>
 dEQP-VK.api.driver_properties.conformance_version,Fail
 dEQP-VK.api.get_device_proc_addr.non_enabled,Fail

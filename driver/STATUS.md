@@ -856,6 +856,20 @@ requirements), with the planned route. Closed items keep their number.
     range or reaches the target through an intermediate jump; the bound could be
     16-byte units if G4X code is never compacted (these kernels are 16
     bytes per instruction).
+    **Fixed on the host in gap-bigkernel (host-verified only; section
+    "Long jumps (gap-bigkernel)"):** cause proven from the generated code:
+    in each of the six kernels the outer loop's `while` jumps 40712 units
+    back (42840 in the two `maze-O` ones, which also have an `else` 34302
+    forward), and elk stored it truncated to 16 bits (no assert: the setter
+    takes an `int16_t`). The unit is one 16-byte instruction on G4X with or
+    without compaction, signed 16 bits (+-32767). The kernels are not
+    unrolled: they are a loop around if-else trees of an indexed
+    256-element array. Patch 0009 routes such jumps through two `add(1) ip
+    ip imm` after the instruction; the size bound is gone, replaced by a
+    check of every jump of every VS/FS kernel against its structural
+    target. In g4sim against lavapipe the 13 fragment shaders of the six
+    cases fail before (NO_EOT) and pass after. Stays open until the X200s
+    draws them (hardware list in that section).
 
 ## Verification at M1
 
@@ -3522,6 +3536,142 @@ Regression guard for the spilling change, on 28f76f6dfd92:
 The deferred submit mode (every device since timeline semaphores) moved
 no number: vkcube, vkmark 276, g4bench and Quake3e are within 1 % of the
 build before the round.
+
+## Long jumps (gap-bigkernel; host-verified only): open item 22
+
+The six `dEQP-VK.graphicsfuzz.spv-*` cases that hung the GM45 in hw-int12
+(`spv-access-chains`, `spv-copy-object`, `spv-dead-break-and-unroll`,
+`spv-stable-maze-flatten-copy-composite`, `spv-stable-maze-O-dead-code`,
+`spv-stable-maze-O-memory-accesses`).
+
+Cause (proven from the generated code; draw captures of the six FS
+kernels under the no-op shim, `g4sim info`, every flow instruction's
+target recomputed from the structure and compared with its field):
+
+* The Jump Count of `if`, `iff`, `else`, `while`, `break` and `cont` is
+  bits 111:96, signed 16 bits, in units of one 16-byte instruction on G4X,
+  compacted code included (`elk_eu_compact.c` `update_gfx4_jump_count`:
+  "uncompacted instructions on G45"); `halt` and `jmpi` use the low 16 bits
+  of their immediate (G45 PRM Vol 4, 14.2.20: "hardware only uses lower 16
+  bits", range [-32768, 32767]). So the reach is +-32767 instructions, not
+  a kernel size; the old bound (32767 x 8 bytes) was the wrong unit and
+  the wrong quantity.
+* Each of the six kernels is one outer loop around most of the code:
+  `while` at 0xa8500 jumps -40712 units back to its `do` (43096
+  instructions, 689536 bytes; four of the six), or -42840 at 0xb11e0 plus
+  an `else` +34302 at 0x26b40 (45350 instructions; the two `maze-O`). Every
+  other of the 2926 jumps fits. Encoded were 24690, -3800, 5224 or 22696
+  and -31294: elk's `elk_inst_set_gfx4_jump_count()` takes an `int16_t`
+  (implicit conversion, no assert; the deployed build has assertions on
+  but none sits on this path), and the compaction pass then read
+  `compacted_counts[]` at the truncated target, outside the array, so the
+  stored value is not even the 16-bit wrap (24824). The GPU continued
+  somewhere inside the kernel with the loop's mask stack entries pushed:
+  the draw never finished (hw-int12: GPU HANG, or a request timeout with a
+  60 s heartbeat).
+* Other size-dependent limits, checked and not the cause: the kernel is
+  one BO of its own (`variant_get`), KSP is a GTT address (26 bits,
+  64-byte aligned) with General State Base 0 and Upper Bound 0xfffff000;
+  scratch is 8 KiB per thread (`total_scratch` of the capture; the
+  spills reuse slots), PerThreadScratchSpace 3 (1 KiB to 2 MiB in the
+  field), 50 threads, 400 KiB; spilling itself works on the X200s
+  (hw-int12, `INTEL_DEBUG=spill_fs`). The IP register and `add ip` are
+  32-bit.
+* Why the kernels are this large: not loop unrolling. Each shader has a
+  private `int map[256]` indexed with computed indices in a walk loop
+  of unknown trip count. Gen4-7 scalar stages have no indirect access to
+  temporaries (`elk_nir_no_indirect_mask()` includes
+  `nir_var_function_temp`), so `nir_lower_indirect_derefs_to_if_else_trees`
+  (limit `UINT32_MAX`) turns every access into a tree of 256 leaves:
+  1458 `if`/`else` pairs, about 2000 spills (256 array elements do not fit
+  in 128 GRFs). The only unrollable loop (`map[i] = 0`, 256 iterations) is
+  above the limit of 32 and stays a loop. crocus and i965 run the same
+  elk code and would produce the same kernel and the same truncated jump
+  (`docs/research/08-upstream-bug-candidates.md` item 13). An unroll
+  budget therefore changes nothing here; no unroll setting was changed.
+
+Fix:
+
+* `driver/patches/0009-elk-gfx4-long-jumps-through-ip.patch`
+  (`elk_eu_compact.c`, at the start of `elk_compact_instructions`, so it
+  also runs without compaction): for a program of more than 32767 units
+  it recomputes every jump target from the structure (if -> else, iff and
+  else -> endif + 1, while -> do + 1, break -> while + 1, cont -> while of
+  the innermost loop, halt/jmpi from their 32-bit immediates), checks each
+  encoded field against it (low 16 bits), and gives every jump that does
+  not fit a block of two instructions right after it:
+  `X: <flow> Jump: 2`, `X+1: add(1) ip ip 32` (skips the block on the
+  path that falls through), `X+2: add(1) ip ip <bytes to the target>`.
+  `add` with an IP destination is the branch elk already emits for single
+  program flow (CLIP and SF kernels run it on the GM45): a 32-bit byte
+  offset from the add, no mask stack effect, never compacted on Gen < 6
+  (immediate), and compaction already rebases it. Insertion repeats until
+  every jump fits; disassembly groups and relocations are moved. A program
+  whose structure is not the expected one is left unchanged. Programs of
+  at most 32767 units are not touched: no other kernel changes.
+* Driver fence (`g4vk_shader.c` `jump_mismatch`, replacing
+  `G4VK_MAX_KERNEL_BYTES`): every VS/FS kernel's jumps are checked against
+  the structure on the final code (compacted G4X code walked by CmptCtrl),
+  directly or through a patch 0009 block (field 2, `add ip ip 32`, `add ip
+  ip` to the target; a `break` of a loop whose `while` has a block lands
+  after it). A mismatch refuses the variant ("a jump at 0x... of N units
+  encoded as M (16-bit Jump Count)"); `G4VK_DEBUG=xbigkernel` lets it
+  through (experiment).
+
+Host evidence (no-op shim and g4sim; build g4vk-8a343770a1e5, the
+committed tree, 0 warnings in vulkan_gen4, unless named):
+
+* Jumps (captures, `G4VK_DEBUG=capture`): before (g4vk-155a4a3a6f5d with
+  `xbigkernel`) 1 or 2 jumps per kernel beyond int16 with wrong fields;
+  after, the same jumps go through blocks (1 block, 689568 bytes = +32; 2
+  blocks, 725664 bytes = +64), 0 of 2926 jumps wrong per kernel.
+  `cov-global-loop-counter-accumulate-integer-condition-large-array-elements`
+  (58464 bytes, largest jump 2728) is unchanged byte for byte (fnv
+  444f2a6de227976d before and after).
+* g4sim against lavapipe, 14 new corpus tests (`sim/gen-gf-spv-tests.py`:
+  every fragment shader of the six amber files, 13, as SPIR-V assembly
+  with the resolution UBO as a push constant of the same layout, 16x16
+  target at the case's resolution, SIMD8 as the driver dispatches them;
+  plus `cov-global` with its std140 int array as push constants and its
+  all-red probes): before the fix (`xbigkernel`) 13 Check (NO_EOT: a
+  thread ran off its kernel), 1 Pass; after, 14
+  Pass (256 of 256 pixels equal, replay 7.4 s). `allow: GRF_UNINIT` in
+  the 13 tests: the selects of the if-else trees that clear the
+  uninitialized `map[256]` read each element before its first write (the
+  value is not kept; the tests say so).
+* Instruction counts, spills, compile time (dEQP case under the shim,
+  seconds per case with capture, two or three shaders each): before
+  (g4vk-155a4a3a6f5d, `xbigkernel`) 43096 / 45350 instructions, 2016 to
+  2268 spills, 3.3 to 5.8 s; after 43098 / 45354 instructions (the
+  blocks), spills unchanged (the patch runs after register allocation),
+  4.8 to 7.2 s. Under the shim the six compile and draw without a refusal
+  (the shim computes no image).
+* Other kernels: the patch returns before looking at a program of at
+  most 32766 instructions, so no other kernel can change. Checked on the
+  corpus with every work directory kept (bugs, shaders, hw): 208 kernels
+  of 52 captures identical in size and fnv1a64 code hash before
+  (g4vk-155a4a3a6f5d) and after; the 13 new captures are the spv tests.
+  g4bench and vkmark were not measured separately: their kernels are far
+  smaller than 32767 instructions and take the same early return.
+* Gate on g4vk-8a343770a1e5: simtest PASS 957 (943 + the 14 new); shim-gate
+  smoke PASS; shim-gate `graphicsfuzz` (757 cases) and `glsl` 1/8 (3473)
+  PASS, no Crash or Timeout (the six take 6.5 s each: compiled); validate
+  quick CLEAN in all modes (0 crashes or timeouts outside the baseline);
+  0 warnings in vulkan_gen4.
+
+Not done, and why: no unroll budget (not the cause, see above); no
+smaller lowering of the 256-element accesses (correctness does not need
+it; on Gen4 the only per-channel alternatives are scattered data-port
+messages elk does not have, or select chains of the same order of size).
+Expected on the X200s: the six draw and pass (baseline row N, 6 entries
+expected to leave; they stay until the hardware confirms); no other
+kernel changes. Unproven without hardware: that the GM45 takes `add ip`
+from inside an FS loop and an `else` the same way as the SPF kernels do,
+and the draw time of these kernels (2000 spills, many loop iterations).
+
+Hardware list: `docs/release-1.0.md` section 5, gap-bigkernel item (six cases one per
+process under the watchdog, `spv-copy-object` first; then
+`graphicsfuzz.*` and `glsl.*@1/8`).
 
 ## Cube maps as 2D arrays (verified on the X200s, hw-int11, with one correction)
 

@@ -1,0 +1,331 @@
+elk: route Gfx4/5 jumps beyond the 16-bit Jump Count through an add to IP
+
+On Gfx4 and Gfx5 the jump of if, iff, else, while, break and cont is the
+16-bit Jump Count (bits 111:96), and halt and jmpi use only the low 16
+bits of their immediate: signed, in instructions on Gfx4 (G45 also with
+compaction) and in 64-bit chunks on Gfx5.  elk_inst_set_gfx4_jump_count()
+takes an int16_t, so a jump of more than 32767 units was truncated without
+any diagnostic, and the compaction pass then read compacted_counts[] at a
+target outside the program.
+
+A fragment shader with a loop around if-else trees of an indirectly
+indexed 256-element temporary array (nir_lower_indirect_derefs_to_if_else_trees
+with no size limit, as Gfx4 has no indirect scratch access) is 43096
+instructions long; its while jumps 40712 instructions back to its do.
+The truncated field sent the GM45 into the middle of the kernel and the
+draw never finished (dEQP-VK.graphicsfuzz.spv-copy-object and five more).
+
+Before compaction, every flow instruction whose jump does not fit is
+redirected to a two-instruction block inserted right after it:
+
+   X:      <flow>  Jump: 2          lands on X + 2
+   X + 1:  add(1) ip ip 32          the path that falls through skips X + 2
+   X + 2:  add(1) ip ip <bytes>     to the original target
+
+An add with an IP destination is the branch the single-program-flow code
+already emits (convert_IF_ELSE_to_ADD, elk_WHILE); its immediate is a
+32-bit byte offset from the add, which compaction already adjusts, and it
+does not touch the mask stacks.  Targets are recomputed from the
+structure, every encoded field is checked against them, and the insertion
+repeats until all jumps fit.  A program whose structure is not the
+expected one is left unchanged.  Programs of at most 32767 units are not
+touched, so all other code is unchanged.
+
+Applied by toolchain/build-mesa.sh after mesa-wiring.patch.
+
+Generated-by: LLM
+
+diff --git a/src/intel/compiler/elk/elk_eu_compact.c b/src/intel/compiler/elk/elk_eu_compact.c
+index 770bf99..684f7c1 100644
+--- a/src/intel/compiler/elk/elk_eu_compact.c
++++ b/src/intel/compiler/elk/elk_eu_compact.c
+@@ -65,6 +65,7 @@
+ #include "elk_shader.h"
+ #include "elk_disasm_info.h"
+ #include "dev/intel_debug.h"
++#include "util/ralloc.h"
+ 
+ static const uint32_t g45_control_index_table[32] = {
+    0b00000000000000000,
+@@ -1551,10 +1552,281 @@ compaction_state_init(struct compaction_state *c,
+    }
+ }
+ 
++static bool
++gfx4_jump_fits(int count)
++{
++   return count >= INT16_MIN && count <= INT16_MAX;
++}
++
++/* gfx4_fix_long_jumps(): the rewrite, for @nfar jumps marked in @far, with
++ * the targets in @target and the new positions in @newpos.
++ */
++static bool
++gfx4_insert_branches(struct elk_codegen *p, int start_offset,
++                     struct elk_disasm_info *disasm, const int *target,
++                     const int *newpos, const bool *far, int nfar)
++{
++   const struct intel_device_info *devinfo = p->devinfo;
++   const struct elk_isa_info *isa = p->isa;
++   const int br = elk_jump_scale(devinfo);
++   const int base = start_offset / sizeof(elk_inst);
++   const int n = (p->next_insn_offset - start_offset) / sizeof(elk_inst);
++
++   /* The branch: add(1) ip ip imm, no mask, no predicate. */
++   elk_push_insn_state(p);
++   elk_set_default_exec_size(p, ELK_EXECUTE_1);
++   elk_set_default_mask_control(p, ELK_MASK_DISABLE);
++   elk_set_default_predicate_control(p, ELK_PREDICATE_NONE);
++   elk_set_default_compression_control(p, ELK_COMPRESSION_NONE);
++   elk_inst *t = elk_next_insn(p, ELK_OPCODE_ADD);
++   elk_set_dest(p, t, elk_ip_reg());
++   elk_set_src0(p, t, elk_ip_reg());
++   elk_set_src1(p, t, elk_imm_d(0));
++   elk_inst_set_exec_size(devinfo, t, ELK_EXECUTE_1);
++   elk_inst_set_mask_control(devinfo, t, ELK_MASK_DISABLE);
++   elk_inst_set_qtr_control(devinfo, t, ELK_COMPRESSION_NONE);
++   const elk_inst branch = *t;
++   p->nr_insn--;
++   p->next_insn_offset -= sizeof(elk_inst);
++   elk_pop_insn_state(p);
++   const elk_inst *insn = &p->store[base]; /* elk_next_insn() may move it */
++
++   const int new_n = n + 2 * nfar;
++   elk_inst *out = malloc(new_n * sizeof(elk_inst));
++   if (out == NULL)
++      return false;
++   for (int i = 0; i < n; i++) {
++      elk_inst *e = &out[newpos[i]];
++      *e = insn[i];
++      if (target[i] < 0)
++         continue;
++      const enum elk_opcode op = elk_inst_opcode(isa, e);
++      const int d = far[i] ? 2 : newpos[target[i]] - newpos[i];
++      if (op == ELK_OPCODE_HALT)
++         elk_inst_set_imm_ud(devinfo, e, (uint32_t)(br * d));
++      else if (op == ELK_OPCODE_JMPI)
++         elk_inst_set_imm_ud(devinfo, e, (uint32_t)(br * (d - 1)));
++      else
++         elk_inst_set_gfx4_jump_count(devinfo, e, br * d);
++      if (far[i]) {
++         out[newpos[i] + 1] = branch;
++         elk_inst_set_imm_ud(devinfo, &out[newpos[i] + 1],
++                             2 * sizeof(elk_inst));
++         out[newpos[i] + 2] = branch;
++         /* A two's complement byte offset (a while jumps back). */
++         elk_inst_set_imm_ud(devinfo, &out[newpos[i] + 2],
++                             (uint32_t)((newpos[target[i]] - (newpos[i] + 2)) *
++                                        (int)sizeof(elk_inst)));
++      }
++   }
++
++   if (p->store_size < base + new_n) {
++      while (p->store_size < base + new_n)
++         p->store_size *= 2;
++      p->store = reralloc(p->mem_ctx, p->store, elk_inst, p->store_size);
++   }
++   memcpy(&p->store[base], out, new_n * sizeof(elk_inst));
++   free(out);
++   p->nr_insn = base + new_n;
++   p->next_insn_offset = (base + new_n) * sizeof(elk_inst);
++
++   for (int i = 0; i < p->num_relocs; i++) {
++      if (p->relocs[i].offset < (uint32_t)start_offset)
++         continue;
++      const unsigned rel = p->relocs[i].offset - start_offset;
++      p->relocs[i].offset = start_offset +
++         newpos[rel / sizeof(elk_inst)] * sizeof(elk_inst) +
++         rel % sizeof(elk_inst);
++   }
++   if (disasm) {
++      brw_foreach_list_typed(struct inst_group, group, link,
++                             &disasm->group_list) {
++         if (group->offset < start_offset)
++            continue;
++         const int rel = group->offset - start_offset;
++         group->offset = start_offset +
++            newpos[rel / sizeof(elk_inst)] * sizeof(elk_inst);
++      }
++   }
++   return true;
++}
++
++/* Gfx4/5: the Jump Count of if, iff, else, while, break and cont (bits
++ * 111:96) and the jump of halt and jmpi (the low 16 bits of the immediate)
++ * are signed 16-bit fields, in instructions on Gfx4 and in 64-bit chunks on
++ * Gfx5 (G45 PRM Vol 4, 14.2.20 "jmpi": "hardware only uses lower 16 bits
++ * ... the valid range of <exitcode.index> is [-32768, 32767]").
++ * elk_inst_set_gfx4_jump_count() takes an int16_t, so a longer jump was
++ * truncated without a diagnostic, and update_gfx4_jump_count() then read
++ * compacted_counts[] at the wrong target.  An FS of 43096 instructions (a
++ * loop around if-else trees of an indirectly indexed 256-element array)
++ * had a while 40712 instructions back from its do; the GPU jumped into the
++ * middle of the kernel and never finished the draw.
++ *
++ * Every such jump is rerouted through two instructions inserted after it:
++ *
++ *    X:      <flow>  Jump: 2          lands on X + 2
++ *    X + 1:  add(1) ip ip 32          the path that falls through skips X + 2
++ *    X + 2:  add(1) ip ip <bytes>     to the original target
++ *
++ * add with an IP destination is a branch with a 32-bit byte offset from
++ * the add itself (the single-program-flow form of convert_IF_ELSE_to_ADD
++ * and of elk_WHILE, run by the CLIP and SF kernels); it leaves the mask
++ * stacks alone, so landing on X + 2 and branching on is the same as
++ * landing on the target.  The targets come from the structure (the
++ * truncated fields cannot give them): if -> else, iff and else -> endif + 1,
++ * while -> do + 1, break -> while + 1, cont -> while of the innermost loop,
++ * halt and jmpi from their 32-bit immediates.  Every encoded field must
++ * agree with the structure (as the low 16 bits); otherwise the program is
++ * left unchanged and false is returned.  The insertion repeats until every
++ * jump fits.  Runs before compaction, which then shortens the offsets.
++ */
++static bool
++gfx4_fix_long_jumps(struct elk_codegen *p, int start_offset,
++                    struct elk_disasm_info *disasm)
++{
++   const struct intel_device_info *devinfo = p->devinfo;
++   const struct elk_isa_info *isa = p->isa;
++   if (devinfo->ver >= 6)
++      return true;
++
++   const int br = elk_jump_scale(devinfo);
++   const int base = start_offset / sizeof(elk_inst);
++   const int n = (p->next_insn_offset - start_offset) / sizeof(elk_inst);
++   if ((n + 1) * br <= INT16_MAX)
++      return true;
++
++   int *target = malloc(n * sizeof(int));
++   int *stack = malloc(n * sizeof(int));
++   int *loop_bc = malloc(n * sizeof(int));
++   int *newpos = malloc((n + 1) * sizeof(int));
++   bool *far = calloc(n, sizeof(bool));
++   bool ok = target && stack && loop_bc && newpos && far;
++   int sp = 0, bcp = 0;
++
++   const elk_inst *insn = &p->store[base];
++   for (int i = 0; ok && i < n; i++) {
++      target[i] = -1;
++      const enum elk_opcode op = elk_inst_opcode(isa, &insn[i]);
++      switch (op) {
++      case ELK_OPCODE_IF:
++      case ELK_OPCODE_IFF:
++      case ELK_OPCODE_DO:
++         stack[sp++] = i;
++         break;
++      case ELK_OPCODE_ELSE:
++         ok = sp > 0 && elk_inst_opcode(isa, &insn[stack[sp - 1]]) ==
++                        ELK_OPCODE_IF;
++         if (ok) {
++            target[stack[sp - 1]] = i;
++            stack[sp - 1] = i;
++         }
++         break;
++      case ELK_OPCODE_ENDIF: {
++         ok = sp > 0;
++         if (!ok)
++            break;
++         const int k = stack[--sp];
++         const enum elk_opcode kop = elk_inst_opcode(isa, &insn[k]);
++         ok = kop == ELK_OPCODE_IFF || kop == ELK_OPCODE_ELSE;
++         target[k] = i + 1;
++         break;
++      }
++      case ELK_OPCODE_BREAK:
++      case ELK_OPCODE_CONTINUE:
++         loop_bc[bcp++] = i;
++         break;
++      case ELK_OPCODE_WHILE: {
++         ok = sp > 0 && elk_inst_opcode(isa, &insn[stack[sp - 1]]) ==
++                        ELK_OPCODE_DO;
++         if (!ok)
++            break;
++         const int d = stack[--sp];
++         target[i] = d + 1;
++         while (bcp > 0 && loop_bc[bcp - 1] > d) {
++            const int b = loop_bc[--bcp];
++            target[b] = elk_inst_opcode(isa, &insn[b]) == ELK_OPCODE_BREAK ?
++                        i + 1 : i;
++         }
++         break;
++      }
++      case ELK_OPCODE_HALT:
++      case ELK_OPCODE_JMPI: {
++         ok = elk_inst_src1_reg_file(devinfo, &insn[i]) == ELK_IMMEDIATE_VALUE;
++         if (!ok)
++            break;
++         const int imm = (int32_t)elk_inst_imm_d(devinfo, &insn[i]);
++         ok = imm % br == 0;
++         target[i] = i + imm / br + (op == ELK_OPCODE_JMPI ? 1 : 0);
++         ok = ok && target[i] >= 0 && target[i] <= n;
++         break;
++      }
++      default:
++         break;
++      }
++   }
++   ok = ok && sp == 0 && bcp == 0;
++
++   /* The encoded fields agree with the structure (modulo 2^16). */
++   for (int i = 0; ok && i < n; i++) {
++      if (target[i] < 0)
++         continue;
++      const enum elk_opcode op = elk_inst_opcode(isa, &insn[i]);
++      if (op == ELK_OPCODE_HALT || op == ELK_OPCODE_JMPI)
++         continue;
++      ok = elk_inst_gfx4_jump_count(devinfo, &insn[i]) ==
++           (int16_t)(br * (target[i] - i));
++   }
++
++   int nfar = 0;
++   for (int i = 0; ok && i < n; i++) {
++      const bool jmpi =
++         target[i] >= 0 && elk_inst_opcode(isa, &insn[i]) == ELK_OPCODE_JMPI;
++      far[i] = target[i] >= 0 &&
++               !gfx4_jump_fits(br * (target[i] - i - (jmpi ? 1 : 0)));
++   }
++   for (bool changed = ok; changed;) {
++      changed = false;
++      nfar = 0;
++      for (int i = 0; i < n; i++) {
++         newpos[i] = i + 2 * nfar;
++         nfar += far[i];
++      }
++      newpos[n] = n + 2 * nfar;
++      for (int i = 0; i < n; i++) {
++         if (target[i] < 0 || far[i])
++            continue;
++         const bool jmpi = elk_inst_opcode(isa, &insn[i]) == ELK_OPCODE_JMPI;
++         if (!gfx4_jump_fits(br * (newpos[target[i]] - newpos[i] -
++                                   (jmpi ? 1 : 0)))) {
++            far[i] = true;
++            changed = true;
++         }
++      }
++   }
++
++   if (ok && nfar > 0)
++      ok = gfx4_insert_branches(p, start_offset, disasm, target, newpos, far,
++                                nfar);
++
++   free(target);
++   free(stack);
++   free(loop_bc);
++   free(newpos);
++   free(far);
++   return ok;
++}
++
+ void
+ elk_compact_instructions(struct elk_codegen *p, int start_offset,
+                          struct elk_disasm_info *disasm)
+ {
++   /* Before the early returns: needed with or without compaction.  A
++    * program it cannot rewrite is left as it is (the driver checks the
++    * jumps of what it uploads).
++    */
++   (void)gfx4_fix_long_jumps(p, start_offset, disasm);
++
+    if (INTEL_DEBUG(DEBUG_NO_COMPACTION))
+       return;
+ 
