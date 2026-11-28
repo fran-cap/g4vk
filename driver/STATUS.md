@@ -5774,3 +5774,149 @@ more work; reverting the kept BOs or the kernel heap would trade a gain of
 real work in every other case for that loop. Flag it for a ruling if the
 idle policy of the target machine is to count. Baseline unchanged (296
 entries).
+
+## Release candidate: full sweep on the release build (hw-release)
+
+Session of 2026-11-28 on the X200s. Tree: main 96bbf09 plus the change
+that makes the release build type the shipped one (`run.ps1 -Action
+mesa-release`; `docs/toolchain.md` "Build types"). Driver tree
+g4vk-b7fcfef7dea3, the tree of hw-int16; both build types built in slot
+`hw` with zero warnings in `vulkan_gen4`.
+
+| build | artifact | library sha256 | role on the X200s |
+|---|---|---|---|
+| release (`-O3`, `NDEBUG`) | `x200-mesa-27.0.0-devel-bb986060e010-g4vk-b7fcfef7dea3-release-core2.tar.zst` | b81aaf87da7e (the same file as hw-int16's release experiment library) | `current`; `x200_status`: build `...-g4vk-b7fcfef7dea3-release-core2`, `buildtype=release` |
+| debugoptimized (`-O2 -g`, assertions on) | `x200-mesa-27.0.0-devel-bb986060e010-g4vk-b7fcfef7dea3-core2.tar.zst` | d7de2323f294 | kept installed, A/B through a private `X200_PREFIX` |
+
+Host gates: `simtest --release` PASS (957), `simtest` PASS (957);
+`shim-gate --release` PASS, every case with the status of the
+debugoptimized run (`--against`); `validate --release --tier quick`
+CLEAN (309 workloads, 32871 dEQP cases, modes A, B, E, N; the DATA and
+UNSTABLE workloads are the known ones).
+
+### First contact (release build)
+
+Watchdog sysctls of `hw-group.sh`, screen kept unblanked, one process per
+step, error state and `GPU HANG` count after each (10 at the start, the
+count since boot; all older): vkcube rc 0; vkmark 294 (every scene within
+1 fps of hw-int16, blur 92); g4bench `draws 1000 same` 0.395 / 0.398 /
+0.398 ms per frame (hw-int16 release 0.394), image identical to
+hw-int16's; Quake3e timedemo 640x480 267.5 / 267.5 fps (hw-int16 release
+267.5), no driver message; mpv 0.34.1, the hw-int12 720p clip: 435 frames
+at t = 14.5 s, 0 dropped (as hw-int16), the 15 known libplacebo
+host-cached messages. Every process mapped the release library
+(b81aaf87da7e, `/proc/<pid>/maps`). No hang, error state clear.
+
+### Full sweep (release build)
+
+As the perf-verify and M6 final sweeps: `sweep.sh` over `sweep-plan.txt`
+(all 55 top-level groups of the CTS 1.4.7.1 vk-main mustpass, checked
+against the case list: `multiview`, `graphicsfuzz`, the timestamp cases
+under `pipeline.monolithic.timestamp` and `multiview.*_and_timestamps` and
+the timeline cases under `synchronization*` and `api` are all in it),
+`dEQP-VK.pipeline.*` at 1/2 (the same half as before), every other group
+at 1/1, one group per `hw-group.sh` run (deqp-runner 1 job, 120 s per
+case, watchdog sysctls, screen kept unblanked, error state after every
+group, a `DONE` marker per group), `BASELINE=` a fresh copy of
+`driver/ci/g4vk-gm45-fails.txt` (296 entries, all waived). Started
+detached on the X200s at 00:43, finished 06:18: 20082 s, every group in
+one pass (no restart).
+
+Totals against the reference (the perf-verify sweep on g4vk-10953065dd2c,
+the last full sweep; 925 baseline entries then):
+
+| | release sweep (hw-release) | reference |
+|---|---|---|
+| cases | 2628386 | 2628386 |
+| Pass | 171497 | 170785 |
+| ExpectedFail | 292 | 921 |
+| Fail, Crash, Timeout | 0 | 1 (Crash, perf-verify defect 1) |
+| Warn | 4 | 4 |
+| Skip | 2456593 | 2456675 |
+| unexpected against the baseline | 0 | 1 |
+| Flake, Missing | 0 | 0 |
+| error state after a group | clear after all 55 | clear |
+| `GPU HANG` in dmesg | 10 before and after (all older), 0 segfault lines | 10 |
+
+ExpectedFail 292 = the 296 baseline entries minus the four kept from M5b
+part 2 that lie in the half of `pipeline.*` the sweep does not run
+(`multisample.mixed_count.{1_4,1_4_unused,4_1}`,
+`multisample_shader_builtin.write_sample_mask.4_samples`). The four Warn
+are the reference's (`api.object_management.alloc_callback_fail.
+{descriptor_set_layout,pipeline_layout}_{empty,single}`).
+
+Per group (Pass / ExpectedFail / Skip; Fail, Crash and Timeout are 0 in
+every group now). Every group has the reference's case count.
+
+| group | cases | release sweep | reference | difference |
+|---|---|---|---|---|
+| api | 267509 | 55597 / 2 / 211906, Warn 4 | 55591 / 2 / 211912, Warn 4 | +6 Skip -> Pass: timeline semaphores (`external.semaphore.*.info_timeline` 4, `info.vulkan1p2_limits_validation.timeline_semaphore`, `command_buffers.secondary_execute_twice`, which requires timelineSemaphore) |
+| binding_model | 150294 | 14085 / 124 / 136085 | same | none (124 = W-H2) |
+| glsl | 28399 | 15943 / 2 / 12454 | 15775 / 170 / 12454 | +168 Fail -> Pass: `texture_gather` cube 98, `derivate.*` msaa4 66, `texture_functions.texture{lod,grad}` cube in the VS 4 (baseline entries removed in hw-int9 and hw-int11); 2 = W-H7 |
+| graphicsfuzz | 757 | 749 / 0 / 8 | 735 / 14 / 8 | +14 Fail -> Pass: the 7 mask-stack cases (hw-int10), `cov-global-...` (hw-int12), the six `spv-*` (hw-int15); wall 240 s against 900 |
+| image | 105646 | 12825 / 104 / 92717 | 13174 / 194 + 1 Crash / 92277 | `sample_cubemap.write_face_0` Crash -> Pass (perf-verify defect 1, fixed in ca9cb9c); `sample_texture.*two_samplers_cubemap` 2 Fail -> Pass (row O); `texel_view_compatible.graphic.*.3d_image` 88 Fail -> Skip (W-H1, NotSupported since gap-rest2); `texel_view_compatible.compute.{basic,extended}.3d_image` 352 Pass -> Skip (see below); 104 = W-H1 88 + W-H4 16 |
+| multiview | 838 | 406 / 32 / 400 | 214 / 128 / 496 | +96 Fail -> Pass (`*queries*` without timestamps, W2, hw-int9); +96 Skip -> Pass (`*_and_timestamps`, run since timestamps exist); 32 = W-J |
+| pipeline (1/2) | 585494 | 28778 / 21 / 556695 | 28669 / 21 / 556804 | +109 Skip -> Pass: `monolithic.timestamp.*` (W2); 21 = W-H3 18 + W-H6 3 |
+| query_pool | 19276 | 402 / 0 / 18874 | 400 / 0 / 18876 | +2 Skip -> Pass: `concurrent_queries.{primary,secondary}_command_buffer` (timestamps) |
+| renderpasses | 81687 | 23302 / 7 / 58378 | 23301 / 8 / 58378 | +1 Fail -> Pass: `renderpass2.suballocation.low_resolution_z.fuzz.4` (row L, hw-int10); 7 = W-H5 |
+| synchronization | 64872 | 2237 / 0 / 62635 | 1932 / 0 / 62940 | +305 Skip -> Pass: timeline semaphores (`timeline_semaphore.*` 217, `implicit.timeline_semaphore` 64, `op.single_queue.timeline_semaphore` 17, `basic.timeline_semaphore` 7) |
+| synchronization2 | 81617 | 2 / 0 / 81615 | 0 / 0 / 81617 | +2 Skip -> Pass: `timeline_semaphore.wait.*` |
+| texture | 25669 | 5029 / 0 / 20640 | 4769 / 260 / 20640 | +260 Fail -> Pass: cube filtering 235, cube shadow 12, cube mipmap 3 (hw-int11), `explicit_lod` NPOT repeat 10 (hw-int14); wall 990 s against 511 (shader-filtered cube edges) |
+| wsi | 36876 | 102 / 0 / 36774 | 100 / 0 / 36776 | +2 Skip -> Pass: `{xcb,xlib}.present_timing.basic.surface_capabilities`: Mesa's WSI reports the QUEUE_OPERATIONS_END present stage only for a queue with timestamps (`wsi_surface_capabilities_add_present_stages`) |
+| clipping, compute, device_group, draw, dynamic_state, fragment_operations, imageless_framebuffer, info, memory, memory_model, rasterization, robustness, spirv_assembly, ssbo, subgroups, ubo, ycbcr | | 56, 89, 6, 948, 64, 66, 4, 20, 2612, 711, 124, 169, 1776, 3242, 10, 2141, 2 Pass | same | none |
+| the 25 other groups (shader_object, transform_feedback, fragment_shading_rate, video, mesh_shader, ray tracing and ray query, sparse_resources, tessellation, geometry, ...) | 975316 | all Skip | all Skip | none |
+
+The only Pass -> non-Pass change: the 352
+`image.texel_view_compatible.compute.{basic,extended}.3d_image.*` cases
+(compute shaders on the CPU reading or writing an uncompressed view of a
+3D block-compressed image) passed in the reference and are NotSupported
+now, on the debugoptimized build as well (checked:
+`compute.basic.3d_image.image_load.bc1*`, 32 Skip). Cause: the gap-rest2
+format query reports a 3D compressed image with
+`VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT` as unsupported for every
+usage, which made the VS/FS refusal of W-H1 unreachable (88 entries) and
+also removes the compute cases that worked. The combination is optional
+(Vulkan 1.1, 33.1 "Image Format Properties"; the mandatory BC support of
+3D images holds without the flag), so nothing required is lost; it was not
+recorded when gap-rest2 was verified (hw-int12 ran
+`texel_view_compatible.*@1/8`, whose sample held no compute 3D case that
+had passed). Possible refinement after 1.0: keep the flag for images
+without SAMPLED and INPUT_ATTACHMENT usage, which only compute (storage)
+can access. Not changed in this session.
+
+Speed: per-group wall times equal the reference within a few percent except
+`texture` (990 against 511 s, the cube edge filtering in the shader),
+`binding_model` (930 against 691 s), `renderpasses` (601 against 750 s) and
+`graphicsfuzz` (240 against 900 s, the compile-time fix).
+
+### Soak (release build, after the sweep)
+
+06:21-06:45, 24 minutes, `soak.sh`: two rounds of one Quake3e process
+(OpenArena 0.8.8, 640x480 windowed, `timedemo 1; demo bench1` 30 times in
+the same process) followed by one vkmark process (`--run-forever`, every
+scene in a loop, 420 s), all with `G4VK_PERF=1` (the driver's per-second
+counter deltas and totals in the application log); every minute `free
+-m`, the i915 GEM object total (`i915_gem_objects`) and the RSS of the
+running application. Watchdog sysctls, screen unblanked, error state and
+`GPU HANG` count after each process.
+
+| | round 1 | round 2 |
+|---|---|---|
+| Quake3e timedemo fps, first / last of 30 (range) | 267.6 / 269.1 (267.6-270.3) | 268.3 / 269.5 (268.3-270.3) |
+| vkmark loops (13 scenes each) | 42 scene results; first / last loop: cube 444 / 443, blur 92 / 91, clear 470 / 469, phong 206 / 206 | 42; cube 445 / 444, blur 91 / 91, clear 470 / 470, phong 206 / 206 |
+| i915 GEM objects during Quake3e | 159.8-159.83 MB, 40-41 objects | 159.9 MB, 45 objects (126 MB in the first sample, during the map load) |
+| i915 GEM objects during vkmark | 5.3-8.3 MB, 32-37 objects | 7.4-9.3 MB, 34-38 objects |
+| RSS Quake3e / vkmark | 121.5-122.9 / 78.4-79.5 MB (71.4 in the first minute) | 121.5-123.0 / 79.3-80.2 MB (72.6 in the first minute) |
+| `free -m` used | 411-485 MB over the whole soak | |
+| Quake3e process (282 s) | `bo_cache_hits` 10090, `bo_cache_misses` 5, `cmd_bo_kept_hits` 109848, 137 `gem_creates` | identical counts |
+| vkmark process (420 s) | hits 389, misses 6, 302 `gem_creates` | identical counts |
+
+Memory is flat after the warm-up in every process: the GEM total of a
+Quake3e process stays at 159.8-159.9 MB over 30 demo loads, and its 137
+GEM creations happen only in the 61 seconds with a demo load (the
+renderer's large image allocations, above the BO cache's largest 4 MiB
+bucket, freed with the map); the kept batch and state BOs (16 MiB device
+budget) and the BO cache (16 MiB) do not grow the total. The last fps of
+each process equals the first within 1-2 fps (noise; Quake3e's first
+demo of a process is the slowest by 1-2 fps). Error state clear and
+`GPU HANG` 10 at the end.
