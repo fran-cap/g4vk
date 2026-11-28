@@ -179,13 +179,16 @@ struct g4vk_queue {
 };
 
 /* ------------------------------------------------------------------------
- * Compiled kernels.  A variant is one elk compilation for one key; each
- * kernel lives in its own BO (KSP is a relocated graphics address on Gen4,
- * docs/research/07 A12, with General State Base Address = 0).
+ * Compiled kernels.  A variant is one elk compilation for one key; the
+ * kernels are suballocated from the device's kernel heap BOs (KSP is a
+ * relocated graphics address on Gen4, docs/research/07 A12, with General
+ * State Base Address = 0; g4vk_shader.c kernel_alloc).
  * ------------------------------------------------------------------------ */
 
 struct g4vk_variant {
-   struct g4vk_bo *bo;          /* the kernel at offset 0; mapped */
+   struct g4vk_bo *bo;          /* holds the kernel at @offset; mapped; a
+                                 * reference of this variant's own */
+   uint32_t offset;             /* 64-byte aligned */
    uint32_t program_size;
    void *prog_data;             /* elk_{vs,fs,sf,clip}_prog_data, ralloc */
    void *key;                   /* [uint32_t size][size bytes], ralloc */
@@ -509,6 +512,16 @@ struct g4vk_device {
     * (g4vk_cmd_buffer.c cmd_buffer_keep), atomic.
     */
    int64_t cmd_kept_bytes;
+
+   /* The kernel heap BO new kernels are suballocated from (g4vk_shader.c
+    * kernel_alloc), with its fill level; the heap holds one reference,
+    * each variant one more.
+    */
+   struct {
+      simple_mtx_t lock;
+      struct g4vk_bo *bo;
+      uint32_t used;
+   } kernel_heap;
 
    /* Bumped for every execbuf; see g4vk_bo::exec_serial. */
    uint64_t exec_serial;

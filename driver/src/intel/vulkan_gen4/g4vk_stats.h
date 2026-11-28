@@ -372,6 +372,10 @@ extern uint64_t g4vk_debug;
  * before, instead of keeping them for the next recording.
  */
 #define G4VK_DEBUG_NOCMDKEEP    (1ull << 44)
+/* perf-frame: every kernel in a BO of its own (offset 0), as before the
+ * kernel heap (g4vk_shader.c kernel_alloc).
+ */
+#define G4VK_DEBUG_NOKERNELHEAP (1ull << 45)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
                                   G4VK_DEBUG_CUBESOFT)

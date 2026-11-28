@@ -164,6 +164,86 @@ variant_cache_init(struct g4vk_variant_cache *cache)
    return true;
 }
 
+/* Kernel heap (perf-frame).  Every kernel used to live in a BO of its own,
+ * so a frame's execbuf listed one object per kernel in use: 8 of the 13
+ * objects of a g4bench frame with a load-op clear and one pipeline (VS,
+ * FS, CLIP and SF kernels of the clear and of the application draw), and
+ * the kernel validates, locks and fences every object of every execbuf.
+ * Kernels are now suballocated from G4VK_KERNEL_HEAP_SIZE BOs, 64-byte
+ * aligned (KSP holds bits 31:6), each with its 256-byte prefetch padding:
+ * a frame's kernels are then usually in one object.  Space is never
+ * reused: the heap holds a reference to the BO it fills and every variant
+ * one to the BO holding its kernel, so a heap BO goes back to the kernel
+ * when the heap has moved on and its last variant is freed.  Writing a new
+ * kernel while the GPU executes others of the same BO is safe: the bytes
+ * are disjoint, the CPU writes are drained (sfence) before the execbuf
+ * that first uses them, and every segment starts with the instruction
+ * cache invalidation of emit_render_context.  A kernel larger than a heap
+ * BO, and every kernel with G4VK_DEBUG=nokernelheap, gets a BO of its own
+ * (offset 0, as before).
+ */
+#define G4VK_KERNEL_HEAP_SIZE (64 * 1024)
+
+static VkResult
+kernel_alloc(struct g4vk_device *device, uint32_t size,
+             struct g4vk_bo **bo_out, uint32_t *offset_out)
+{
+   VkResult result;
+   if (size > G4VK_KERNEL_HEAP_SIZE / 2 ||
+       unlikely(g4vk_debug & G4VK_DEBUG_NOKERNELHEAP)) {
+      struct g4vk_bo *bo;
+      result = g4vk_bo_create(device, align(size, 4096), &bo);
+      if (result != VK_SUCCESS)
+         return result;
+      result = g4vk_bo_map(device, bo);
+      if (result != VK_SUCCESS) {
+         g4vk_bo_unref(device, bo);
+         return result;
+      }
+      *bo_out = bo;
+      *offset_out = 0;
+      return VK_SUCCESS;
+   }
+
+   simple_mtx_lock(&device->kernel_heap.lock);
+   uint32_t offset = align(device->kernel_heap.used, 64);
+   if (device->kernel_heap.bo == NULL ||
+       offset + size > device->kernel_heap.bo->size) {
+      struct g4vk_bo *bo;
+      result = g4vk_bo_create(device, G4VK_KERNEL_HEAP_SIZE, &bo);
+      if (result == VK_SUCCESS) {
+         result = g4vk_bo_map(device, bo);
+         if (result != VK_SUCCESS)
+            g4vk_bo_unref(device, bo);
+      }
+      if (result != VK_SUCCESS) {
+         simple_mtx_unlock(&device->kernel_heap.lock);
+         return result;
+      }
+      /* The variants of the old BO keep it alive. */
+      g4vk_bo_unref(device, device->kernel_heap.bo);
+      device->kernel_heap.bo = bo;
+      offset = 0;
+   }
+   device->kernel_heap.used = offset + size;
+   *bo_out = g4vk_bo_ref(device->kernel_heap.bo);
+   *offset_out = offset;
+   simple_mtx_unlock(&device->kernel_heap.lock);
+   return VK_SUCCESS;
+}
+
+/* The heap's own reference; the variants hold theirs until they are
+ * freed (application shaders before the device, the device's own in
+ * g4vk_device_finish_shaders before this).
+ */
+static void
+kernel_heap_finish(struct g4vk_device *device)
+{
+   g4vk_bo_unref(device, device->kernel_heap.bo);
+   device->kernel_heap.bo = NULL;
+   simple_mtx_destroy(&device->kernel_heap.lock);
+}
+
 static void
 variant_cache_finish(struct g4vk_device *device,
                      struct g4vk_variant_cache *cache)
@@ -799,16 +879,13 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
    }
 
    struct g4vk_bo *bo;
+   uint32_t kernel_offset;
    /* Some padding after the kernel: the EU prefetches instructions. */
-   if (g4vk_bo_create(device, align(program_size + 256, 4096), &bo) !=
+   if (kernel_alloc(device, program_size + 256, &bo, &kernel_offset) !=
        VK_SUCCESS)
       goto out;
-   if (g4vk_bo_map(device, bo) != VK_SUCCESS) {
-      g4vk_bo_unref(device, bo);
-      goto out;
-   }
-   memcpy(bo->map, program, program_size);
-   memset((char *)bo->map + program_size, 0, 256);
+   memcpy((char *)bo->map + kernel_offset, program, program_size);
+   memset((char *)bo->map + kernel_offset + program_size, 0, 256);
 
    v = rzalloc(cache->mem_ctx, struct g4vk_variant);
    if (v == NULL) {
@@ -816,6 +893,7 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
       goto out;
    }
    v->bo = bo;
+   v->offset = kernel_offset;
    v->program_size = program_size;
 
    if (shader) {
@@ -1995,8 +2073,13 @@ g4vk_device_init_shaders(struct g4vk_device *device)
    const struct elk_compiler *compiler = device->physical->compiler;
    VkResult result;
 
-   if (!variant_cache_init(&device->ff_kernels))
+   simple_mtx_init(&device->kernel_heap.lock, mtx_plain);
+   device->kernel_heap.bo = NULL;
+   device->kernel_heap.used = 0;
+   if (!variant_cache_init(&device->ff_kernels)) {
+      simple_mtx_destroy(&device->kernel_heap.lock);
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, compiler->nir_options[MESA_SHADER_VERTEX],
@@ -2088,6 +2171,7 @@ fail_vs:
    device->clear.vs = NULL;
 fail_ff:
    variant_cache_finish(device, &device->ff_kernels);
+   kernel_heap_finish(device);
    return result;
 }
 
@@ -2122,4 +2206,5 @@ g4vk_device_finish_shaders(struct g4vk_device *device)
       vk_shader_destroy(&device->vk, &device->clear.vs->vk, NULL);
    device->clear.fs = device->clear.vs = NULL;
    variant_cache_finish(device, &device->ff_kernels);
+   kernel_heap_finish(device);
 }
