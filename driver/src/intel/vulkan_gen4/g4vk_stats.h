@@ -246,6 +246,17 @@
  *   ubo_push_flushes    source ranges whose cache lines those copies flushed
  *                       (each distinct range once per segment; the copies of
  *                       the other ranges read lines already fetched)
+ *   wait_spins          fence/semaphore waits that took the adaptive path
+ *                       (predicted to end within G4VK_WAITSPIN's limit)
+ *   wait_spin_hits      of them, waits that saw the signal while polling
+ *   wait_sleeps         of them, waits that slept on a timer before polling
+ *   wait_late           of them, waits that found the signal already there
+ *                       after the timed sleep (overslept)
+ *   wait_blocked        of them, waits that polled past the window and then
+ *                       blocked in SYNCOBJ_WAIT
+ *   wait_poll_ns        time spent polling
+ *   wait_backoff        waits predicted to end soon that blocked at once
+ *                       because recent adaptive waits mostly missed
  */
 #define G4VK_DEV_STATS(X)                                                   \
    X(cmd_submits) X(cmd_resubmits)                                          \
@@ -257,7 +268,9 @@
    X(exec_presumed_mismatch) X(exec_no_reloc) X(exec_no_reloc_refused)      \
    X(exec_moved) X(exec_no_reloc_moved)                                     \
    X(execbuf_ns) X(gem_waits) X(gem_wait_ns) X(cpu_job_ns)                 \
-   X(ubo_push_bytes) X(ubo_push_waits) X(ubo_push_ns) X(ubo_push_flushes)
+   X(ubo_push_bytes) X(ubo_push_waits) X(ubo_push_ns) X(ubo_push_flushes)  \
+   X(wait_spins) X(wait_spin_hits) X(wait_sleeps) X(wait_late)              \
+   X(wait_blocked) X(wait_poll_ns) X(wait_backoff)
 
 /* One index space: the command-buffer counters first, at the same index in
  * the device totals.
@@ -420,6 +433,12 @@ extern uint64_t g4vk_debug;
  * syncobjs").
  */
 #define G4VK_DEBUG_NOLAZYRESET  (1ull << 53)
+/* perf-frame4: every fence and semaphore wait blocks in SYNCOBJ_WAIT at
+ * once, as before, without the adaptive sleep-then-poll of a wait predicted
+ * to end soon (g4vk_queue.c "Adaptive wait"; G4VK_WAITSPIN sets its
+ * parameters).  Read at device creation.
+ */
+#define G4VK_DEBUG_NOWAITSPIN   (1ull << 54)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
                                   G4VK_DEBUG_CUBESOFT)

@@ -70,6 +70,7 @@ static const struct debug_control debug_control[] = {
    { "nowsiimplicit", G4VK_DEBUG_NOWSIIMPLICIT },
    { "nopresubmitreset", G4VK_DEBUG_NOPRESUBMITRESET },
    { "nolazyreset", G4VK_DEBUG_NOLAZYRESET },
+   { "nowaitspin", G4VK_DEBUG_NOWAITSPIN },
    { NULL, 0 },
 };
 

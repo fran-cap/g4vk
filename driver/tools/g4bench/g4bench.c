@@ -405,10 +405,17 @@ barrier(VkCommandBuffer cmd, VkImage img, uint32_t levels,
 static VkImageView
 make_texture(uint32_t size, uint32_t seed)
 {
+   /* G4B_TEXSRGB=1: an sRGB texture (vkmark's effect2d texture is
+    * R8G8B8A8_SRGB); G4B_NEAREST=1: one level (vkmark's sampler, below).
+    */
+   const VkFormat tfmt = getenv("G4B_TEXSRGB") ? VK_FORMAT_R8G8B8A8_SRGB
+                                               : VK_FORMAT_R8G8B8A8_UNORM;
    uint32_t levels = 0;
    for (uint32_t s = size; s; s >>= 1)
       levels++;
-   VkImage img = make_image(VK_FORMAT_R8G8B8A8_UNORM, size, size, levels,
+   if (getenv("G4B_NEAREST"))
+      levels = 1;
+   VkImage img = make_image(tfmt, size, size, levels,
                             VK_IMAGE_USAGE_SAMPLED_BIT |
                             VK_IMAGE_USAGE_TRANSFER_DST_BIT);
    void *map;
@@ -446,7 +453,7 @@ make_texture(uint32_t size, uint32_t seed)
       cmd_run(cmd);
    }
    free(tmp);
-   return make_view(img, VK_FORMAT_R8G8B8A8_UNORM, levels);
+   return make_view(img, tfmt, levels);
 }
 
 static VkShaderModule
@@ -775,6 +782,12 @@ gfx_init(struct gfx *g, uint32_t w, uint32_t h, uint32_t ntri, int need_tex)
    si.addressModeU = si.addressModeV = si.addressModeW =
       VK_SAMPLER_ADDRESS_MODE_REPEAT;
    si.maxLod = 1000.0f;
+   if (getenv("G4B_NEAREST")) {
+      /* vkmark's texture sampler (vkutil texture_builder). */
+      si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+      si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      si.maxLod = 0.25f;
+   }
    VkSampler samp;
    CHECK(vkCreateSampler(dev, &si, NULL, &samp));
 
