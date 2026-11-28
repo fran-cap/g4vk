@@ -172,10 +172,34 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    memset(&cmd->state.cs_desc, 0, sizeof(cmd->state.cs_desc));
    cmd->state.occlusion_active = 0;
    memset(cmd->state.push, 0, sizeof(cmd->state.push));
-   memset(&cmd->stats, 0, sizeof(cmd->stats));
    memset(cmd->state.desc_set_serial, 0, sizeof(cmd->state.desc_set_serial));
-   /* The runtime resets the dynamic state with the recording. */
-   memset(&cmd->state.dyn, 0, sizeof(cmd->state.dyn));
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NOBEGINFAST)) {
+      memset(&cmd->stats, 0, sizeof(cmd->stats));
+      /* The runtime resets the dynamic state with the recording. */
+      memset(&cmd->state.dyn, 0, sizeof(cmd->state.dyn));
+   } else {
+      /* The counters are only written with G4VK_PERF (g4vk_stat_cmd),
+       * which is fixed for the process.
+       */
+      if (unlikely(g4vk_perf))
+         memset(&cmd->stats, 0, sizeof(cmd->stats));
+      /* The runtime resets the dynamic state with the recording.  Of the
+       * tracking, only what says which entries are in use: a delta's state
+       * (four whole vk_dynamic_graphics_state copies, most of what the
+       * memset cleared) is read only while its from/to pair matches a bind
+       * (g4vk_cmd_set_dynamic_graphics_state), and every use of a free
+       * entry overwrites it first.
+       */
+      struct g4vk_dyn_track *t = &cmd->state.dyn;
+      BITSET_ZERO(t->pending);
+      memset(t->applied, 0, sizeof(t->applied));
+      for (uint32_t i = 0; i < G4VK_DYN_DELTAS; i++) {
+         t->delta[i].from = NULL;
+         t->delta[i].to = NULL;
+         t->delta[i].lru = 0;
+      }
+      t->clock = 0;
+   }
    memset(&cmd->state.flush_at, 0, sizeof(cmd->state.flush_at));
    memset(&cmd->state.barrier_at, 0, sizeof(cmd->state.barrier_at));
    /* Nothing derived: the first draw runs every group (genX_draw.c). */
@@ -622,6 +646,7 @@ g4vk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
     */
    cmd_buffer_free_batches(cmd);
    cmd_buffer_reset_state(cmd);
+   cmd->state_fresh = true;
 }
 
 static void
@@ -661,7 +686,14 @@ g4vk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 
    /* Resets the command buffer (and its batch BOs) if it was used before. */
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
-   cmd_buffer_reset_state(cmd);
+   /* After a reset (the implicit one above, vkResetCommandBuffer or a pool
+    * reset) the recording state is what cmd_buffer_reset_state leaves, and
+    * nothing can record in between; a new command buffer has not been
+    * through it.  G4VK_DEBUG=nobeginfast runs it again regardless.
+    */
+   if (!cmd->state_fresh || unlikely(g4vk_debug & G4VK_DEBUG_NOBEGINFAST))
+      cmd_buffer_reset_state(cmd);
+   cmd->state_fresh = false;
    cmd->simultaneous_use =
       (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0;
 

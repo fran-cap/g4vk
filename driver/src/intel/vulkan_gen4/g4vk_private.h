@@ -1653,6 +1653,11 @@ struct g4vk_cmd_buffer {
     * pending when submitted again (the UBO copies wait for it).
     */
    bool simultaneous_use;
+   /* The recording state is as cmd_buffer_reset_state() left it: set by a
+    * reset, cleared by vkBeginCommandBuffer (which then skips running it a
+    * second time).
+    */
+   bool state_fresh;
    /* Batch position right after the last host operation's commands: a
     * host operation recorded when nothing has been recorded since needs no
     * new split.

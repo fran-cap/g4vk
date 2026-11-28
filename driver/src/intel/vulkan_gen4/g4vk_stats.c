@@ -59,6 +59,7 @@ static const struct debug_control debug_control[] = {
    { "noprogkeep", G4VK_DEBUG_NOPROGKEEP },
    { "xbigkernel", G4VK_DEBUG_XBIGKERNEL },
    { "nosubmitimm", G4VK_DEBUG_NOSUBMITIMM },
+   { "nobeginfast", G4VK_DEBUG_NOBEGINFAST },
    { NULL, 0 },
 };
 

@@ -358,6 +358,11 @@ extern uint64_t g4vk_debug;
  * timeline semaphores were added), not in IMMEDIATE mode.
  */
 #define G4VK_DEBUG_NOSUBMITIMM  (1ull << 42)
+/* perf-frame: vkBeginCommandBuffer runs the full recording-state reset a
+ * second time after the implicit reset, and clears the pipeline dynamic
+ * state tracking and the counters with whole-structure memsets.
+ */
+#define G4VK_DEBUG_NOBEGINFAST  (1ull << 43)
 /* The bits fixed at the first parse (see above). */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
                                   G4VK_DEBUG_CUBESOFT)
