@@ -62,3 +62,13 @@ CLAUDE.local.md
 
 # Agent worktrees
 .claude/worktrees/
+
+# Leftovers of patch, build and test runs
+*.orig
+*.rej
+*.log
+*.qpa
+
+# Screenshots and benchmark images written by the tools and applications
+*.ppm
+*.tga

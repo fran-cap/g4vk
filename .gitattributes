@@ -35,3 +35,8 @@ driver/*.patch  text eol=lf -whitespace
 # g4sim captures and images (driver/** above would normalise their bytes)
 *.g4c           binary
 *.g4i           binary
+
+# Top-level files that match no pattern above
+LICENSE         text
+.gitattributes  text eol=lf
+.gitignore      text eol=lf
