@@ -61,6 +61,23 @@ batch_bo_create(struct g4vk_cmd_buffer *cmd, uint32_t size,
     * below are never VK_SUCCESS (-Wmaybe-uninitialized in the callers).
     */
    *out = NULL;
+
+   /* A BO this command buffer kept at its last reset (cmd_buffer_keep). */
+   struct g4vk_batch_bo **kept = cmd->kept_batch != NULL &&
+                                 cmd->kept_batch->bo->size == size ?
+                                    &cmd->kept_batch :
+                                 cmd->kept_state != NULL &&
+                                 cmd->kept_state->bo->size == size ?
+                                    &cmd->kept_state : NULL;
+   if (kept != NULL) {
+      struct g4vk_batch_bo *batch = *kept;
+      *kept = NULL;
+      p_atomic_add(&device->cmd_kept_bytes, -(int64_t)batch->bo->size);
+      g4vk_stat_dev(device, cmd_bo_kept_hits, 1);
+      *out = batch;
+      return VK_SUCCESS;
+   }
+
    struct g4vk_batch_bo *batch =
       vk_zalloc(&cmd->vk.pool->alloc, sizeof(*batch), 8,
                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -93,18 +110,86 @@ batch_bo_destroy(struct g4vk_cmd_buffer *cmd, struct g4vk_batch_bo *batch)
    vk_free(&cmd->vk.pool->alloc, batch);
 }
 
-static void
-cmd_buffer_free_batches(struct g4vk_cmd_buffer *cmd)
+/* Idle BOs that command buffers keep across a reset, device-wide: beyond
+ * this they go back to the BO cache (which has its own cap and idle trim),
+ * so that a pool of many reset command buffers does not pin GTT and RAM.
+ */
+#define G4VK_CMD_KEEP_MAX_BYTES (16ull * 1024 * 1024)
+
+/* Keeps @batch (the first batch BO or the first state BO of the recording
+ * being reset) in *@slot for the next recording, if the slot is free and
+ * the device-wide budget allows; returns false if the caller has to destroy
+ * it.  Why a kept BO is idle when it is used again: a command buffer is
+ * reset only when it is not pending (Vulkan; vk_command_buffer_begin's
+ * implicit reset included), the CPU jobs of its submissions ran inside
+ * vkQueueSubmit, and the caller does not keep anything once the device is
+ * lost (a failed submission may leave earlier execbufs running).  So the
+ * GEM_BUSY of g4vk_bo_cache_get is not needed for it; the BO keeps its map
+ * and presumed offset, and its relocation array keeps its storage.  GPU
+ * caches: as for a cached BO (g4vk_bo.c).
+ */
+static bool
+cmd_buffer_keep(struct g4vk_cmd_buffer *cmd, struct g4vk_batch_bo **slot,
+                struct g4vk_batch_bo *batch)
 {
-   util_dynarray_foreach(&cmd->batch_bos, struct g4vk_batch_bo *, b)
+   struct g4vk_device *device = cmd_device(cmd);
+   if (*slot != NULL ||
+       p_atomic_add_return(&device->cmd_kept_bytes, (int64_t)batch->bo->size) >
+          (int64_t)G4VK_CMD_KEEP_MAX_BYTES) {
+      if (*slot == NULL)
+         p_atomic_add(&device->cmd_kept_bytes, -(int64_t)batch->bo->size);
+      return false;
+   }
+   util_dynarray_clear(&batch->relocs);
+   batch->used = 0;
+   batch->chain_offset = 0;
+   *slot = batch;
+   return true;
+}
+
+/* Releases what cmd_buffer_keep kept. */
+static void
+cmd_buffer_drop_kept(struct g4vk_cmd_buffer *cmd)
+{
+   struct g4vk_device *device = cmd_device(cmd);
+   struct g4vk_batch_bo **slots[2] = { &cmd->kept_batch, &cmd->kept_state };
+   for (uint32_t i = 0; i < 2; i++) {
+      if (*slots[i] == NULL)
+         continue;
+      p_atomic_add(&device->cmd_kept_bytes, -(int64_t)(*slots[i])->bo->size);
+      batch_bo_destroy(cmd, *slots[i]);
+      *slots[i] = NULL;
+   }
+}
+
+/* @keep: the first batch BO and the first state BO of the default sizes
+ * are kept for the next recording (cmd_buffer_keep) instead of going back
+ * to the BO cache.
+ */
+static void
+cmd_buffer_free_batches(struct g4vk_cmd_buffer *cmd, bool keep)
+{
+   util_dynarray_foreach(&cmd->batch_bos, struct g4vk_batch_bo *, b) {
+      if (keep && b == cmd->batch_bos.data &&
+          (*b)->bo->size == G4VK_BATCH_BO_FIRST_SIZE &&
+          cmd_buffer_keep(cmd, &cmd->kept_batch, *b))
+         continue;
       batch_bo_destroy(cmd, *b);
+   }
    util_dynarray_clear(&cmd->batch_bos);
    cmd->current = NULL;
 
-   util_dynarray_foreach(&cmd->state_bos, struct g4vk_batch_bo *, b)
+   util_dynarray_foreach(&cmd->state_bos, struct g4vk_batch_bo *, b) {
+      if (keep && b == cmd->state_bos.data &&
+          (*b)->bo->size == G4VK_STATE_BO_SIZE &&
+          cmd_buffer_keep(cmd, &cmd->kept_state, *b))
+         continue;
       batch_bo_destroy(cmd, *b);
+   }
    util_dynarray_clear(&cmd->state_bos);
    cmd->state_bo = NULL;
+   if (!keep)
+      cmd_buffer_drop_kept(cmd);
 
    /* Compute staging BOs among them: their CPU jobs ran inside the
     * vkQueueSubmit that executed them.
@@ -636,15 +721,21 @@ g4vk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
       container_of(vk_cmd, struct g4vk_cmd_buffer, vk);
 
    vk_command_buffer_reset(&cmd->vk);
-   /* Either way the BOs go back to the device's BO cache, which stands in
-    * for the pool.  RELEASE_RESOURCES is what the runtime passes when it
-    * recycles a freed command buffer (vk_command_buffer_recycle) and what
-    * vkResetCommandPool's flag becomes, so bypassing the cache for it would
-    * defeat the cache for every application that frees its command buffers
-    * per frame; the cache's cap and idle trimming return the memory to the
-    * kernel instead.  A command buffer keeps no BO across a reset.
+   /* The BOs go back to the device's BO cache, which stands in for the
+    * pool, except the first batch BO and the first state BO of a reset
+    * without RELEASE_RESOURCES (perf-frame): those stay with the command
+    * buffer for its next recording (cmd_buffer_keep), which saves the two
+    * BO-cache round trips and their GEM_BUSY ioctls of every frame of an
+    * application that re-records one command buffer.  RELEASE_RESOURCES is
+    * what the runtime passes when it recycles a freed command buffer
+    * (vk_command_buffer_recycle) and what vkResetCommandPool's flag
+    * becomes; it releases the kept BOs to the cache, as does
+    * G4VK_DEBUG=nocmdkeep (then no BO is kept across a reset, as before).
     */
-   cmd_buffer_free_batches(cmd);
+   const bool keep = !(flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) &&
+                     !(g4vk_debug & G4VK_DEBUG_NOCMDKEEP) &&
+                     !vk_device_is_lost_no_report(cmd->vk.base.device);
+   cmd_buffer_free_batches(cmd, keep);
    cmd_buffer_reset_state(cmd);
    cmd->state_fresh = true;
 }
@@ -655,7 +746,7 @@ g4vk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
    struct g4vk_cmd_buffer *cmd =
       container_of(vk_cmd, struct g4vk_cmd_buffer, vk);
 
-   cmd_buffer_free_batches(cmd);
+   cmd_buffer_free_batches(cmd, false);
    util_dynarray_fini(&cmd->batch_bos);
    util_dynarray_fini(&cmd->state_bos);
    util_dynarray_fini(&cmd->temp_bos);

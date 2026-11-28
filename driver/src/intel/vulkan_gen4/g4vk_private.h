@@ -505,6 +505,10 @@ struct g4vk_device {
 
    /* Batch, state and temporary BOs of command buffers (g4vk_bo.h). */
    struct g4vk_bo_cache bo_cache;
+   /* Bytes of the idle BOs command buffers keep across a reset
+    * (g4vk_cmd_buffer.c cmd_buffer_keep), atomic.
+    */
+   int64_t cmd_kept_bytes;
 
    /* Bumped for every execbuf; see g4vk_bo::exec_serial. */
    uint64_t exec_serial;
@@ -1627,6 +1631,12 @@ struct g4vk_cmd_buffer {
     */
    struct util_dynarray state_bos;
    struct g4vk_batch_bo *state_bo;
+
+   /* The first batch BO and the first state BO of the last recording,
+    * kept idle at its reset for the next one (g4vk_cmd_buffer.c
+    * cmd_buffer_keep); NULL: none.
+    */
+   struct g4vk_batch_bo *kept_batch, *kept_state;
 
    /* Scratch BOs of this recording (temporaries of depth/stencil
     * copies), struct g4vk_bo *, released at reset.
