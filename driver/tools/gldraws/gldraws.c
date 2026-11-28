@@ -13,7 +13,12 @@
  *        uni   glUniform4f before every draw
  *        tex   textured program, alternate two textures
  *        one   a single glDrawArrays of all N triangles
- *   gldraws fill <W> <H> <layers> flat|tex [frames] [uvscale]
+ *   gldraws fill <W> <H> <layers> flat|tex|blur [frames] [uvscale]
+ *        blur  g4bench's blur (vkmark's effect2d 5x3 box: 15 lookups, steps
+ *              of one target pixel), no blending
+ *   GLD_TEXSRGB=1: sRGB textures (GL_SRGB8_ALPHA8); GLD_NEAREST=1: one
+ *   level, nearest filtering (vkmark's effect2d sampler); the g4bench
+ *   counterparts are G4B_TEXSRGB and G4B_NEAREST.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -75,6 +80,17 @@ static const char *fs_tex =
    "varying vec2 vuv; varying vec4 vcol; uniform sampler2D t0;\n"
    "void main() { gl_FragColor = vcol * texture2D(t0, vuv); }\n";
 
+static const char *fs_blur =
+   "#version 120\n"
+   "varying vec2 vuv; varying vec4 vcol; uniform sampler2D t0; uniform vec2 step;\n"
+   "void main() {\n"
+   "   vec4 r = vec4(0.0);\n"
+   "   for (int y = -1; y <= 1; y++)\n"
+   "      for (int x = -2; x <= 2; x++)\n"
+   "         r += texture2D(t0, vuv + vec2(float(x) * step.x, float(y) * step.y)) * 0.066667;\n"
+   "   gl_FragColor = vec4(r.xyz, 1.0);\n"
+   "}\n";
+
 static GLuint
 texture(int size, unsigned seed)
 {
@@ -82,8 +98,10 @@ texture(int size, unsigned seed)
    glGenTextures(1, &t);
    glBindTexture(GL_TEXTURE_2D, t);
    unsigned char *tmp = malloc((size_t)size * size * 4);
+   const int nearest = getenv("GLD_NEAREST") != NULL;
+   const GLint ifmt = getenv("GLD_TEXSRGB") ? GL_SRGB8_ALPHA8 : GL_RGBA8;
    int l = 0;
-   for (int s = size; s; s >>= 1, l++) {
+   for (int s = size; s && !(nearest && l > 0); s >>= 1, l++) {
       unsigned x = seed * 2654435761u + l;
       for (int j = 0; j < s; j++) {
          for (int i = 0; i < s; i++) {
@@ -96,12 +114,18 @@ texture(int size, unsigned seed)
             p[3] = 255;
          }
       }
-      glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA8, s, s, 0, GL_RGBA,
+      glTexImage2D(GL_TEXTURE_2D, l, ifmt, s, s, 0, GL_RGBA,
                    GL_UNSIGNED_BYTE, tmp);
    }
    free(tmp);
-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+   if (nearest) {
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   } else {
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+   }
    return t;
 }
 
@@ -128,7 +152,8 @@ main(int argc, char **argv)
       variant = argv[3];
       frames = argc > 4 ? atoi(argv[4]) : 100;
    }
-   const int tex = strcmp(variant, "tex") == 0;
+   const int blur = strcmp(variant, "blur") == 0;
+   const int tex = strcmp(variant, "tex") == 0 || blur;
 
    EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
    if (!eglInitialize(dpy, NULL, NULL)) {
@@ -172,7 +197,7 @@ main(int argc, char **argv)
       tx[0] = texture(fill ? 1024 : 64, 1);
       tx[1] = texture(fill ? 1024 : 64, 2);
    }
-   GLuint prog = program(vs_src, tex ? fs_tex : fs_flat);
+   GLuint prog = program(vs_src, blur ? fs_blur : tex ? fs_tex : fs_flat);
    glUseProgram(prog);
    const GLint u_tint = glGetUniformLocation(prog, "tint");
    glUniform2f(glGetUniformLocation(prog, "uvscale"), uvscale, uvscale);
@@ -181,6 +206,8 @@ main(int argc, char **argv)
       glUniform1i(glGetUniformLocation(prog, "t0"), 0);
       glBindTexture(GL_TEXTURE_2D, tx[0]);
    }
+   if (blur)
+      glUniform2f(glGetUniformLocation(prog, "step"), 1.0f / w, 1.0f / h);
 
    const int ntri = fill ? 1 : n;
    float *v = malloc(sizeof(float) * 12 * ntri);
@@ -203,7 +230,7 @@ main(int argc, char **argv)
    glEnableVertexAttribArray(1);
    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 16, (void *)0);
    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 16, (void *)8);
-   if (fill) {
+   if (fill && !blur) {
       glEnable(GL_BLEND);
       glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
                           GL_ONE_MINUS_SRC_ALPHA);
