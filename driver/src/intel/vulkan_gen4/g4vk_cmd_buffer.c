@@ -57,6 +57,10 @@ batch_bo_create(struct g4vk_cmd_buffer *cmd, uint32_t size,
 {
    struct g4vk_device *device = cmd_device(cmd);
 
+   /* Set on every path: at -O3 GCC does not see that the error returns
+    * below are never VK_SUCCESS (-Wmaybe-uninitialized in the callers).
+    */
+   *out = NULL;
    struct g4vk_batch_bo *batch =
       vk_zalloc(&cmd->vk.pool->alloc, sizeof(*batch), 8,
                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -197,7 +201,7 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
 static VkResult
 cmd_buffer_add_batch_bo(struct g4vk_cmd_buffer *cmd, uint32_t size)
 {
-   struct g4vk_batch_bo *batch;
+   struct g4vk_batch_bo *batch = NULL;
    VkResult result = batch_bo_create(cmd, size, &batch);
    if (result != VK_SUCCESS)
       return result;
@@ -323,7 +327,7 @@ g4vk_cmd_buffer_state_reserve(struct g4vk_cmd_buffer *cmd, uint32_t size)
    if (s != NULL && s->used + size <= s->bo->size)
       return true;
 
-   struct g4vk_batch_bo *state;
+   struct g4vk_batch_bo *state = NULL;
    VkResult result =
       batch_bo_create(cmd, MAX2(G4VK_STATE_BO_SIZE, align(size + 64, 4096)),
                       &state);
