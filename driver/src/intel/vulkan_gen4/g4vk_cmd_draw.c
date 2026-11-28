@@ -516,12 +516,31 @@ g4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    }
    bool ds_todo = clear.ds_aspects != 0;
    const bool merge = !(g4vk_debug & G4VK_DEBUG_NOCLEARMERGE);
+   /* G4VK_DEBUG=xbltclear (experiment): whole-level colour clears of a
+    * rendering without a depth/stencil clear (that one keeps its draw,
+    * with a colour clear merged into it) as BLT fills, the others drawn.
+    */
+   const bool blt = (g4vk_debug & G4VK_DEBUG_XBLTCLEAR) && !ds_todo &&
+                    r->view_mask == 0 && r->area.offset.x == 0 &&
+                    r->area.offset.y == 0;
    for (uint32_t i = 0; i < r->color_count; i++) {
       const VkRenderingAttachmentInfo *att =
          &pRenderingInfo->pColorAttachments[i];
       if (r->color[i].image == NULL ||
           att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
          continue;
+      if (blt) {
+         const struct g4vk_attachment *a = &r->color[i];
+         const VkExtent3D ext = vk_image_mip_level_extent(&a->image->vk,
+                                                          a->level);
+         if (r->area.extent.width == ext.width &&
+             r->area.extent.height == ext.height &&
+             gfx45_cmd_buffer_clear_attachment_blt(cmd, a->image, a->format,
+                                                   a->level, a->layer,
+                                                   r->layer_count,
+                                                   &att->clearValue.color))
+            continue;
+      }
       struct g4vk_clear_params c = {
          .color_rts = 1u << i,
          .color = att->clearValue.color,

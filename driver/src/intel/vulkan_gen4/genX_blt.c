@@ -410,6 +410,106 @@ genX(cmd_buffer_clear_color_blt)(struct g4vk_cmd_buffer *cmd,
    }
 }
 
+/* G4VK_DEBUG=xbltclear (experiment, off by default; perf-small): a
+ * load-op clear of a whole level of a single-sampled colour attachment as
+ * XY_COLOR_BLT fills instead of a clear draw, as SNA fills on Gen4.  The
+ * colour is packed on the CPU as for vkCmdClearColorImage of a
+ * non-renderable format (isl_color_value_pack after the format swizzle);
+ * sRGB formats (the linear-to-sRGB conversion of the render path) and
+ * views whose texel size differs from the surface's are left to the draw.
+ * Every check comes before the first command, so a false return has
+ * emitted nothing.  The render cache and the blitter see each other's
+ * writes through the MI_FLUSH before the first fill (rendering earlier in
+ * the batch) and after each one (crocus_blt.c; validator rule B-05).
+ */
+bool
+genX(cmd_buffer_clear_attachment_blt)(struct g4vk_cmd_buffer *cmd,
+                                      struct g4vk_image *image,
+                                      VkFormat vk_format, uint32_t level,
+                                      uint32_t layer, uint32_t layer_count,
+                                      const VkClearColorValue *color)
+{
+   const struct intel_device_info *devinfo =
+      &g4vk_cmd_buffer_device(cmd)->physical->info;
+   const struct isl_surf *surf = &image->surf;
+   const enum isl_format format = g4vk_get_surface_format(vk_format);
+   if (format == ISL_FORMAT_UNSUPPORTED || image->bo == NULL ||
+       image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       isl_format_is_srgb(format) ||
+       !isl_format_supports_rendering(devinfo, format) ||
+       (surf->tiling != ISL_TILING_LINEAR && surf->tiling != ISL_TILING_X))
+      return false;
+   const uint32_t bpb = isl_format_get_layout(format)->bpb;
+   const uint32_t cpp = bpb / 8;
+   /* 16 and 32 bits per texel, as the vkCmdClearColorImage fill. */
+   if ((cpp != 2 && cpp != 4) ||
+       isl_format_get_layout(surf->format)->bpb != bpb)
+      return false;
+
+   const VkExtent3D ext = vk_image_mip_level_extent(&image->vk, level);
+   const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
+   struct blt_surf dst[8];
+   uint32_t dx[8], dy[8];
+   if (layer_count == 0 || layer_count > ARRAY_SIZE(dst))
+      return false;
+   for (uint32_t l = 0; l < layer_count; l++) {
+      uint64_t offset_B;
+      uint32_t x_el, y_el, z_el;
+      isl_surf_get_image_offset_B_tile_el(surf, level,
+                                          is_3d ? 0 : layer + l,
+                                          is_3d ? layer + l : 0,
+                                          &offset_B, &x_el, &y_el, &z_el);
+      if (z_el != 0)
+         return false;
+      dst[l] = (struct blt_surf) {
+         .bo = image->bo,
+         .offset = image->offset + offset_B,
+         .pitch_B = surf->row_pitch_B,
+         .tiled = surf->tiling == ISL_TILING_X,
+      };
+      dx[l] = x_el;
+      dy[l] = y_el;
+      /* Coordinates are signed 16-bit, the exclusive X2/Y2 included. */
+      if (!blt_surf_ok(&dst[l], cpp) || x_el + ext.width > INT16_MAX ||
+          y_el + ext.height > INT16_MAX)
+         return false;
+   }
+
+   /* Vulkan channel c is ISL channel swz[c] for the swizzled formats. */
+   union isl_color_value value = { .u32 = { 0, 0, 0, 0 } };
+   const uint8_t *swz = g4vk_format_swizzle(vk_format);
+   for (uint32_t c = 0; c < 4; c++) {
+      const uint32_t to = swz != NULL ? swz[c] : c;
+      if (to < 4)
+         value.u32[to] = color->uint32[c];
+   }
+   uint32_t packed[4] = { 0 };
+   isl_color_value_pack(&value, format, packed);
+   /* The fill pattern is the low cpp bytes of the colour register. */
+   const uint32_t pattern = cpp == 2 ? packed[0] & 0xffff : packed[0];
+
+   g4vk_emit_mi_flush(cmd, false);
+   for (uint32_t l = 0; l < layer_count; l++) {
+      g4vk_emit(cmd, GENX(XY_COLOR_BLT), blt) {
+         blt.TilingEnable = dst[l].tiled;
+         blt.ColorDepth = color_depth_for_cpp(cpp);
+         blt.RasterOperation = 0xF0;
+         blt._32bppByteMask = cpp == 4 ? 0x3 : 0x1;
+         blt.DestinationPitch = dst[l].tiled ? dst[l].pitch_B / 4 :
+                                               dst[l].pitch_B;
+         blt.DestinationBaseAddress = g4vk_rw(dst[l].bo, dst[l].offset);
+         blt.DestinationX1Coordinate = dx[l];
+         blt.DestinationY1Coordinate = dy[l];
+         blt.DestinationX2Coordinate = dx[l] + ext.width;
+         blt.DestinationY2Coordinate = dy[l] + ext.height;
+         blt.SolidPatternColor = pattern;
+      }
+      g4vk_emit_mi_flush(cmd, false);
+   }
+   g4vk_stat_cmd(cmd, blt_clears, 1);
+   return true;
+}
+
 /* BLT unit size (bytes) of an image and the number of units per texel
  * (per block of a compressed format: the copies work in blocks; @bw/@bh
  * is the block size in texels).

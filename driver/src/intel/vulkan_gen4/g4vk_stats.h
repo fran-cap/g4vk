@@ -166,6 +166,8 @@
  *   ds_redirects        depth layers or levels redirected to a layer-0
  *                       temporary for a pixel shader computing depth
  *                       (genX_draw.c "Computed depth into a layer or level")
+ *   blt_clears          load-op colour clears done with XY_COLOR_BLT
+ *                       (G4VK_DEBUG=xbltclear, genX_blt.c)
  *   curbe_mru_hits      CURBEs not written because an earlier copy of the
  *                       same epoch has the same contents (emit_curbe; counted
  *                       in neither emit_curbe nor skip_curbe)
@@ -196,7 +198,7 @@
    X(dyn_full) X(dyn_delta) X(dyn_skip)                                     \
    X(ubo_pushes) X(curbe_mru_hits)                                          \
    X(ubo_adapt_push) X(ubo_adapt_pull) X(ubo_adapt_switches) X(ubo_adapt_flips) \
-   X(vb_repacks) X(ds_redirects)                                            \
+   X(vb_repacks) X(ds_redirects) X(blt_clears)                              \
    X(draw_ns)
 
 /* Per device:
@@ -313,6 +315,10 @@ extern uint64_t g4vk_debug;
  * draw of their own, not in the first colour clear's draw.
  */
 #define G4VK_DEBUG_NOCLEARMERGE (1ull << 38)
+/* perf-small experiment (off by default): load-op clears of whole colour
+ * levels with XY_COLOR_BLT (genX_blt.c).
+ */
+#define G4VK_DEBUG_XBLTCLEAR    (1ull << 39)
 /* Bits from 32 on: g4vk_debug is 64 bits wide; a capture
  * header records the low 32 (g4sim_capture_format.h).
  */

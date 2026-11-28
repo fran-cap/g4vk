@@ -163,6 +163,17 @@ void genX(cmd_buffer_clear_color_blt)(struct g4vk_cmd_buffer *cmd,
                                       struct g4vk_image *image,
                                       const VkClearColorValue *color,
                                       const VkImageSubresourceRange *range);
+/* G4VK_DEBUG=xbltclear (experiment): the load-op clear of a whole colour
+ * attachment level (@layer_count layers from @layer, seen as @format) with
+ * XY_COLOR_BLT.  False, with nothing emitted, where the BLT cannot express
+ * it (the caller then draws the clear).
+ */
+bool genX(cmd_buffer_clear_attachment_blt)(struct g4vk_cmd_buffer *cmd,
+                                           struct g4vk_image *image,
+                                           VkFormat format, uint32_t level,
+                                           uint32_t layer,
+                                           uint32_t layer_count,
+                                           const VkClearColorValue *color);
 /* @to_image: buffer -> image, else image -> buffer. */
 void genX(cmd_buffer_copy_buffer_image)(struct g4vk_cmd_buffer *cmd,
                                         struct g4vk_bo *buffer_bo,
