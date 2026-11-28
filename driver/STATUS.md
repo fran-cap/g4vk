@@ -94,6 +94,8 @@ reports success for work that was not done.
 | `G4VK_DEBUG=noidivlower` | experiment switch | (bit 10) skips both `nir_lower_idiv` calls (`g4vk_preprocess_nir`, `g4vk_nir_lower_tex_emu`), so integer division and modulo reach elk's Gen4 math-box path, which is wrong for a uniform first operand (After M6 acceptance). For the simulator's regression tests and hardware A/B runs only; never a fix. Latched at the first physical device of the process and part of the pipeline cache UUID, so no cached shader of the other setting is reused. Built and run under the shim only; the hardware A/B run is pending |
 | `G4VK_DEBUG=noubopush` | experiment switch | (bit 31) no UBO range is pushed into CURBE: every UBO read is pulled, as before the UBO range push (`ubo_push` key masks 0). For hardware A/B runs and the image compare of the g4bench UBO classes |
 | `G4VK_DEBUG=noubopushadapt` | experiment switch | (bit 36; the word is 64-bit since bits 0-31 were all assigned or reserved, bits 32-35 are taken by the gap-misc switches, and the draw capture header records bits 0-31 only) no adaptive choice: every draw whose UBO is pushable takes the push variant, as after the first UBO push round ("UBO range push, second round"). For hardware A/B runs. Host-verified only |
+| `G4VK_DEBUG=nopcrewrite`, `noclearmerge`, `noprogkeep` | experiment switches | (bits 37, 38, 40) undo one perf-small change each: the adaptive UBO push does not price the CURBE rewrite of push-constant draws; depth/stencil load-op and `vkCmdClearAttachments` clears get a draw of their own; the internal program-cache entry is dropped at every reset ("Small frames and clears"). For hardware A/B runs. Host-verified only |
+| `G4VK_DEBUG=xbltclear` | experiment switch, off by default | (bit 39) load-op clears of whole single-sampled linear or X-tiled 16/32-bit colour levels with `XY_COLOR_BLT`, in renderings without a depth/stencil clear ("Small frames and clears"). Host-verified only; GPU effect and hang safety are hardware items |
 | `G4VK_DEBUG=nofpowlower` | experiment switch | (bit 11) leaves the compiler option `lower_fpow` false, so `pow` reaches elk's Gen4 POW message (same defect as `noidivlower`). Same latching, cache UUID and verification state as `noidivlower` |
 | Every other device entrypoint | fails | generated stub (`g4vk_stubs_gen.py`): logs "vkX is not implemented yet" once; VkResult commands return `VK_ERROR_FEATURE_NOT_PRESENT`, `vkCmd*` commands put the command buffer into that error state, others return 0 or do nothing |
 
@@ -790,9 +792,11 @@ requirements), with the planned route. Closed items keep their number.
     copy of the pushed range: 55000 copies per 55 frames, about 72 ns
     each at submit plus about 220 ns of recording per draw. The model
     ("Adaptive UBO push") prices a push only when the bound sources
-    change, so these draws cost it nothing. Route: count every new CURBE
-    of a draw with pushed ranges as a push cost (one copy), so that such
-    streams pull.
+    change, so these draws cost it nothing. Fixed on the host by
+    perf-small (the model prices 300 ns per small draw with changed push
+    constants; on the shim `pc` pulls and records as fast as `noubopush`,
+    "Small frames and clears"); stays open until the X200s shows `pc`
+    within noise of `noubopush`.
 
 ## Verification at M1
 
@@ -3957,3 +3961,188 @@ from it), error state clear after every group.
 
 Baseline: the 7 graphicsfuzz entries and `low_resolution_z.fuzz.4`
 removed (755 entries remain).
+
+## Small frames and clears (perf-small; host-verified only)
+
+Round against the remaining cases where g4vk is behind crocus on the
+X200s (hw-int10, ms per frame g4vk / crocus): `draws 1000 one` 0.308 /
+0.276-0.297, `draws 10 same` 0.216 / 0.178-0.183, `draws 1000 pc` 1.525
+against 1.279 under `noubopush` (open item 21), vkmark shading scenes
+1-4 % (texture 318 / 321, blinn-phong 231 / 233, phong 192 / 196, cel
+184 / 188, blur 92 / 95 fps). Nothing of this round has run on the X200s.
+
+### Analysis
+
+* Per-frame command stream, `INTEL_DEBUG=bat` under the no-op shim
+  (g4bench, last batch of the run): `draws 1000 one` 480 bytes, 33
+  commands (prologue, 4 MI_FLUSH, 4 PIPE_CONTROL, the clear draw and the
+  application draw each with PIPELINED_POINTERS, BINDING_TABLE_POINTERS,
+  URB_FENCE, CS_URB_STATE, CONSTANT_BUFFER, VERTEX_ELEMENTS,
+  VERTEX_BUFFERS, 3DPRIMITIVE); crocus `gldraws` on the same shim 472
+  bytes, 25 commands (no PIPELINE_SELECT prologue, no MI_FLUSH). `draws
+  10 same` 696 bytes, 42 commands. The difference to crocus is 8 small
+  commands, a few hundred GPU cycles at most: it does not explain the
+  0.03 ms of the X200s, where the frame is mostly wait (draws 10, hw-int10:
+  record 0.044, submit 0.030, wait 0.142 ms). The remaining small-frame
+  gap is GPU-side or kernel-side (execbuffer with relocations, the
+  render-area clear) and needs a hardware measurement to split; the
+  switches below are the A/B levers for it.
+* Clears: every load-op clear is a driver draw (TRILIST, 6 vertices per
+  rect, clear VS/FS, colour through CURBE). A rendering with a colour and
+  a depth/stencil load-op clear drew two full-area rects, so the GPU
+  filled the render area twice per frame: one draw with its state is 120
+  bytes of batch, 444 bytes of state and 10 relocations per frame (`G4B_DEPTH=1
+  fill 800 600 0 flat`: 464 / 1076 against 344 / 632 bytes merged). crocus
+  clears colour with blorp (one RECTLIST) and depth with util_blitter.
+* Program lookup: each recording dropped the whole program signature
+  cache, so the per-frame clear did a full lookup (4 variant lookups,
+  0 signature hits in `draws 10 same`).
+* Open item 21: see "Adaptive UBO push"; the model did not count the CURBE
+  rewrite that each push-constant change costs under the push.
+* vkmark shading: the profile ("Profile of the vkmark shading gap")
+  shows two internal draws per frame, the colour and the depth load-op
+  clears of the 800x600 pass, beside the one model draw. With the VS
+  matrices pushed (hw-int8) what is left is GPU time in the FS (99
+  against 88 instructions for phong, `pow` lowered to log + exp, which
+  stays) and in the clears; the clear merge is the change of this round
+  that reaches those scenes.
+
+### Changes (each with a G4VK_DEBUG switch for A/B)
+
+| change | switch (undo) | effect on the host |
+|---|---|---|
+| The adaptive UBO push adds `UBO_ADAPT_REWRITE_NS` (300 ns, from the hw-int10 record+submit difference of `pc`) per small draw with changed push constants since the last step | `nopcrewrite` (37) | `draws 1000 pc` pulls (55000 / 55000, 1 switch): 0.061 ms, equal to `noubopush` 0.061, against 0.079 |
+| Depth/stencil load-op clears go into the first colour clear's draw (one fill of the area); in `vkCmdClearAttachments` too when one entry has depth/stencil aspects | `noclearmerge` (38) | `G4B_DEPTH=1` frames: 1 internal draw instead of 2, batch 344 instead of 464 bytes, state 632 instead of 1076, relocations 18.5 instead of 28.5 per frame |
+| The internal program-cache entry survives the reset of a recording (it names only device-owned objects) | `noprogkeep` (40) | `draws 10 same`: 54 signature hits per 55 frames, 4.3 instead of 8.2 variant lookups per frame |
+| Experiment, off by default: load-op clears of whole single-sampled linear or X-tiled 16/32-bit colour levels (not sRGB, same texel size as the view, up to 8 layers, no depth/stencil clear in the rendering) as `XY_COLOR_BLT`, MI_FLUSH before the first fill and after each one | `xbltclear` (39) enables | `draws 1000 one`: 376 bytes / 28 commands instead of 480 / 33, no internal draw, 516 bytes of state less; `fill 256 256 0 flat` a 48-byte batch (5 commands) |
+| Release build: `-Wmaybe-uninitialized` in `g4vk_cmd_buffer.c` fixed (pointers initialised; no behaviour change) | - | `--buildtype release --driver-only` builds with zero warnings in `vulkan_gen4` (2 before) |
+
+g4bench `G4B_DEPTH=1` (D24S8) / `2` (X8_D24) adds a load-op-cleared,
+untested depth attachment to the draws, fill and geom passes, the frame
+shape of vkmark.
+
+### Host numbers (no-op shim, record+submit, ms per frame, median of 5-7 runs of the per-run minimum)
+
+| case | default | noclearmerge,nopcrewrite(,noprogkeep) | noubopush | xbltclear |
+|---|---|---|---|---|
+| draws 10 same | 0.006 | 0.006 | 0.006 | 0.005 |
+| draws 1000 one | 0.006 | 0.006 | 0.006 | 0.005 |
+| draws 1000 same | 0.024 | 0.024 | 0.022 | 0.023 |
+| draws 1000 pc | 0.060 | 0.077-0.079 | 0.061 | 0.060 |
+| draws 1000 ubo | 0.117 | 0.115 | 0.109 | 0.116 |
+| fill 256 256 0 flat | 0.004-0.005 | 0.005 | 0.008 | 0.003 |
+| G4B_DEPTH=1 fill 800 600 0 flat | 0.005-0.009 | 0.006 | 0.008 | 0.005 |
+| G4B_DEPTH=1 draws 10 same | 0.006 | 0.007 | 0.006 | 0.006-0.010 |
+| mix 1000 | 0.161 | 0.161 | 0.151 | 0.161 |
+
+The host CPU is 7-10x faster than the Core 2 and the shim does no GPU
+work, so only the `pc` row is beyond noise; the clear merge and
+`xbltclear` act on GPU fill, which the shim does not measure.
+
+Release build type (`build-mesa.sh --buildtype release --driver-only`,
+-O3, NDEBUG; the deployed builds are debugoptimized, -O2 with asserts),
+same tree, interleaved, ms per frame debugopt / release: draws 10 same
+0.006 / 0.005, draws 1000 one 0.006 / 0.006, same 0.023 / 0.018, pc
+0.060 / 0.053, ubo 0.113 / 0.096, tex 0.144 / 0.124, mix 1000 0.156 /
+0.137, geom 1000 phong 0.006 / 0.006: 12-22 % less CPU time in the
+1000-draw cases, nothing measurable in the small frames. The library is
+an experiment build (`...-EXPERIMENT-release-core2.so`), not deployed.
+
+### Verification on the host
+
+Driver tree g4vk-b425a038f212 (the commits of this round; the same hash
+was built, gated and measured):
+
+* Zero warnings in `vulkan_gen4` (debugoptimized). Release build type: zero warnings in `vulkan_gen4` (first attempt stopped at a meson clock-skew error in a fresh build directory, the retry built).
+* simtest PASS (expected by baseline 0, outside 0).
+* shim-gate PASS.
+* g4val quick tier (A, B, E, N): default CLEAN, `--debug-a checkdirty`
+  CLEAN (0 findings above WARN outside the waivers each).
+  `--debug-a xbltclear`: 0 findings above WARN, no B-01, B-02, B-05 or
+  B-06 finding anywhere (the BLT clears pass the BLT/3D mixing rules); the
+  verdict is DIFF only because `--debug-a` switches modes A and E alone,
+  so the A/B and A/N stream comparisons see BLT fills against clear draws
+  (95 and 96 workloads, those with whole-level load-op colour clears:
+  `clear`, `blend`, `pimage`, `rp`, `vi`, `sampler`, `depthlayer` and others); the extra WARN counts (O-15, S-10) are
+  the A2 reruns those differences trigger, same rules and sites. No
+  separate validator workload: the mode runs every quick-tier workload
+  with a load-op clear through the BLT path.
+* g4bench toggle classes (every class, `draws 10 same`, `draws 1000
+  one`, `draws 1000 pc`, `fill 256 256 0 flat`, `G4B_DEPTH=1 fill
+  800 600 0 flat`, `G4B_DEPTH=1` and `2` `draws 10 same`) in
+  default, checkdirty, xbltclear, xbltclear+checkdirty, noclearmerge and
+  noprogkeep+checkdirty: all runs clean, no checkdirty message.
+* Counters (`G4VK_PERF`, 55 frames) as in the tables above; `mix
+  1000` and `draws 1000 ubo`/`same` unchanged by the clear merge
+  (no depth attachment there).
+* Not done on the host: a callgrind profile of the small frames (valgrind
+  would not install in the slot container) and crocus batch dumps beyond
+  the one of the analysis.
+
+### Expected effect on the X200s
+
+* `draws 1000 pc`: from 1.525 to the `noubopush` level (about 1.28 ms),
+  closing open item 21. `draws 10 same` now pulls (one push-constant
+  change per frame); hw-int10 measured both variants equal there.
+* vkmark (every frame clears an 800x600 colour and depth attachment): one
+  full-area clear pass less per frame. Not measured on Gen4.5; from a flat
+  blended 1280x800 layer at 1.66 ms (perf baseline), an unblended 800x600
+  depth/stencil pass is estimated at 0.3-0.6 ms per frame, more than the 0.03-0.1 ms of the vkmark gaps (3 fps at 318 fps is
+  0.03 ms, 4 fps at 192 is 0.11 ms). `noclearmerge` gives the A/B.
+* `draws 10 same`, `draws 1000 one`: the CPU part shrinks by the program
+  lookup of the clear (a few microseconds on the Core 2); the GPU part
+  is unchanged by default. `xbltclear` tests whether a BLT fill of the
+  colour target is cheaper on the GPU than the clear draw (the 2D engine
+  writes the X-tiled target without the 3D pipeline); the expected
+  outcome is open in both directions.
+* Hang risk: only `xbltclear` adds a new command mix (BLT between 3D
+  draws in one batch). It is off by default; every check runs before the
+  first command (linear or X tiling, 16/32 bpp, pitch and coordinate
+  limits of `blt_surf_ok`, the same as the `vkCmdClearColorImage` BLT
+  fill already verified on the X200s), and an MI_FLUSH stands before the
+  first fill and after each one (validator B-05). A hang under
+  `xbltclear` is reported as a refusal of the switch, not left reachable.
+
+### Hardware list (perf-small)
+
+Build g4vk-b425a038f212 as current (debugoptimized), plus the release
+experiment library through `LD_LIBRARY_PATH`. Environment as in hw-int10
+(`source ~/g4vk-test/perf/g4bench/env.sh gen4`, `DISPLAY=:0`, screen
+unblanked); g4bench rebuilt from this tree (`VK_INC=~/g4vk-test/verify-hand/inc
+./build.sh`, it has `G4B_DEPTH`). After each step `/sys/class/drm/card0/error`
+and `dmesg | grep -c "GPU HANG"`.
+
+1. g4bench, 5 interleaved runs per mode, 300 frames, min and median:
+   `draws 1000 pc`, `draws 10 same`, `draws 1000 one`, `draws 1000 same`,
+   `draws 1000 ubo`, `fill 800 600 0 flat`, `G4B_DEPTH=1 fill 800 600 0
+   flat`, `G4B_DEPTH=1 draws 10 same`, modes default, `nopcrewrite`,
+   `noubopush`, `noclearmerge`, `noprogkeep`. Expected: `pc` default
+   about 1.28 (= `noubopush`) against 1.525 under `nopcrewrite`; `G4B_DEPTH=1`
+   cases faster than under `noclearmerge` by one 800x600 depth/stencil
+   pass (estimate 0.3-0.6 ms); the other rows unchanged within noise
+   (`draws 10 same` 0.216, `draws 1000 one` 0.308).
+2. Same cases with `G4VK_DEBUG=xbltclear` (after step 1, alone, error
+   state checked after every case): images equal to default (g4bench
+   image dump), frame time against default. Only experiment with a new
+   command mix (XY_COLOR_BLT between 3D draws in one batch, fenced by
+   MI_FLUSH before and after, linear or X-tiled 16/32-bit targets only,
+   the same checks as the `vkCmdClearColorImage` BLT fill). If it hangs:
+   record the error state, leave the switch off; nothing else uses it.
+   Then the CTS groups that reach it, with the switch, against the
+   baseline: `renderpasses.*` 1/8, `draw.renderpass.*`, `api.image_clearing.*`.
+3. vkmark (IMMEDIATE, default scene list) default / `noclearmerge`, one
+   run each, then 3 runs of `shading` and `texture`: expected default
+   ahead of `noclearmerge` by the clear pass; target crocus (texture 321,
+   blinn-phong 233, phong 196, cel 188, blur 95 fps).
+4. Release experiment library (`/out/libvulkan_intel_gen4-...-EXPERIMENT-release-core2.so`
+   copied to a private directory, prepended to `LD_LIBRARY_PATH`): step 1
+   default only, interleaved with the debugoptimized library. Expected:
+   record time of the 1000-draw cases 12-22 % lower, small frames and
+   vkmark unchanged (GPU-bound).
+5. Regression guard: `api.image_clearing.*`, `renderpasses.*` 1/8,
+   `draw.*` 1/4, `pipeline.monolithic.*depth*` 1/2 against a fresh copy of
+   the baseline (clear merge and the kept program entry); 0 unexpected
+   results, HANG count unchanged.
+
+Baseline: unchanged (no conformance result is expected to move; host
+gates show none).
