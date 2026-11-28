@@ -398,6 +398,12 @@ extern uint64_t g4vk_debug;
  * first anyway, as before (g4vk_cmd_buffer_state_alloc_raw).
  */
 #define G4VK_DEBUG_NOSTATERAW   (1ull << 49)
+/* perf-frame3: the WSI emulates implicit sync with sync files (SYNC_FD in
+ * its semaphore export types: a dma-buf semaphore per swapchain, sync-file
+ * import at present and export at acquire), as before, instead of leaving
+ * it to i915 (g4vk_wsi.c).  Read when the physical device is created.
+ */
+#define G4VK_DEBUG_NOWSIIMPLICIT (1ull << 51)
 /* perf-frame3: a ONE_TIME_SUBMIT command buffer's recording state is reset
  * in its next reset (vkBeginCommandBuffer), as before, not right after its
  * submission (g4vk_cmd_buffer_submitted).

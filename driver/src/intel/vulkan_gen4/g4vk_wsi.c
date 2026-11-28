@@ -47,6 +47,40 @@ g4vk_init_wsi(struct g4vk_physical_device *pdevice)
     */
    pdevice->wsi_device.supports_modifiers = false;
 
+   /* Implicit sync by the kernel, as hasvk and anv on kernels without
+    * dma-buf sync-file import/export (perf-frame3).  With SYNC_FD
+    * semaphore export the common WSI emulates implicit sync itself
+    * (wsi_drm_init_swapchain_implicit_sync): every present signals a
+    * swapchain semaphore, exports it as a sync file and imports that into
+    * the image's dma-buf (DMA_BUF_IOCTL_IMPORT_SYNC_FILE), and every
+    * acquire exports the dma-buf's fences into a new syncobj; four to six
+    * ioctls per frame for what i915 already does.  Without the bit in the
+    * WSI's copy of the export types (the application still sees SYNC_FD
+    * export), the WSI allocates the images with implicit_sync set and
+    * leaves both to the kernel:
+    *  - the X server or compositor never reads a frame before it is
+    *    rendered: every execbuf that writes the image passes its BO with
+    *    EXEC_OBJECT_WRITE (render target, copy and blit relocations;
+    *    storage writes reach it through a GPU copy, g4vk_compute.c) and no
+    *    BO is ever passed with EXEC_OBJECT_ASYNC, so i915 installs the
+    *    request's fence as the BO's exclusive (write) fence in its
+    *    reservation object; the X server's execbuf that reads it and a
+    *    page flip of it wait for that fence;
+    *  - acquire never hands back an image still being read or scanned
+    *    out for GPU work: the X server gives an image back (IdleNotify and
+    *    the image's xshmfence, wsi_common_x11.c) once it has queued its
+    *    last read or flipped away from it, and the next execbuf that writes
+    *    it (EXEC_OBJECT_WRITE, implicit) waits in the kernel for every fence
+    *    in its reservation object, the X server's read included.  The CPU
+    *    never writes a swapchain image.
+    * The acquire semaphore and fence are then the runtime's dummy (already
+    * signalled) sync.  G4VK_DEBUG=nowsiimplicit keeps the WSI's emulation.
+    */
+   if (!(g4vk_debug & G4VK_DEBUG_NOWSIIMPLICIT)) {
+      pdevice->wsi_device.semaphore_export_handle_types &=
+         ~VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+   }
+
    pdevice->vk.wsi_device = &pdevice->wsi_device;
    wsi_device_setup_syncobj_fd(&pdevice->wsi_device, pdevice->local_fd);
 
