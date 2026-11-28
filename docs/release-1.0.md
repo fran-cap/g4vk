@@ -388,3 +388,17 @@ features). The vkQuake fallback and PPSSPP are not built.
     - Then `name=dEQP-VK\.graphicsfuzz\..*` and `name=dEQP-VK\.glsl\..*@1/8`:
       no change against hw-int12 expected beyond the six (no other kernel
       changes).
+14. (done in hw-int16, 2026-11-28; results in STATUS "Frame floor
+    (perf-frame)", "Verification on the X200s (hw-int16)") perf-frame
+    round on g4vk-b7fcfef7dea3: the kernel heap holds (first contact,
+    `toggle all`, the six `spv-*` kernels, `graphicsfuzz.*@1/4`: no hang, no
+    wrong image); user CPU per small frame 0.052 -> 0.038 ms, kernel submit
+    0.021 -> 0.015, 3 ioctls per frame; 0.022-0.033 ms less per frame in
+    every case but the 1-/10-draw loop, which loses 0.005-0.007 ms at the
+    default CPU idle policy (C3 exit latency; with the idle state fixed the
+    default is fastest there too). vkmark and Quake3e unchanged. CTS guard
+    clean in both submit modes (CTS runs DEFERRED, `wsi.xlib` and the
+    applications IMMEDIATE), mpv plays (DEFERRED). All five changes stay
+    default-on; baseline unchanged (296). Still behind crocus: `draws 10
+    same` (0.042 ms, 0.012 with the idle state fixed), the bare clear
+    (0.028), vkmark blur (91 / 95).

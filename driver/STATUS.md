@@ -5319,7 +5319,7 @@ refusals. elk's own asserts (for example the jump-target checks in
 `elk_eu_emit.c`) are also gone in release; the kernel size bound covers
 the one known hang behind them.
 
-## Frame floor (perf-frame; host-verified only)
+## Frame floor (perf-frame; verified on the X200s, hw-int16)
 
 Round against the fixed per-frame cost that keeps g4vk behind crocus in
 the small frames on the X200s (hw-int13): `draws 10 same` 0.213 against
@@ -5532,3 +5532,221 @@ is submitted (invalid for binary semaphores; timeline users keep
 DEFERRED). Kept BOs: a pool reset with `RELEASE_RESOURCES` and command
 buffer destruction return them; the budget caps the idle memory at 16 MiB.
 Baseline: unchanged (no conformance result is expected to move).
+
+### Verification on the X200s (hw-int16, 2026-11-28)
+
+Build g4vk-b7fcfef7dea3 (integrate d61511b), zero warnings in
+`vulkan_gen4`, `simtest` PASS (957); deployed as `current` (library
+sha256 d7de2323f294). Release-type library of the same tree
+(`--buildtype release --driver-only`, zero warnings, sha256 b81aaf87da7e)
+through a private `X200_PREFIX`; the hw-int15 build g4vk-696e564aaff0 the
+same way for image A/B. The library each run loaded was checked
+(`LD_DEBUG=libs` per mode, `/proc/<pid>/maps` of every vkmark, Quake3e and
+`deqp-vk` process). GPU HANG count 10 at the start and at the end, error
+state clear after every step. Laptop time about 61 minutes.
+
+First contact (one process per step, watchdog sysctls of `hw-group.sh`,
+error state and HANG count after each; the kernel-heap risk first):
+vkcube rc 0; g4bench `draws 1000 same|ubo|pc|tex` and `geom 1000` with all
+eleven cases (`vue5`, `vue6`, `vue6line` included) give images identical
+to g4vk-696e564aaff0 (`same` also to hw-int15's); `toggle all` (every
+class, pipelines created while drawing) rc 0, no error line; vkmark 294 (every
+scene within 1 fps of hw-int13); Quake3e 640x480 266.9 fps, no driver
+message; the six `graphicsfuzz.spv-*` cases (kernels above the 32 KiB
+heap limit, so in a BO of their own) Pass in 30.4-30.9 s and 45.2 s as
+in hw-int15; `graphicsfuzz.*` 1/4 202 Pass + 1 Skip. No hang, no wrong
+image: the kernel heap holds on the hardware.
+
+g4bench, ms per frame, mean of the run, median of 5 interleaved runs (100
+frames for the 1000-draw cases, 1000 for `draws 1`/`draws 10`, 300 for
+`fill`), `G4B_SETS=2`, counters off; `old` = all five switches:
+
+| case | default | old | nosubmitimm | nobeginfast | nocmdkeep | nokernelheap | noappprogkeep | release |
+|---|---|---|---|---|---|---|---|---|
+| draws 1 same | 0.214 | 0.209 | 0.215 | 0.215 | 0.207 | 0.219 | 0.219 | 0.212 |
+| draws 10 same | 0.218 | 0.211 | 0.217 | 0.219 | 0.204 | 0.212 | 0.220 | 0.215 |
+| `G4B_DEPTH=1` draws 10 same | 0.224 | 0.218 | 0.223 | 0.226 | 0.203 | 0.204 | 0.220 | 0.220 |
+| draws 1000 one | 0.279 | 0.304 | 0.281 | 0.280 | 0.288 | 0.288 | 0.285 | 0.276 |
+| draws 1000 same | 0.422 | 0.444 | 0.423 | 0.422 | 0.430 | 0.429 | 0.425 | 0.394 |
+| draws 1000 pc | 1.278 | 1.311 | 1.265 | 1.279 | 1.294 | 1.285 | 1.282 | 1.226 |
+| draws 1000 ubo | 1.313 | 1.342 | 1.316 | 1.311 | 1.315 | 1.325 | 1.324 | 1.274 |
+| draws 1000 tex | 1.594 | 1.626 | 1.618 | 1.620 | 1.620 | 1.632 | 1.624 | 1.549 |
+| fill 800 600 0 flat | 0.711 | 0.736 | 0.714 | 0.713 | 0.725 | 0.718 | 0.712 | 0.711 |
+| `G4B_DEPTH=1` fill 800 600 0 flat | 0.720 | 0.743 | 0.722 | 0.722 | 0.733 | 0.725 | 0.718 | 0.717 |
+| fill 800 600 1 blur | 12.635 | 12.678 | 12.638 | 12.646 | 12.655 | 12.662 | 12.646 | 12.633 |
+
+The 77 images of the seven other modes (11 cases) are identical to
+default. Counters per `draws 10` frame: 6 objects per execbuf (`old` 13),
+20 variant lookups per run (`old` 4036), `cmd_bo_kept_hits` 2 per frame,
+0 `GEM_BUSY`.
+
+* Every case with a load-op clear, 1000 draws or more than one recording
+  gains 0.022-0.033 ms against `old` (`one` 0.304 -> 0.279, the bare
+  clear 0.736 -> 0.711, `tex` 1.626 -> 1.594); the expected 0.71 for the
+  bare clear is met. The share of each change, from the single switches
+  (outside `tex`, whose run spread is 0.03): kept BOs 0.002-0.016, kernel
+  heap 0.005-0.012, kept program entries 0.001-0.011, single Begin reset
+  and IMMEDIATE submit 0.001-0.003 each.
+  The last two are at the noise floor in 5 runs; 15 interleaved runs of
+  `draws 1000 one`, `draws 1 same` and the bare clear (medians, default /
+  switch): `nobeginfast` 0.279 / 0.280, 0.214 / 0.216, 0.714 / 0.717,
+  `nosubmitimm` 0.279 / 0.281, 0.214 / 0.216, 0.714 / 0.714; the switch is
+  slower than default with probability 0.64-0.86 per case (pairwise).
+* The exception is the loop of 1 or 10 draws over 1000 frames: default
+  0.214-0.218 against 0.209-0.211 under `old` and 0.204 under `nocmdkeep`
+  alone. It is not driver work. The default frame's best case is faster
+  (minimum 0.162 against 0.182 ms), its mean is slower, and the per-run
+  value of `nocmdkeep` and `nokernelheap` alone scatters between 0.195 and
+  0.214. With the CPU kept out of its deep idle state (`/dev/cpu_dma_latency`
+  held at 0 for the run; the Core 2 has C3 with 57 us exit latency and
+  171 us target residency, and the 0.13-0.15 ms frame wait is right at that
+  boundary) the same loop gives default 0.166-0.169, `old` 0.187,
+  `nocmdkeep` 0.173, `nokernelheap` 0.173-0.175, crocus 0.154; `draws 1000
+  one` 0.256 / 0.280 / 0.264 / crocus 0.260; bare clear 0.685 / 0.712 /
+  0.697 / crocus 0.659. So under a fixed idle state the default is the
+  fastest mode in every case, and the 1-/10-draw regression under the
+  default idle policy is the governor's choice of C3 for the shorter
+  CPU part of the frame. Frames at 5000 per second are the only place it
+  shows; vkmark and Quake3e are equal (below).
+* `draws 1000 tex` is back at 1.59 (1.70 in hw-int13, code placement).
+* Release library: faster in the 1000-draw cases (`same` 0.394 against
+  0.422, `pc` 1.226 / 1.278, `ubo` 1.274 / 1.313, `tex` 1.549 / 1.594),
+  0.001-0.004 in the small frames.
+
+ftrace split (hw-int13 method: `sys_enter/exit_ioctl`, `i915_request_add`,
+`dma_fence_signaled`; 300 frames, median of the last 250, ms):
+
+| segment | default 10 same | old 10 same | release 10 same | crocus 10 same | default 1000 one | old 1000 one | crocus 1000 one |
+|---|---|---|---|---|---|---|---|
+| frame period | 0.195 | 0.226 | 0.209 | 0.178 | 0.287 | 0.302 | 0.297 |
+| user CPU: wait return to execbuffer (hw-int13: 0.052) | 0.038 | 0.052 | 0.036 | 0.027 | 0.038 | 0.054 | 0.046 |
+| execbuffer entry to `i915_request_add` (hw-int13: 0.021) | 0.015 | 0.021 | 0.016 | 0.016 | 0.016 | 0.022 | 0.031 |
+| `i915_request_add` to fence signalled (GPU) | 0.131 | 0.131 | 0.131 | 0.126 | 0.198 | 0.198 | 0.206 |
+| fence signalled to wait return (wakeup) | 0.017 | 0.028 | 0.018 | 0.010 | 0.026 | 0.024 | 0.027 |
+| work after the execbuffer, before the wait | 0.002 | 0.003 | 0.003 | 0.015 | 0.003 | 0.003 | 0.030 |
+
+ioctls per frame: default 3 (`EXECBUFFER2`, `SYNCOBJ_WAIT`,
+`SYNCOBJ_RESET`), `old` 5 (+2 `GEM_BUSY`); crocus 10. User CPU 0.052 ->
+0.038 ms (expected 0.030-0.036), kernel submit 0.021 -> 0.015 (expected
+0.002-0.004 less; now level with crocus). A 1000-frame trace of default
+split per 100 frames: user CPU 0.036-0.041, kernel submit 0.014-0.016,
+GPU 0.118-0.130 in every window, wakeup 0.009 in some windows and 0.018-0.027
+in others (the idle state above).
+
+What is left in `draws 10 same` against crocus (traced run, 0.017 ms):
+user CPU +0.011, GPU +0.005 (hw-int13: the extra MI_FLUSHes and state
+of the batch), wakeup +0.007, kernel submit -0.001; crocus does 0.015 ms
+of its work after the execbuffer, overlapped with the GPU, g4vk 0.002.
+Untraced, at the default idle policy, the gap is 0.042 ms (0.218 / 0.176);
+with the idle state fixed 0.012 (0.166 / 0.154). In `draws 1000 one` g4vk
+is ahead on every segment but the wakeup when traced and with the idle
+state fixed, and 0.004 behind the distribution's crocus untraced. The
+bare clear (0.711 / 0.683, fixed idle 0.685 / 0.659) keeps a 0.026 ms gap
+that the idle state does not explain; it was not traced in this session.
+
+Profile of the user part (`perf record -e cycles:u`, `draws 10 same`,
+15000 frames, the first second skipped; per frame by `getrusage`: g4vk
+user 0.047 / system 0.033 ms, crocus 0.036 / 0.045; crocus is the
+deployed build's, which has symbols), top 15 by self time, percent of the
+user samples:
+
+| g4vk | % | crocus | % |
+|---|---|---|---|
+| libc `memset` | 4.59 | `crocus_upload_dirty_render_state` | 6.88 |
+| `vk_dynamic_graphics_state_copy` | 4.41 | `crocus_update_compiled_shaders` | 3.51 |
+| `emit_draw_body` | 4.38 | libc `memcpy` | 3.46 |
+| libc `memcpy` | 3.30 | `crocus_use_bo` | 2.46 |
+| `emit_units` | 3.18 | `emit_reloc` | 2.36 |
+| `emit_bindings_cached` | 2.93 | `crocus_blorp_exec` | 2.10 |
+| `pack_commit` | 2.87 | `_crocus_batch_flush` | 1.87 |
+| `g4vk_queue_submit` | 2.83 | `st_Clear` | 1.79 |
+| `g4vk_cmd_buffer_reloc` | 2.36 | `crocus_draw_vbo` | 1.79 |
+| `begin_subpass` | 2.23 | `crocus_populate_binding_table` | 1.46 |
+| `g4vk_cmd_buffer_state_commit` | 1.87 | `hash_table_search` | 1.35 |
+| `gfx45_draw_get_programs` | 1.86 | libc `memset` | 1.30 |
+| `fill_app_state` | 1.57 | `__vdso_clock_gettime` | 1.29 |
+| `gfx45_cmd_buffer_draw` | 1.44 | `st_prepare_draw` | 1.28 |
+| `emit_viewports` | 1.38 | libc `_int_free` | 1.25 |
+
+By object: g4vk 80.3 % in the driver library, 12.3 % libc, 2.6 %
+g4bench; crocus 79.5 % in libgallium, 16.4 % libc. With kernel samples
+(`kptr_restrict` 0 for the run): `i915_gem_do_execbuffer` 3.06 % (g4vk)
+and 3.10 % (crocus) of all samples. Input for the next round: the libc
+`memset` (callers not recorded), the dynamic-state copy, and the per-draw
+emit (`emit_draw_body`, `emit_units`, `pack_commit`).
+
+vkmark (IMMEDIATE, 800x600, 3 runs interleaved, median fps) default /
+`old`: score 294 / 294; vertex 362, 364 / 362, 364; texture 356, 351 /
+356, 352; gouraud 296 / 295; blinn-phong 252 / 252; phong 206 / 206; cel
+196 / 197; edge 202 / 202; blur 91 / 91; desktop 241 / 241; cube 443 /
+443; clear 469 / 468. glmark2-es2 blur on the distribution's crocus the
+same day: 95 (3 runs). The frame floor does not move vkmark (GPU-bound).
+
+Quake3e timedemo (fps, library and `G4VK_DEBUG` checked per run in
+`/proc`): 640x480 default 266.5, 266.1, 266.3; `old` 265.3, 265.6, 266.2;
+release 267.5; 1440x900 default 74.8, 74.7; `old` 74.7, 74.7; release
+74.8; no driver message.
+
+Correctness and guard (fresh copy of the 296-entry baseline; the submit
+mode per group from uprobes on the runtime's `vk_queue_submit`,
+`vk_queue_flush` (DEFERRED only) and `vk_queue_submit_thread_func`,
+counted system-wide while the group ran; checked first on g4bench: 0
+flushes by default, 272 for 120 submits under `nosubmitimm`):
+
+| check | result | submit mode |
+|---|---|---|
+| `api.command_buffers.*` | 52 Pass / 79 Skip | DEFERRED (1432 flushes / 713 submits) |
+| `synchronization.basic.*` | 21 Pass / 8 Skip | DEFERRED |
+| `synchronization.*` 1/16 | 135 Pass | DEFERRED |
+| `synchronization.*timeline*` 1/4 | 69 Pass / 6683 Skip | DEFERRED |
+| `api.object_management.*` 1/4 | 111 Pass + 1 Warn (`alloc_callback_fail.pipeline_layout_empty`, Warn since hw-int14 on both build types) | no submits |
+| `pipeline.monolithic.*` 1/16 | 3640 Pass + 4 ExpectedFail | DEFERRED (15992 / 9162) |
+| `binding_model.*` 1/8 | 1663 Pass + 11 ExpectedFail | DEFERRED |
+| `draw.*` 1/4 | 239 Pass | DEFERRED |
+| `renderpasses.*` 1/16 | 1448 Pass | DEFERRED |
+| `glsl.*` 1/16 | 987 Pass | DEFERRED |
+| `wsi.xlib.*` 1/2 | 24 Pass / 2014 Skip | IMMEDIATE (0 flushes, 13920 submits) |
+| g4bench `run-toggle.sh` (54 classes) default, `old`, `checkdirty` | 54 of 54 each; cache images identical across the three and to hw-int13's and hw-int14's; 0 checkdirty messages | IMMEDIATE |
+| g4bench `run-bindcache.sh`, the same three modes | 16 of 16 each; 32 images identical across and to hw-int13/14 | IMMEDIATE |
+| perfvfy ksweep (x2), vbstride, threads, multidev, heapfull, pingpong, wsi, views, depthfilter, samplers; ksweep, vbstride under `checkdirty`; threads, pingpong under `old` | rc 0, 0 failed, 0 checkdirty messages; depthfilter, samplers, views output identical to hw-int14's | IMMEDIATE (threads: 1058 submits from 4 threads; pingpong, multidev, wsi too) |
+| vkcube, vkmark, Quake3e | as above | IMMEDIATE |
+| mpv 0.34.1, 720p H.264 clip of hw-int12, timed | 435 frames at t = 14.5 s, 0 dropped (hw-int12: 434); raw clip `--untimed` rc 0; X screenshot correct; the same libplacebo host-cached-memory messages as hw-int12 | DEFERRED (3604 flushes / 1802 submits), no submit thread |
+
+CTS creates its default device with every supported feature, so it
+enables `timelineSemaphore` and runs DEFERRED; IMMEDIATE is reached by
+the CTS groups that create their own device without the feature
+(`wsi.xlib` here) and by every application measured above. 0 unexpected
+results, no hang, error state clear after every group.
+
+#### Who is ahead (this session; crocus same day unless noted)
+
+| benchmark | g4vk default | g4vk release | crocus (distribution / deployed build) | ahead |
+|---|---|---|---|---|
+| draws 10 same (ms) | 0.218 | 0.215 | 0.176 / 0.183 | crocus (0.042; 0.012 with the idle state fixed) |
+| draws 1 same (ms) | 0.214 | 0.212 | not measured | - |
+| draws 1000 one (ms) | 0.279 | 0.276 | 0.275 / 0.287 | level: distribution's crocus 0.001-0.004 ahead, g4vk ahead of the deployed build's; g4vk ahead with the idle state fixed (0.256 / 0.260) |
+| draws 1000 same (ms) | 0.422 | 0.394 | 0.457 / 0.497 (hw-int13) | g4vk |
+| draws 1000 pc, ubo (ms; crocus `uni`) | 1.278, 1.313 | 1.226, 1.274 | 1.872 / 1.745 (hw-int13) | g4vk |
+| draws 1000 tex (ms) | 1.594 | 1.549 | 2.312 / 2.556 (hw-int13) | g4vk |
+| fill 800 600 0 flat (ms; bare clear) | 0.711 | 0.711 | 0.683 / 0.690 | crocus (0.028) |
+| vkmark vertex, texture, shading, edge | 362-364, 351-356, 196-296, 202 | equal to default (hw-int13, hw-int15) | glmark2-es2 (hw-int13) | g4vk |
+| vkmark blur | 91 | equal (hw-int15) | 95 | crocus (4 %) |
+| Quake3e 640x480 / 1440x900 (fps) | 266.3 / 74.8 | 267.5 / 74.8 | 201.3 / 55.9 (hw-app1) | g4vk |
+
+g4vk is still behind in the 10-draw frame, the bare clear and vkmark
+blur, and level in `draws 1000 one`.
+
+#### Defaults
+
+All five changes stay on. Each gains on the X200s where the frame is not
+dominated by the idle-state effect (0.001-0.014 ms per change, together
+0.022-0.033 ms per frame), and with the idle state fixed the default is
+the fastest mode in every case measured, `draws 10 same` included
+(0.166 against 0.187 under `old`). No change costs in vkmark, Quake3e or
+the CTS guard. Exception recorded: at the default idle policy, the loop of
+1 or 10 draws over 1000 frames is 0.005-0.007 ms slower than under `old`
+(and 0.014 slower than `nocmdkeep` alone), from the CPU idle state, not from
+more work; reverting the kept BOs or the kernel heap would trade a gain of
+real work in every other case for that loop. Flag it for a ruling if the
+idle policy of the target machine is to count. Baseline unchanged (296
+entries).
