@@ -648,6 +648,8 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
  * bytes, else 16; the hardware opcode is bits 6:0 in both forms.
  */
 #define G4VK_MASK_STACK_ENTRIES 16
+/* 32767 jump units of 8 bytes (see variant_get). */
+#define G4VK_MAX_KERNEL_BYTES (32767u * 8u)
 
 static const char *
 mask_stack_overflow(const uint32_t *code, uint32_t size, int *depths)
@@ -730,6 +732,24 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
       if (!shader)
          break;
 
+      /* Kernel size bound (hw-int12): the Gen4 jump counts of if, else,
+       * while, break and cont are 16-bit fields (elk_inst.h
+       * gfx4_jump_count, bits 111:96) counted in instructions, and G4X
+       * code is compacted (8-byte units).  A kernel longer than 32767
+       * such units can hold a jump that does not fit.  The graphicsfuzz
+       * shaders that only compile with spilling (about 43000
+       * instructions) drew without ever finishing on the GM45 (GPU HANG,
+       * or a request timeout with a 60 s heartbeat).  Such kernels are
+       * refused; G4VK_DEBUG=xbigkernel lets them through (experiment).
+       */
+      if (program_size > G4VK_MAX_KERNEL_BYTES &&
+          !(g4vk_debug & G4VK_DEBUG_XBIGKERNEL)) {
+         mesa_loge("g4vk: %s shader of %u bytes exceeds the %u bytes the "
+                   "Gen4 16-bit jump counts reach",
+                   job->kind == VARIANT_VS ? "vertex" : "fragment",
+                   program_size, G4VK_MAX_KERNEL_BYTES);
+         goto out;
+      }
       const struct elk_stage_prog_data *spd = prog_data;
       if (spd->num_relocs != 0) {
          mesa_loge("g4vk: shader needs constant data relocations, "
