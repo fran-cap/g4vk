@@ -452,7 +452,8 @@ set_ubo_ranges(struct elk_stage_prog_data *pd, const struct g4vk_shader *shader,
 static uint32_t
 tex_emu_flags(void)
 {
-   return (likely(!(g4vk_debug & G4VK_DEBUG_NOIDIVLOWER)) ?
+   return G4VK_TEX_EMU_QUANTIZE |
+          (likely(!(g4vk_debug & G4VK_DEBUG_NOIDIVLOWER)) ?
            G4VK_TEX_EMU_LOWER_IDIV : 0) |
           (unlikely(g4vk_debug & G4VK_DEBUG_CUBESOFT) ?
            G4VK_TEX_EMU_CUBE_SOFT : 0);

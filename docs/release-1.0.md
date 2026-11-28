@@ -22,7 +22,7 @@ against the classification recorded at M6.
 | D | Cube shadow compare, linear mipmap linear, no per-texel compare | 12 | 9 | STATUS | W1: closed (hw-int11), removed |
 | E | Cube view with base level > 0, linear filter | 2 | 3 | STATUS | W1: closed (hw-int11, filtered in the shader from texels read by direction), removed |
 | F | `texture.mipmap.cubemap.max_level.linear_nearest` | 1 | 13 (recorded as "a cube seam") | hw-int11: 34 of 16384 pixels wrong at face edges on the native layout, Pass with `nocubelayout`; the view has fewer levels than the image (CTS `updateTextureViewMipLevels`) | closed in hw-int11: such views are filtered in the shader like base-level views (STATUS 3), removed |
-| G | NPOT 2D texture, REPEAT, linear minification with mipmaps: `texture.explicit_lod.2d.sizes.{3x7,31x55,57x35}.*_repeat` | 10 | none (Textures table "NPOT + REPEAT") | hw-int11: the failing samples have coordinates inside [0, 1); the hardware bilinear filter across the REPEAT wrap edge of an NPOT level > 0 is off | gap-tex2: closed in the driver, host-verified only (`lower_npot_wrap`: the footprint near the wrap edge of an NPOT axis filtered in the shader with `ld` and the integer wrap, 1D/2D/3D and arrays); entries kept until the X200s confirms (section 5) |
+| G | NPOT 2D texture, REPEAT, linear minification with mipmaps: `texture.explicit_lod.2d.sizes.{3x7,31x55,57x35}.*_repeat` | 10 | none (Textures table "NPOT + REPEAT") | hw-int11: the failing samples have coordinates inside [0, 1); the hardware bilinear filter across the REPEAT wrap edge of an NPOT level > 0 is off | gap-tex2 (`lower_npot_wrap`: the footprint near the wrap edge of an NPOT axis filtered in the shader with `ld` and the integer wrap, 1D/2D/3D and arrays), with the weights rounded to the reported 4-bit sub-texel and mipmap precision (hw-int14 correction): closed, verified on the X200s (hw-int14): the 10 pass, removed |
 | H | FS or VS writes to storage buffers/images in tests that do not require `fragmentStoresAndAtomics` / `vertexPipelineStoresAndAtomics`; refused at pipeline creation | 350 | none (item 14 says the features are optional) | CTS source of all eight test families (1.2) | test-suite issue: waiver plus a CTS report by the owner. A driver route exists only for buffers (OWord block writes), not for images |
 | I | `vkCmdWriteTimestamp` in the multiview occlusion-query tests that are not the timestamp variants | 96 | none (item 4: timestamps optional) | CTS source `vktMultiViewRenderTests.cpp:3217-3317` against `:4711-4715` | driver work W2 (timestamps), or test-suite issue |
 | J | Multiview 4x multisample tests expect half coverage on a pixel diagonal | 32 | none | CTS source `vktMultiViewRenderTests.cpp:1461-1477` | test-suite issue (1.3); not closable with a 2x2 ordered grid |
@@ -30,7 +30,7 @@ against the classification recorded at M6.
 | L | FS computing depth into depth layer or level > 0, refused (hangs the GPU) | 1 | 16 | STATUS | driver work (isolate, else temporary single-layer depth surface) |
 | M | IF/loop nesting deeper than the EU mask stacks, refused | 7 | 17 | STATUS | driver work (system routine or NIR flattening) |
 | N | Shader compile time over the 120 s limit (6 `graphicsfuzz.spv-*`, 1 `cov-global-loop-counter-...-large-array-elements`) | 7 Timeout | none | STATUS only; a host profile was not obtained | W4: compile time fixed (15 s on the X200s); hw-int12: `cov-global` passes, removed; the six `spv-*` kernels (about 43000 instructions) hung the GPU when drawn and are refused by a kernel size bound (STATUS 22): 6 Fail. gap-bigkernel (host-verified only): cause proven, a `while` 40712 units back stored truncated to the 16-bit Jump Count; elk patch 0009 routes long jumps through an add to IP, the bound is replaced by a check of every jump; the 6 are expected to pass (section 5, gap-bigkernel item) |
-| O | Per-face uncompressed views of a block-compressed cube sampled in the FS, refused (`image.sample_texture.*two_samplers_cubemap`) | 2 | none (nearest: 7) | CTS source `vktImageSampleCompressedTextureTests.cpp:313-398`; host (gap-tex2): the views are one face each, refused because the faces of the X-tiled compressed cube start off the 4x2 X/Y Offset grid of their tile | gap-tex2: closed in the driver, host-verified only (such images take the linear layout; no refusal under the shim); entries kept until the X200s confirms |
+| O | Per-face uncompressed views of a block-compressed cube sampled in the FS, refused (`image.sample_texture.*two_samplers_cubemap`) | 2 | none (nearest: 7) | CTS source `vktImageSampleCompressedTextureTests.cpp:313-398`; host (gap-tex2): the views are one face each, refused because the faces of the X-tiled compressed cube start off the 4x2 X/Y Offset grid of their tile | gap-tex2: closed (such images take the linear layout), verified on the X200s (hw-int14): both pass, removed |
 | P | `api.driver_properties.conformance_version` | 1 | none | | permanent until a conformance submission; waiver |
 | Q | `api.get_device_proc_addr.non_enabled` | 1 | none | host run: Pass on g4vk (shim) and on lavapipe with the 1.4.363 loader built by `-Action vulkan-tools` | environment: run the CTS with `X200_BUNDLED_LOADER=1` (hardware check), then drop the entry |
 
@@ -144,7 +144,7 @@ What the CTS does not show:
 | # | Gap | Why no test reports it |
 |---|---|---|
 | 1 | Vertex binding stride 2048 is claimed and refused at draw time (STATUS item 12) | no vk-main case draws with the maximum stride (`vktPipelineBindVertexBuffers2Tests.cpp:1008` passes it as an ignored value) |
-| 2 | Cube views of part of a cube-layout image, and multi-layer or multi-level non-cube views of one (item 7) | no baseline entry; whether a case in the unexecuted half of `pipeline.*` reaches it is unknown. gap-tex2: closed (2D-array shadow copy refreshed at draw time; a partial cube view of a six-layer image is invalid usage), host-verified with `perfvfy views` |
+| 2 | Cube views of part of a cube-layout image, and multi-layer or multi-level non-cube views of one (item 7) | no baseline entry; whether a case in the unexecuted half of `pipeline.*` reaches it is unknown. gap-tex2: closed (2D-array shadow copy refreshed at draw time; a partial cube view of a six-layer image is invalid usage), verified with `perfvfy views` on the host and on the X200s (hw-int14: 0 checks failed) |
 | 3 | Half of `pipeline.*` (about 585000 cases, 1/2 fraction) has never run on the X200s, apart from `pipeline.*.sampler.*` | sweep time; of the 2602 such cases this sample executed, the shim cannot judge the result |
 | 4 | More than 16 (sampler, texture class) pairs in a stage are refused at pipeline creation, while 16 samplers per stage are claimed and each may be used with cube, 1D and other lookups | no CTS case shares a sampler across classes at the limit |
 | 5 | A draw whose VS, FS and clip constants exceed 32 CURBE units, or whose VUE does not fit the URB, is refused (`genX_draw.c` `compute_layouts`) | never reached by the CTS; the bound against the claimed limits (128 bytes of push constants per stage, 64 output components, 8 clip distances) is not written down |
@@ -196,13 +196,13 @@ gap-rest round (host-verified only; STATUS "gap-rest round"):
 | W4: compile-time bound | row N, 7 | driver | gap-rest2: compile time fixed. Cause: elk's Gen4 FS spill refused (spill MRFs counted as used), so register allocation never ended; patch 0004 (spilling next to varying pull loads), patch 0006 and `spilling_rate` 8 (batched spilling, no allocation attempts the register pressure rules out). On the X200s (hw-int12): about 15 s per test; spilling works (`cov-global` passes, removed); the six `spv-*` kernels of about 43000 instructions hung the GPU when drawn (Gen4 16-bit jump counts, likely) and are refused: 6 Fail, STATUS 22 open. gap-bigkernel: the jump overflow proven from the code (a `while` of -40712 units truncated), fixed by elk patch 0009 (long jumps through an add to IP) with a driver check of every jump; g4sim: the 13 fragment shaders of the six cases match lavapipe; hardware check pending (section 5, gap-bigkernel item) |
 | STATUS 16 (computed depth into layer/level > 0) | row L | driver | gap-misc: done (layer-0 temporary), verified on the X200s (hw-int10): `low_resolution_z.fuzz.4` passes and is removed; `depthlayer` fallback 14/14 without a hang; the direct form hangs exactly with a colour attachment bound (9 of 14 cases) |
 | STATUS 17 (mask-stack depth) | row M, 7 | driver | gap-misc: done (control-flow flattening), verified on the X200s (hw-int10): the 7 entries pass and are removed |
-| STATUS 7 and row O (cube-layout views, block-texel cube faces) | 2 entries plus hidden gap 2, 6 | driver | gap-tex2: done, host-verified only (2D-array shadow copy of native cubes; linear layout for block-texel-compatible compressed images off the offset grid); hardware list in section 5 |
+| STATUS 7 and row O (cube-layout views, block-texel cube faces) | 2 entries plus hidden gap 2, 6 | driver | gap-tex2: done (2D-array shadow copy of native cubes; linear layout for block-texel-compatible compressed images off the offset grid), verified on the X200s (hw-int14): row O's 2 entries pass and are removed, `perfvfy views` 0 failed |
 | STATUS 12 (stride 2048) | hidden gap 1 | driver, or a ruling | gap-misc: done (CPU repack), verified on the X200s (hw-int10, `perfvfy vbstride` with `checkrepack`: 0 mismatches, 0 wrong pixels) |
 | Hidden gaps 4 and 5 | none visible | driver: lift, or document the bound and prove it unreachable | gap-rest: 4 documented, 5 CURBE part proved unreachable; the VUE part: open item 20 (hw-int9), closed in gap-rest2 (FS discard plus elk patch 0008), verified on the X200s (hw-int12: `geom vue5/vue6/vue6line` draw, no hang, pictures as lavapipe). gap-rest2: 4 lifted (up to 96 SAMPLER_STATE entries per stage, elk patch 0005), verified on the X200s (hw-int12: `perfvfy samplers` 0 of 64 wrong in FS and VS) |
 | Rows H, J | 382 | waiver with the source evidence above; CTS reports are the owner's to file | gap-rest: `driver/ci/g4vk-gm45-waivers.txt` (W-H1..W-H7, W-J); CTS reports owner |
 | Rows P, Q | 2 | waiver | gap-rest: W-P, W-Q (Q confirmed on the X200s with the bundled loader, hw-int9) |
 | Row Q | 1 | CTS run with the bundled loader | done (hw-int9): passes with `X200_BUNDLED_LOADER=1` |
-| Rows F, G | 11 | probe on hardware | hw-int11: F closed (max-level views filtered in the shader), removed; G open. gap-tex2: G closed in the driver (wrap-edge `ld` filter, `lower_npot_wrap`), host-verified only; 10 entries kept until the X200s confirms |
+| Rows F, G | 11 | probe on hardware | hw-int11: F closed (max-level views filtered in the shader), removed; G open. gap-tex2: G closed in the driver (wrap-edge `ld` filter, `lower_npot_wrap`); hw-int14: 8 of 10 still failed until the filter weights were rounded to the reported 4-bit precision (2ab30e4), then all 10 pass, removed |
 | `VK_KHR_timeline_semaphore` | mpv (secondary application) | driver: emulated timeline over the binary syncobj type | gap-rest2: enabled; the gap-rest crash was the no-op shim (waits that succeeded at once), fixed in the shim (patch 0007 syncobj model). Verified on the X200s (hw-int12): `synchronization.*timeline*` 1/4 69 Pass, `synchronization.*` 1/16 135 Pass, mpv plays (STATUS "Applications") |
 
 ## 4. Application plan
@@ -327,7 +327,14 @@ features). The vkQuake fallback and PPSSPP are not built.
     equal everywhere and clean in the CTS guard (the shipped build type
     is the lead's decision). Small-frame gap to crocus split: mostly
     userspace CPU of the frame, not the GPU. Baseline unchanged (314).
-11. gap-tex2 round (rows G and O, item 7, sRGB `ld`; STATUS "Gap
+11. (done in hw-int14, 2026-11-27; results in STATUS "Gap closure
+    (gap-tex2)", "Hardware result (hw-int14)") gap-tex2 round: rows G
+    and O closed, item 7 verified (`perfvfy views` 0 failed), sRGB decoded
+    alike on `ld` and `sample`; one correction (row G: the filter weights
+    rounded to the reported 4-bit precision, else 8 of 10 failed). No GPU
+    hang. Baseline 314 -> 302 (296 waived + the 6 kernels of STATUS 22).
+    The list as run:
+    gap-tex2 round (rows G and O, item 7, sRGB `ld`; STATUS "Gap
     closure (gap-tex2)", "Hardware list (gap-tex2)"), with `BASELINE=`
     the current fails file; error state and `dmesg` after each:
     - `name=dEQP-VK\.texture\.explicit_lod\..*`: the 10 row G entries
@@ -343,7 +350,15 @@ features). The vkQuake fallback and PPSSPP are not built.
       with `G4VK_DEBUG=nocubelayout,cubesoft`: the same Pass count as by
       default.
     Hang risk: low throughout (`ld`, BLT copies, linear surfaces).
-12. gap-bigkernel (STATUS open item 22, "Long jumps (gap-bigkernel)"),
+12. (done in hw-int14, 2026-11-27; STATUS "Release build type: broader
+    CTS pass") the release-type library through `api` 1/8, `pipeline`
+    1/32, `glsl` 1/8, `texture` 1/8, `renderpasses` 1/16,
+    `binding_model` 1/8, `draw` 1/4, `spirv_assembly` 1/16,
+    `synchronization` 1/16, `ubo` 1/4, `image` 1/16: no unexpected
+    result, no hang; the one Warn is the same on the debugoptimized
+    build. No hang fence depends on an assert. Switching the shipped
+    build type remains the lead's change.
+13. gap-bigkernel (STATUS open item 22, "Long jumps (gap-bigkernel)"),
     about 15 minutes, `BASELINE=` a copy of the current fails file (the six
     `spv-*` entries are still in it, so a pass shows as
     UnexpectedImprovement). Hang risk: medium: the first kernels on the GPU

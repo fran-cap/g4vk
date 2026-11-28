@@ -239,6 +239,8 @@ if [ "$BASELINE" = "1" ]; then
   [ -f "$BL" ] || die "no $BL"
   cut -d, -f1 "$BL" | grep -E "^$BASELINE_RX" | sed 's/[.]/\\./g' > "$RAW/baseline.names"
   note "baseline set: $(wc -l < "$RAW/baseline.names") entries of $BL"
+  # Since hw-int14 no such entry is left (rows G and O pass on the X200s).
+  [ -s "$RAW/baseline.names" ] || die "no texture entries left in $BL; use the default sets"
   SETS="baseline=^($(paste -sd'|' "$RAW/baseline.names"))$"
   ONLY=""
 fi
