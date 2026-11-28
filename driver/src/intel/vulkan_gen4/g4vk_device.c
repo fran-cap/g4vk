@@ -461,11 +461,12 @@ get_properties(const struct g4vk_physical_device *pdevice,
        * CTS reference rasterizer snaps to the reported value (measured:
        * with 4 reported, renderpasses.*.late_fragment_tests differ at
        * triangle edges).  Sub-texel and mipmap precision are unverified,
-       * so they report the minimums.
+       * so they report the minimums; the texel filters of the shader
+       * (g4vk_nir_tex.c lower_npot_wrap) round their weights to them.
        */
       .subPixelPrecisionBits = 8,
-      .subTexelPrecisionBits = 4,
-      .mipmapPrecisionBits = 4,
+      .subTexelPrecisionBits = G4VK_TEX_EMU_WEIGHT_BITS,
+      .mipmapPrecisionBits = G4VK_TEX_EMU_WEIGHT_BITS,
 
       .maxDrawIndexedIndexValue = UINT32_MAX,
       .maxDrawIndirectCount = UINT16_MAX,   /* the multiDrawIndirect minimum */

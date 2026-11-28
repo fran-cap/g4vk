@@ -1462,6 +1462,23 @@ wrap_edge(nir_builder *b, nir_def *x, nir_def *fs, uint32_t mode)
                   nir_flt(b, nir_fadd_imm(b, fs, -0.5f), xr));
 }
 
+/* @w rounded to G4VK_TEX_EMU_WEIGHT_BITS fraction bits with
+ * G4VK_TEX_EMU_QUANTIZE, else @w.  The explicit-LOD verifier of the CTS
+ * accepts a texel weight only at the floor or ceiling of the unnormalized
+ * coordinate on the subTexelPrecisionBits grid (and the level weight on the
+ * mipmapPrecisionBits grid); an exact weight between two steps fails
+ * (hw-int14, explicit_lod.2d.sizes.31x55/57x35 *_repeat).
+ */
+static nir_def *
+quantize_weight(nir_builder *b, const struct tex_emu *st, nir_def *w)
+{
+   if (!(st->flags & G4VK_TEX_EMU_QUANTIZE))
+      return w;
+   const float s = (float)(1u << G4VK_TEX_EMU_WEIGHT_BITS);
+   return nir_fmul_imm(b, nir_ffloor(b, nir_fadd_imm(b, nir_fmul_imm(b, w, s), 0.5f)),
+                       1.0f / s);
+}
+
 /* LINEAR filtering of level @d of a 1D/2D/3D(-array) float texture with
  * texel reads: the 2^dims texels of the footprint, the sampler's address
  * modes per axis, the border colour outside CLAMP_TO_BORDER axes.
@@ -1481,7 +1498,7 @@ wrap_filter_level(nir_builder *b, const struct tex_emu *st,
       nir_def *u = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, coord, a),
                                             nir_i2f32(b, size[a])), -0.5f);
       nir_def *fu = nir_ffloor(b, u);
-      w[a] = nir_fsub(b, u, fu);
+      w[a] = quantize_weight(b, st, nir_fsub(b, u, fu));
       base[a] = nir_f2i32(b, fu);
       if (offset != NULL)
          base[a] = nir_iadd(b, base[a], nir_channel(b, offset, a));
@@ -1615,7 +1632,7 @@ lower_npot_wrap(nir_builder *b, struct tex_emu *st, nir_tex_instr *tex)
       if (ls.f != NULL) {
          nir_def *sw1 = wrap_filter_level(b, st, tex, uv, offset, size0,
                                           layer, ls.d1);
-         sw = nir_flrp(b, sw, sw1, ls.f);
+         sw = nir_flrp(b, sw, sw1, quantize_weight(b, st, ls.f));
       }
       sw = nir_trim_vector(b, sw, ncomp);
    }

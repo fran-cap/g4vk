@@ -102,6 +102,15 @@ g4vk_tex_key_slot(const struct g4vk_tex_key *gk, uint32_t index)
  * (G4VK_DEBUG=cubesoft, the harness).
  */
 #define G4VK_TEX_EMU_CUBE_SOFT    (1u << 1)
+/* The wrap-edge filter (lower_npot_wrap) rounds its texel weights to the
+ * device's subTexelPrecisionBits and its level weight to
+ * mipmapPrecisionBits (both G4VK_TEX_EMU_WEIGHT_BITS, g4vk_device.c).  The
+ * explicit-LOD verifier of the CTS accepts only weights on that grid
+ * (hw-int14: exact weights fell between two grid steps).  The driver sets
+ * it; the harness does not (lavapipe reports 8 bits).
+ */
+#define G4VK_TEX_EMU_QUANTIZE     (1u << 2)
+#define G4VK_TEX_EMU_WEIGHT_BITS  4
 
 /* A lookup that g4vk_nir_tex.c lower_npot_wrap may filter in the shader
  * (with the sampler and view state of the variant): textureLod (LOD not
