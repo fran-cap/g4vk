@@ -27,10 +27,16 @@ normal power management. `driver/STATUS.md` "Small frames, round 2" to
 - **Tools.** `driver/tools/presentcheck`, a wrong-frame test of the
   present path; sRGB and nearest texture options for the blur fill of
   g4bench and gldraws.
+- **Fixes.** With deferred submission (timeline semaphores enabled) the
+  driver touched objects after the execbuffer that lets another thread
+  destroy them: the signal syncs (new in round 4, found by the release
+  sweep as a rare crash), and the buffer objects and relocation lists of
+  the submitted command buffers (present since before 1.0.0). Both are
+  closed; `driver/STATUS.md` "hw-fix101" has the audit.
 
 Measured (release build, ms per frame, g4vk / crocus): draws 10 same
 0.147 / 0.175, draws 1 same 0.145 / 0.180, draws 1000 one 0.214 / 0.272,
-bare clear 800x600 0.659 / 0.683, 256x256 0.129 / 0.167; Quake3e 640x480
+bare clear 800x600 0.661 / 0.683, 256x256 0.129 / 0.167; Quake3e 640x480
 267 / 201 fps. vkmark's blur scene (92 fps) against glmark2's 5x3 box
 (95 fps) is not a like-for-like pair: vkmark samples an sRGB texture; on
 the same shader and texture the two drivers are within 0.6 %.
