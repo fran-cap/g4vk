@@ -163,6 +163,15 @@ g4vk_bo_unref(struct g4vk_device *device, struct g4vk_bo *bo)
    if (bo == NULL || !p_atomic_dec_zero(&bo->refcount))
       return;
 
+   /* A submission whose last execbuf passed this BO may still be writing
+    * its presumed_offset (g4vk_queue_submit, exec_lock): the application
+    * may free memory as soon as the submission has signalled, and with
+    * DEFERRED submission that can happen while the submitting thread is
+    * still in g4vk_queue_submit.
+    */
+   simple_mtx_lock(&device->exec_lock);
+   simple_mtx_unlock(&device->exec_lock);
+
    if (bo->map) {
       VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
       munmap(bo->map, bo->size);

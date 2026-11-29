@@ -828,7 +828,9 @@ g4vk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
    struct g4vk_cmd_buffer *cmd =
       container_of(vk_cmd, struct g4vk_cmd_buffer, vk);
 
-   /* Waits for a vkQueueSubmit that may still be finishing with it. */
+   /* Waits for a submission that may still be finishing with it
+    * (g4vk_queue_submit).
+    */
    simple_mtx_lock(&cmd->submit_lock);
    simple_mtx_unlock(&cmd->submit_lock);
    simple_mtx_destroy(&cmd->submit_lock);
