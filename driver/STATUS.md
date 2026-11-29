@@ -7770,3 +7770,164 @@ b81aaf87da7e, as at hw-final. Not restored (no host tarball):
 696e564aaff0-core2, a1e787fb043e-core2, b7fcfef7dea3-core2. Later
 installs used `x200-install.sh --keep 30`. `current` is the 1.0 release
 build again.
+
+## Release candidate 1.0.1: full sweep (hw-release101)
+
+Session of 2026-11-28/29 on the X200s (8 GiB RAM since the upgrade; the
+earlier sweeps ran with 3.8 GiB). Tree: main c007cbf (1.0.0 plus small
+frames rounds 2 to 4, adaptive fence wait on by default), driver hash
+g4vk-765c0b944a30. Not rebuilt: the gated tarballs of the integrate
+worktree were used; the builds already installed from perf-frame4 matched
+them file for file in the library (release `libvulkan_intel_gen4.so`
+sha256 c22f115716e1..., debugoptimized c6050f3f13a3...), so nothing was
+reinstalled. `current` was pointed at the release build for the session.
+
+**Result: not clean.** The sweep found one intermittent segmentation
+fault in the driver, a use-after-free introduced by round 4 (below).
+deqp-runner reported it as a `Flake` (the case passed on its retry), so
+`failures.csv` is empty in every group. The crash is still a driver
+defect that the 1.0 build does not have, and the candidate is not shipped
+with it. `current` is back on the 1.0 release build
+(g4vk-9b82019f6a01-release-core2, library b81aaf87da7e).
+
+### First contact (release build)
+
+`f1.sh` of perf-frame4 with `cur` = the deployed prefix: 42 of 42 g4bench
+images identical to the 1.0 build (release, debugoptimized and
+`nowaitspin`; 14 cases, `G4B_DEPTH=1` included); `toggle all` on the
+debugoptimized build 0 error-like lines; vkcube FIFO, MAILBOX, IMMEDIATE
+rc 0; vkmark (MAILBOX) 617 (perf-frame4 616); Quake3e 640x480 267.5 fps,
+0 driver messages; mpv 720p 436 frames, 0 dropped. Loaded libraries
+checked: 1.0 b81aaf87da7e, release c22f115716e1, debugoptimized
+c6050f3f13a3. Error state clear, `GPU HANG` 0 after each step.
+
+### Full sweep (release build)
+
+The plan of hw-release: the tracked `driver/tools/cts/` copies (`sweep.sh`
+over `sweep-plan.txt`, 55 groups, `pipeline.*` at 1/2, `hw-group.sh`,
+`deqp-hw-wrap.sh`), run from a session directory. They differ from the
+laptop's `~/g4vk-test` copies only in licence headers, comments and the
+`G4VK_TEST`/`X200_PREFIX` defaults. `BASELINE=` a fresh copy of
+`driver/ci/g4vk-gm45-fails.txt` (326 entries). Started detached at 17:41,
+finished 23:17: 20172 s (hw-release 20082 s), every group in one pass,
+`DONE` in all 55.
+
+| | hw-release101 (1.0.1 candidate) | hw-release (1.0.0) |
+|---|---|---|
+| cases | 2628386 | 2628386 |
+| Pass | 171496 | 171497 |
+| ExpectedFail | 292 | 292 |
+| Fail, Crash, Timeout | 0 | 0 |
+| Warn | 4 | 4 |
+| Flake | 1 | 0 |
+| Skip | 2456593 | 2456593 |
+| lines in `failures.csv` | 0 in every group | 0 |
+| error state after a group | clear after all 55 | clear |
+| `GPU HANG` in dmesg | 0 before and after | 10 (all older) |
+| segfault lines in dmesg | 1 (the Flake) | 0 |
+
+Per group, every result is identical case for case to hw-release (a join
+of the two `results.csv` per group) except one:
+`dEQP-VK.synchronization.timeline_semaphore.device_host.write_ssbo_compute_indirect_read_ubo_compute.buffer_16384`
+Pass -> Flake. Group totals (Pass / ExpectedFail / Skip, all equal to
+hw-release apart from `synchronization`): api 55597 / 2 / 211906 (Warn 4),
+binding_model 14085 / 124 / 136085, glsl 15943 / 2 / 12454, graphicsfuzz
+749 / 0 / 8, image 12825 / 104 / 92717, multiview 406 / 32 / 400, pipeline
+(1/2) 28778 / 21 / 556695, query_pool 402 / 0 / 18874, renderpasses
+23302 / 7 / 58378, synchronization 2236 / 0 / 62635 + 1 Flake,
+synchronization2 2 / 0 / 81615, texture 5029 / 0 / 20640, wsi 102 / 0 /
+36774; clipping, compute, device_group, draw, dynamic_state,
+fragment_operations, imageless_framebuffer, info, memory, memory_model,
+rasterization, robustness, spirv_assembly, ssbo, subgroups, ubo, ycbcr
+56, 89, 6, 948, 64, 66, 4, 20, 2612, 711, 124, 169, 1776, 3242, 10, 2141,
+2 Pass, no other result; the 25 other groups all Skip.
+
+### The Flake: use-after-free in the adaptive wait's submit stamp
+
+At 21:20 (group `synchronization`) dmesg recorded `deqp-vk: segfault ...
+in libvulkan_intel_gen4.so`; the first run of the case above died with
+SIGSEGV and the retry passed. The faulting instruction is at offset
+0xa494f of the release library: `g4vk_queue_submit`, the loop after the
+last `execbuf_submit` that stamps each signal sync for the adaptive wait
+(`sig_set(device, submit->signals[i].sync, t)`, `g4vk_queue.c`, round 4).
+It loads `sync->type` to test for a DRM syncobj, and that pointer is
+garbage (an unaligned value): the `vk_sync` has been freed. The stack
+pointer is on a thread stack, not the main one.
+
+Cause: once the execbuf that attaches the signal fences is in the
+kernel, nothing keeps the application from destroying the signalled
+objects. With `timelineSemaphore` enabled the runtime submits in DEFERRED
+mode, and after a wait-before-signal it uses its submit thread. The
+application thread sees the fence signal (a `VK_SYNC_WAIT_PENDING` wait
+returns as soon as the fence is attached, and the GPU work of this case
+is short) and destroys the fence or semaphore while the submitting thread
+is still in the stamp loop. The runtime itself touches only the timeline
+points it holds references to (`_signal_points`) after `driver_submit`.
+Timeline points are not the freed object: they are refcounted and held
+by the submission until `vk_sync_timeline_point_install`. The other
+users of the signal syncs after the execbuf are safe: `lazy_reset_release`
+dereferences them only when the submission failed, and then no fence was
+attached. `g4vk_copy_sync_payloads` stamps each signal before its
+transfer.
+
+Attribution (`rerun.sh`: one `deqp-vk` process per run of the single
+case, release build, about 0.3 s per run; every crash at 0xa494f; no
+`GPU HANG`, error state clear):
+
+| build, switches | runs | segfaults |
+|---|---|---|
+| 1.0.1 release, default | 1500 | 14 |
+| 1.0.1 release, `G4VK_DEBUG=nowaitspin` | 1000 | 4 |
+| 1.0.1 release, `G4VK_DEBUG=nowsiimplicit,nowsicopy,nolazyreset,nopresubmitreset` | 1000 | 9 |
+| 1.0 release (g4vk-9b82019f6a01, b81aaf87da7e) | 1500 | 0 |
+
+`nowaitspin` does not avoid it, because the stamp is written whether or
+not the adaptive wait is enabled (only `wait_margin_ns` is zeroed). The
+round-3 switches do not avoid it either. Earlier tries that did not
+reproduce it: 100 runs of the case, 3 runs of all 957
+`timeline_semaphore.device_host.*` cases, 1 run of the 250-case chunk of
+the sweep's failing invocation.
+
+Fix (not made in this session; a driver change invalidates the sweep):
+take the syncobj handles (`sig_handle`) of the signal syncs before
+`execbuf_submit`, where the submission still owns them, and stamp
+`sig_submit_ns[h]` by handle after it. A handle reused after a destroy
+then only receives a wrong prediction, which costs at most one bounded
+poll before the blocking wait. The fixed build needs the case rerun
+(more than 1500 runs, 0 crashes), the `synchronization` groups, and a
+new full sweep for the release candidate. The baseline is unchanged:
+this is a crash to fix, not an expected failure.
+
+### Soak (release build, after the sweep)
+
+04:10-04:33, `soak.sh` of hw-release unchanged (two rounds of one
+Quake3e process with 30 timedemos and one vkmark `--run-forever`
+process of 420 s, `G4VK_PERF=1`, samples per minute), plus fd counts
+every 10 s in a separate run (04:49-04:54: one Quake3e process with 15
+timedemos, one vkmark process of 180 s): 23 minutes of soak plus 5 of
+the fd run.
+
+| | round 1 | round 2 |
+|---|---|---|
+| Quake3e fps, first / last of 30 (range) | 267.4 / 269.8 (267.4-269.8) | 267.3 / 269.4 (267.3-270.1) |
+| vkmark, first / last loop | cube 445 / 444, blur 91 / 91, clear 471 / 470, phong 206 / 206 (42 scene results) | cube 446 / 445, blur 91 / 91, clear 472 / 470, phong 206 / 206 (42) |
+| i915 GEM during Quake3e | 159.8 MB, 40 objects | 159.9 MB, 45 objects (126 MB in the first sample, map load) |
+| i915 GEM during vkmark | 5.3-8.3 MB, 32-37 objects | 7.4-9.3 MB, 34-38 objects |
+| RSS Quake3e / vkmark | 122.1-123.6 / 79.2-80.2 MB (71.5 in the first minute) | 121.9-123.3 / 79.2-81.0 MB (72.5 in the first minute) |
+| `free -m` used | 410-451 MB over the whole soak | |
+| Quake3e process (282 s) | `bo_cache_hits` 10090, misses 5, `cmd_bo_kept_hits` 109774, 136 `gem_creates` | 10090, 5, 109856, 136 |
+| vkmark process (420 s) | hits 389, misses 6, 301 `gem_creates` | identical |
+| open fds | Quake3e 27-28 over 15 demo loads (14 samples, no trend); vkmark 9 in all 17 samples | |
+
+Memory, GEM and fd counts are flat after warm-up, and the counters equal
+hw-release's within one GEM creation per process. Error state clear and
+`GPU HANG` 0 after every process.
+
+### Quake3e timedemo 640x480 (release build)
+
+`q3fd.sh`, three processes: 267.2 / 267.3 / 268.1 fps, rc 0, no driver
+message, the process mapped c22f115716e1 (1.0.0: 267.3-267.9 at hw-final).
+
+No GPU hang in the whole session (`GPU HANG` 0 since boot, error state
+clear at the end). Logs and scripts: `artifacts/hw-release101/`; on the
+laptop `~/g4vk-test/hw-release101`.

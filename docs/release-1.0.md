@@ -662,3 +662,19 @@ Not merged: `worktree-agent-a197801d0774eff34` (this round, locked).
 
 Removal, once the owner agrees: `git worktree remove <path>` per worktree,
 then `git branch -d <branch>` (`-d` refuses an unmerged branch).
+
+## 8. 1.0.1 release candidate (hw-release101, 2026-11-29)
+
+Candidate: main c007cbf, build g4vk-765c0b944a30 (release library sha256
+c22f115716e1), run on the X200s with the method of section 6 (STATUS
+"Release candidate 1.0.1: full sweep (hw-release101)").
+
+| # | Item | State | Evidence, and what is open |
+|---|---|---|---|
+| 1 | First contact | done, verified | 42 of 42 g4bench images = 1.0; vkcube (3 present modes), vkmark 617, Quake3e 267.5 fps, mpv 0 dropped; no hang |
+| 2 | Full sweep, release build | **not clean** | 55 groups, 20172 s: Pass 171496, ExpectedFail 292, Warn 4, Flake 1, 0 lines in `failures.csv`, no hang; every case = hw-release except the Flake |
+| 3 | The Flake | **open, blocks 1.0.1** | `synchronization.timeline_semaphore.device_host.write_ssbo_compute_indirect_read_ubo_compute.buffer_16384`: SIGSEGV in `g4vk_queue_submit` (round 4's adaptive-wait stamp reads the signal `vk_sync` after the execbuf, when the application may already have destroyed it); about 1 % of runs on 1.0.1 (also with `nowaitspin` and with the round-3 switches), 0 of 1500 on 1.0. Fix described in STATUS; it needs a new build and a new sweep |
+| 4 | Soak | done, verified | 23 min, memory, GEM and fd counts flat, fps last = first; no hang |
+| 5 | Quake3e 640x480 | done, verified | 267.2 / 267.3 / 268.1 fps |
+| 6 | Shipped build on the X200s | 1.0 | `current` = g4vk-9b82019f6a01-release-core2 (b81aaf87da7e); the 1.0.1 builds stay installed |
+| 7 | Tag `v1.0.1` | not before item 3 | |
