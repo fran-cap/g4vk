@@ -74,19 +74,31 @@ each workload.
 
 | Workload | g4vk | crocus | Ahead |
 |---|---|---|---|
-| Quake3e timedemo, OpenArena, 640x480 (fps) | 266.3 | 201.3 | g4vk |
-| Quake3e timedemo, 1440x900 (fps) | 74.8 | 55.9 | g4vk |
-| vkmark vertex (fps; glmark2-es2 build) | 363 | 317-320 | g4vk |
-| vkmark texture (fps) | 351-358 | 320-324 | g4vk |
-| vkmark shading: gouraud / blinn-phong / phong / cel (fps) | 295 / 252 / 206 / 197 | 264 / 234 / 196 / 189 | g4vk |
-| vkmark effect2d edge (fps) | 202 | 172 | g4vk |
-| vkmark effect2d blur (fps) | 91 | 95 | crocus |
-| 1000 draws per frame, no state change (ms per frame) | 0.422 | 0.457 | g4vk |
-| 1000 draws, a push constant or uniform per draw (ms) | 1.278 | 1.872 | g4vk |
-| 1000 textured draws (ms) | 1.594 | 2.312 | g4vk |
-| 1000 draws in one call (ms) | 0.279 | 0.275 | level |
-| 10 draws per frame (ms) | 0.218 | 0.176 | crocus |
-| Bare 800x600 clear (ms) | 0.711 | 0.683 | crocus |
+| Quake3e timedemo, OpenArena, 640x480 (fps) | 267 | 201 | g4vk |
+| Quake3e timedemo, 1440x900 (fps) | 74.6 | 55.7 | g4vk |
+| vkmark vertex (fps; glmark2-es2 build) | 364 | 318 | g4vk |
+| vkmark texture (fps) | 349-357 | 319-321 | g4vk |
+| vkmark shading: gouraud / blinn-phong / phong / cel (fps) | 296 / 255 / 208 / 199 | 262 / 233 / 195 / 187 | g4vk |
+| vkmark effect2d edge (fps) | 202 | 171 | g4vk |
+| vkmark effect2d blur (fps; not the same work, see below) | 92 | 95 | - |
+| 5x3 blur, 800x600, same shader and texture (ms per frame) | 9.016 | 9.052 | level |
+| 3 full-screen textured layers, 800x600 (ms) | 5.298 | 5.521 | g4vk |
+| 1000 draws per frame, no state change (ms) | 0.352 | 0.456 | g4vk |
+| 1000 draws, a push constant or uniform per draw (ms) | 1.174 | 1.891 | g4vk |
+| 1000 textured draws (ms) | 1.520 | 2.320 | g4vk |
+| 1000 triangles in one draw (ms) | 0.214 | 0.272 | g4vk |
+| 10 draws per frame (ms) | 0.147 | 0.175 | g4vk |
+| 1 draw per frame (ms) | 0.145 | 0.180 | g4vk |
+| Bare 800x600 clear (ms) | 0.659 | 0.683 | g4vk |
+| Bare 256x256 clear (ms) | 0.129 | 0.167 | g4vk |
+
+Figures are from release 1.0.1 at the normal power management. vkmark's
+blur scene samples an sRGB texture and glmark2's does not; the sRGB decode
+costs either driver about 21 %. On the same shader and texture the two
+drivers are within 0.6 % of each other in four variants, each ahead in
+two. Frames that wait for a very short GPU job use an adaptive wait
+(`G4VK_DEBUG=nowaitspin` turns it off), which keeps one core busier in
+such loops.
 
 ## Developed and tested on
 
@@ -183,7 +195,7 @@ Consequences a reader should know:
 | Path | Content |
 |---|---|
 | [`driver/STATUS.md`](driver/STATUS.md) | implemented, emulated, refused; verification per milestone and round |
-| [`CHANGELOG.md`](CHANGELOG.md) | milestones up to 1.0.0 |
+| [`CHANGELOG.md`](CHANGELOG.md) | milestones up to 1.0.1 |
 | [`docs/install.md`](docs/install.md) | install from a tarball, select per process, remove |
 | [`docs/toolchain.md`](docs/toolchain.md) | build environment, build scripts, host-side tests |
 | [`docs/release-1.0.md`](docs/release-1.0.md) | release checklist and the audit of the expected failures |
