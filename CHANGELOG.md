@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.1 (not tagged yet)
+## 1.0.1 (2026-11-29)
 
 Performance release: g4vk is ahead of crocus on the X200s in every
 measured benchmark that has a like-for-like OpenGL counterpart, at the

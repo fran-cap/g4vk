@@ -685,4 +685,4 @@ build: the use-after-free fixed (hw-fix101)").
 | 7 | Soak | done on the first build | 23 min, memory, GEM and fd counts flat, fps last = first; no hang. Second build: the fd run only (one Quake3e process with 15 timedemos, 267.4-270.1 fps, 27-28 fds; vkmark 180 s, 9 fds), as on the first |
 | 8 | Quake3e 640x480 | done, verified (both builds) | second build 267.1 / 266.7 / 267.6 fps |
 | 9 | Shipped build on the X200s | 1.0.1 candidate | `current` = g4vk-86a48a034fbd-release-core2 (22fe0c7d1499); the 1.0 and first-candidate builds stay installed |
-| 10 | Tag `v1.0.1` | no longer blocked | the owner's decision; nothing is pushed or tagged from here |
+| 10 | Tag `v1.0.1` | done | 2026-11-29, on the tree whose build is g4vk-86a48a034fbd (release library sha256 22fe0c7d1499…, the swept build) |
