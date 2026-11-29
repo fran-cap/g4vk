@@ -7896,7 +7896,8 @@ then only receives a wrong prediction, which costs at most one bounded
 poll before the blocking wait. The fixed build needs the case rerun
 (more than 1500 runs, 0 crashes), the `synchronization` groups, and a
 new full sweep for the release candidate. The baseline is unchanged:
-this is a crash to fix, not an expected failure.
+this is a crash to fix, not an expected failure. (Fixed and verified in
+hw-fix101, below.)
 
 ### Soak (release build, after the sweep)
 
@@ -7931,3 +7932,182 @@ message, the process mapped c22f115716e1 (1.0.0: 267.3-267.9 at hw-final).
 No GPU hang in the whole session (`GPU HANG` 0 since boot, error state
 clear at the end). Logs and scripts: `artifacts/hw-release101/`; on the
 laptop `~/g4vk-test/hw-release101`.
+
+## Release candidate 1.0.1, second build: the use-after-free fixed (hw-fix101)
+
+Session of 2026-11-29 on the X200s. Tree: main e94cd1d plus three
+changes, build g4vk-86a48a034fbd (release `libvulkan_intel_gen4.so`
+sha256 22fe0c7d1499cf7a..., debugoptimized 97d40298ffbdee46...). Host
+logs and scripts: `artifacts/hw-fix101/` (git-ignored); on the laptop
+`~/g4vk-test/hw-fix101`.
+
+### The changes
+
+1. 5909170: the adaptive wait's stamp (`g4vk_queue_submit`, after the
+   last execbuf) is written by handle: the syncobj handles of the signal
+   syncs are taken before the first execbuf, while the submission owns
+   them, and the loop after the execbuf no longer touches
+   `submit->signals[]`. A
+   handle that a destroyed syncobj gave up and a new one took in between
+   receives a stale stamp, which costs a wrong prediction only: every
+   wait still gets its answer from `SYNCOBJ_WAIT`, and a predicted-short
+   wait sleeps and polls for at most `wait_max_ns` plus the margin before
+   it blocks.
+2. 98ae177: the deferred-reset claim records handles; the release after
+   a failed signal puts the bits back by handle, without reading the
+   syncs.
+3. 376d74c: every command buffer of a submission is locked
+   (`submit_lock`) from before its first execbuf to the end of the
+   submission, not only the one-time ones, and a device lock
+   (`exec_lock`) spans the last
+   execbuf's ioctl and the presumed-offset bookkeeping after it; the final
+   `g4vk_bo_unref` of a BO waits for that lock.
+
+### Audit: accesses after the execbuf that lets the submission complete
+
+Scope: `git diff v1.0.0..main -- driver/src/intel/vulkan_gen4`, plus the
+code those paths run after the ioctl. The rule throughout: an object used
+by a submission may be destroyed, reset or recycled once the application
+can observe the submission's completion (Vulkan: `vkDestroyFence`,
+`vkDestroySemaphore`, `vkFreeCommandBuffers`, `vkResetCommandBuffer`,
+`vkFreeMemory` and the other destroy commands require only that the queue
+submissions referring to the object have completed execution). In
+IMMEDIATE submit mode (no timeline semaphores, the usual case) that cannot
+happen inside `g4vk_queue_submit`: the only host-observable signal is the
+fence, and host access to it is externally synchronised with
+`vkQueueSubmit`. In DEFERRED mode (`timelineSemaphore` enabled) the
+submission runs after `vkQueueSubmit` has returned, on the runtime's
+submit thread or in another thread's `vk_queue_flush`, and the window is
+real. The earlier execbufs of a submission are not such a point: the
+pending state of its command buffers ends with the whole batch, and every
+signal is on the last execbuf.
+
+| Site | Verdict | Reason |
+|---|---|---|
+| Adaptive-wait stamp after the last execbuf (`sig_set(device, submit->signals[i].sync, t)`, round 4) | **fixed** (change 1) | Read `sync->type` of a sync that the application may have destroyed; the hw-release101 Flake |
+| `lazy_reset_claim` before the last execbuf | safe | Runs before the signal is in the kernel: a sync with a pending signal operation cannot be destroyed |
+| `lazy_reset_release` after the execbuf (`g4vk_queue_submit`; CPU signal, `signal_many`, sync-file import, `g4vk_copy_sync_payloads`) | **fixed** (change 2) | The success path only unlocks. The failure path read `sync->flags` and `sync->type` (`lazy_handle`); a failed execbuf marks the device lost first, and on a lost device the application may destroy the syncs. Now by handle; a bit put back on a handle a new syncobj has taken is never seen, because the runtime answers every fence and semaphore wait and status query on a lost device with `VK_ERROR_DEVICE_LOST` before it reaches the sync |
+| `g4vk_cmd_buffer_submitted` of ONE_TIME_SUBMIT command buffers (round 3) | safe | `submit_lock` is taken before the first execbuf and released after it; `g4vk_cmd_buffer_reset` and `g4vk_cmd_buffer_destroy` take it, and the runtime's free, recycle (`vk_command_buffer_recycle` calls the reset) and pool reset reach the driver only through those two |
+| The unlock loop after the submission read `cmd->one_time` of every command buffer, locked or not (round 3) | **fixed** (change 3) | A command buffer without ONE_TIME_SUBMIT was not locked, so this read could be of a freed command buffer; every command buffer is locked now (one queue, the runtime serialises `driver_submit`: no lock-order inversion) |
+| `execbuf_submit` after the last ioctl: `presumed_offset` of every BO in the execbuf, `cmd_buffer_update_presumed` (the batch BOs' relocation lists, the targets' offsets), `INTEL_DEBUG=bat` decode (before 1.0.0) | **fixed** (change 3) | Writes into BOs (memory, images, pipelines, query pools) and relocation lists the application may have freed; never seen to fail (a write into a freed heap block does not fault). The command buffers are held by `submit_lock`, the BOs by `exec_lock` |
+| `g4vk_copy_sync_payloads` (WSI present, round 3) | safe (source stamp read hoisted in change 2) | Runs inside `vkQueuePresentKHR` on the presenting thread; host access to the queue and the swapchains is externally synchronised for the call. Each signal sync (the image's fence) is stamped before its own transfer, and the next one has not been signalled yet; the source (the wait semaphore) cannot be seen complete by the application before the present returns (binary semaphores have no host wait, and the queue is externally synchronised) |
+| d63c775's queue wait before a present (`g4vk_queue_wait_submitted`) | safe | Touches only the `vk_queue`'s submit list under its mutex, and the queue lives as long as the device. `vk_queue_flush` and the submit thread take a submission off the list only after `driver_submit` has returned (vk_queue.c), so an empty list means every earlier execbuf is in the kernel |
+| Adaptive wait: per-handle table `sig_submit_ns`, `wait_est_ns`, `wait_wake_ns`, `wait_miss`, `wait_probe` (round 4) | safe | Device-owned, atomic; a table entry is cleared when a syncobj is created or imported under that handle, and a stale entry only mispredicts (change 1). The waits read `waits[i].sync`, which the caller owns for the duration of the wait (an object must not be destroyed while a command uses it) |
+| The other syncobj wrappers (reset, move, export, wait, signal success path) | safe | Operate on syncs the caller owns for the call, and touch none after a successful signal |
+| Host operations, UBO pushes and `GEM_WAIT`s between the execbufs of one submission | safe | Before the last execbuf; nothing of the submission can be seen to complete |
+
+### Host
+
+* Release and debugoptimized g4vk-86a48a034fbd in slot `hw`: 0 warnings
+  in `vulkan_gen4` (66 objects each); simtest PASS (957 results);
+  shim-gate PASS (the shim's no-op `api.smoke` 6 and `simple_draw` 4
+  failures, as before); `validate --tier quick` CLEAN (rules: 0 findings
+  above WARN outside the waivers; differential A/B DATA 6, EQUAL 302,
+  UNSTABLE 1; A/N DATA 5, EQUAL 303, UNSTABLE 1; as perf-frame4).
+* Valgrind memcheck (3.18, installed into the throw-away toolchain
+  container; the image has none) under the no-op drm-shim with
+  `DRM_SHIM_SYNCOBJ=1`, debugoptimized builds, one suppression (glibc's
+  `strncmp` in `is_dst` of the dynamic loader): the Flake case 25 times
+  on the fixed build and 25 times on the unfixed g4vk-765c0b944a30 (the
+  integrate worktree's tarball): 0 errors in all 50 processes. memcheck
+  serialises the threads, and the race did not occur under it even on the
+  unfixed build, so this run cannot attest to the fix; it shows that the
+  new paths make no invalid access in these cases. Groups (deqp-runner,
+  2 jobs, every case under memcheck): `synchronization.timeline_semaphore.device_host.*`
+  at 1/8 (Pass 17, Fail 3, Skip 99: the shim writes no results),
+  `synchronization.basic.*` (Pass 21, Skip 8), the timeline `one_to_n`,
+  `n_to_one`, `wait`, `device_host.misc` cases (Pass 17, Skip 947),
+  `api.object_management.{single,multithreaded_*}` at 1/4 (Pass 41),
+  `api.command_buffers.*` at 1/6 (Pass 4, Skip 16): 0 errors in all 17
+  processes. ASan was not tried (a separate sanitizer build of Mesa in the
+  container).
+
+### X200s: the case, the groups, the timing
+
+`rerun.sh` of hw-release101 (one `deqp-vk` process per run of the single
+case):
+
+| build | runs | segfaults | non-Pass |
+|---|---|---|---|
+| fixed release | 3000 | 0 | 0 |
+| fixed release, both cores loaded (nice 19 busy loops) | 1500 | 0 | 0 |
+| fixed debugoptimized | 1000 | 0 | 0 |
+| fixed release, all 957 `timeline_semaphore.device_host.*`, both cores loaded | 20 processes | 0 | 0 (193 Pass, 764 not supported each) |
+| hw-release101 for comparison: 765c0b944a30 release | 1500 | 14 | |
+
+On the debugoptimized build through `hw-group.sh` with a fresh copy of the
+baseline (326 entries): `synchronization.*` complete Pass 2237, Skip 62635
+(hw-release101: 2236 + the Flake); `wsi.xlib.*` Pass 50, Skip 3979;
+`api.command_buffers.*` Pass 52, Skip 79; `api.object_management.*` Pass
+404, Skip 49, Warn 4 (the accepted `alloc_callback_fail` set): 0 lines in
+`failures.csv`, 0 Flake in every group, error state clear, `GPU HANG` 0.
+
+Timing (`perf.sh draws` of perf-frame4, 5 runs, median ms per frame, the
+same minutes; "pf4" = g4vk-765c0b944a30 release, "1.0" = g4vk-9b82019f6a01):
+
+| case | fixed | pf4 | 1.0 | perf-frame4's figure |
+|---|---|---|---|---|
+| draws 10 same | 0.147 | 0.152 | 0.215 | 0.147 |
+| draws 1000 one | 0.214 | 0.214 | 0.279 | 0.214 |
+| bare clear 800x600 | 0.661 | 0.656 | 0.712 | 0.659 |
+| bare clear 256x256 | 0.129 | 0.133 | 0.186 | 0.129 |
+
+The differences are inside the five-run spreads (800x600: fixed
+0.655-0.663, pf4 0.654-0.659); the fix costs nothing measurable.
+
+### Full sweep (release build)
+
+Exactly as hw-release101: the tracked `driver/tools/cts/` copies
+(`sweep.sh` over `sweep-plan.txt`, 55 groups, `pipeline.*` at 1/2,
+`hw-group.sh`, `deqp-hw-wrap.sh`; identical to hw-release101's files),
+`runsweep.sh` of hw-release101 with its paths changed, `BASELINE=` a fresh
+copy of `driver/ci/g4vk-gm45-fails.txt` (326 entries), `current` = the
+fixed release build. Started detached at 05:49:57, finished 11:24:39:
+20082 s, every group in one pass, rc 0 and `DONE` in all 55.
+
+| | hw-fix101 (fixed) | hw-release101 (765c0b944a30) | hw-release (1.0.0) |
+|---|---|---|---|
+| cases | 2628386 | 2628386 | 2628386 |
+| Pass | 171497 | 171496 | 171497 |
+| ExpectedFail | 292 | 292 | 292 |
+| Fail, Crash, Timeout | 0 | 0 | 0 |
+| Warn | 4 | 4 | 4 |
+| Flake | 0 | 1 | 0 |
+| Skip | 2456593 | 2456593 | 2456593 |
+| lines in `failures.csv` | 0 in every group | 0 | 0 |
+| error state after a group | clear after all 55 | clear | clear |
+| `GPU HANG` in dmesg | 0 before and after | 0 | 10 (all older) |
+| new segfault lines in dmesg | 0 | 1 (the Flake) | 0 |
+
+Case by case (a join of the `results.csv` of every group): identical to
+hw-release in every case of all 55 groups; against hw-release101 the one
+difference is the Flake,
+`dEQP-VK.synchronization.timeline_semaphore.device_host.write_ssbo_compute_indirect_read_ubo_compute.buffer_16384`
+Flake -> Pass. No case is in one run and not the other. The group wall
+times are within a few percent of hw-release101's (`pipeline` 6671 s
+against 6705, `api` 1229 against 1218, `synchronization` 283 against
+286).
+
+### After the sweep (release build)
+
+* `f1.sh` of hw-release101 (`dbg` = the fixed debugoptimized build):
+  42 of 42 g4bench images identical to the 1.0 build (release,
+  debugoptimized and `nowaitspin`; 14 cases, `G4B_DEPTH=1` included);
+  `toggle all` on debugoptimized 0 error-like lines; vkcube FIFO,
+  MAILBOX, IMMEDIATE rc 0; vkmark (MAILBOX) 617; Quake3e 640x480 267.3
+  fps, 0 driver messages; mpv 720p 435 frames, 0 dropped. Loaded
+  libraries checked: 1.0 b81aaf87da7e, release 22fe0c7d1499,
+  debugoptimized 97d40298ffbd.
+* Quake3e timedemo 640x480 (`q3fd.sh`, three processes): 267.1 / 266.7 / 267.6 fps, rc 0, no driver message, the process mapped 22fe0c7d1499 (hw-release101: 267.2-268.1);
+  then the fd run of hw-release101 (one Quake3e process with 15
+  timedemos: 267.4-270.1 fps, 27-28 open fds in 14 samples; one vkmark
+  `--run-forever` process of 180 s: 9 fds in 17 samples), as there.
+* Error state clear and `GPU HANG` 0 after every step; no segfault line
+  in dmesg in the whole session (the 28 since boot are all
+  hw-release101's, before 04:02).
+
+**Result: clean.** The fixed build passes the case 5500 times without a
+crash, the reached groups and the full sweep with no Flake, no
+unexpected result and no hang, and costs nothing measurable in the
+small-frame loops. `current` is the fixed release build
+(g4vk-86a48a034fbd-release-core2). The baseline is unchanged.

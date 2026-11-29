@@ -532,6 +532,11 @@ struct g4vk_device {
     */
    uint64_t lazy_reset[G4VK_LAZY_RESET_HANDLES / 64];
    simple_mtx_t lazy_reset_lock;
+   /* Held by g4vk_queue_submit across a submission's last execbuf and the
+    * presumed-offset update after it; the destruction of a BO waits for it
+    * (g4vk_bo_unref).
+    */
+   simple_mtx_t exec_lock;
 
    /* perf-frame4: adaptive fence wait (g4vk_queue.c "Adaptive wait").  Per
     * syncobj handle below G4VK_LAZY_RESET_HANDLES the CLOCK_MONOTONIC time
@@ -1741,9 +1746,11 @@ struct g4vk_cmd_buffer {
     */
    bool presubmit_reset;
    /* Held by g4vk_queue_submit from before the first execbuf of a
-    * one_time command buffer to the end of g4vk_cmd_buffer_submitted, and
-    * by every reset and the destruction: once the GPU has finished, another
-    * thread may reset the command buffer while vkQueueSubmit still runs.
+    * submission of this command buffer to the end of its work on it (the
+    * presumed-offset update after the last execbuf, and for a one_time one
+    * g4vk_cmd_buffer_submitted), and by every reset and the destruction:
+    * once the GPU has finished, another thread may reset or free the
+    * command buffer while the submission is still running on the CPU.
     */
    simple_mtx_t submit_lock;
    /* The recording state is as cmd_buffer_reset_state() left it: set by a

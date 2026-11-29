@@ -663,18 +663,26 @@ Not merged: `worktree-agent-a197801d0774eff34` (this round, locked).
 Removal, once the owner agrees: `git worktree remove <path>` per worktree,
 then `git branch -d <branch>` (`-d` refuses an unmerged branch).
 
-## 8. 1.0.1 release candidate (hw-release101, 2026-11-29)
+## 8. 1.0.1 release candidate (hw-release101, hw-fix101, 2026-11-29)
 
-Candidate: main c007cbf, build g4vk-765c0b944a30 (release library sha256
-c22f115716e1), run on the X200s with the method of section 6 (STATUS
-"Release candidate 1.0.1: full sweep (hw-release101)").
+First candidate: main c007cbf, build g4vk-765c0b944a30 (release library
+sha256 c22f115716e1), run on the X200s with the method of section 6
+(STATUS "Release candidate 1.0.1: full sweep (hw-release101)"). Second
+candidate: the first plus the fix of its Flake and two fixes of the same
+class found by the audit (5909170, 98ae177, 376d74c), build
+g4vk-86a48a034fbd (release library sha256 22fe0c7d1499, debugoptimized
+97d40298ffbd), the same method (STATUS "Release candidate 1.0.1, second
+build: the use-after-free fixed (hw-fix101)").
 
 | # | Item | State | Evidence, and what is open |
 |---|---|---|---|
-| 1 | First contact | done, verified | 42 of 42 g4bench images = 1.0; vkcube (3 present modes), vkmark 617, Quake3e 267.5 fps, mpv 0 dropped; no hang |
-| 2 | Full sweep, release build | **not clean** | 55 groups, 20172 s: Pass 171496, ExpectedFail 292, Warn 4, Flake 1, 0 lines in `failures.csv`, no hang; every case = hw-release except the Flake |
-| 3 | The Flake | **open, blocks 1.0.1** | `synchronization.timeline_semaphore.device_host.write_ssbo_compute_indirect_read_ubo_compute.buffer_16384`: SIGSEGV in `g4vk_queue_submit` (round 4's adaptive-wait stamp reads the signal `vk_sync` after the execbuf, when the application may already have destroyed it); about 1 % of runs on 1.0.1 (also with `nowaitspin` and with the round-3 switches), 0 of 1500 on 1.0. Fix described in STATUS; it needs a new build and a new sweep |
-| 4 | Soak | done, verified | 23 min, memory, GEM and fd counts flat, fps last = first; no hang |
-| 5 | Quake3e 640x480 | done, verified | 267.2 / 267.3 / 268.1 fps |
-| 6 | Shipped build on the X200s | 1.0 | `current` = g4vk-9b82019f6a01-release-core2 (b81aaf87da7e); the 1.0.1 builds stay installed |
-| 7 | Tag `v1.0.1` | not before item 3 | |
+| 1 | First contact | done, verified (both builds) | 42 of 42 g4bench images = 1.0; vkcube (3 present modes), vkmark 617, Quake3e 267.3-267.5 fps, mpv 0 dropped; no hang |
+| 2 | Full sweep, first build | not clean | 55 groups, 20172 s: Pass 171496, ExpectedFail 292, Warn 4, Flake 1, 0 lines in `failures.csv`, no hang; every case = hw-release except the Flake |
+| 3 | The Flake | fixed, verified | `synchronization.timeline_semaphore.device_host.write_ssbo_compute_indirect_read_ubo_compute.buffer_16384`: SIGSEGV in `g4vk_queue_submit` (round 4's adaptive-wait stamp read the signal `vk_sync` after the execbuf, when the application may already have destroyed it; about 1 % of runs on the first build). Second build: 3000 runs release, 1500 with both cores loaded, 1000 debugoptimized, 0 crashes; `synchronization.*` complete, `wsi.xlib.*`, `api.command_buffers.*`, `api.object_management.*` on debugoptimized: 0 unexpected, 0 Flake |
+| 4 | Audit of the same class | done | Every access after the last execbuf since 1.0.0 (table in STATUS): two more fixed (the deferred-reset release after a failure; the command buffers and BOs used by the bookkeeping after the last execbuf, a gap older than 1.0.0), the rest shown safe |
+| 5 | Full sweep, second build | **clean** | 55 groups, 20082 s: Pass 171497, ExpectedFail 292, Warn 4, Flake 0, 0 lines in `failures.csv`, no hang, no segfault; identical to hw-release (1.0.0) case for case; against the first build only the Flake -> Pass |
+| 6 | Small-frame timings, second build | done, verified | draws 10 same 0.147, draws 1000 one 0.214, bare clear 800x600 0.661, 256x256 0.129 ms (round 4: 0.147 / 0.214 / 0.659 / 0.129) |
+| 7 | Soak | done on the first build | 23 min, memory, GEM and fd counts flat, fps last = first; no hang. Second build: the fd run only (one Quake3e process with 15 timedemos, 267.4-270.1 fps, 27-28 fds; vkmark 180 s, 9 fds), as on the first |
+| 8 | Quake3e 640x480 | done, verified (both builds) | second build 267.1 / 266.7 / 267.6 fps |
+| 9 | Shipped build on the X200s | 1.0.1 candidate | `current` = g4vk-86a48a034fbd-release-core2 (22fe0c7d1499); the 1.0 and first-candidate builds stay installed |
+| 10 | Tag `v1.0.1` | no longer blocked | the owner's decision; nothing is pushed or tagged from here |
