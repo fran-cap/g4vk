@@ -1538,9 +1538,14 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       result = lazy_reset_materialize(&device->vk, submit->waits[i].sync);
    STACK_ARRAY(struct vk_sync *, signal_syncs, submit->signal_count);
    STACK_ARRAY(bool, signal_claimed, submit->signal_count);
+   /* The adaptive wait's table indices of the signal syncs, taken while
+    * the submission still owns them: see the stamp after the last execbuf.
+    */
+   STACK_ARRAY(uint32_t, signal_handles, submit->signal_count);
    for (uint32_t i = 0; i < submit->signal_count; i++) {
       signal_syncs[i] = submit->signals[i].sync;
       signal_claimed[i] = false;
+      signal_handles[i] = sig_handle(submit->signals[i].sync);
    }
    bool lazy_locked = false;
 
@@ -1658,10 +1663,26 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          break;
       submitted_any = true;
       if (e == exec_count - 1 && submit->signal_count > 0) {
-         /* For the adaptive wait: when the fences were attached. */
+         /* For the adaptive wait: when the fences were attached.  By
+          * handle, not through submit->signals[]: once this execbuf is in
+          * the kernel the fences may already have signalled, and another
+          * thread may have seen that and destroyed the fence or semaphore
+          * (DEFERRED submission runs on the submit thread or in another
+          * thread's vk_queue_flush, after vkQueueSubmit has returned), so
+          * the vk_syncs are not to be touched again.  A handle number
+          * freed meanwhile may already belong to a new syncobj
+          * (g4vk_syncobj_init clears its entry, which this store can then
+          * overwrite).  That costs only a wrong prediction, never a wrong
+          * result: every wait still gets its answer from SYNCOBJ_WAIT (a
+          * poll first, then the blocking wait), and a predicted-short wait
+          * sleeps and polls for at most wait_max_ns plus the margin
+          * before it blocks.
+          */
          const int64_t t = os_time_get_nano();
-         for (uint32_t i = 0; i < submit->signal_count; i++)
-            sig_set(device, submit->signals[i].sync, t);
+         for (uint32_t i = 0; i < submit->signal_count; i++) {
+            if (signal_handles[i] != 0)
+               p_atomic_set(&device->sig_submit_ns[signal_handles[i]], t);
+         }
       }
    }
 
@@ -1680,6 +1701,7 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    lazy_reset_release(device, submit->signal_count, signal_syncs,
                       signal_claimed, lazy_locked, result != VK_SUCCESS);
+   STACK_ARRAY_FINISH(signal_handles);
    STACK_ARRAY_FINISH(signal_claimed);
    STACK_ARRAY_FINISH(signal_syncs);
 
