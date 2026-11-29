@@ -828,16 +828,16 @@ lazy_reset_materialize(struct vk_device *vk, struct vk_sync *sync)
 
 /* Before a submission or transfer that signals @syncs (it replaces their
  * fences): takes the lock if any of them has a deferred reset, clears
- * those bits and notes them in @claimed[].  Returns whether the lock is
- * held.
+ * those bits and notes their handles in @claimed[] (0: none).  Returns
+ * whether the lock is held.
  */
 static bool
 lazy_reset_claim(struct g4vk_device *device, uint32_t count,
-                 struct vk_sync *const *syncs, bool *claimed)
+                 struct vk_sync *const *syncs, uint32_t *claimed)
 {
    bool locked = false;
    for (uint32_t i = 0; i < count; i++) {
-      claimed[i] = false;
+      claimed[i] = 0;
       const uint32_t h = lazy_handle(syncs[i]);
       if (!lazy_test(device, h))
          continue;
@@ -845,23 +845,31 @@ lazy_reset_claim(struct g4vk_device *device, uint32_t count,
          simple_mtx_lock(&device->lazy_reset_lock);
          locked = true;
       }
-      claimed[i] = lazy_clear(device, h);
+      if (lazy_clear(device, h))
+         claimed[i] = h;
    }
    return locked;
 }
 
 /* After the signal operations of lazy_reset_claim are in the kernel (or
- * failed: then the deferred resets are put back).
+ * failed: then the deferred resets are put back).  By handle: the syncs
+ * are not touched, because once a signal is in the kernel another thread
+ * may see it and destroy the sync.  The bits are put back only after a
+ * failure, when no fence was attached, so the syncs cannot signal and the
+ * application cannot destroy them, unless the device is lost (the
+ * execbuf's failure path marks it so before this runs).  A bit put back on
+ * a handle that a new syncobj has taken meanwhile is then never seen: on
+ * a lost device the runtime answers every fence and semaphore wait and
+ * status query with VK_ERROR_DEVICE_LOST before it reaches the sync.
  */
 static void
 lazy_reset_release(struct g4vk_device *device, uint32_t count,
-                   struct vk_sync *const *syncs, const bool *claimed,
-                   bool locked, bool failed)
+                   const uint32_t *claimed, bool locked, bool failed)
 {
    if (failed) {
       for (uint32_t i = 0; i < count; i++) {
-         if (claimed[i])
-            lazy_set(device, lazy_handle(syncs[i]));
+         if (claimed[i] != 0)
+            lazy_set(device, claimed[i]);
       }
    }
    if (locked)
@@ -1203,11 +1211,11 @@ g4vk_syncobj_signal(struct vk_device *vk, struct vk_sync *sync,
                     uint64_t value)
 {
    struct g4vk_device *device = to_g4vk_device(vk);
-   bool claimed;
+   uint32_t claimed;
    sig_set(device, sync, 0);
    const bool locked = lazy_reset_claim(device, 1, &sync, &claimed);
    VkResult result = sync_pdevice(vk)->syncobj_base.signal(vk, sync, value);
-   lazy_reset_release(device, 1, &sync, &claimed, locked,
+   lazy_reset_release(device, 1, &claimed, locked,
                       result != VK_SUCCESS);
    return result;
 }
@@ -1220,7 +1228,7 @@ g4vk_syncobj_signal_many(struct vk_device *vk, uint32_t count,
    if (count == 0)
       return VK_SUCCESS;
    STACK_ARRAY(struct vk_sync *, syncs, count);
-   STACK_ARRAY(bool, claimed, count);
+   STACK_ARRAY(uint32_t, claimed, count);
    for (uint32_t i = 0; i < count; i++) {
       syncs[i] = signals[i].sync;
       sig_set(device, syncs[i], 0);
@@ -1228,7 +1236,7 @@ g4vk_syncobj_signal_many(struct vk_device *vk, uint32_t count,
    const bool locked = lazy_reset_claim(device, count, syncs, claimed);
    VkResult result =
       sync_pdevice(vk)->syncobj_base.signal_many(vk, count, signals);
-   lazy_reset_release(device, count, syncs, claimed, locked,
+   lazy_reset_release(device, count, claimed, locked,
                       result != VK_SUCCESS);
    STACK_ARRAY_FINISH(claimed);
    STACK_ARRAY_FINISH(syncs);
@@ -1321,12 +1329,12 @@ g4vk_syncobj_import_sync_file(struct vk_device *vk, struct vk_sync *sync,
                               int sync_file)
 {
    struct g4vk_device *device = to_g4vk_device(vk);
-   bool claimed;
+   uint32_t claimed;
    sig_set(device, sync, 0);
    const bool locked = lazy_reset_claim(device, 1, &sync, &claimed);
    VkResult result =
       sync_pdevice(vk)->syncobj_base.import_sync_file(vk, sync, sync_file);
-   lazy_reset_release(device, 1, &sync, &claimed, locked,
+   lazy_reset_release(device, 1, &claimed, locked,
                       result != VK_SUCCESS);
    return result;
 }
@@ -1394,7 +1402,7 @@ g4vk_copy_sync_payloads(struct vk_device *vk_device, uint32_t wait_count,
    struct g4vk_device *device = to_g4vk_device(vk_device);
    STACK_ARRAY(struct vk_sync_wait, real, wait_count);
    STACK_ARRAY(struct vk_sync *, dsts, signal_count);
-   STACK_ARRAY(bool, claimed, signal_count);
+   STACK_ARRAY(uint32_t, claimed, signal_count);
    VkResult result = VK_SUCCESS;
    uint32_t n = 0;
    for (uint32_t i = 0; i < wait_count && result == VK_SUCCESS; i++) {
@@ -1408,7 +1416,7 @@ g4vk_copy_sync_payloads(struct vk_device *vk_device, uint32_t wait_count,
 
    bool locked = false;
    for (uint32_t i = 0; i < signal_count; i++)
-      claimed[i] = false;
+      claimed[i] = 0;
    if (result == VK_SUCCESS)
       locked = lazy_reset_claim(device, signal_count, dsts, claimed);
 
@@ -1417,12 +1425,14 @@ g4vk_copy_sync_payloads(struct vk_device *vk_device, uint32_t wait_count,
    } else if (n == 1 && vk_device->sync->timeline_wait != NULL) {
       struct vk_drm_syncobj *src = vk_sync_as_drm_syncobj(real[0].sync);
       assert(src != NULL && real[0].wait_value == 0);
+      const int64_t src_t = sig_get(device, real[0].sync);
       for (uint32_t i = 0; i < signal_count; i++) {
          struct vk_drm_syncobj *dst = vk_sync_as_drm_syncobj(signals[i].sync);
          assert(dst != NULL && signals[i].signal_value == 0);
          if (dst == src)
             continue;
-         sig_set(device, signals[i].sync, sig_get(device, real[0].sync));
+         /* Before the transfer: once it is made, dst may signal. */
+         sig_set(device, signals[i].sync, src_t);
          if (vk_device->sync->transfer(vk_device->sync, dst->syncobj, 0,
                                        src->syncobj, 0, 0)) {
             result = vk_errorf(vk_device, VK_ERROR_UNKNOWN,
@@ -1436,7 +1446,7 @@ g4vk_copy_sync_payloads(struct vk_device *vk_device, uint32_t wait_count,
       result = vk_drm_syncobj_copy_payloads(vk_device, n, real,
                                             signal_count, signals);
    }
-   lazy_reset_release(device, signal_count, dsts, claimed, locked,
+   lazy_reset_release(device, signal_count, claimed, locked,
                       result != VK_SUCCESS);
    STACK_ARRAY_FINISH(claimed);
    STACK_ARRAY_FINISH(dsts);
@@ -1537,14 +1547,14 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    for (uint32_t i = 0; i < submit->wait_count && result == VK_SUCCESS; i++)
       result = lazy_reset_materialize(&device->vk, submit->waits[i].sync);
    STACK_ARRAY(struct vk_sync *, signal_syncs, submit->signal_count);
-   STACK_ARRAY(bool, signal_claimed, submit->signal_count);
+   STACK_ARRAY(uint32_t, signal_claimed, submit->signal_count);
    /* The adaptive wait's table indices of the signal syncs, taken while
     * the submission still owns them: see the stamp after the last execbuf.
     */
    STACK_ARRAY(uint32_t, signal_handles, submit->signal_count);
    for (uint32_t i = 0; i < submit->signal_count; i++) {
       signal_syncs[i] = submit->signals[i].sync;
-      signal_claimed[i] = false;
+      signal_claimed[i] = 0;
       signal_handles[i] = sig_handle(submit->signals[i].sync);
    }
    bool lazy_locked = false;
@@ -1699,8 +1709,8 @@ g4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                  "partial execution: %d", result);
    }
 
-   lazy_reset_release(device, submit->signal_count, signal_syncs,
-                      signal_claimed, lazy_locked, result != VK_SUCCESS);
+   lazy_reset_release(device, submit->signal_count, signal_claimed,
+                      lazy_locked, result != VK_SUCCESS);
    STACK_ARRAY_FINISH(signal_handles);
    STACK_ARRAY_FINISH(signal_claimed);
    STACK_ARRAY_FINISH(signal_syncs);
