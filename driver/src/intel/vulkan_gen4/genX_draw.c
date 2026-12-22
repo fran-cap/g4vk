@@ -2606,10 +2606,15 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
       g4vk_stat_cmd(cmd, get_programs, 1);
       if (!genX(draw_get_programs)(cmd, ds, &p))
          return;
-      if (!programs_equal(&p, &c->p)) {
+      if (!programs_equal(&p, &c->p))
          g |= G_PROG_READERS;
-         c->p = p;
-      }
+      /* Also when equal: the context outlives the recording, and the
+       * variants of a shader destroyed since may have left their addresses
+       * to new ones, whose prog_data is elsewhere.  (Within a recording the
+       * variants live, so equal addresses are equal programs; a recording's
+       * first draw runs every group.)
+       */
+      c->p = p;
       /* The layout of the last draw of this context is the hysteresis's
        * @prev (an internal draw's context starts zeroed: none).
        */
