@@ -49,6 +49,7 @@
 #include "util/hash_table.h"
 #include "util/os_time.h"
 #include "util/ralloc.h"
+#include "util/u_queue.h"
 #include "vk_nir.h"
 #include "vk_pipeline.h"
 #include "vk_util.h"
@@ -151,6 +152,7 @@ static bool
 variant_cache_init(struct g4vk_variant_cache *cache)
 {
    simple_mtx_init(&cache->lock, mtx_plain);
+   list_inithead(&cache->pending);
    cache->mem_ctx = ralloc_context(NULL);
    cache->table = cache->mem_ctx == NULL ? NULL :
       _mesa_hash_table_create(cache->mem_ctx, variant_key_hash,
@@ -244,12 +246,24 @@ kernel_heap_finish(struct g4vk_device *device)
    simple_mtx_destroy(&device->kernel_heap.lock);
 }
 
+/* Releases @v and its references; not one that is in a cache's table. */
+static void
+variant_free(struct g4vk_device *device, struct g4vk_variant *v)
+{
+   if (v->scratch_bo != NULL)
+      g4vk_bo_unref(device, v->scratch_bo);
+   if (v->bo != NULL)
+      g4vk_bo_unref(device, v->bo);
+   ralloc_free(v);
+}
+
 static void
 variant_cache_finish(struct g4vk_device *device,
                      struct g4vk_variant_cache *cache)
 {
    if (cache->mem_ctx == NULL)
       return;
+   assert(list_is_empty(&cache->pending));
 
    hash_table_foreach(cache->table, entry) {
       struct g4vk_variant *v = entry->data;
@@ -521,7 +535,7 @@ set_ubo_ranges(struct elk_stage_prog_data *pd, const struct g4vk_shader *shader,
 }
 
 /* @flatten: the control-flow flattening level for VS/FS (0: none;
- * g4vk_nir_flatten.c), raised by variant_get while the generated code does
+ * g4vk_nir_flatten.c), raised by variant_build while the generated code does
  * not fit the mask stacks.
  */
 /* g4vk_nir_lower_tex_emu() flags from G4VK_DEBUG (wrap() and the cube-array
@@ -724,7 +738,7 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
  * results without a hang (hand kernel hw-k-iff17).  Scans the generated
  * Gen4 code for the deepest nesting; NULL if it fits, else a description.
  * A variant that does not fit is compiled again with flattened control
- * flow (variant_get, g4vk_nir_flatten.c).
+ * flow (variant_build, g4vk_nir_flatten.c).
  * elk compacts G4X code: an instruction with CmptCtrl (bit 29) set is 8
  * bytes, else 16; the hardware opcode is bits 6:0 in both forms.
  */
@@ -922,25 +936,106 @@ out:
    return bad;
 }
 
+/* A variant for @key (@key_bytes, variant_key_hash()) with a copy of
+ * @program in the kernel heap, @prog_data and its params; for VS and FS that
+ * spill a scratch BO.  It has no ralloc parent and is in no cache yet
+ * (variant_publish).  Needs no lock.  NULL on failure, nothing left behind.
+ */
 static struct g4vk_variant *
-variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
-            const struct variant_job *job)
+variant_new(struct g4vk_device *device, enum variant_kind kind,
+            const uint32_t *key, uint32_t key_bytes,
+            const void *program, uint32_t program_size,
+            const void *prog_data, size_t prog_data_size)
 {
-   const uint32_t key_bytes = 2 * sizeof(uint32_t) + job->key_size;
-   uint32_t *key = alloca(key_bytes);
-   key[0] = sizeof(uint32_t) + job->key_size;
-   key[1] = job->kind;
-   memcpy(key + 2, job->key, job->key_size);
+   struct g4vk_variant *v = rzalloc(NULL, struct g4vk_variant);
+   if (v == NULL)
+      return NULL;
+   v->program_size = program_size;
+   v->prog_data = ralloc_memdup(v, prog_data, prog_data_size);
+   v->key = ralloc_memdup(v, key, key_bytes);
+   if (v->prog_data == NULL || v->key == NULL)
+      goto fail;
 
-   simple_mtx_lock(&cache->lock);
+   if (kind == VARIANT_VS || kind == VARIANT_FS) {
+      /* Keep the final parameter list (genX_draw.c fills CURBE from it);
+       * no pointer into the caller's memory survives.
+       */
+      struct elk_stage_prog_data *spd = v->prog_data;
+      v->param = ralloc_array(v, uint32_t, MAX2(spd->nr_params, 1));
+      if (v->param == NULL)
+         goto fail;
+      if (spd->nr_params > 0)
+         memcpy(v->param, spd->param, spd->nr_params * sizeof(uint32_t));
+      spd->param = v->param;
+      spd->relocs = NULL;
+      for (uint32_t i = 0; i < 4; i++)
+         v->ubo_push_count += spd->ubo_ranges[i].length > 0;
 
-   g4vk_stat_dev(device, variant_lookups, 1);
-   struct hash_entry *entry = _mesa_hash_table_search(cache->table, key);
-   if (entry != NULL) {
-      simple_mtx_unlock(&cache->lock);
-      return entry->data;
+      if (spd->total_scratch > 0) {
+         /* PerThreadScratchSpace is log2(bytes) - 10 (1 KiB .. 2 MiB); the
+          * buffer covers every thread the unit may run (crocus).
+          */
+         const struct intel_device_info *devinfo = &device->physical->info;
+         const uint32_t per_thread =
+            MAX2(util_next_power_of_two(spd->total_scratch), 1024);
+         const uint32_t threads = kind == VARIANT_VS ?
+            devinfo->max_vs_threads : devinfo->max_wm_threads;
+         if (per_thread > 2u << 20 ||
+             g4vk_bo_create(device, align((uint64_t)per_thread * threads,
+                                          4096),
+                            &v->scratch_bo) != VK_SUCCESS) {
+            mesa_loge("g4vk: cannot allocate %u bytes of scratch per thread",
+                      per_thread);
+            v->scratch_bo = NULL;
+            goto fail;
+         }
+         v->scratch_per_thread = per_thread;
+      }
    }
 
+   /* Last: heap space is never given back.  Some padding after the kernel:
+    * the EU prefetches instructions.
+    */
+   if (kernel_alloc(device, program_size + 256, &v->bo, &v->offset) !=
+       VK_SUCCESS) {
+      v->bo = NULL;
+      goto fail;
+   }
+   memcpy((char *)v->bo->map + v->offset, program, program_size);
+   memset((char *)v->bo->map + v->offset + program_size, 0, 256);
+   return v;
+
+fail:
+   variant_free(device, v);
+   return NULL;
+}
+
+/* Puts @v into @cache, whose lock is held and which has no variant for the
+ * key.  The locked instruction that took or releases the lock also drains
+ * this thread's write-combining buffers, so another thread that finds the
+ * variant can submit it.
+ */
+static bool
+variant_publish(struct g4vk_variant_cache *cache, struct g4vk_variant *v)
+{
+   simple_mtx_assert_locked(&cache->lock);
+   if (_mesa_hash_table_insert(cache->table, v->key, v) == NULL)
+      return false;
+   ralloc_steal(cache->mem_ctx, v);
+   return true;
+}
+
+/* Compiles @job, with the checks of the generated code and the flattening
+ * retries, into a variant outside any cache; NULL on failure (logged).
+ * Runs without a lock, possibly next to other compiles of the same shader:
+ * the shader's NIR is only cloned, everything else is in a ralloc context
+ * of this call, elk_compiler is constant after its creation, and the kernel
+ * heap has a lock of its own.
+ */
+static struct g4vk_variant *
+variant_build(struct g4vk_device *device, const struct variant_job *job,
+              const uint32_t *key, uint32_t key_bytes)
+{
    struct g4vk_variant *v = NULL;
    void *mem_ctx = ralloc_context(NULL);
    void *prog_data = NULL;
@@ -1030,87 +1125,103 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
       ralloc_free(attempt_ctx);
    }
 
-   struct g4vk_bo *bo;
-   uint32_t kernel_offset;
-   /* Some padding after the kernel: the EU prefetches instructions. */
-   if (kernel_alloc(device, program_size + 256, &bo, &kernel_offset) !=
-       VK_SUCCESS)
-      goto out;
-   memcpy((char *)bo->map + kernel_offset, program, program_size);
-   memset((char *)bo->map + kernel_offset + program_size, 0, 256);
-
-   v = rzalloc(cache->mem_ctx, struct g4vk_variant);
-   if (v == NULL) {
-      g4vk_bo_unref(device, bo);
-      goto out;
-   }
-   v->bo = bo;
-   v->offset = kernel_offset;
-   v->program_size = program_size;
-
-   if (shader) {
-      const struct elk_stage_prog_data *spd = prog_data;
-      if (spd->total_scratch > 0) {
-         /* PerThreadScratchSpace is log2(bytes) - 10 (1 KiB .. 2 MiB); the
-          * buffer covers every thread the unit may run (crocus).
-          */
-         const struct intel_device_info *devinfo = &device->physical->info;
-         const uint32_t per_thread =
-            MAX2(util_next_power_of_two(spd->total_scratch), 1024);
-         const uint32_t threads = job->kind == VARIANT_VS ?
-            devinfo->max_vs_threads : devinfo->max_wm_threads;
-         if (per_thread > 2u << 20 ||
-             g4vk_bo_create(device, align((uint64_t)per_thread * threads,
-                                          4096),
-                            &v->scratch_bo) != VK_SUCCESS) {
-            mesa_loge("g4vk: cannot allocate %u bytes of scratch per thread",
-                      per_thread);
-            g4vk_bo_unref(device, bo);
-            ralloc_free(v);
-            v = NULL;
-            goto out;
-         }
-         v->scratch_per_thread = per_thread;
-      }
-   }
-   v->prog_data = ralloc_memdup(v, prog_data, prog_data_size);
-   v->key = ralloc_memdup(v, key, key_bytes);
-   if (v->prog_data == NULL || v->key == NULL ||
-       _mesa_hash_table_insert(cache->table, v->key, v) == NULL) {
-      if (v->scratch_bo != NULL)
-         g4vk_bo_unref(device, v->scratch_bo);
-      g4vk_bo_unref(device, bo);
-      ralloc_free(v);
-      v = NULL;
-      goto out;
-   }
-
-   if (job->kind == VARIANT_VS || job->kind == VARIANT_FS) {
-      /* Keep the final parameter list (genX_draw.c fills CURBE from it);
-       * no pointer into the freed compile context survives.
-       */
-      struct elk_stage_prog_data *spd = v->prog_data;
-      v->param = ralloc_array(v, uint32_t, MAX2(spd->nr_params, 1));
-      if (v->param == NULL) {
-         _mesa_hash_table_remove_key(cache->table, v->key);
-         if (v->scratch_bo != NULL)
-            g4vk_bo_unref(device, v->scratch_bo);
-         g4vk_bo_unref(device, bo);
-         ralloc_free(v);
-         v = NULL;
-         goto out;
-      }
-      if (spd->nr_params > 0)
-         memcpy(v->param, spd->param, spd->nr_params * sizeof(uint32_t));
-      spd->param = v->param;
-      spd->relocs = NULL;
-      for (uint32_t i = 0; i < 4; i++)
-         v->ubo_push_count += spd->ubo_ranges[i].length > 0;
-   }
+   v = variant_new(device, job->kind, key, key_bytes, program, program_size,
+                   prog_data, prog_data_size);
 
 out:
    ralloc_free(mem_ctx);
+   return v;
+}
+
+/* A compile in progress, in g4vk_variant_cache::pending from the miss until
+ * the variant is in the table (or the compile failed).  Held by the
+ * compiling thread and by every thread waiting for it.
+ */
+struct variant_pending {
+   struct list_head link;           /* cache lock */
+   uint32_t refs;                   /* atomic; raised under the cache lock */
+   struct util_queue_fence done;
+   struct g4vk_variant *result;     /* written before @done is signalled */
+   uint32_t key[];
+};
+
+static void
+variant_pending_unref(struct variant_pending *p)
+{
+   if (p_atomic_dec_zero(&p->refs)) {
+      util_queue_fence_destroy(&p->done);
+      free(p);
+   }
+}
+
+/* The variant of @job from @cache, compiled if it is not there.  The cache
+ * lock is not held during the compile: ff_kernels is shared by the whole
+ * device, and a compile takes milliseconds.  A thread that wants a key
+ * another thread is compiling waits for that compile instead of repeating it:
+ * on the two cores of the target a second compile would finish later than the
+ * first, and kernel heap space is never given back.  Lookups and compiles
+ * of other keys go on meanwhile.  A compile that fails returns NULL to every
+ * waiter and leaves no entry (the next lookup tries again).
+ */
+static struct g4vk_variant *
+variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
+            const struct variant_job *job)
+{
+   const uint32_t key_bytes = 2 * sizeof(uint32_t) + job->key_size;
+   uint32_t *key = alloca(key_bytes);
+   key[0] = sizeof(uint32_t) + job->key_size;
+   key[1] = job->kind;
+   memcpy(key + 2, job->key, job->key_size);
+
+   g4vk_stat_dev(device, variant_lookups, 1);
+   simple_mtx_lock(&cache->lock);
+   struct hash_entry *entry = _mesa_hash_table_search(cache->table, key);
+   if (entry != NULL) {
+      struct g4vk_variant *hit = entry->data;
+      simple_mtx_unlock(&cache->lock);
+      return hit;
+   }
+
+   list_for_each_entry(struct variant_pending, p, &cache->pending, link) {
+      if (!variant_key_equal(p->key, key))
+         continue;
+      p_atomic_inc(&p->refs);
+      simple_mtx_unlock(&cache->lock);
+      g4vk_stat_dev(device, variant_waits, 1);
+      util_queue_fence_wait(&p->done);
+      struct g4vk_variant *result = p->result;
+      variant_pending_unref(p);
+      return result;
+   }
+
+   struct variant_pending *pending = calloc(1, sizeof(*pending) + key_bytes);
+   if (pending == NULL) {
+      simple_mtx_unlock(&cache->lock);
+      mesa_loge("g4vk: out of memory for a shader variant");
+      return NULL;
+   }
+   pending->refs = 1;
+   util_queue_fence_init(&pending->done);
+   util_queue_fence_reset(&pending->done);
+   memcpy(pending->key, key, key_bytes);
+   list_addtail(&pending->link, &cache->pending);
    simple_mtx_unlock(&cache->lock);
+
+   struct g4vk_variant *v = variant_build(device, job, key, key_bytes);
+
+   simple_mtx_lock(&cache->lock);
+   const bool published = v != NULL && variant_publish(cache, v);
+   /* From here on a lookup finds the table entry, or starts over. */
+   list_del(&pending->link);
+   simple_mtx_unlock(&cache->lock);
+   if (v != NULL && !published) {
+      variant_free(device, v);
+      v = NULL;
+   }
+
+   pending->result = v;
+   util_queue_fence_signal(&pending->done);
+   variant_pending_unref(pending);
    return v;
 }
 

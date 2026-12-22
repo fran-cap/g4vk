@@ -8,7 +8,7 @@
  * pushes two) per thread; deeper nesting needs a mask-stack overflow
  * system routine, which g4vk does not have.  Measured on the X200s: IF
  * depth 17 gives wrong results exactly as g4sim predicts, 36 nested loops
- * hang the GPU.  The variant compiler (g4vk_shader.c variant_get) measures
+ * hang the GPU.  The variant compiler (g4vk_shader.c variant_build) measures
  * the nesting on the generated EU code and, while it does not fit, compiles
  * the variant again with a higher flattening level:
  *

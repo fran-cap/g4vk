@@ -210,6 +210,8 @@
  *                       them submitted before since their recording
  *   variant_lookups     VS/FS/CLIP/SF variant hash lookups
  *   variant_compiles, compile_ns
+ *   variant_waits       lookups that waited for another thread's compile of
+ *                       the same key (g4vk_shader.c variant_get)
  *   gem_creates, gem_create_bytes, mmaps
  *   bo_cache_hits, bo_cache_misses   g4vk_bo_cache_get calls served from
  *                       the device's BO cache, and those that created a BO
@@ -260,7 +262,8 @@
  */
 #define G4VK_DEV_STATS(X)                                                   \
    X(cmd_submits) X(cmd_resubmits)                                          \
-   X(variant_lookups) X(variant_compiles) X(compile_ns) X(cf_flattened)     \
+   X(variant_lookups) X(variant_compiles) X(compile_ns) X(variant_waits)    \
+   X(cf_flattened)                                                          \
    X(gem_creates) X(gem_create_bytes) X(mmaps)                              \
    X(bo_cache_hits) X(bo_cache_misses) X(bo_cached_bytes)                   \
    X(cmd_bo_kept_hits)                                                      \
@@ -363,7 +366,7 @@ extern uint64_t g4vk_debug;
 #define G4VK_DEBUG_CHECKREPACK  (1ull << 34)
 /* A VS/FS variant that did not fit the mask stacks: one warning-level line
  * with its nesting before and after and the flattening level that fitted
- * (g4vk_shader.c variant_get).
+ * (g4vk_shader.c variant_build).
  */
 #define G4VK_DEBUG_CFNOTE       (1ull << 35)
 /* Experiment (can hang the X200s): accept VS/FS kernels whose jumps the

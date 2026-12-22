@@ -410,9 +410,10 @@ const char *g4vk_nir_lower_ms_tex(nir_tex_instr *tex, bool *removed);
 bool g4vk_nir_lower_fs_msaa(nir_shader *nir, const struct g4vk_fs_key *key);
 
 struct g4vk_variant_cache {
-   simple_mtx_t lock;
+   simple_mtx_t lock;           /* not held during a compile */
    void *mem_ctx;
    struct hash_table *table;    /* key -> struct g4vk_variant */
+   struct list_head pending;    /* compiles in progress (variant_get) */
 };
 
 struct g4vk_shader {
