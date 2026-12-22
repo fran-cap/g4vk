@@ -561,33 +561,21 @@ g4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       gfx45_cmd_buffer_clear(cmd, &clear, 1, &r->area);
 }
 
-VKAPI_ATTR void VKAPI_CALL
-g4vk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
-                         const VkRenderingEndInfoKHR *pRenderingEndInfo)
+/* The colour resolves at the end of the current rendering: draws that leave
+ * it as it is (genX_draw.c meta_begin).  No aux surfaces; later reads are
+ * ordered by barriers (MI_FLUSH).
+ */
+static void
+resolve_attachments(struct g4vk_cmd_buffer *cmd)
 {
-   VK_FROM_HANDLE(g4vk_cmd_buffer, cmd, commandBuffer);
-
-   /* Depth layers that computed-depth draws rendered through a layer-0
-    * temporary: copied back, also when the pass suspends (a resumed part
-    * redirects again at its first such draw).
-    */
-   if (cmd->state.rendering.active && cmd->state.rendering.ds_redirect_count)
-      gfx45_cmd_buffer_ds_redirect_end(cmd);
-
-   /* Colour resolves (draws), unless the pass is suspended; no aux
-    * surfaces.  Later reads are ordered by barriers (MI_FLUSH).
-    */
-   const struct g4vk_rendering r = cmd->state.rendering;
-   rendering_end(cmd);
-   if (r.suspending || !r.active)
-      return;
+   const struct g4vk_rendering *r = &cmd->state.rendering;
    /* Every view of the view mask, or every layer (up to 256: a 32-bit
     * layer mask would wrap).
     */
-   const uint32_t layer_end = r.view_mask ? util_last_bit(r.view_mask) :
-                              MAX2(r.layer_count, 1);
-   for (uint32_t i = 0; i < r.color_count; i++) {
-      const struct g4vk_attachment *a = &r.color[i];
+   const uint32_t layer_end = r->view_mask ? util_last_bit(r->view_mask) :
+                              MAX2(r->layer_count, 1);
+   for (uint32_t i = 0; i < r->color_count; i++) {
+      const struct g4vk_attachment *a = &r->color[i];
       if (a->image == NULL || a->resolve_image == NULL)
          continue;
       if (a->image->vk.samples == VK_SAMPLE_COUNT_1_BIT) {
@@ -596,18 +584,38 @@ g4vk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
          return;
       }
       for (uint32_t l = 0; l < layer_end; l++) {
-         if (r.view_mask && !(r.view_mask & BITFIELD_BIT(l)))
+         if (r->view_mask && !(r->view_mask & BITFIELD_BIT(l)))
             continue;
          gfx45_cmd_buffer_resolve(cmd, a->image, a->format, a->layer + l,
-                                  r.area.offset, a->resolve_image,
+                                  r->area.offset, a->resolve_image,
                                   a->resolve_format, a->resolve_level,
-                                  a->resolve_layer + l, r.area,
+                                  a->resolve_layer + l, r->area,
                                   a->resolve_mode ==
                                   VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
          if (vk_command_buffer_has_error(&cmd->vk))
             return;
       }
    }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+g4vk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
+                         const VkRenderingEndInfoKHR *pRenderingEndInfo)
+{
+   VK_FROM_HANDLE(g4vk_cmd_buffer, cmd, commandBuffer);
+   const struct g4vk_rendering *r = &cmd->state.rendering;
+
+   if (r->active) {
+      /* Depth layers that computed-depth draws rendered through a layer-0
+       * temporary: copied back, also when the pass suspends (a resumed part
+       * redirects again at its first such draw).
+       */
+      if (r->ds_redirect_count)
+         gfx45_cmd_buffer_ds_redirect_end(cmd);
+      if (!r->suspending)
+         resolve_attachments(cmd);
+   }
+   rendering_end(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL
