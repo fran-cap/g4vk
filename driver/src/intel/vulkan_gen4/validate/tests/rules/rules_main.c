@@ -201,6 +201,55 @@ u16_fallback_tests(const struct g4val_spec *spec)
    return fail;
 }
 
+/* S-10 and B-06: views of one image that share no level or no layer are
+ * clean.  WARN counts too (S-10 is one), which run() lets pass.  Returns the
+ * number of failed expectations.
+ */
+static unsigned
+subresource_tests(const struct g4val_spec *spec)
+{
+   static const struct rule_test clean[] = {
+      { "s10_mip_step", NULL, g4t_mutate_s10_mip_step, NULL },
+      { "s10_layer_step", NULL, g4t_mutate_s10_layer_step, NULL },
+      { "b06_mip_step", NULL, g4t_mutate_b06_mip_step, NULL },
+   };
+   unsigned fail = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(clean); i++) {
+      if (run(spec, &clean[i]) != 0) {
+         fail++;
+         continue;
+      }
+      void *ctx = ralloc_context(NULL);
+      struct g4t_mutation m;
+      memset(&m, 0, sizeof(m));
+      m.mem_ctx = ctx;
+      m.spec = spec;
+      g4t_golden_opts_default(&m.opts);
+      m.cap = g4t_build_golden(ctx, &m.opts, &m.info);
+      clean[i].mutate(&m);
+      g4t_sync_relocs(m.cap);
+      struct g4val_options opts;
+      g4val_options_init(&opts);
+      opts.pci_id = m.cap->pci_id;
+      opts.flags = G4VAL_OPT_QUIET;
+      char err[256] = "";
+      struct g4val *v = g4val_create(&opts, err, sizeof(err));
+      struct g4val_exec_result res;
+      if (v == NULL || g4val_check_execbuf(v, m.cap, &res) != G4VAL_OK) {
+         fprintf(stderr, "%s: not checked\n", clean[i].name);
+         fail++;
+      } else if (g4val_finding_count(v) != 0) {
+         fprintf(stderr, "%s: findings\n", clean[i].name);
+         g4val_report_text(v, stderr);
+         fail++;
+      }
+      if (v != NULL)
+         g4val_destroy(v);
+      ralloc_free(ctx);
+   }
+   return fail;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -241,6 +290,9 @@ main(int argc, char **argv)
       const unsigned uf = u16_fallback_tests(spec);
       printf("%-40s %s\n", "U-16 direct HANG, fallback clean", uf == 0 ? "pass" : "FAIL");
       failed += uf;
+      const unsigned sf = subresource_tests(spec);
+      printf("%-40s %s\n", "S-10, B-06 other level or layer clean", sf == 0 ? "pass" : "FAIL");
+      failed += sf;
    }
    printf("%u passed, %u stub, %u failed\n", passed, stubs, failed);
    g4val_spec_destroy(spec);

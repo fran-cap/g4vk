@@ -99,7 +99,7 @@ struct p4_format {
    bool unorm;              /* every channel UNORM, not sRGB */
    bool unorm_or_float;     /* every channel UNORM (sRGB too) or FLOAT */
    uint32_t bpb;            /* bits per block */
-   uint32_t bw;             /* block width */
+   uint32_t bw, bh;         /* block width and height */
    const char *name;
 };
 void p4_format(uint32_t format, struct p4_format *out);
@@ -119,7 +119,7 @@ uint32_t p4_format_cpp(uint32_t format);
  * so surfaces that share no row of a tile share no 64-byte line either.
  * valid: SURFTYPE_2D, X-tiled, one level (MIP Count / LOD 0) and one
  * element, an element size of 1 to 16 bytes, a tile-aligned base and a
- * pitch of whole tiles; everything else is compared by byte range.
+ * pitch of whole tiles.
  */
 struct p4_xtile_rows {
    bool valid;
@@ -128,12 +128,48 @@ struct p4_xtile_rows {
    uint32_t c0, c1;         /* tile columns from the base tile, inclusive */
    uint32_t y0, y1;         /* pixel rows from the base tile, [y0, y1) */
 };
-void p4_xtile_rows(const struct g4val_ctx *ctx,
-                   const struct g4val_surface_use *su,
-                   struct p4_xtile_rows *out);
 
-/* True when both are valid, of one pitch, and share no row of any tile. */
-bool p4_xtile_rows_apart(const struct p4_xtile_rows *a,
-                         const struct p4_xtile_rows *b);
+/* The levels and layers a surface selects through LOD and Minimum Array
+ * Element (S-10, B-06), with what the place of a level and layer in memory
+ * is computed from: base, element, LOD-0 size, pitch and tiling.  Two
+ * surfaces that agree in all of those are views of one mip and array layout,
+ * so views without a common level, or without a common layer, share no
+ * texel, although both start at the same base.  They may share a cache line
+ * (levels beside each other in one layer), which is harmless: a stale line
+ * is wrong only in the bytes that were written, and a surface that samples
+ * those shares a level and layer with the writer.
+ * valid: SURFTYPE_2D, no X/Y Offset, a format isl knows.
+ */
+struct p4_subresources {
+   bool valid;
+   uint64_t base;
+   uint32_t bpb, bw, bh;    /* of an element (a block) */
+   uint32_t width, height, pitch;
+   bool tiled, ymajor;
+   uint32_t level0, levels, layer0, layers;
+};
+
+/* What a surface covers: a surface that neither description fits is known
+ * by its byte range only.
+ */
+struct p4_coverage {
+   struct p4_xtile_rows rows;
+   struct p4_subresources sub;
+};
+
+/* @rt: the surface is a render target of its draw (MIP Count / LOD is its
+ * level, Render Target View Extent its layers), else it is sampled (Surface
+ * Min LOD and the levels after it, Depth layers).
+ */
+void p4_coverage(const struct g4val_ctx *ctx,
+                 const struct g4val_surface_use *su, bool rt,
+                 struct p4_coverage *out);
+
+/* True when the two surfaces of one object, whose byte ranges overlap, are
+ * known to share no texel: no row of a tile (one pitch), or no level or no
+ * layer of one layout.
+ */
+bool p4_coverage_apart(const struct p4_coverage *a,
+                       const struct p4_coverage *b);
 
 #endif /* G4VAL_RULES_P4_H */

@@ -11,6 +11,10 @@
 
 deqp smoke      dEQP-VK\.api\.smoke\..*
 deqp copy       dEQP-VK\.api\.copy_and_blit\.core\..*                 40
+# Mip generation level by level with several layers per blit: each draw
+# samples one level and renders to the next of the same image (B-06, S-10
+# by level and layer).
+deqp mipgen     dEQP-VK\.api\.copy_and_blit\.core\.blit_image\.all_formats\.generate_mipmaps\.from_previous_level\.(layercount_6|(layer|mip)barriercount_\d)\..*   8
 deqp clear      dEQP-VK\.api\.image_clearing\.core\..*                8
 deqp bufview    dEQP-VK\.api\.buffer_view\..*                         4
 deqp fill       dEQP-VK\.api\.fill_and_update_buffer\..*              4

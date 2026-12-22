@@ -1536,6 +1536,12 @@ unknown. The facts are computed once per draw (`p4_facts()`).
   requires explicit render cache flush") and s.8.6 (p.169, both caches before a BLT
   destination is reused as a texture). A draw's depth buffer counts as written when CC
   Depth Buffer Write Enable is set.
+- **S-10** and **B-06** compare a texture with a render target of the same object by
+  what each covers (`p4_coverage()`), not only by byte range: X-tiled single-image
+  surfaces by tile row, and views of one layout (same base, element size, LOD-0 size,
+  pitch and tiling) by their levels (LOD, Surface Min LOD) and layers (Minimum Array
+  Element). Views without a common level or layer are clean; views of different layouts
+  stay compared by byte range. The depth buffer is compared by byte range only.
 - Hooks: S-09 SAMPLER; B-05 BLT|DRAW; B-06 BLT|SURFACE.
 
 ### 11.4 Hardware findings as rules
