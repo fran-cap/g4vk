@@ -1,19 +1,21 @@
-Fault 6: the program signature omits the depth test (an input of the
-WM key, iz_lookup) and the depth-bias enable that accompanies it in
-g4bench toggle bias, so the depth-tested pipeline reuses the WM program
-of the pipeline without depth test.
+Fault 6: the program cache compares signatures without
+depth_test, depth_bias, so that a draw that differs from an earlier
+one only there reuses its programs.  Not for commit; see README.
 
 --- a/src/intel/vulkan_gen4/genX_draw_programs.c
 +++ b/src/intel/vulkan_gen4/genX_draw_programs.c
-@@ -357,10 +357,9 @@
-    sig->cull_mode = ds->cull_mode;
-    sig->front_ccw = ds->front_ccw;
-    sig->flip_y = ds->viewport.height < 0.0f;
--   sig->depth_bias = ds->depth_bias;
-+   /* FAULT 6 (g4val P5): depth bias and depth test left out. */
+@@ -392,7 +392,13 @@
+ static inline bool
+ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+ {
+-   return memcmp(a, b, sizeof(*a)) == 0;
++   /* FAULT 6 (g4val P5): depth_test, depth_bias not compared. */
++   struct g4vk_prog_sig x, y;
++   memcpy(&x, a, sizeof(x));
++   memcpy(&y, b, sizeof(y));
++   x.depth_test = y.depth_test = 0;
++   x.depth_bias = y.depth_bias = 0;
++   return memcmp(&x, &y, sizeof(x)) == 0;
+ }
  
-    /* Depth/stencil as the hardware does it (iz_lookup). */
--   sig->depth_test = ds->depth_test;
-    sig->depth_write = ds->depth_write;
-    sig->stencil_test = ds->stencil_test;
-    sig->stencil_write = ds->front.write_mask || ds->back.write_mask;
+ /* The signature cache as before package D: one entry for application

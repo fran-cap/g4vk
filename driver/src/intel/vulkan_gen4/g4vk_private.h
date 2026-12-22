@@ -396,7 +396,7 @@ struct g4vk_fs_key {
    /* UBO range push, as g4vk_vs_key::ubo_push. */
    uint8_t ubo_push;
    /* gl_ClipDistance elements the FS clips by discard instead of the CLIP
-    * kernel (genX_draw_programs.c, a VUE too large for the kernel).
+    * kernel (g4vk_prog_fs_key_clip_discard, a VUE too large for the kernel).
     */
    uint8_t clip_discard;
 };
@@ -814,7 +814,7 @@ g4vk_image_physical_alias(const struct g4vk_image *in, struct g4vk_image *out)
 }
 
 /* What a sampled view contributes to a VS/FS variant key
- * (genX_draw_programs.c texture_key), computed when the view is created
+ * (g4vk_prog_key.c texture_key), computed when the view is created
  * (g4vk_image_view_compute_key): the key swizzle and the G4VK_IB_TEX_* /
  * G4VK_TX_* bits, @tex for shaders without and @tex_emu for shaders with
  * G4VK_SHADER_TEX_EMU.  !valid: the view's format has no ISL format, and
@@ -1427,14 +1427,13 @@ struct g4vk_gfx_emitted {
 
 /* ---- Program signature cache (genX_draw_programs.c) ---------------------
  *
- * Every input genX(draw_get_programs) reads to choose the VS/FS variants
- * and the CLIP/SF kernels, except the descriptor contents (covered by the
- * descriptor words or desc_serial in the entry, see below) and what is
- * immutable for the life
- * of the recording (the shaders' NIR and bind maps, the variants, image
- * views and samplers referenced by bound sets).  Filled after a memset, so
- * that a memcmp compares it; fields a draw's programs do not depend on are
- * left zero (see program_signature()).
+ * Every input of the VS/FS variant and CLIP/SF kernel keys, except the
+ * descriptor contents (the descriptor words of struct g4vk_prog_inputs,
+ * g4vk_prog_key.h) and what is immutable for the life of a shader (its NIR
+ * and bind map).  The keys are built from it (g4vk_prog_key.c), so a key
+ * cannot depend on something the cache does not compare.  Filled after a
+ * memset, so that a memcmp compares it; fields a draw's programs do not
+ * depend on are left zero (genX_draw_programs.c gather_inputs).
  */
 struct g4vk_prog_sig {
    const struct g4vk_shader *vs, *fs;
@@ -1457,6 +1456,7 @@ struct g4vk_prog_sig {
    uint8_t depth_test, depth_write, stencil_test, stencil_write;
    uint8_t has_depth, has_stencil;
    uint8_t samples, sample_mask, alpha_to_coverage, statistics;
+   uint8_t ubo_push[2];           /* g4vk_vs_key/g4vk_fs_key::ubo_push */
 };
 
 /* Storage for one struct draw_programs (genX_draw.h; the size is checked
@@ -1472,14 +1472,14 @@ struct g4vk_prog_sig {
 
 struct g4vk_prog_cache_entry {
    bool valid;
-   /* The variant keys read descriptors (texture_key).  Internal entry,
+   /* The keys read descriptors (there are descriptor words).  Internal entry,
     * and the application entry with G4VK_DEBUG=nobindcache: valid only for
     * the application's descriptor state at @desc_serial.
     */
    bool reads_desc;
    uint64_t desc_serial;
-   /* Application entries: what texture_key() reads from descriptors, as
-    * @ndesc words (genX_draw_programs.c desc_words), and the LRU stamp.
+   /* Application entries: the @ndesc descriptor words
+    * (struct g4vk_prog_inputs), and the LRU stamp.
     */
    uint32_t ndesc;
    uint32_t lru;
@@ -1561,7 +1561,10 @@ struct g4vk_bind_cache_entry {
    } tables[G4VK_BIND_CACHE_TABLES];
 };
 
-/* Everything emit_rt_surfaces() reads.  Filled after a memset (memcmp). */
+/* The inputs of the render-target SURFACE_STATEs: they are packed from it
+ * alone (genX_draw_bindings.c rt_key, pack_rt_surface).  Filled after a
+ * memset (memcmp).  Layers include the rendering's layer offset.
+ */
 struct g4vk_rt_key {
    struct {
       const struct g4vk_image *image;   /* NULL: a null surface */
@@ -1569,9 +1572,12 @@ struct g4vk_rt_key {
       uint8_t write_mask, blend_enable;
       uint8_t pad[2];
    } rt[G4VK_MAX_RTS];
+   /* Null surfaces: the depth buffer as emitted (a redirected layer's
+    * temporary), and without one the size of the rendering.
+    */
    const struct g4vk_image *ds_image;
    uint32_t ds_level, ds_layer;
-   uint32_t layer_offset, origin_x, origin_y, width, height, samples;
+   uint32_t width, height, samples;
    uint8_t count, dual_src, logic_op;
 };
 
@@ -1984,7 +1990,7 @@ g4vk_cmd_buffer_invalidate_programs(struct g4vk_cmd_buffer *cmd)
     * (perf-frame): an entry hits only for the same shaders (by serial; a
     * destroyed shader's address may be reused, its serial never is), equal
     * samplers (by serial) and equal values of everything else the variants
-    * depend on (signature and descriptor words, genX_draw_programs.c);
+    * depend on (signature and descriptor words, g4vk_prog_key.h);
     * the variants it names belong to those shaders, which are alive while
     * a draw binds them, and the CLIP/SF kernels to the device.  An entry
     * of a destroyed shader is never dereferenced, only compared and

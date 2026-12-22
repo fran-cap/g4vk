@@ -17,7 +17,7 @@
  * Samplers
  * ------------------------------------------------------------------------ */
 
-/* The bits genX_draw_programs.c texture_key() sets for a sampler slot
+/* The bits g4vk_prog_key.c texture_key() sets for a sampler slot
  * using @s (struct g4vk_sampler_key): unnormalized coordinates; for
  * shaders with emulated texture operations the filter, compare and
  * address-mode bits and the LOD parameters; and the integer border colour

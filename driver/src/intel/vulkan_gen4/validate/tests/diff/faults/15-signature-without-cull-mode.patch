@@ -1,14 +1,20 @@
-Fault 15: the program signature omits the cull mode.  Not for commit;
-see README.
+Fault 15: the program cache compares signatures without
+cull_mode, so that a draw that differs from an earlier
+one only there reuses its programs.  Not for commit; see README.
 
 --- a/src/intel/vulkan_gen4/genX_draw_programs.c
 +++ b/src/intel/vulkan_gen4/genX_draw_programs.c
-@@ -354,7 +354,7 @@
-    /* The edge-flag VS variant and the CLIP/SF kernels. */
-    sig->reduced = ds->reduced;
-    sig->polygon_mode = ds->polygon_mode;
--   sig->cull_mode = ds->cull_mode;
-+   (void)0; /* FAULT 15 (g4val P5): the cull mode left out of the signature. */
-    sig->front_ccw = ds->front_ccw;
-    sig->flip_y = ds->viewport.height < 0.0f;
-    sig->depth_bias = ds->depth_bias;
+@@ -392,7 +392,12 @@
+ static inline bool
+ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+ {
+-   return memcmp(a, b, sizeof(*a)) == 0;
++   /* FAULT 15 (g4val P5): cull_mode not compared. */
++   struct g4vk_prog_sig x, y;
++   memcpy(&x, a, sizeof(x));
++   memcpy(&y, b, sizeof(y));
++   x.cull_mode = y.cull_mode = 0;
++   return memcmp(&x, &y, sizeof(x)) == 0;
+ }
+ 
+ /* The signature cache as before package D: one entry for application

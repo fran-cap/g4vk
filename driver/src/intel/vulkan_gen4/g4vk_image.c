@@ -583,7 +583,7 @@ view_key_swizzle(const struct g4vk_image_view *view, enum isl_format format)
    return 0x8000 | ch[0] | ch[1] << 3 | ch[2] << 6 | ch[3] << 9;
 }
 
-/* The bits genX_draw_programs.c texture_key() sets for a texture slot
+/* The bits g4vk_prog_key.c texture_key() sets for a texture slot
  * reading @view: the key swizzle, and in the driver texture key the
  * integer and channel bits (always for integer formats) plus, for shaders
  * with emulated texture operations, the cube-as-array, channel and depth

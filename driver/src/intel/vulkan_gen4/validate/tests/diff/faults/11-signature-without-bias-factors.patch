@@ -1,16 +1,22 @@
-Fault 11: the program signature omits the depth bias factors (constant, slope, clamp).  Not for commit;
-see README.
+Fault 11: the program cache compares signatures without
+bias_constant, bias_slope, bias_clamp, so that a draw that differs from an earlier
+one only there reuses its programs.  Not for commit; see README.
 
 --- a/src/intel/vulkan_gen4/genX_draw_programs.c
 +++ b/src/intel/vulkan_gen4/genX_draw_programs.c
-@@ -386,9 +386,7 @@
-                          ds->polygon_mode != VK_POLYGON_MODE_FILL;
-    if (unfilled && ds->depth_bias && r->has_depth) {
-       sig->ds_format = r->ds.format;
--      sig->bias_constant = ds->bias_constant;
--      sig->bias_slope = ds->bias_slope;
--      sig->bias_clamp = ds->bias_clamp;
-+      (void)0; /* FAULT 11 (g4val P5): the depth bias factors (constant, slope, clamp) left out of the signature. */
-       sig->vp_width = ds->viewport.width;
-       sig->vp_height = ds->viewport.height;
-       sig->min_depth = ds->viewport.minDepth;
+@@ -392,7 +392,14 @@
+ static inline bool
+ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+ {
+-   return memcmp(a, b, sizeof(*a)) == 0;
++   /* FAULT 11 (g4val P5): bias_constant, bias_slope, bias_clamp not compared. */
++   struct g4vk_prog_sig x, y;
++   memcpy(&x, a, sizeof(x));
++   memcpy(&y, b, sizeof(y));
++   x.bias_constant = y.bias_constant = 0;
++   x.bias_slope = y.bias_slope = 0;
++   x.bias_clamp = y.bias_clamp = 0;
++   return memcmp(&x, &y, sizeof(x)) == 0;
+ }
+ 
+ /* The signature cache as before package D: one entry for application

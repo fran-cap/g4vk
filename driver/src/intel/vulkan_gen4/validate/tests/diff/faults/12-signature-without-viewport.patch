@@ -1,17 +1,23 @@
-Fault 12: the program signature omits the viewport size and depth range.  Not for commit;
-see README.
+Fault 12: the program cache compares signatures without
+vp_width, vp_height, min_depth, max_depth, so that a draw that differs from an earlier
+one only there reuses its programs.  Not for commit; see README.
 
 --- a/src/intel/vulkan_gen4/genX_draw_programs.c
 +++ b/src/intel/vulkan_gen4/genX_draw_programs.c
-@@ -389,10 +389,7 @@
-       sig->bias_constant = ds->bias_constant;
-       sig->bias_slope = ds->bias_slope;
-       sig->bias_clamp = ds->bias_clamp;
--      sig->vp_width = ds->viewport.width;
--      sig->vp_height = ds->viewport.height;
--      sig->min_depth = ds->viewport.minDepth;
--      sig->max_depth = ds->viewport.maxDepth;
-+      (void)0; /* FAULT 12 (g4val P5): the viewport size and depth range left out of the signature. */
-    }
+@@ -392,7 +392,15 @@
+ static inline bool
+ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+ {
+-   return memcmp(a, b, sizeof(*a)) == 0;
++   /* FAULT 12 (g4val P5): vp_width, vp_height, min_depth, max_depth not compared. */
++   struct g4vk_prog_sig x, y;
++   memcpy(&x, a, sizeof(x));
++   memcpy(&y, b, sizeof(y));
++   x.vp_width = y.vp_width = 0;
++   x.vp_height = y.vp_height = 0;
++   x.min_depth = y.min_depth = 0;
++   x.max_depth = y.max_depth = 0;
++   return memcmp(&x, &y, sizeof(x)) == 0;
  }
  
+ /* The signature cache as before package D: one entry for application

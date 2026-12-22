@@ -1,14 +1,20 @@
-Fault 27: the program signature omits the sample count.  Not for commit;
-see README.
+Fault 27: the program cache compares signatures without
+samples, so that a draw that differs from an earlier
+one only there reuses its programs.  Not for commit; see README.
 
 --- a/src/intel/vulkan_gen4/genX_draw_programs.c
 +++ b/src/intel/vulkan_gen4/genX_draw_programs.c
-@@ -376,7 +376,7 @@
-          sig->rt_valid |= 1u << i;
-    }
+@@ -392,7 +392,12 @@
+ static inline bool
+ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+ {
+-   return memcmp(a, b, sizeof(*a)) == 0;
++   /* FAULT 27 (g4val P5): samples not compared. */
++   struct g4vk_prog_sig x, y;
++   memcpy(&x, a, sizeof(x));
++   memcpy(&y, b, sizeof(y));
++   x.samples = y.samples = 0;
++   return memcmp(&x, &y, sizeof(x)) == 0;
+ }
  
--   sig->samples = ds->samples;
-+   (void)0; /* FAULT 27 (g4val P5): the sample count left out of the signature. */
-    sig->sample_mask = ds->sample_mask;
-    sig->alpha_to_coverage = ds->alpha_to_coverage;
-    sig->statistics = ds->statistics;
+ /* The signature cache as before package D: one entry for application

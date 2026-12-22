@@ -1551,7 +1551,7 @@ g4vk_nir_flat_fs_inputs(nir_shader *nir, uint64_t flat)
 }
 
 /* ------------------------------------------------------------------------
- * Clip distances by discard (genX_draw_programs.c, "CLIP kernel key")
+ * Clip distances by discard (genX_draw_programs.c build_programs)
  *
  * For a VUE too large for a CLIP kernel with the user planes the
  * gl_ClipDistance elements of @mask are not clipped by the CLIP stage: the

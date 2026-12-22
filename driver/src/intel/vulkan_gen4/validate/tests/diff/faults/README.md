@@ -34,10 +34,14 @@ driver.
 | `3-no-invalidate-at-framebuffer.patch` | `emit_framebuffer` does not call `g4vk_cmd_buffer_invalidate_gfx()` | `toggle clear`, `toggle all`, dEQP clear_color_image, depth compare_ops | EQUAL: every group the invalidation forgets is compared by content again, so the call is conservative for the resolved state |
 ## Program signature faults (4 to 28)
 
-Faults 4 to 28 each leave one input out of the program signature
-(`program_signature()` in `genX_draw_programs.c`, `struct
+Faults 4 to 28 each leave one input out of the comparison of program
+signatures (`sig_equal()` in `genX_draw_programs.c`, `struct
 g4vk_prog_sig`), so that a draw whose programs depend on that input can
-reuse the programs of an earlier draw that differs only there. Each runs
+reuse the programs of an earlier draw that differs only there. (The keys are
+built from the signature, `g4vk_prog_key.c`: an input that is not gathered
+into it is missing with and without the cache, and an A/B run compares equal.
+Until the keys were built that way, these patches left the input out of the
+gathering.) Each runs
 `g4bench toggle` classes that change the input between consecutive draws
 with everything else equal (`fault_classes` in `run-diff.sh`), then
 `toggle progs` (every program class, one row each) and `toggle all`.
@@ -90,7 +94,7 @@ detect it; not detected: these classes do not reach a case that would):
   other way round. Either pointer alone identifies the pair. They would
   stop being redundant with pipeline libraries or shader objects, which
   g4vk does not expose.
-- **`depth_bias` (10): redundant.** `get_programs()` reads it only for
+- **`depth_bias` (10): redundant.** `g4vk_prog_clip_key()` reads it only for
   unfilled triangles with a depth aspect, and there the bias block of the
   signature is filled, with a nonzero `ds_format`, only when it is set; for
   every other draw the field changes nothing.
