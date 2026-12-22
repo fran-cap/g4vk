@@ -9,7 +9,7 @@
  * Gen4 has no multisampled render targets.  A 4-sample image is a
  * single-sample surface of twice the width and height: sample s of pixel
  * (x, y) is texel (2x + (s & 1), 2y + (s >> 1)) (g4vk_image.c), and a
- * 4-sample pass renders at twice the size (genX_draw.c).  Every physical
+ * 4-sample pass renders at twice the size (genX_draw_emit.c).  Every physical
  * pixel is one sample, so the FS always runs per sample, at the sample's
  * position: an ordered grid at (0.25, 0.25), (0.75, 0.25), (0.25, 0.75),
  * (0.75, 0.75) (standardSampleLocations is false).  This pass maps the

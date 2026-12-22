@@ -2,16 +2,26 @@
  * Copyright © 2026 g4vk contributors
  * SPDX-License-Identifier: MIT
  *
- * Shared by the three parts of the 3D draw path (compiled with
+ * Shared by the parts of the 3D draw path (compiled with
  * -DGFX_VERx10=45):
  *
- *  - genX_draw.c: the draw itself (unit states, viewports, CURBE, URB,
- *    vertex input, 3DPRIMITIVE), application draws, clears and the
- *    internal copy, resolve and blit draws;
+ *  - genX_draw.c: the application draw entry points;
+ *  - genX_draw_state.c: their draw state from the bound and dynamic state,
+ *    the dirty tracking and its check;
+ *  - genX_draw_ubo.c: UBO ranges pushed through CURBE, and the adaptive
+ *    choice between pushing and pulling;
+ *  - genX_draw_workarounds.c: vertex repacking, depth redirects and shadow
+ *    copies before a draw that needs them;
  *  - genX_draw_programs.c: the VS/FS variants and the CLIP/SF kernels of a
  *    draw, genX(draw_get_programs); their keys: g4vk_prog_key.c;
  *  - genX_draw_bindings.c: binding tables, SURFACE_STATE and
- *    SAMPLER_STATE of a draw, genX(draw_emit_bindings).
+ *    SAMPLER_STATE of a draw, genX(draw_emit_bindings);
+ *  - genX_draw_emit.c: everything else a draw emits (unit states,
+ *    viewports, CURBE, URB, vertex input, 3DPRIMITIVE);
+ *  - genX_meta.c: the driver's own draws (clears, resolves, blits, copies).
+ *
+ * What genX_draw.c, the state, ubo, workarounds and emit parts and
+ * genX_meta.c share besides is in genX_draw_internal.h.
  *
  * Include last among the driver headers (it includes genX_emit.h).
  */
@@ -140,8 +150,8 @@ refuse(struct g4vk_cmd_buffer *cmd, const char *what)
    vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
 }
 
-/* URB and CURBE layouts of a draw (genX_draw.c compute_urb_layout,
- * compute_curbe_layout).
+/* URB and CURBE layouts of a draw (genX_draw_emit.c
+ * compute_urb_layout, compute_curbe_layout).
  */
 enum { URB_VS, URB_GS, URB_CLP, URB_SF, URB_CS };
 
@@ -204,7 +214,7 @@ bool genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
 bool genX(draw_programs_read_descriptors)(const struct draw_state *ds,
                                           bool push);
 
-/* Adaptive UBO push (genX_draw.c): a signature of the source buffers and
+/* Adaptive UBO push (genX_draw_ubo.c): a signature of the source buffers and
  * offsets of the bound shaders' UBO push candidates.
  */
 uint64_t genX(draw_ubo_push_sources)(const struct g4vk_cmd_buffer *cmd);
@@ -252,7 +262,7 @@ struct draw_capture {
    bool thread_dispatch;             /* WM ThreadDispatchEnable */
    bool writes_depth, depth_bias;
    /* The CURBE allocation, and whether it has pushed UBO ranges (filled
-    * at submit time, genX_draw.c "UBO range push").
+    * at submit time, genX_draw_ubo.c "UBO range push").
     */
    uint32_t curbe_offset;
    bool ubo_pushed;

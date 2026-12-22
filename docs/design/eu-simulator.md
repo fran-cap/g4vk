@@ -476,7 +476,7 @@ registers; then URB data [PRM V2 §2.7.8.2 L3409-3442, L3704-3793].
 * SIMD8 dispatch = 2 subspans, SIMD16 = 4; "no implied spatial relationship
   between the subspans" [PRM V2 §8.5.1 L15211-15217]. The driver enables
   16-pixel dispatch when elk produced a SIMD16 kernel
-  [SRC `genX_draw.c:1135`], with `prog_offset_16` and
+  [SRC `genX_draw_emit.c` emit_wm_unit], with `prog_offset_16` and
   `dispatch_grf_start_reg_16` from prog_data [SRC `elk_compiler.h:735-737`].
   The DevCTG rule for choosing a width per group of subspans is garbled in
   the text [PRM V2 L15407-15416]: **underspecified**. The simulator runs each
@@ -699,7 +699,7 @@ Build wiring:
 
 `G4VK_DEBUG=capture` with `G4VK_CAPTURE_DIR=<dir>` (and optionally
 `G4VK_CAPTURE_MAX=<n>` draws, `G4VK_CAPTURE_FILTER=app|internal|all`). New
-file `g4vk_capture.c`, one call from `emit_draw` in `genX_draw.c`, which is
+file `g4vk_capture.c`, one call from `emit_draw` in `genX_draw_emit.c`, which is
 "one function call with the state fully known" [SRC STATUS "Draw-time
 state"]. One file per draw, `draw-<pid>-<seq>.g4c`, little-endian chunks:
 
@@ -1062,7 +1062,7 @@ its files exclusively.
 | **P6** tier-1 acceptance | `tests/bugs/`, `tests/gen/`, `driver/ci/g4sim-fails.txt`, STATUS entry | P1-P5 | **first acceptance, below** |
 | **P7** tier 2 | `g4sim_sf_dp.c` (reads), `g4sim_sf_sampler.c`, `g4sim_texture.c`, `SURF`/`SAMP` chunks in the hook | P6 | `m14-mixed-pulls` shader form fails on an unpatched build and passes on the patched one; `vs-ubo-unaligned` fails with `align_vs_ubo_load` disabled; texel-fetch tests match lavapipe exactly |
 | **P8** tier 3a | `g4sim_ff.c`, SF/CLIP payloads | P7 | the C setup and the SF kernel agree on the corpus; `clipping.clip_volume`-style hand draws match lavapipe; `pointcoord` passes and fails with the sprite key bit cleared |
-| **P9** tier 3b | `g4sim_inproc.c`, driver hooks in `genX_draw.c` and `genX_blt.c`, forced-linear layout under simulation | P8 | `dEQP-VK.glsl.operator.*` and `glsl.builtin.function.*` under shim + simulator give the same verdicts as the last X200s sweep, differences classified |
+| **P9** tier 3b | `g4sim_inproc.c`, driver hooks in `genX_draw_emit.c` and `genX_blt.c`, forced-linear layout under simulation | P8 | `dEQP-VK.glsl.operator.*` and `glsl.builtin.function.*` under shim + simulator give the same verdicts as the last X200s sweep, differences classified |
 
 **First acceptance (P6), all on the host:**
 
@@ -1114,7 +1114,7 @@ Laptop time needed before step 4: none.
 
 * GPU hangs and wrong results from fixed-function state: logic ops on
   non-UNORM targets, computed depth into a depth layer other than 0, URB
-  fence and unit-state errors, anything in `genX_draw.c` state packing. The
+  fence and unit-state errors, anything in `genX_draw_emit.c` state packing. The
   capture bypasses packed state on purpose.
 * Sampler hardware behaviour not yet measured: filtering precision, LOD
   selection, cube seams, border handling, format-specific defects. A quirk
@@ -1254,17 +1254,17 @@ Corrections:
 | # | Section | Design | Correct | Source |
 |---|---|---|---|---|
 | C1 | 3.2 | DW0 bit 28 not listed | bit 28 is **MaskCtrlEx** on G45 (`elk_inst_mask_control_ex`, also in the compacted form, bit 23). `[MaskCtrlEx, MaskCtrl]`: 00 normal, 01 NoMask, 1x reserved. The interpreter stops with `UNIMPLEMENTED` on 1x | `elk_inst.h:164`, `elk_eu_compact.c:1137`; PRM V4 L20588-20591, L20776-20789 |
-| C2 | 3.5, 3.9 | single program flow: push/pop inhibited, "SF and CLIP kernels run with it" [RECALLED] | Only the **CLIP** kernel is compiled with `single_program_flow` (`elk_compile_clip.c:26`); the driver sets the SPF bit only in CLIP_STATE (`genX_draw.c:989`). In SPF mode elk emits **no if/else/endif/do/while**: they become predicated `add ip, ip, imm` with a byte offset relative to the address of the `add` itself (IF: `(-f0) add ip, ip, (else - if + 1) * 16`, ELSE: `add ip, ip, (endif - else) * 16`, WHILE: `add ip, ip, (do - while) * 16`). The interpreter must therefore implement ARF `ip` as a source (reads the current instruction's IP) and as an ALU destination (sets the next IP, no further increment). Compaction adjusts these immediates (`elk_eu_compact.c:1704-1720`) | `elk_eu_emit.c` `convert_IF_ELSE_to_ADD`, `elk_WHILE`, `elk_DO` |
+| C2 | 3.5, 3.9 | single program flow: push/pop inhibited, "SF and CLIP kernels run with it" [RECALLED] | Only the **CLIP** kernel is compiled with `single_program_flow` (`elk_compile_clip.c:26`); the driver sets the SPF bit only in CLIP_STATE (`genX_draw_emit.c` emit_clip_unit). In SPF mode elk emits **no if/else/endif/do/while**: they become predicated `add ip, ip, imm` with a byte offset relative to the address of the `add` itself (IF: `(-f0) add ip, ip, (else - if + 1) * 16`, ELSE: `add ip, ip, (endif - else) * 16`, WHILE: `add ip, ip, (do - while) * 16`). The interpreter must therefore implement ARF `ip` as a source (reads the current instruction's IP) and as an ALU destination (sets the next IP, no further increment). Compaction adjusts these immediates (`elk_eu_compact.c:1704-1720`) | `elk_eu_emit.c` `convert_IF_ELSE_to_ADD`, `elk_WHILE`, `elk_DO` |
 | C3 | 3.5 | not stated | A non-SPF `if` on Gen4 carries Thread Control = Switch (`ELK_THREAD_SWITCH`); the interpreter ignores thread control | `elk_eu_emit.c:1176` |
 | C4 | 3.2, 4 | `nenop` pads | `nenop` pads before an uncompacted instruction to reach 16-byte alignment; the padding at the **end** of a program is a compacted `nop` | `elk_eu_compact.c:1622`, `:1736-1742` |
 | C5 | 2.2, 6.5 | 36 `tests/gen4.5/*.asm` | **30** files (add, and, asr, break, cmp, cont, do, dp2, dp3, dp4, dph, else, endif, frc, if, iff, jmpi, mach, mov, mul, not, or, pln, rndd, sel, send, shl, shr, while, xor) | `src/intel/compiler/elk/tests/gen4.5/` |
-| C6 | 6.2 | KERN carries `total_grf` for every stage | `struct elk_fs_prog_data` has no `total_grf`; the FS register count is `reg_blocks_8` / `reg_blocks_16` (elk-encoded blocks of 16), and the driver programs only Kernel Start Pointer 0 (`elk_fs_prog_data_reg_blocks(fs, wm, 0)`) | `elk_compiler.h` `struct elk_fs_prog_data`; `genX_draw.c:1137-1143` |
+| C6 | 6.2 | KERN carries `total_grf` for every stage | `struct elk_fs_prog_data` has no `total_grf`; the FS register count is `reg_blocks_8` / `reg_blocks_16` (elk-encoded blocks of 16), and the driver programs only Kernel Start Pointer 0 (`elk_fs_prog_data_reg_blocks(fs, wm, 0)`) | `elk_compiler.h` `struct elk_fs_prog_data`; `genX_draw_emit.c` emit_wm_unit |
 | C7 | 7.1 | `uint32_t cr0[3], sr0[2]` | cr0 has four subregisters (cr0.3 reserved), sr0 at least four (`elk_vmask_reg()` is sr0.3): `cr0[4], sr0[4]` | PRM V4 11.3.4.11; `elk_reg.h:983-986` |
 | C8 | 7.1 | `acc_i[2][8]` | word-typed SIMD16 instructions are not compressed and use 16 accumulator channels: `[2][16]` | PRM V4 11.3.4.5 (W/UW 33-bit channels) |
 | C9 | 7.1 | `mrf_writer_ip` "0 = consumed" | IP 0 is a valid instruction: sentinel `G4_MRF_NO_WRITER` (UINT32_MAX) | `g4sim.h` `struct g4_mrf_track` |
 | C10 | 7.1 | `g4_insn.opcode` holds the 3.6 numbers | `elk_inst_opcode()` returns `enum elk_opcode` (IR numbering, not the hardware one); the hardware number is kept as `hw_opcode` | `elk_isa_info.h` `elk_opcode_decode` |
 | C11 | 3.8 | data port write descriptor: type and control only | bit 15 is **Send Write Commit** on G45 (`elk_inst_dp_write_commit`); a write with it set returns one register | `elk_inst.h:565-570` |
-| C12 | 3.9, 6.2 | floating-point mode not stated per stage | CLIP and SF run in ALT mode (driver: `FLOATING_POINT_MODE_Alternate`), VS and FS per `prog_data->use_alt_mode`; the UNIT chunk carries it | `genX_draw.c:937`, `:988`, `:1044`, `:1169` |
+| C12 | 3.9, 6.2 | floating-point mode not stated per stage | CLIP and SF run in ALT mode (driver: `FLOATING_POINT_MODE_Alternate`), VS and FS per `prog_data->use_alt_mode`; the UNIT chunk carries it | `genX_draw_emit.c` emit_vs_unit, emit_clip_unit, emit_sf_unit, emit_wm_unit |
 | C13 | 6.4 | `vs: fullscreen   # built-in ...` | the test grammar has no end-of-line comments (`origin:` values contain `#`); comments are whole lines | `tests/README.md` section 2 |
 | C14 | 6.1 | the hash exclusion covers all of `sim/` | `sim/g4sim_capture_format.h` stays in the hash (ruling 2) | this section |
 

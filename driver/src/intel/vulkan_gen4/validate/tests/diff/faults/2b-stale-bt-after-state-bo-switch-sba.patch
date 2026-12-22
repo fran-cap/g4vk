@@ -1,8 +1,8 @@
 Fault 2 (part 2 of 2): the STATE_BASE_ADDRESS that follows the switch
 does not end the binding-cache epoch either (it would mask part 1).
 
---- a/src/intel/vulkan_gen4/genX_draw.c
-+++ b/src/intel/vulkan_gen4/genX_draw.c
+--- a/src/intel/vulkan_gen4/genX_draw_emit.c
++++ b/src/intel/vulkan_gen4/genX_draw_emit.c
 @@ -434,7 +434,8 @@
      * STATE_BASE_ADDRESS.  Every place that clears sba_valid invalidates
      * already; this keeps the rule independent of them.

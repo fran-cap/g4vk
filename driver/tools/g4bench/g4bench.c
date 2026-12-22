@@ -129,7 +129,7 @@
  *        target: the last draws over row 0.  Compare with
  *        G4VK_DEBUG=nostatecache.
  *        UBO classes ("ubos" gives each one row), for the ordering of the
- *        UBO range push of g4vk (genX_draw.c "UBO range push"): b.vert
+ *        UBO range push of g4vk (genX_draw_ubo.c "UBO range push"): b.vert
  *        reads its colour from a dynamic uniform buffer written in another
  *        way before (and, black, after) the draws.  uboupd
  *        (vkCmdUpdateBuffer between every two draws), ubocopy
@@ -1008,7 +1008,7 @@ checksum(struct gfx *g)
 
 /* T_VIEWPORT .. T_PIPEDYN: the draw state classes ("all"; rows from TG_GRID
  * on draw over row 0 again).  T_REDUND .. T_PIPEDYN test the dirty tracking
- * of g4vk (genX_draw.c "Dirty tracking"): state set again to the value in
+ * of g4vk (genX_draw_state.c "Dirty tracking"): state set again to the value in
  * force, inputs no other class changes between draws, and objects the
  * recording refers to placed by another submission.  T_STENCILTEST
  * .. T_BLITSWZ: the program classes ("progs"), one per input of the

@@ -7,7 +7,7 @@
  * at vkCmdBeginQuery and at vkCmdEndQuery, the result being the
  * difference; a PIPE_CONTROL immediate write then marks the query
  * available.  While a query is active the draws enable the WM and CC
- * statistics and the FS key's stats_wm (genX_draw.c; the windower
+ * statistics and the FS key's stats_wm (genX_draw_emit.c; the windower
  * workaround of docs/research/07 B3).  Each query is a 32-byte slot
  * { u64 begin, u64 end, u64 available, u64 pad } of the pool's BO.
  *
@@ -149,7 +149,7 @@ g4vk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
    /* PS_DEPTH_COUNT counts exactly: PRECISE needs nothing more. */
    gfx45_cmd_buffer_query_write(cmd, pool->bo, query * QUERY_SLOT_SIZE,
                                 true, 0);
-   /* Statistics on: the draws' WM/CC state and FS key (genX_draw.c). */
+   /* Statistics on: the draws' WM/CC state and FS key (genX_draw_emit.c). */
    if (cmd->state.occlusion_active++ == 0)
       cmd->state.dirty |= G4VK_DIRTY_STATS;
 }

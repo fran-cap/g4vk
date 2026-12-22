@@ -5,7 +5,7 @@
  * Recording entry points for rendering, draws and transfers.  The common
  * runtime turns render passes into vkCmdBeginRendering/EndRendering2 and
  * the Vulkan 1.0 bind/copy commands into their *2 forms; those land here.
- * Hardware emission is in genX_draw.c and genX_blt.c.
+ * Hardware emission is in the genX_draw files, genX_meta.c and genX_blt.c.
  *
  * Scope: up to 8 single-sampled colour attachments plus a packed
  * depth/stencil attachment, at any level and layer; multiview by replaying
@@ -55,7 +55,7 @@ g4vk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
          nb.size = vk_buffer_range(&buffer->vk, pOffsets[i],
                                    pSizes ? pSizes[i] : VK_WHOLE_SIZE);
       }
-      /* Compare-and-set (genX_draw.c "Dirty tracking"). */
+      /* Compare-and-set (genX_draw_state.c "Dirty tracking"). */
       if (vb->bo != nb.bo || vb->offset != nb.offset || vb->size != nb.size) {
          *vb = nb;
          cmd->state.dirty |= G4VK_DIRTY_VB;
@@ -81,7 +81,7 @@ g4vk_CmdBindIndexBuffer2(VkCommandBuffer commandBuffer, VkBuffer _buffer,
       nb.offset = buffer->offset + offset;
       nb.size = vk_buffer_range(&buffer->vk, offset, size);
    }
-   /* Compare-and-set (genX_draw.c "Dirty tracking"). */
+   /* Compare-and-set (genX_draw_state.c "Dirty tracking"). */
    struct g4vk_ib_binding *ib = &cmd->state.ib;
    if (ib->bo != nb.bo || ib->offset != nb.offset || ib->size != nb.size ||
        ib->type != nb.type) {
@@ -224,7 +224,7 @@ bind_descriptor_sets(struct g4vk_cmd_buffer *cmd,
                      struct g4vk_descriptor_state *desc,
                      const VkBindDescriptorSetsInfoKHR *pInfo)
 {
-   /* Dirty tracking (genX_draw.c) of the graphics bind point only: a set,
+   /* Dirty tracking (genX_draw_state.c) of the graphics bind point only: a set,
     * its serial (contents, g4vk_descriptor_set::serial) or a dynamic
     * offset that differs from what is bound.
     */
@@ -273,7 +273,7 @@ g4vk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
       g4vk_cmd_invalid(cmd);
       return;
    }
-   /* Compare-and-set (genX_draw.c "Dirty tracking"); one array for both
+   /* Compare-and-set (genX_draw_state.c "Dirty tracking"); one array for both
     * bind points, so a compute push marks the draws too.
     */
    if (memcmp(cmd->state.push + pInfo->offset, pInfo->pValues,
@@ -301,9 +301,9 @@ rendering_begin(struct g4vk_cmd_buffer *cmd)
 {
    cmd->state.rendering.active = true;
    cmd->state.fb_emitted = false;
-   /* Render targets change (genX_draw.c "Shadow copies"). */
+   /* Render targets change (genX_draw_workarounds.c "Shadow copies"). */
    cmd->state.shadow_epoch++;
-   /* Every group of the next draw (genX_draw.c "Dirty tracking"): clears
+   /* Every group of the next draw (genX_draw_state.c "Dirty tracking"): clears
     * at the start may emit the framebuffer first.
     */
    cmd->state.dirty |= G4VK_DIRTY_ALL;
@@ -346,7 +346,7 @@ check_attachment_view(struct g4vk_cmd_buffer *cmd,
    }
    /* 2D/2D-array views of 3D images (maintenance1): the slice is the
     * render target's Minimum Array Element of the 3D surface, as the
-    * blits to 3D images do (genX_draw.c).  Valid usage keeps depth/stencil
+    * blits to 3D images do (genX_meta.c).  Valid usage keeps depth/stencil
     * images out of 3D.
     */
    if (image->bo == NULL) {
@@ -479,7 +479,7 @@ g4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    }
 
    /* Without attachments the pipeline's rasterizationSamples applies:
-    * set at each draw (genX_draw.c fill_app_state).
+    * set at each draw (genX_draw_state.c fill_app_state).
     */
    if (r->samples == 0) {
       r->samples = 1;
@@ -531,7 +531,7 @@ g4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 }
 
 /* The colour resolves at the end of the current rendering: draws that leave
- * it as it is (genX_draw.c meta_begin).  No aux surfaces; later reads are
+ * it as it is (genX_meta.c meta_begin).  No aux surfaces; later reads are
  * ordered by barriers (MI_FLUSH).
  */
 static void

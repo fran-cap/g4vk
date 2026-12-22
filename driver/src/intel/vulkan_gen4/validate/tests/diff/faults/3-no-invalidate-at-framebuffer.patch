@@ -1,8 +1,8 @@
 Fault 3: drop the g4vk_cmd_buffer_invalidate_gfx() call of
 emit_framebuffer (the only call site not covered by another one).
 
---- a/src/intel/vulkan_gen4/genX_draw.c
-+++ b/src/intel/vulkan_gen4/genX_draw.c
+--- a/src/intel/vulkan_gen4/genX_draw_emit.c
++++ b/src/intel/vulkan_gen4/genX_draw_emit.c
 @@ -578,7 +578,7 @@
      * draw), and the viewports and units change with the framebuffer size
      * anyway.

@@ -251,7 +251,7 @@ g4t_mutate_u16_computed_depth_layer1(struct g4t_mutation *m)
 
 /* Clean: the driver's fallback for STATUS item 16.  An application draw
  * computing depth into a layer or level other than 0 renders into a
- * single-layer, single-level temporary instead (genX_draw.c
+ * single-layer, single-level temporary instead (genX_draw_workarounds.c
  * ds_redirect_begin), so the stream shows computed depth at Minimum Array
  * Element 0, LOD 0 of a one-layer depth buffer, and the copies in and out
  * are internal depth writes (draw:internal).  No U-16.

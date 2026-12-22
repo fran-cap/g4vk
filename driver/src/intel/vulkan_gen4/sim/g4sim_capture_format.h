@@ -237,7 +237,7 @@ struct g4c_kern {
 #define G4C_UNIT_SF_FRONT_CCW    (1u << 18) /* FrontWinding = 1 */
 
 /* The fields of VS/CLIP/SF/WM unit state that shape the payload, as the
- * driver programmed them (genX_draw.c emit_*_unit), decoded to plain
+ * driver programmed them (genX_draw_emit.c emit_*_unit), decoded to plain
  * units.  A field not defined for the stage is 0.
  */
 struct g4c_unit {
@@ -275,7 +275,7 @@ struct g4c_unit {
 
 /* The CONSTANT_BUFFER contents as packed for the draw (VS parameters,
  * clip planes, FS parameters).  Offsets in 256-bit registers from the start
- * of the data, as genX_draw.c's curbe layout computed them.
+ * of the data, as genX_draw_emit.c's curbe layout computed them.
  */
 struct g4c_curb {
    uint32_t total_regs;         /* data size / 32 */

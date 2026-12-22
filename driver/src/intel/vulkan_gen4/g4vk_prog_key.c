@@ -173,7 +173,7 @@ g4vk_prog_fs_key_clip_discard(struct g4vk_fs_key *key,
 }
 
 /* crocus_update_compiled_clip, Gen4 branch, with one user plane so that the
- * plane equations come from CURBE (genX_draw.c: Vulkan's z >= 0 near
+ * plane equations come from CURBE (genX_draw_emit.c: Vulkan's z >= 0 near
  * plane).
  */
 void

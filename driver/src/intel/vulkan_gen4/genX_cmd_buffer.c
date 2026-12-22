@@ -44,7 +44,7 @@ genX(cmd_buffer_begin_batch)(struct g4vk_cmd_buffer *cmd)
     * of docs/research/07 (A5 MI_FLUSH before PIPELINE_SELECT, A2 pointers
     * after STATE_BASE_ADDRESS, E3 CONSTANT_BUFFER reload, A1 URB_FENCE
     * cacheline rule).  The first draw of the command buffer emits them
-    * (genX_draw.c); BLT copies need no 3D state.
+    * (genX_draw_emit.c); BLT copies need no 3D state.
     */
 }
 
@@ -107,12 +107,12 @@ genX(cmd_buffer_emit_barrier)(struct g4vk_cmd_buffer *cmd)
     * alone on the G45 (g4vk_emit_texture_cache_invalidate; before M6 this
     * relied on docs/research/07 E4, which holds for the 965 only).  Before
     * the command buffer's first PIPELINE_SELECT the invalidation is left
-    * to emit_render_context (genX_draw.c), which every segment's first
+    * to emit_render_context (genX_draw_emit.c), which every segment's first
     * draw runs.
     */
    const struct g4vk_batch_bo *batch = cmd->current;
    /* Writes ordered before a later read: shadows copied so far may be
-    * stale (genX_draw.c "Shadow copies").
+    * stale (genX_draw_workarounds.c "Shadow copies").
     */
    cmd->state.shadow_epoch++;
    /* perf-frame2: a barrier right after another one, nothing emitted in

@@ -1,8 +1,8 @@
 Fault 1: skip the CONSTANT_BUFFER re-emit after URB_FENCE when the CURBE
 contents are unchanged.  Not for commit; see README.
 
---- a/src/intel/vulkan_gen4/genX_draw.c
-+++ b/src/intel/vulkan_gen4/genX_draw.c
+--- a/src/intel/vulkan_gen4/genX_draw_emit.c
++++ b/src/intel/vulkan_gen4/genX_draw_emit.c
 @@ -1461,8 +1461,11 @@
           cs.NumberofURBEntries = urb->nr[URB_CS];
           cs.URBEntryAllocationSize = urb->csize - 1;

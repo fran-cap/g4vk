@@ -301,7 +301,7 @@ g4vk_GetBufferMemoryRequirements2(VkDevice _device,
 
 /* ------------------------------------------------------------------------
  * UBO range push: which buffer memory no device command can write
- * (genX_draw.c "UBO range push" has the argument).  A buffer can be
+ * (genX_draw_ubo.c "UBO range push" has the argument).  A buffer can be
  * written by the device only through a usage that says so: transfers
  * (vkCmdCopyBuffer, vkCmdCopyImageToBuffer, vkCmdUpdateBuffer,
  * vkCmdFillBuffer, vkCmdCopyQueryPoolResults all require TRANSFER_DST),

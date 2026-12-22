@@ -207,7 +207,7 @@ struct g4vk_variant {
    uint32_t scratch_per_thread;   /* bytes, power of two >= 1 KiB */
 
    /* VS/FS: UBO ranges pushed into CURBE (prog_data ubo_ranges with a
-    * length after elk's budget; genX_draw.c "UBO range push").
+    * length after elk's budget; genX_draw_ubo.c "UBO range push").
     */
    uint32_t ubo_push_count;
 };
@@ -290,9 +290,10 @@ enum g4vk_bind_kind {
 
 /* g4vk_bind_entry::flags of samplers: the texture dimensionality class of
  * the lookups that use the entry, for the Gen4 address-mode rules
- * (genX_draw.c emit_samplers).  Exactly one per entry: a sampler used with
- * several classes has one entry per class (g4vk_nir_lower.c lower_tex).
- * The driver's internal sampler (G4VK_BIND_SET_INTERNAL) has none.
+ * (genX_draw_bindings.c emit_samplers).  Exactly one per entry: a sampler
+ * used with several classes has one entry per class (g4vk_nir_lower.c
+ * lower_tex).  The driver's internal sampler (G4VK_BIND_SET_INTERNAL) has
+ * none.
  */
 #define G4VK_SAMPLER_USED_CUBE   (1u << 0)
 #define G4VK_SAMPLER_USED_1D     (1u << 1)
@@ -374,7 +375,7 @@ struct g4vk_vs_key {
     */
    uint64_t drop_outputs;
    /* UBO range push: bit i set pushes g4vk_shader::ubo_cand[i] into CURBE
-    * (genX_draw.c "UBO range push"); 0 pulls every UBO read.
+    * (genX_draw_ubo.c "UBO range push"); 0 pulls every UBO read.
     */
    uint8_t ubo_push;
 };
@@ -643,7 +644,7 @@ VK_DEFINE_HANDLE_CASTS(g4vk_device, vk.base, VkDevice,
                        VK_OBJECT_TYPE_DEVICE)
 
 /* Device-writable ranges of an allocation for the UBO range push
- * (genX_draw.c "UBO range push", g4vk_memory.c): byte ranges bound to an
+ * (genX_draw_ubo.c "UBO range push", g4vk_memory.c): byte ranges bound to an
  * image or to a buffer the device can write (TRANSFER_DST, STORAGE_BUFFER,
  * STORAGE_TEXEL_BUFFER usage), never removed.  More ranges than the array
  * holds merge into their hull.  @gen is bumped when a new device-writable
@@ -766,7 +767,7 @@ struct g4vk_image {
     * levels that layout cannot address (struct g4vk_image_view::shadowed).
     * Created with the first such view, owned, freed with the image; its
     * contents are copied from the image by the draws that sample such a
-    * view (genX_draw.c "Shadow copies").
+    * view (genX_draw_workarounds.c "Shadow copies").
     */
    simple_mtx_t shadow_lock;
    struct isl_surf shadow_surf;
@@ -1151,18 +1152,19 @@ struct g4vk_rendering {
    /* Drawing Rectangle Origin: set only by the internal depth/stencil
     * writes (no colour attachment, shaders that subtract it from
     * gl_FragCoord), for a cube face whose intra-tile position is not
-    * 8-pixel aligned (genX_draw.c face_image_surf).
+    * 8-pixel aligned (g4vk_image.c face_image_surf).
     */
    uint32_t origin_x, origin_y;
    /* The emitted depth buffer selects a level/layer other than 0 through
-    * LOD / Minimum Array Element (computed depth refused: genX_draw.c).
+    * LOD / Minimum Array Element (computed depth refused: genX_draw_emit.c).
     */
    bool ds_native_select;
    /* Depth layers (ds.layer + layer offset) that application draws with a
     * pixel shader computing depth render through a single-level,
-    * single-layer temporary instead (STATUS open item 16; genX_draw.c
-    * ds_redirect_begin): copied in before the first such draw, copied back
-    * when the rendering ends or suspends.  One per view at most.
+    * single-layer temporary instead (STATUS open item 16;
+    * genX_draw_workarounds.c ds_redirect_begin): copied in before the first
+    * such draw, copied back when the rendering ends or suspends.  One per
+    * view at most.
     */
    uint32_t ds_redirect_count;
    struct {
@@ -1178,7 +1180,7 @@ struct g4vk_rendering {
    /* VK_RENDERING_SUSPENDING_BIT: no resolves at this end. */
    bool suspending;
    /* No attachment: samples follows the pipeline's rasterizationSamples
-    * (genX_draw.c fill_app_state).
+    * (genX_draw_state.c fill_app_state).
     */
    bool no_attachments;
 };
@@ -1278,7 +1280,7 @@ struct g4vk_segment {
    uint32_t first_push;   /* ubo_pushes[first_push] onwards */
 };
 
-/* UBO range push (genX_draw.c "UBO range push"): @copy bytes at
+/* UBO range push (genX_draw_ubo.c "UBO range push"): @copy bytes at
  * @src_offset of @src (the memory of the UBO, mapped) copied to
  * @dst_offset of the state BO @state, then @zero zero bytes, on the CPU
  * right before the execbuf of the segment the draw was recorded in, after
@@ -1296,7 +1298,7 @@ struct g4vk_ubo_push {
    uint32_t alias_gen;
 };
 
-/* Adaptive UBO push (genX_draw.c "Adaptive UBO push"), per command buffer,
+/* Adaptive UBO push (genX_draw_ubo.c "Adaptive UBO push"), per command buffer,
  * reset at every recording.  Costs in ns.
  */
 struct g4vk_ubo_adapt {
@@ -1332,7 +1334,7 @@ struct g4vk_ubo_adapt {
 };
 
 /* The 3D state the last draw left in the batch, for the draw state cache
- * (genX_draw.c): the offsets in the current state BO of the last emitted
+ * (genX_draw_emit.c): the offsets in the current state BO of the last emitted
  * copy of each group and, for the compare, the packed bytes and relocation
  * targets.  A group is known only while its G4VK_EMIT_* bit is set in
  * @valid; g4vk_cmd_buffer_invalidate_gfx() clears them all.
@@ -1398,7 +1400,7 @@ struct g4vk_gfx_emitted {
    /* Last CURBE contents, curbe_len units of 16 dwords (G4VK_EMIT_CURBE). */
    uint32_t curbe, curbe_len;
    uint32_t curbe_data[32 * 16];
-   /* Earlier CURBE contents of this epoch (genX_draw.c emit_curbe): a
+   /* Earlier CURBE contents of this epoch (genX_draw_emit.c emit_curbe): a
     * draw whose contents equal one of them points CONSTANT_BUFFER at it
     * instead of writing a new copy.  Valid while epoch equals
     * bind_cache.epoch (g4vk_cmd_buffer_invalidate_gfx: one state BO, one
@@ -1628,7 +1630,7 @@ struct g4vk_bind_cache {
 
 /* ---- End of the binding cache ------------------------------------------- */
 
-/* ---- Dirty tracking of the draw path (genX_draw.c "Dirty tracking") ------
+/* ---- Dirty tracking of the draw path (genX_draw_state.c) -----------------
  *
  * Inputs of an application draw that changed since the last one, set by
  * the recording entry points that change them (compare-and-set: setting the
@@ -1647,11 +1649,11 @@ struct g4vk_bind_cache {
 #define G4VK_DIRTY_STATS     (1u << 5)   /* state.occlusion_active != 0 */
 #define G4VK_DIRTY_BATCH     (1u << 6)
 #define G4VK_DIRTY_ALL       (1u << 7)
-/* The adaptive UBO push choice changed (genX_draw.c \"Adaptive UBO push\"). */
+/* The adaptive UBO push choice changed (genX_draw_ubo.c). */
 #define G4VK_DIRTY_UBO_CHOICE (1u << 8)
 
-/* Storage of the application draw context (genX_draw.c struct app_draw;
- * the size is checked there).
+/* Storage of the application draw context (genX_draw_internal.h struct
+ * app_draw; the size is checked there).
  */
 #define G4VK_DRAW_CTX_QWORDS 640
 
@@ -1728,7 +1730,8 @@ struct g4vk_cmd_buffer {
     */
    struct util_dynarray temp_bos;
    /* Internal images on temporaries (the layer-0 depth temporaries of
-    * genX_draw.c ds_redirect_begin), struct g4vk_image *, freed at reset.
+    * genX_draw_workarounds.c ds_redirect_begin), struct g4vk_image *,
+    * freed at reset.
     */
    struct util_dynarray temp_images;
 
@@ -1788,7 +1791,8 @@ struct g4vk_cmd_buffer {
        */
       bool fb_emitted;
       /* Advanced by every barrier and rendering begin/end: a shadow copied
-       * at the same value is still current (genX_draw.c "Shadow copies").
+       * at the same value is still current (genX_draw_workarounds.c
+       * "Shadow copies").
        */
       uint32_t shadow_epoch;
 
@@ -1827,18 +1831,18 @@ struct g4vk_cmd_buffer {
       bool ubo_push_in_force;
       uint32_t ubo_alias_gen;
       /* The adaptive choice between the push and the pull variants of
-       * application draws (genX_draw.c "Adaptive UBO push").
+       * application draws (genX_draw_ubo.c "Adaptive UBO push").
        */
       struct g4vk_ubo_adapt ubo_adapt;
       /* G4VK_DEBUG=checkdirty: the draw-state groups compare against what
-       * is in force instead of emitting (genX_draw.c check_draw).
+       * is in force instead of emitting (genX_draw_state.c check_draw).
        */
       bool dirty_check;
       /* Serials of the sets in desc.sets when they were bound (a bound
        * set rewritten and bound again is a change).
        */
       uint64_t desc_set_serial[G4VK_MAX_SETS];
-      /* What the last application draw derived (genX_draw.c). */
+      /* What the last application draw derived (genX_draw_internal.h). */
       uint64_t draw_ctx[G4VK_DRAW_CTX_QWORDS];
       /* Pipeline dynamic state in force (struct g4vk_dyn_track). */
       struct g4vk_dyn_track dyn;

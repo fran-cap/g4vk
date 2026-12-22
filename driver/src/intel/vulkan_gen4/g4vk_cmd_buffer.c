@@ -281,7 +281,7 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    }
    t->clock = 0;
    memset(&cmd->state.barrier_at, 0, sizeof(cmd->state.barrier_at));
-   /* Nothing derived: the first draw runs every group (genX_draw.c). */
+   /* Nothing derived: the first draw runs every group (genX_draw_state.c). */
    cmd->state.dirty = G4VK_DIRTY_ALL;
    cmd->state.dirty_check = false;
    cmd->state.ubo_push_in_force = false;

@@ -13,7 +13,7 @@
  *    load_ubo with a binding-table index, which elk turns into pull-constant
  *    reads through a buffer SURFACE_STATE (sampler or data-port messages),
  *    except the constant-offset ranges a variant pushes into CURBE
- *    (g4vk_nir_ubo_push_candidates at the end of this file, genX_draw.c
+ *    (g4vk_nir_ubo_push_candidates at the end of this file, genX_draw_ubo.c
  *    "UBO range push").
  *  - Sampled images and samplers: texture_index is the binding-table index
  *    of the image, sampler_index the index in the stage's SAMPLER_STATE
@@ -38,7 +38,7 @@
  *    bound range).
  *
  * Everything the shader refers to is recorded in struct g4vk_bind_map;
- * genX_draw.c builds the binding table and samplers from it per draw.
+ * genX_draw_bindings.c builds the binding table and samplers from it per draw.
  * Refused: storage writes and atomics, storage cube images, multisampled
  * images, dynamically indexed image/sampler arrays (the matching features
  * are not claimed).  textureGather, textureQueryLod, cube lookups, shadow
@@ -1644,7 +1644,7 @@ g4vk_nir_lower_fs_clip_discard(nir_shader *nir, uint8_t mask)
 }
 
 /* ------------------------------------------------------------------------
- * UBO range push candidates (genX_draw.c "UBO range push")
+ * UBO range push candidates (genX_draw_ubo.c "UBO range push")
  *
  * elk pushes a load_ubo with a constant binding-table index and a constant
  * offset from CURBE when prog_data->ubo_ranges covers it, on Gen4 as on

@@ -29,11 +29,11 @@ peek_descriptor(const struct g4vk_descriptor_state *desc,
    return &set->descriptors[bl->descriptor_index + e->element];
 }
 
-/* UBO range push (genX_draw.c "UBO range push"): the candidates of
+/* UBO range push (genX_draw_ubo.c "UBO range push"): the candidates of
  * @shader whose bound buffer no device command can write
  * (g4vk_buffer_ubo_pushable), as g4vk_vs_key::ubo_push.  Application
  * draws only; 0 with G4VK_DEBUG=noubopush and for a draw the adaptive
- * choice pulls (genX_draw.c "Adaptive UBO push").
+ * choice pulls (genX_draw_ubo.c "Adaptive UBO push").
  */
 static uint8_t
 ubo_push_mask(const struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
@@ -359,7 +359,7 @@ genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
                         const struct draw_state *ds, struct draw_programs *p)
 {
    /* UBO range push: the alias generation the push decisions below hold
-    * for, read before them (genX_draw.c "UBO range push").
+    * for, read before them (genX_draw_ubo.c "UBO range push").
     */
    if (ds->desc == &cmd->state.desc) {
       cmd->state.ubo_alias_gen =

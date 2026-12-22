@@ -7,7 +7,7 @@
  * (K-PTR-EXTENT / K-STATE-WRITTEN) and K-06 (K-ONE-STATE-BO)
  * (docs/design/batch-validator.md section 2.5).
  *
- * Addressing as g4vk programs it (genX_draw.c emit_state_base_address):
+ * Addressing as g4vk programs it (genX_draw_emit.c emit_state_base_address):
  * General State Base is 0, so unit states, kernels, viewports, samplers,
  * border colours, scratch and CURBE are absolute graphics addresses
  * written through relocations; binding tables and SURFACE_STATEs are

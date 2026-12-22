@@ -14,7 +14,7 @@ struct g4vk_image;
 /* Called when recording starts.  Gen4 keeps no usable state between
  * batches (docs/research/04 section 2, docs/research/07 E3): the 3D state a
  * command needs is emitted in the same command buffer, lazily, by the
- * first command that needs it (genX_draw.c).
+ * first command that needs it (genX_draw_emit.c).
  */
 void genX(cmd_buffer_begin_batch)(struct g4vk_cmd_buffer *cmd);
 
@@ -91,14 +91,14 @@ void genX(cmd_buffer_clear)(struct g4vk_cmd_buffer *cmd,
                             const struct g4vk_clear_params *c,
                             uint32_t rect_count, const VkRect2D *rects);
 
-/* Depth/stencil copy draws (genX_draw.c, used by genX_blt.c): @temp is
+/* Depth/stencil copy draws (genX_meta.c, used by genX_blt.c): @temp is
  * a linear single-level 2D image of an integer format.  read: temp =
  * (texel of @src level/layer at temp coords + @offset, as @raw) >> shift &
  * mask.  write: depth of @rect in @dst (level 0, layer 0) from the temp
  * texel at the same position minus rect.offset.
  */
 /* At the end (or suspension) of a rendering: the depth layers redirected
- * to layer-0 temporaries (computed depth, genX_draw.c) copied back.
+ * to layer-0 temporaries (computed depth, genX_draw_workarounds.c) copied back.
  */
 void genX(cmd_buffer_ds_redirect_end)(struct g4vk_cmd_buffer *cmd);
 

@@ -47,7 +47,7 @@
  *   nofpowlower   experiment switch: leave the compiler option lower_fpow
  *                 false, so pow reaches elk's Gen4 POW message (same defect).
  *                 Not for real use.
- *   nodirty       no draw dirty tracking (genX_draw.c "Dirty tracking"):
+ *   nodirty       no draw dirty tracking (genX_draw_state.c "Dirty tracking"):
  *                 every application draw fills its state from the dynamic
  *                 state and runs every group of the draw state cache, as
  *                 before the early-out.
@@ -58,7 +58,7 @@
  *                 dirty bit).  Always on in buildtype=debug (MESA_DEBUG).
  *   noubopush     no UBO range push: every UBO read of the VS and FS is a
  *                 pull through the buffer's SURFACE_STATE, as before
- *                 (genX_draw.c "UBO range push").
+ *                 (genX_draw_ubo.c "UBO range push").
  *
  * noidivlower, nofpowlower, cubesoft and flattencf (with its G4VK_FLATTEN
  * level) change the compiled code, so they are taken
@@ -95,7 +95,7 @@
  *
  *   emit_* / skip_*     per emit group of a draw: written, and reused
  *                       because unchanged (the draw state cache in
- *                       genX_draw.c; skip_bindings: draws whose binding
+ *                       genX_draw_emit.c; skip_bindings: draws whose binding
  *                       tables, surfaces and samplers all came from the
  *                       binding cache, genX_draw_bindings.c, nothing
  *                       written).  viewports = SF + CLIP + CC viewports;
@@ -127,22 +127,23 @@
  *                       before, or nothing (already in force; g4vk_shader.c)
  *   dirty_fast, dirty_partial   application draws that took the all-clean
  *                       early-out, and those that re-derived only some
- *                       groups (genX_draw.c "Dirty tracking"); the others
+ *                       groups (genX_draw_state.c "Dirty tracking"); the others
  *                       ran every group
  *   ubo_pushes          UBO ranges recorded for a copy into CURBE at submit
- *                       time (genX_draw.c "UBO range push")
+ *                       time (genX_draw_ubo.c "UBO range push")
  *   vb_repacks          draws whose vertex bindings of stride 2048 were
- *                       repacked by a CPU job (genX_draw.c "Vertex strides
- *                       above the pitch field")
+ *                       repacked by a CPU job (genX_draw_workarounds.c
+ *                       "Vertex strides above the pitch field")
  *   ds_redirects        depth layers or levels redirected to a layer-0
  *                       temporary for a pixel shader computing depth
- *                       (genX_draw.c "Computed depth into a layer or level")
+ *                       (genX_draw_workarounds.c "Computed depth into
+ *                       a layer or level")
  *   curbe_mru_hits      CURBEs not written because an earlier copy of the
  *                       same epoch has the same contents (emit_curbe; counted
  *                       in neither emit_curbe nor skip_curbe)
  *   ubo_adapt_push, ubo_adapt_pull   application draws with UBO push
  *                       candidates that the adaptive choice let push, and
- *                       that it made pull (genX_draw.c "Adaptive UBO push")
+ *                       that it made pull (genX_draw_ubo.c "Adaptive UBO push")
  *   ubo_adapt_switches  draws at which that choice changed (a variant
  *                       switch); ubo_adapt_flips: changes of the small-draw
  *                       mode

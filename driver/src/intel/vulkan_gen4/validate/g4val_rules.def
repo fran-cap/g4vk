@@ -61,13 +61,13 @@ G4VAL_RULE(O_10, "O-10", "", HANG, G4VAL_ON_PACKET, "P3", ACTIVE,
    "PRM-G45 V1a s.3.4.1 note 5 L1733-1736; research/07 A1")
 G4VAL_RULE(O_11, "O-11", "", WARN, G4VAL_ON_PACKET, "P3", ACTIVE,
    "MI_FLUSH with State/Instruction Cache Invalidate precedes each STATE_BASE_ADDRESS (no draw and no other SBA between)",
-   "PRM-G45 V1a L2373-2374 (should); ruling: g4vk emits the flush at a state-BO switch inside a segment too (genX_draw.c emit_state_base_address)")
+   "PRM-G45 V1a L2373-2374 (should); ruling: g4vk emits the flush at a state-BO switch inside a segment too (genX_draw_emit.c emit_state_base_address)")
 G4VAL_RULE(O_12, "O-12", "", RENDER, G4VAL_ON_EXEC_BEGIN | G4VAL_ON_DEREF | G4VAL_ON_EXEC_END, "P3", ACTIVE,
    "a draw that reads state or kernels from a GTT range seen in an earlier execbuf with other contents has a State/Instruction Cache Invalidate earlier in its execbuf",
    "PRM-G45 V1b s.5.3.10.2 L5940; artifacts/perf/design.md s.1.1 hazard 2")
 G4VAL_RULE(O_13, "O-13", "", WARN, G4VAL_ON_DRAW, "P3", ACTIVE,
    "DEPTH_BUFFER and DRAWING_RECTANGLE are followed by PIPELINED_POINTERS and BINDING_TABLE_POINTERS before the next draw (tripwire)",
-   "driver convention genX_draw.c:575-581; PRM V2 L13941 asks for nothing")
+   "driver convention genX_draw_emit.c emit_framebuffer; PRM V2 L13941 asks for nothing")
 G4VAL_RULE(O_14, "O-14", "", UNDEFINED, G4VAL_ON_PACKET, "P3", ACTIVE,
    "batch chain: BBS reserved bits 22:11 and 6 zero, arbitration not 2, GTT memory space, 64-byte aligned target; BBE/BBS end on a QWord or before an MI_NOOP (walker: loops, truncation)",
    "PRM-G45 V1a s.6.10 L6809; V1b s.1.5 L688-875 (bit 8 reserved, need not be validated: not checked)")
@@ -91,7 +91,7 @@ G4VAL_RULE(C_04, "C-04", "", UNDEFINED, G4VAL_ON_PACKET | G4VAL_ON_DRAW, "P3", A
    "PRM-G45 V1a s.3.5.3 L2090-2117, s.3.5.4 L2138, L2181-2183, L2200-2228")
 G4VAL_RULE(C_05, "C-05", "", UNDEFINED, G4VAL_ON_PACKET, "P3", ACTIVE,
    "STATE_BASE_ADDRESS: non-zero bounds above their base (indirect FFFFFh = ignore), General State Base 0",
-   "PRM-G45 V1a L2398-2544; genX_draw.c:405-419")
+   "PRM-G45 V1a L2398-2544; genX_draw_emit.c emit_state_base_address")
 G4VAL_RULE(C_06, "C-06", "", UNDEFINED, G4VAL_ON_PACKET, "P3", ACTIVE,
    "PIPELINED_POINTERS: GS enabled implies CLIP enabled (pointer alignment is C-01)",
    "PRM-G45 V2 s.2.5.2 L2223-2225")
@@ -217,7 +217,7 @@ G4VAL_RULE(U_15, "U-15", "", RENDER, G4VAL_ON_DRAW, "P4", ACTIVE,
    "crocus_state.c:1564-1580; research/07 B4; elk_eu_defines.h RT write message controls")
 G4VAL_RULE(U_16, "U-16", "", HANG, G4VAL_ON_DRAW, "P4", ACTIVE,
    "no WM with Pixel Shader Computed Depth while the depth buffer is at Minimum Array Element != 0 or LOD != 0",
-   "STATUS open item 16 and Verification at M6 (GPU HANG ecode 4:1:fdfffffd); genX_draw.c emit_wm_unit refusal")
+   "STATUS open item 16 and Verification at M6 (GPU HANG ecode 4:1:fdfffffd); genX_draw_emit.c emit_wm_unit refusal")
 
 /* === P4: S (surfaces, per binding-table entry reachable from a draw) === */
 

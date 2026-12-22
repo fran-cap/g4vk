@@ -4,7 +4,7 @@
 // geom vue5: fifteen vec4 outputs
 // plus eight clip distances.  With the 3-slot Gen4 VUE header that is 20
 // slots: a 5-unit VUE, the largest the VS/CLIP limit takes
-// (genX_draw.c urb_limits).  gl_ClipDistance[0] clips the left
+// (genX_draw_emit.c urb_limits).  gl_ClipDistance[0] clips the left
 // quarter of every triangle's u range.
 layout(location = 0) in vec2 pos;
 layout(location = 1) in vec2 uv;

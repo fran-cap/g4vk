@@ -11,10 +11,10 @@
  * state-independent NIR lowering and a vk_shader that holds that NIR.
  *
  * Machine code is compiled per variant, crocus-style: at draw time the
- * command buffer derives an elk key from the bound state (genX_draw.c) and
- * asks for the variant; a variant cache per vk_shader (VS, FS) or per
- * device (driver CLIP and SF kernels, keyed on the VUE map and rasteriser
- * state) makes sure an identical key is never compiled twice.  Every kernel
+ * command buffer derives an elk key from the bound state
+ * (genX_draw_programs.c) and asks for the variant; a variant cache per
+ * vk_shader (VS, FS) or per device (driver CLIP and SF kernels, keyed on the
+ * VUE map and rasteriser state) makes sure an identical key is never compiled twice.  Every kernel
  * lives in its own BO; KSP is a relocated address (docs/research/07 A12).
  *
  * A serialized shader (VkPipelineCache) holds the lowered NIR and the
@@ -606,7 +606,7 @@ variant_compile(struct g4vk_device *device, const struct variant_job *job,
                        &job->shader->bind);
       apply_view_swizzles(nir, &vs_key->base.tex);
       if (vs_key->copy_edgeflag) {
-         /* Polygon mode LINE/POINT (genX_draw.c): a constant edge flag of
+         /* Polygon mode LINE/POINT (genX_draw_emit.c): a constant edge flag of
           * 1.0 for the CLIP kernel (crocus_lower_default_edgeflags); elk
           * itself does not read copy_edgeflag.
           */
@@ -961,7 +961,7 @@ variant_new(struct g4vk_device *device, enum variant_kind kind,
       goto fail;
 
    if (kind == VARIANT_VS || kind == VARIANT_FS) {
-      /* Keep the final parameter list (genX_draw.c fills CURBE from it);
+      /* Keep the final parameter list (genX_draw_emit.c fills CURBE from it);
        * no pointer into the caller's memory survives.
        */
       struct elk_stage_prog_data *spd = v->prog_data;
@@ -1665,7 +1665,7 @@ shader_create(struct g4vk_device *device, nir_shader *nir,
    shader->bind = *bind;
    /* Varying linking (g4vk_nir_lower.c): the outputs an FS may read flat. */
    shader->vs_convergent = g4vk_nir_vs_convergent_outputs(nir);
-   /* UBO range push (genX_draw.c "UBO range push"): the VS may push 16
+   /* UBO range push (genX_draw_ubo.c "UBO range push"): the VS may push 16
     * registers of UBO data (elk's limit is 32 with the uniforms), the FS 8
     * (elk's is 16; every FS thread receives them in its payload).
     */
@@ -1818,7 +1818,7 @@ prebuild_programs(struct g4vk_device *device, struct g4vk_shader *vs,
          return prebuild_failed(device, "vertex");
       if (result == G4VK_PROG_NO_FS)
          return prebuild_failed(device, "fragment");
-      /* Small draws may pull (genX_draw.c "Adaptive UBO push"), the first
+      /* Small draws may pull (genX_draw_ubo.c "Adaptive UBO push"), the first
        * one already if it also sets push constants: that VS too.  (Not the
        * FS, whose variants take most of the compile time.)
        */

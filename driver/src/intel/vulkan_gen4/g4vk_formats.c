@@ -411,7 +411,7 @@ get_buffer_format_features2(const struct intel_device_info *devinfo,
       flags |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
 
    /* Uniform texel buffers: `ld` on SURFTYPE_BUFFER (PRM V4 s.4.8.1.4,
-    * genX_draw.c fill_texel_buffer_surface), for the power-of-two
+    * genX_draw_bindings.c fill_texel_buffer_surface), for the power-of-two
     * sampleable formats.  Not sRGB: those views fail
     * dEQP-VK.texture.texel_buffer.uniform.srgb.* on G45 (measured; sRGB is
     * not mandatory for texel buffers).

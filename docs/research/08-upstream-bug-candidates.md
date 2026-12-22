@@ -251,7 +251,7 @@ Fix sketch:
 
 with the space for padding plus command required in one call so that a batch
 wrap cannot separate them (after a wrap the offset is 0 and no padding is
-needed). g4vk's version is `genX_draw.c:519-541`.
+needed). g4vk's version is `genX_draw_emit.c` emit_urb_fence.
 
 Reproducer: none needed for a dead-code fix; the argument is arithmetic. A
 hardware demonstration would need a 965 (Broadwater/Crestline) where the
@@ -817,8 +817,8 @@ Bounded review; not an audit. Most severe first.
 
 Reviewed without findings: `g4vk_queue.c` (execbuf construction, relocation
 presumed-offset handling, segment waits, fence placement), the URB_FENCE
-padding (`genX_draw.c:519-541`, correct: pads when the offset in the
-cacheline exceeds 52), `genX(host_op_indirect_draw)` (`genX_draw.c:2564-2617`).
+padding (`genX_draw_emit.c` emit_urb_fence, correct: pads when the offset in the
+cacheline exceeds 52), `genX(host_op_indirect_draw)` (`genX_draw_emit.c`).
 
 ---
 

@@ -71,9 +71,10 @@ checked at the pinned commit).
 | `g4vk_shader.c` | `src/intel/vulkan_hasvk/anv_pipeline.c`, `src/intel/vulkan/anv_shader_compile.c`, `src/gallium/drivers/crocus/crocus_program.c` | © 2015 Intel Corporation; © 2024 Intel Corporation; © 2017 Intel Corporation | SPIR-V/NIR options and state-independent lowering (hasvk `anv_shader_stage_to_nir`, `anv_pipeline_lower_nir`); `vk_device_shader_ops` structure (anv); default edge-flag output, VS/FS compile parameters (crocus) |
 | `g4vk_wsi.c` | `src/intel/vulkan_hasvk/anv_wsi.c` | © 2015 Intel Corporation | `wsi_proc_addr`, `init_wsi`, `finish_wsi` |
 | `genX_blt.c` | `src/gallium/drivers/crocus/crocus_blt.c` | © 2018 Intel Corporation | `color_depth_for_cpp`, `emit_copy_blt` with MI_FLUSH after each blit |
-| `genX_draw.c` | `src/gallium/drivers/crocus/crocus_state.c`, `src/intel/vulkan_hasvk/genX_pipeline.c` | © 2017 Intel Corporation; © 2015 Intel Corporation | Gen4 unit state, URB fence table and calculation, render context, viewports, CC state (crocus); Vulkan-to-hardware translation tables (hasvk) |
 | `genX_draw_bindings.c` | `src/gallium/drivers/crocus/crocus_state.c`, `src/intel/vulkan_hasvk/genX_state.c` | © 2017 Intel Corporation; © 2015 Intel Corporation | Gen4 SAMPLER_STATE, null render-target surface (crocus); shadow compare table (hasvk) |
+| `genX_draw_emit.c` | `src/gallium/drivers/crocus/crocus_state.c`, `src/intel/vulkan_hasvk/genX_pipeline.c` | © 2017 Intel Corporation; © 2015 Intel Corporation | Gen4 unit state, URB fence table and calculation, render context, viewports, CC state (crocus); Vulkan-to-hardware translation tables (hasvk) |
 | `genX_draw_programs.c` | `src/gallium/drivers/crocus/crocus_program.c` | © 2017 Intel Corporation | CLIP and SF kernel keys (`crocus_update_compiled_clip`/`_sf`), state-dependent FS key fields (`crocus_populate_fs_key`) |
+| `genX_draw_state.c` | `src/intel/vulkan_hasvk/genX_pipeline.c` | © 2015 Intel Corporation | Vulkan-to-hardware translation of the topology |
 | `genX_emit.h` | `src/gallium/drivers/crocus/crocus_genx_macros.h` | © 2019 Intel Corporation | genxml packing glue: `__gen_combine_address`, `__genxml_cmd_*` and the emit/pack macros |
 | `sim/g4sim_replay.c` | `src/intel/compiler/elk/elk_fs_thread_payload.cpp` | © 2006-2022 Intel Corporation | the presence bits of `wm_iz_table` |
 
@@ -81,14 +82,16 @@ Examined and left unchanged (class b: same hardware programming or
 commonly known sequences, independent text; genxml-pack code and code
 that only uses Mesa headers or links Mesa libraries):
 
-- Driver (16): `g4vk_bo.h`, `g4vk_capture.c`, `g4vk_cmd_draw.c`,
+- Driver (21): `g4vk_bo.h`, `g4vk_capture.c`, `g4vk_cmd_draw.c`,
   `g4vk_genX.h` (per-generation include idiom only),
   `g4vk_nir_flatten.c`, `g4vk_nir_msaa.c`, `g4vk_nir_tex.c`,
   `g4vk_nir_tex.h`, `g4vk_objects.c` (entry-point boilerplate only),
   `g4vk_query.c` (crocus's Gen4 PS_DEPTH_COUNT technique, no shared code),
   `g4vk_stats.c`, `g4vk_stats.h`, `g4vk_stubs_gen.py`,
   `genX_cmd_buffer.c` (MI commands encoded from the PRM, PIPE_CONTROL
-  field values as crocus), `genX_draw.h`, `meson.build`.
+  field values as crocus), `genX_draw.c`, `genX_draw.h`,
+  `genX_draw_internal.h`, `genX_draw_ubo.c`, `genX_draw_workarounds.c`,
+  `genX_meta.c`, `meson.build`.
 - Simulator `sim/` (37 of 38 source files): an independent model of the
   EU, the SF/CLIP setup and the shared functions. Its comments cite the
   elk compiler sources whose output it models, and it calls elk's
@@ -98,7 +101,7 @@ that only uses Mesa headers or links Mesa libraries):
   are `lavapipe-texemu.patch` (above).
 - Validator `validate/` (47 source files): rule checker, recorder and
   test builders on `intel_decoder`/genxml (`validate/tests/g4t_builder.c`
-  packs the same unit-state values as `genX_draw.c`);
+  packs the same unit-state values as `genX_draw_emit.c`);
   `validate/shim/g4val_shim.c` extends Mesa's
   `src/intel/tools/intel_noop_drm_shim.c` by `#include`, without copying
   it (its own handlers model the i915 kernel); `validate/tests/g4t_execdump.c`

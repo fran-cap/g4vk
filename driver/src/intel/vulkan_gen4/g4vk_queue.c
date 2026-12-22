@@ -626,7 +626,7 @@ run_host_ops(struct g4vk_queue *queue, struct g4vk_cmd_buffer *cmd,
    return VK_SUCCESS;
 }
 
-/* UBO range push (genX_draw.c "UBO range push"): the copies of segment
+/* UBO range push (genX_draw_ubo.c "UBO range push"): the copies of segment
  * @s of @cmd into its CURBE allocations, right before its execbuf and
  * after its host operations.  A copy whose allocation has had a
  * device-writable alias bound over the copied bytes since the draw was

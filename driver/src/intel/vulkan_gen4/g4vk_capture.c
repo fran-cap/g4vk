@@ -404,7 +404,7 @@ emit_kern_sf(struct util_dynarray *out, bool *oom, const struct draw_programs *p
 }
 
 /* ------------------------------------------------------------------------
- * UNIT: the values the emit_*_unit functions of genX_draw.c program, from
+ * UNIT: the values the emit_*_unit functions of genX_draw_emit.c program, from
  * the same inputs.  A change there must be repeated here.
  * ------------------------------------------------------------------------ */
 
@@ -852,7 +852,7 @@ emit_vert(const struct capture_job *j, const struct g4vk_draw *draw,
       o->base_offset = (uint32_t)start[i];
       if (vb->bo == NULL) {
          /* first vertex (or vertex offset), base instance, draw id,
-          * is indexed (genX_draw.c alloc_draw_params).
+          * is indexed (genX_draw_emit.c alloc_draw_params).
           */
          const int32_t params[4] = {
             draw->indexed ? draw->vertex_offset : (int32_t)draw->first,

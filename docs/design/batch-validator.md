@@ -406,7 +406,7 @@ CONSTANT_BUFFER -> CURBE bytes ((len+1)*64)
 ve + vb[] + ib, depth buffer -> BO, drawing rectangle, fences, cs_urb, misc
 ```
 
-Addressing on Gen4 as g4vk programs it [S `genX_draw.c:403-419`]: General State Base is 0,
+Addressing on Gen4 as g4vk programs it [S `genX_draw_emit.c` emit_state_base_address]: General State Base is 0,
 so unit states, kernels, viewports, samplers, scratch and CURBE are absolute GTT addresses
 written through relocations; binding tables and SURFACE_STATEs are offsets from Surface
 State Base, which is the current state BO. `intel_batch_decoder.c:1515-1531` makes the same
@@ -495,7 +495,7 @@ Sev: H hang, U undefined, R render, A abi, W warn. "Tracks" names what the check
 | O-10 | `URB_FENCE` (3 dwords) does not cross a 64-byte boundary of its GTT address | H | [P*] V1a s.3.4.1 note 5 L1733-1735 "To workaround a silicon issue ..."; `research/07` A1 | packet address |
 | O-11 | An `MI_FLUSH` with State/Instruction Cache Invalidate precedes each `STATE_BASE_ADDRESS` (no draw between) | W | [P*] V1a L2372-2373 "should always be programmed prior to". crocus does not on gen < 6 [C]; g4vk does at segment start only (`emit_render_context`), not at a state-BO switch inside a segment [S]. Expected first finding, needs a ruling | `isc_invalidate_seq`, draws since |
 | O-12 | Every execbuf that reuses the GTT range of an object seen with other contents starts its 3D work with `MI_FLUSH(State/Instruction Cache Invalidate)` before the first draw | R | [P] V1b s.5.3.10.2 L5940 "The instruction/state cache must be invalidated prior to reallocation of physical state/instruction memory"; `artifacts/perf/design.md` s.1.1 hazard 2 | first flush of the execbuf |
-| O-13 | `3DSTATE_DEPTH_BUFFER` and `3DSTATE_DRAWING_RECTANGLE` are followed by a full pointer re-emit before the next draw (the PRM asks for nothing here: non-pipelined commands flush implicitly, [P] V2 L13941) | W | driver convention (`genX_draw.c:575-581`, "Conservative, not a documented rule") [S]; kept as a tripwire for the cache | seqs |
+| O-13 | `3DSTATE_DEPTH_BUFFER` and `3DSTATE_DRAWING_RECTANGLE` are followed by a full pointer re-emit before the next draw (the PRM asks for nothing here: non-pipelined commands flush implicitly, [P] V2 L13941) | W | driver convention (`genX_draw_emit.c` emit_framebuffer, "Conservative, not a documented rule") [S]; kept as a tripwire for the cache | seqs |
 | O-14 | Batch chain: each batch object ends in `MI_BATCH_BUFFER_END` or `MI_BATCH_BUFFER_START`; `batch_len` and every chained object's used length are multiples of 8, padded with `MI_NOOP`; BBS target is 64-byte aligned, bits 7 (GTT) and 8 (non-secure) set | U | [P] V1a s.6.10 L6809; V1b s.1.5 L661-875 | walker |
 | O-15 | Every execbuf that rendered or blitted ends with `MI_FLUSH` (render cache not inhibited) after the last draw/BLT | R | project: host operations and CPU jobs read results through WC maps (`g4vk_queue.c:30-34`, STATUS "Indirect draws") [S] | `render_dirty` at END |
 
@@ -507,7 +507,7 @@ Sev: H hang, U undefined, R render, A abi, W warn. "Tracks" names what the check
 | C-02 | `URB_FENCE`: VS <= GS <= CLIP <= SF <= CS <= 384, VS fence > 0, all six reallocation bits consistent with changed regions | U | [P] V1a L1712-1714, L1881-1982, L1918, L1788-1803 | packet |
 | C-03 | Each enabled stage's fence span >= Number of URB Entries x (Allocation Size + 1) from its unit state; CS span >= `cs_urb` entries x size | H | [P] V2 s.2.7.6 L3139-3145; a short URB starves the stage (GS minimum text V2 L3223-3265 names a hang) | fences x units |
 | C-04 | `CS_URB_STATE`: entries 0..4, size 0..31. `CONSTANT_BUFFER`: Valid only with CS entries > 0 and a non-empty CS region; Buffer Length <= CS allocation size; address 64-byte aligned; if not Valid, every unit's Constant URB Entry Read Length is 0 | U | [P] V1a s.3.5.3 L2090-2117, s.3.5.4 L2138, L2181-2183, L2200-2228 | packet x units |
-| C-05 | `STATE_BASE_ADDRESS`: bases 4 KiB aligned; a non-zero upper bound is above its base; General State Base is 0 (project invariant: all general-state pointers are absolute) | U | [P] V1a L2398-2544; [S] `genX_draw.c:405-419` | packet |
+| C-05 | `STATE_BASE_ADDRESS`: bases 4 KiB aligned; a non-zero upper bound is above its base; General State Base is 0 (project invariant: all general-state pointers are absolute) | U | [P] V1a L2398-2544; [S] `genX_draw_emit.c` emit_state_base_address | packet |
 | C-06 | `PIPELINED_POINTERS`: unit pointers 32-byte aligned, CC 64-byte aligned; GS enabled implies CLIP enabled | U | [P] V2 s.2.5.2 L2175-2289, L2223 | packet |
 | C-07 | `BINDING_TABLE_POINTERS`: offsets 32-byte aligned, below 64 KiB, non-zero for VS and PS when the unit's Binding Table Entry Count > 0, inside the Surface State Base object | U | [P] V2 s.2.5.3 L2343-2420, V4 s.4.7.1 L5733-5755; [C] `crocus_batch.h` "U16 offset"; [S] offset 0 is never handed out (`g4vk_cmd_buffer.c:315-318`) | packet x bases |
 | C-08 | `VERTEX_BUFFERS`: 1..17 whole entries, each index 0..16 once per packet, pitch <= 2047 | U | [P] V2 s.3.4.1 L4939-4965, s.3.4.2 L5010-5043 | packet |
@@ -753,7 +753,7 @@ once in the same mode to tell them apart (A versus A').
 `g4vk-batchcheck diff A.g4rec B.g4rec`:
 
 ```
-DIFF chunk-017  stream 0  execbuf 41  draw 7   (genX_draw.c:1862 emit_primitive)
+DIFF chunk-017  stream 0  execbuf 41  draw 7   (genX_draw_emit.c:1862 emit_primitive)
   component  WM_STATE -> sampler[1]
   cached     blob 5f1c...  last emitted at draw 3 (genX_draw_bindings.c:612)
   uncached   blob a07e...  emitted at draw 7 (genX_draw_bindings.c:612)
@@ -1036,8 +1036,8 @@ whoever owns that code and the validator is not held back by it.
   whatever the CPU-visible buffer holds).
 - Cache coherency is checked only as flush *presence and order* (B-05, B-06, O-12, O-15),
   not as sufficiency. The texture-cache invalidate after SBA
-  (`genX_draw.c:420-431`) was found by measurement; a rule can now pin it, but a validator
-  would not have predicted it.
+  (`genX_draw_emit.c` emit_state_base_address) was found by measurement; a rule can now pin it,
+  but a validator would not have predicted it.
 - PRM text itself is unreliable in places: extraction damage (dispatch table, cut-index
   table, depth-buffer length, the format capability table), rules tagged for other steppings,
   and rules Mesa has never followed. Hence severity W and waivers; a rule that fires is a
@@ -1482,7 +1482,7 @@ unknown. The facts are computed once per draw (`p4_facts()`).
   num_varying_inputs * 2`, as crocus); see 11.6.
 - **U-04**: the "allocation sizes within crocus's limits" part is dropped: the PRM
   allows the whole 5-bit field (V2 p.119 VS, p.168 CLIP, p.228 SF), g4vk deliberately
-  goes past crocus's SF limit of 12 (`genX_draw.c` urb_limits, max_varyings tests). The
+  goes past crocus's SF limit of 12 (`genX_draw_emit.c` urb_limits, max_varyings tests). The
   CLIP/GS minimum is the PRM's (V2 s.2.7.7.2, pp.55-56): threads x handles of the worst
   object of the topology (3 line strips, triangle lists and rectangles; 4 fans, polygons
   and quads; 5 triangle strips; not stated for adjacency, not checked).
@@ -1584,7 +1584,7 @@ that captured no draw as a setup error; in the quick tier every `draws` variant 
 every toggle class captures its draws (e.g. `toggle all`: 86 execbufs, 250 draws).
 
 Only U-16 fires: 255 occurrences (21 distinct sites), all on the internal depth upload
-(`genX_draw.c` ds_write, the exception the driver makes in `emit_wm_unit`):
+(`genX_meta.c` ds_write, the exception the driver makes in `emit_wm_unit`):
 api.image_clearing clear_depth_stencil_image writes Minimum Array Element 1..15 with a
 depth-computing pixel shader, texture.shadow uploads depth mip levels 1..6 the same
 way. The rule is the measured construct of STATUS open item 16; the driver comment says

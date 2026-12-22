@@ -20,7 +20,7 @@
  *  - coordinates are 16-bit: rectangles are split into 16384-pixel chunks;
  *  - no Y tiling ("gen4/5 can't handle Y tiled blits"): depth/stencil
  *    images (always Y-tiled) are copied through a linear temporary that a
- *    draw fills from, or writes into, the depth surface (genX_draw.c
+ *    draw fills from, or writes into, the depth surface (genX_meta.c
  *    cmd_buffer_ds_read/ds_write);
  *  - MI_FLUSH around BLT use, so that the 3D pipeline's render cache and
  *    the blitter see each other's writes.

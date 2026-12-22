@@ -217,7 +217,7 @@ get_device_extensions(const struct g4vk_physical_device *pdevice,
       /* INDEX_BYTE (3DSTATE_INDEX_BUFFER), cut index 0xff. */
       .KHR_index_type_uint8              = true,
       .EXT_index_type_uint8              = true,
-      /* TCM_MIRROR_ONCE (genX_draw.c), lowered for the CPU paths. */
+      /* TCM_MIRROR_ONCE (genX_draw_bindings.c), lowered for the CPU paths. */
       .KHR_sampler_mirror_clamp_to_edge  = true,
       /* SPIR-V only: OpTerminateInvocation is a discard, non-semantic
        * instructions are dropped by spirv_to_nir.
@@ -297,7 +297,7 @@ get_features(const struct g4vk_physical_device *pdevice,
        */
       .dualSrcBlend = true,
       .shaderClipDistance = true,
-      /* Polygon modes LINE/POINT through the CLIP kernel (genX_draw.c). */
+      /* Polygon modes LINE/POINT through the CLIP kernel (genX_draw_emit.c). */
       .fillModeNonSolid = true,
       /* Occlusion queries count PS_DEPTH_COUNT exactly (g4vk_query.c). */
       .occlusionQueryPrecise = true,
@@ -521,7 +521,7 @@ get_properties(const struct g4vk_physical_device *pdevice,
       .timestampComputeAndGraphics = true,
       .timestampPeriod = 0.25f,
 
-      /* VS gl_ClipDistance through the Gen4 CLIP kernel (genX_draw.c). */
+      /* VS gl_ClipDistance through the Gen4 CLIP kernel (genX_draw_emit.c). */
       .maxClipDistances = 8,
       .maxCullDistances = 0,
       .maxCombinedClipAndCullDistances = 8,

@@ -256,7 +256,8 @@ severity).
   `elk_clip_util.c:35-48`, crocus `crocus_state.c:954-961`).
 - Evidence: 08 #3; crocus's own CI list has
   `dEQP-GLES2.functional.clip_control.depth_mode_zero_to_one,Fail`;
-  g4vk's corrected plane works on the GM45 (`genX_draw.c:12-15`).
+  g4vk's corrected plane works on the GM45 (`genX_draw_emit.c`, comment
+  at the top).
 - Patch here: none (sketch in 08 #3: a `clip_halfz` key bit in elk and a
   second plane table in crocus).
 - Tested on hardware: the corrected plane yes (g4vk); crocus no.
@@ -268,7 +269,8 @@ severity).
 - Wrong: the byte count is tested with a dword-count mask (`& 15 > 12`
   is never true), and the pad amount would be wrong if it ran.
 - Evidence: 08 #2 (`crocus_state.c:813-822`); g4vk's correct version
-  `driver/src/intel/vulkan_gen4/genX_draw.c:558-560`.
+  `driver/src/intel/vulkan_gen4/genX_draw_emit.c`,
+  emit_urb_fence.
 - Patch here: none (sketch in 08 #2).
 - Tested on hardware: no (no failing observation on GM45).
 - Affected: Gen4/5 crocus; the erratum is documented for Broadwater.
