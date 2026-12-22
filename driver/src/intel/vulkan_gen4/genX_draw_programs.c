@@ -106,19 +106,19 @@ genX(draw_ubo_push_sources)(const struct g4vk_cmd_buffer *cmd)
  * ------------------------------------------------------------------------ */
 
 /* The key bits of a view: computed when it was created, or here again with
- * G4VK_DEBUG=nobindcache (the same function, so the switch compares the
+ * G4VK_DEBUG=nostatecache (the same function, so the switch compares the
  * stored bits with fresh ones).
  */
 static inline const struct g4vk_view_key *
 view_key(const struct g4vk_image_view *view, struct g4vk_view_key *tmp)
 {
-   if (likely(!(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)))
+   if (likely(!(g4vk_debug & G4VK_DEBUG_NOSTATECACHE)))
       return &view->key;
    g4vk_image_view_compute_key(view, tmp);
    return tmp;
 }
 
-/* The samplers' keys computed again, with G4VK_DEBUG=nobindcache only. */
+/* The samplers' keys computed again, with G4VK_DEBUG=nostatecache only. */
 struct fresh_samplers {
    struct g4vk_sampler_key key[G4VK_PROG_STAGES][G4VK_MAX_SAMPLER_SLOTS];
 };
@@ -172,7 +172,7 @@ gather_descriptors(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
           */
          in->desc[n++] = sampler->serial;
          in->samp[s][slot] = &sampler->key;
-         if (unlikely(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)) {
+         if (unlikely(g4vk_debug & G4VK_DEBUG_NOSTATECACHE)) {
             g4vk_sampler_compute_key(sampler, &fresh->key[s][slot]);
             in->samp[s][slot] = &fresh->key[s][slot];
          }
@@ -395,29 +395,18 @@ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
    return memcmp(a, b, sizeof(*a)) == 0;
 }
 
-/* The signature cache as before package D: one entry for application
- * draws (G4VK_DEBUG=nobindcache), valid for one descriptor bind when the
- * keys read descriptors, and the internal entry.
- *
- * Descriptor contents: they cannot change while a set is bound (no push
- * descriptors, no update-after-bind; updating a bound set invalidates the
- * command buffer), so the application's descriptor state is identified by
- * cmd->state.desc_serial, bumped at every bind.  Internal draws pass their
- * own descriptor state, whose contents are not tracked: an entry whose
- * keys read descriptors is not kept for them.  (A UBO push decision can
- * change without a descriptor bind; the signature holds the masks.)
+/* The programs of an internal draw: the last internal draw's if the
+ * signature is equal.  Internal draws pass their own descriptor state, whose
+ * contents are not tracked: programs whose keys read descriptors are not
+ * kept.
  */
 static bool
-get_programs_serial(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-                    const struct g4vk_prog_inputs *in, struct draw_programs *p)
+get_programs_internal(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                      const struct g4vk_prog_inputs *in,
+                      struct draw_programs *p)
 {
-   const bool app_desc = ds->desc == &cmd->state.desc;
-   struct g4vk_prog_cache_entry *e = app_desc ? &cmd->state.prog_cache.app[0] :
-                                                &cmd->state.prog_cache.internal;
-
-   if (e->valid && sig_equal(&e->sig, &in->sig) &&
-       (!e->reads_desc ||
-        (app_desc && e->desc_serial == cmd->state.desc_serial))) {
+   struct g4vk_prog_cache_entry *e = &cmd->state.prog_cache.internal;
+   if (e->valid && in->ndesc == 0 && sig_equal(&e->sig, &in->sig)) {
       memcpy(p, e->programs, sizeof(*p));
       g4vk_stat_cmd(cmd, signature_hits, 1);
       return true;
@@ -426,14 +415,10 @@ get_programs_serial(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    e->valid = false;
    if (!get_programs(cmd, ds, in, p))
       return false;
-
-   const bool reads_desc = in->ndesc > 0;
-   if (reads_desc && !app_desc)
+   if (in->ndesc > 0)
       return true;
    /* memcpy, not an assignment: the padding is compared too. */
    memcpy(&e->sig, &in->sig, sizeof(e->sig));
-   e->reads_desc = reads_desc;
-   e->desc_serial = cmd->state.desc_serial;
    e->ndesc = 0;
    memcpy(e->programs, p, sizeof(*p));
    e->valid = true;
@@ -451,7 +436,7 @@ get_programs_serial(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
  * it holds, not by when it was bound.  The views and samplers a bound set
  * refers to, the shaders and their variants live at least as long as the
  * recording uses them, so their key bits and pointers identify them.
- * Internal draws keep their one entry (get_programs_serial).
+ * Internal draws keep their one entry (get_programs_internal).
  */
 bool
 genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
@@ -470,13 +455,12 @@ genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
    if (!gather_inputs(cmd, ds, &in, &fresh))
       return false;
 
-   /* G4VK_DEBUG=noprogcache: every draw builds its keys. */
-   if (unlikely(g4vk_debug & G4VK_DEBUG_NOPROGCACHE))
+   /* G4VK_DEBUG=nostatecache: every draw builds its keys. */
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NOSTATECACHE))
       return get_programs(cmd, ds, &in, p);
 
-   if (ds->desc != &cmd->state.desc ||
-       unlikely(g4vk_debug & G4VK_DEBUG_NOBINDCACHE))
-      return get_programs_serial(cmd, ds, &in, p);
+   if (ds->desc != &cmd->state.desc)
+      return get_programs_internal(cmd, ds, &in, p);
 
    /* More words than an entry holds: not cached. */
    struct g4vk_prog_cache *pc = &cmd->state.prog_cache;
@@ -511,8 +495,6 @@ genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
    memcpy(&victim->sig, &in.sig, sizeof(in.sig));
    victim->ndesc = n;
    memcpy(victim->desc, in.desc, n * sizeof(in.desc[0]));
-   victim->reads_desc = false;
-   victim->desc_serial = 0;
    memcpy(victim->programs, p, sizeof(*p));
    victim->lru = ++pc->clock;
    victim->valid = true;

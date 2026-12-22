@@ -9,11 +9,10 @@
 # (the sampler classes), once
 # with the caches, once with G4VK_DEBUG=nodirty (the dirty tracking off:
 # every group of every draw packed and compared) and once with
-# G4VK_DEBUG=nostatecache,noprogcache and once with
-# G4VK_DEBUG=nosamplershare,nodynskip (sampler arrays not shared by contents,
-# pipeline dynamic state copied in full at every bind) and once with
+# G4VK_DEBUG=nostatecache (no draw-time cache: state, programs, bindings,
+# shared sampler arrays, pipeline dynamic state) and once with
 # G4VK_DEBUG=noubopush (UBO ranges pulled, not pushed), frames in
-# <outdir>/{cache,nodirty,nocache,noshare,noubopush}/toggle-<class>.ppm and the outputs
+# <outdir>/{cache,nodirty,nocache,noubopush}/toggle-<class>.ppm and the outputs
 # (counters with G4VK_PERF=1 on stderr) next to them.  Prints one line per
 # class: "same" or "DIFFERS".  A difference is a missed invalidation, a
 # missed dirty bit, a stale compare or a program signature that misses an
@@ -28,7 +27,7 @@ set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:?usage: run-toggle.sh <outdir> [frames]}
 FRAMES=${2:-1}
-mkdir -p "$OUT/cache" "$OUT/nodirty" "$OUT/nocache" "$OUT/noshare" "$OUT/noubopush"
+mkdir -p "$OUT/cache" "$OUT/nodirty" "$OUT/nocache" "$OUT/noubopush"
 [ -x "$HERE/g4bench" ] || "$HERE/build.sh"
 rc=0
 for c in viewport scissor blendconst bias pc vb ib desc pipe stencil cull \
@@ -45,32 +44,24 @@ for c in viewport scissor blendconst bias pc vb ib desc pipe stencil cull \
     G4B_DUMP="$OUT/nodirty/toggle-$c.ppm" \
     "$HERE/g4bench" toggle "$c" "$FRAMES" > "$OUT/nodirty/toggle-$c.txt" 2>&1
   r3=$?
-  G4VK_DEBUG=nostatecache,noprogcache G4VK_PERF=${G4VK_PERF:-1} \
+  G4VK_DEBUG=nostatecache G4VK_PERF=${G4VK_PERF:-1} \
     G4B_DUMP="$OUT/nocache/toggle-$c.ppm" \
     "$HERE/g4bench" toggle "$c" "$FRAMES" > "$OUT/nocache/toggle-$c.txt" 2>&1
   r2=$?
-  G4VK_DEBUG=nosamplershare,nodynskip G4VK_PERF=${G4VK_PERF:-1} \
-    G4B_DUMP="$OUT/noshare/toggle-$c.ppm" \
-    "$HERE/g4bench" toggle "$c" "$FRAMES" > "$OUT/noshare/toggle-$c.txt" 2>&1
-  r4=$?
   G4VK_DEBUG=noubopush G4VK_PERF=${G4VK_PERF:-1} \
     G4B_DUMP="$OUT/noubopush/toggle-$c.ppm" \
     "$HERE/g4bench" toggle "$c" "$FRAMES" > "$OUT/noubopush/toggle-$c.txt" 2>&1
-  r5=$?
-  if [ $r1 -ne 0 ] || [ $r2 -ne 0 ] || [ $r3 -ne 0 ] || [ $r4 -ne 0 ] ||
-     [ $r5 -ne 0 ]; then
-    echo "$c: run failed (rc $r1 / $r2 / $r3 / $r4 / $r5)"
+  r4=$?
+  if [ $r1 -ne 0 ] || [ $r2 -ne 0 ] || [ $r3 -ne 0 ] || [ $r4 -ne 0 ]; then
+    echo "$c: run failed (rc $r1 / $r2 / $r3 / $r4)"
     rc=1
   elif cmp -s "$OUT/cache/toggle-$c.ppm" "$OUT/nocache/toggle-$c.ppm" &&
        cmp -s "$OUT/cache/toggle-$c.ppm" "$OUT/nodirty/toggle-$c.ppm" &&
-       cmp -s "$OUT/cache/toggle-$c.ppm" "$OUT/noshare/toggle-$c.ppm" &&
        cmp -s "$OUT/cache/toggle-$c.ppm" "$OUT/noubopush/toggle-$c.ppm"; then
     echo "$c: same $(grep 'check:' "$OUT/cache/toggle-$c.txt")"
   else
     if ! cmp -s "$OUT/cache/toggle-$c.ppm" "$OUT/nodirty/toggle-$c.ppm"; then
       d=nodirty
-    elif ! cmp -s "$OUT/cache/toggle-$c.ppm" "$OUT/noshare/toggle-$c.ppm"; then
-      d=noshare
     elif ! cmp -s "$OUT/cache/toggle-$c.ppm" "$OUT/noubopush/toggle-$c.ppm"; then
       d=noubopush
     else

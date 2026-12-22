@@ -18,4 +18,4 @@ one only there reuses its programs.  Not for commit; see README.
 +   return memcmp(&x, &y, sizeof(x)) == 0;
  }
  
- /* The signature cache as before package D: one entry for application
+ /* The programs of an internal draw: the last internal draw's if the

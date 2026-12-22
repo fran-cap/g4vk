@@ -27,10 +27,8 @@ static const char *const stat_names[G4VK_STAT_COUNT] = {
 
 static const struct debug_control debug_control[] = {
    { "nostatecache", G4VK_DEBUG_NOSTATECACHE },
-   { "noprogcache", G4VK_DEBUG_NOPROGCACHE },
    { "forcereloc", G4VK_DEBUG_FORCERELOC },
    { "linearscanout", G4VK_DEBUG_LINEARSCANOUT },
-   { "nobindcache", G4VK_DEBUG_NOBINDCACHE },
    { "capture", G4VK_DEBUG_CAPTURE },
    { "noidivlower", G4VK_DEBUG_NOIDIVLOWER },
    { "nofpowlower", G4VK_DEBUG_NOFPOWLOWER },
@@ -38,8 +36,6 @@ static const struct debug_control debug_control[] = {
    { "nocubelayout", G4VK_DEBUG_NOCUBELAYOUT },
    { "nodirty", G4VK_DEBUG_NODIRTY },
    { "checkdirty", G4VK_DEBUG_CHECKDIRTY },
-   { "nosamplershare", G4VK_DEBUG_NOSAMPLERSHARE },
-   { "nodynskip", G4VK_DEBUG_NODYNSKIP },
    { "xflushdedup", G4VK_DEBUG_XFLUSHDEDUP },
    { "xfbflush", G4VK_DEBUG_XFBFLUSH },
    { "xsplitflush", G4VK_DEBUG_XSPLITFLUSH },

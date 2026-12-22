@@ -2179,7 +2179,7 @@ g4vk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
  * Every other bind is the runtime's copy.  To see a change made after a
  * bind even when its bit was already set, a bind moves the dirty bits out
  * of the runtime's set into state.dyn.pending; g4vk_cmd_dyn_fold() merges
- * them back before the draw path reads them.  G4VK_DEBUG=nodynskip: the
+ * them back before the draw path reads them.  G4VK_DEBUG=nostatecache: the
  * runtime's copy at every bind; checkdirty: the runtime's copy into a
  * shadow of the state before every skipped or narrowed bind, compared with
  * the result (abort on a difference).
@@ -2272,7 +2272,7 @@ g4vk_cmd_set_dynamic_graphics_state(struct vk_command_buffer *vk_cmd,
    struct g4vk_dyn_track *t = &cmd->state.dyn;
    STATIC_ASSERT(ARRAY_SIZE(dyn->dirty) == DYN_WORDS);
 
-   if (unlikely(g4vk_debug & G4VK_DEBUG_NODYNSKIP)) {
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NOSTATECACHE)) {
       vk_cmd_set_dynamic_graphics_state(vk_cmd, src);
       g4vk_stat_cmd(cmd, dyn_full, 1);
       return;

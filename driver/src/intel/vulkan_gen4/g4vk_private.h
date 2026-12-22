@@ -1473,12 +1473,6 @@ struct g4vk_prog_sig {
 
 struct g4vk_prog_cache_entry {
    bool valid;
-   /* The keys read descriptors (there are descriptor words).  Internal entry,
-    * and the application entry with G4VK_DEBUG=nobindcache: valid only for
-    * the application's descriptor state at @desc_serial.
-    */
-   bool reads_desc;
-   uint64_t desc_serial;
    /* Application entries: the @ndesc descriptor words
     * (struct g4vk_prog_inputs), and the LRU stamp.
     */
@@ -1490,7 +1484,7 @@ struct g4vk_prog_cache_entry {
 };
 
 /* Entries for application draws (the last G4VK_PROG_CACHE_APP_ENTRIES
- * signatures, least recently used replaced; one with nobindcache), one for
+ * signatures, least recently used replaced), one for
  * internal draws (clears, resolves, blits, depth/stencil copies), so that
  * an internal draw between two application draws does not evict an
  * application entry.
@@ -1804,10 +1798,6 @@ struct g4vk_cmd_buffer {
 
       /* What the last draw left in the batch (draw state cache). */
       struct g4vk_gfx_emitted emitted;
-      /* Bumped at every descriptor-set bind (either bind point); never
-       * reset, so a value is not reused within the command buffer's life.
-       */
-      uint64_t desc_serial;
 
       /* The last draws' programs by signature (genX_draw_programs.c);
        * valid for this recording only.
@@ -1995,8 +1985,7 @@ g4vk_cmd_buffer_invalidate_programs(struct g4vk_cmd_buffer *cmd)
     * the variants it names belong to those shaders, which are alive while
     * a draw binds them, and the CLIP/SF kernels to the device.  An entry
     * of a destroyed shader is never dereferenced, only compared and
-    * replaced.  The serial entry of G4VK_DEBUG=nobindcache also checks
-    * state.desc_serial, which is never reset.  G4VK_DEBUG=noappprogkeep
+    * replaced.  G4VK_DEBUG=noappprogkeep
     * drops the application entries at every reset (as before).
     */
    if (unlikely(g4vk_debug & G4VK_DEBUG_NOAPPPROGKEEP)) {

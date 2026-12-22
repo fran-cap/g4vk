@@ -17,22 +17,23 @@
  * Off, each hook is one predictable branch on a global.
  *
  * G4VK_DEBUG is a comma-separated list:
- *   nostatecache  forget the emitted 3D state before every draw (the draw
- *                 state cache then re-emits everything).
- *   noprogcache   no program signature cache: every draw builds its variant
- *                 keys and looks the variants up (signature_hits stays 0).
+ *   nostatecache  no draw-time cache at all, the reference side of the
+ *                 stale-cache tests (validate, run-toggle.sh,
+ *                 run-bindcache.sh): the emitted 3D state is forgotten
+ *                 before every draw (the draw state cache then re-emits
+ *                 everything); every draw builds its variant keys, with the
+ *                 key bits of its views and samplers computed again, and
+ *                 looks the variants up (signature_hits stays 0); it packs
+ *                 its binding tables, SURFACE_STATEs (through isl, no view
+ *                 templates) and sampler arrays (not shared by contents);
+ *                 every graphics pipeline bind copies the pipeline's dynamic
+ *                 state with the runtime's full compare (g4vk_shader.c
+ *                 g4vk_cmd_set_dynamic_graphics_state).
  *   forcereloc    never set I915_EXEC_NO_RELOC: the kernel walks every
  *                 relocation list on every execbuf (it still skips entries
  *                 whose presumed offset is current).
  *   linearscanout lay out native swapchain images linear, as before X-tiled
  *                 scanout (g4vk_image.c), for A/B runs.
- *   nobindcache   the bindings as before package D: every draw packs its
- *                 binding tables, SURFACE_STATEs (through isl, no view
- *                 templates) and sampler arrays, computes the variant key
- *                 bits of its views and samplers, and the program signature
- *                 cache keeps one application entry valid for one descriptor
- *                 bind (desc_serial).  nostatecache also empties the binding
- *                 cache before every draw (one invalidation for both).
  *   capture       write one .g4c draw capture per executed draw for the
  *                 g4sim simulator (g4vk_capture.c; the environment variables
  *                 G4VK_CAPTURE_* are listed in sim/g4sim_capture_format.h).
@@ -55,12 +56,6 @@
  *                 and compares it with what is in force, and aborts with
  *                 the name of the first group that differs (a missing
  *                 dirty bit).  Always on in buildtype=debug (MESA_DEBUG).
- *   nosamplershare  no sharing of sampler arrays by contents: every binding
- *                 cache miss writes its own SAMPLER_STATE array and border
- *                 colours, as before (genX_draw_bindings.c emit_samplers).
- *   nodynskip     every graphics pipeline bind copies the pipeline's dynamic
- *                 state with the runtime's full compare, as before
- *                 (g4vk_shader.c g4vk_cmd_set_dynamic_graphics_state).
  *   nourbopt      the URB partition as before the geometry round (crocus's
  *                 table: VS/GS/CLIP/SF/CS 64/8/10/8/4 entries, recomputed
  *                 from the entry sizes of every draw, no hysteresis;
@@ -306,9 +301,7 @@ extern uint64_t g4vk_debug;
 extern unsigned g4vk_forced_flatten;
 
 #define G4VK_DEBUG_NOSTATECACHE (1ull << 0)
-#define G4VK_DEBUG_NOPROGCACHE  (1ull << 1)
 #define G4VK_DEBUG_FORCERELOC   (1ull << 2)
-#define G4VK_DEBUG_NOBINDCACHE  (1ull << 3)
 #define G4VK_DEBUG_LINEARSCANOUT (1ull << 8)
 #define G4VK_DEBUG_CAPTURE      (1ull << 9)
 #define G4VK_DEBUG_NOIDIVLOWER  (1ull << 10)
@@ -321,11 +314,11 @@ extern unsigned g4vk_forced_flatten;
  * (g4vk_CreateImage): all cube views take the emulated path.
  */
 #define G4VK_DEBUG_NOCUBELAYOUT (1ull << 13)
-/* (14 to 18 are reserved.) */
+/* Bits 1, 3, 14 to 18, 21 and 22 are reserved: a retired switch's bit is not
+ * given to another one, as captures of earlier builds record it.
+ */
 #define G4VK_DEBUG_NODIRTY      (1ull << 19)
 #define G4VK_DEBUG_CHECKDIRTY   (1ull << 20)
-#define G4VK_DEBUG_NOSAMPLERSHARE (1ull << 21)
-#define G4VK_DEBUG_NODYNSKIP    (1ull << 22)
 /* Experiment switches (see above), off by default. */
 #define G4VK_DEBUG_XFLUSHDEDUP  (1ull << 23)
 #define G4VK_DEBUG_XFBFLUSH     (1ull << 24)

@@ -211,8 +211,9 @@ input error, 3 not implemented.
 
 ## 7. Driver-side switches
 
-`G4VK_DEBUG` bits 0, 1, 2, 3 and 8 are taken (`nostatecache`,
-`noprogcache`, `forcereloc`, `nobindcache`, `linearscanout`). Reserved for
+`G4VK_DEBUG` bits 0, 2 and 8 are taken (`nostatecache`, `forcereloc`,
+`linearscanout`), 1 and 3 reserved (`noprogcache` and `nobindcache` of
+earlier builds, since retired). Reserved for
 the simulator (decision 3: ordinary bits in the shipped driver), added by
 P3 to `g4vk_stats.[ch]`:
 

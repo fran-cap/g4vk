@@ -2594,7 +2594,9 @@ emit_draw_body(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
                struct draw_ctx *c, uint32_t g, const struct g4vk_draw *draw,
                const struct draw_indirect *ind)
 {
-   /* G4VK_DEBUG=nostatecache: nothing is reused from earlier draws. */
+   /* G4VK_DEBUG=nostatecache: nothing is reused from earlier draws (nor
+    * in genX_draw_programs.c and genX_draw_bindings.c).
+    */
    if (unlikely(g4vk_debug & G4VK_DEBUG_NOSTATECACHE))
       g4vk_cmd_buffer_invalidate_gfx(cmd);
 

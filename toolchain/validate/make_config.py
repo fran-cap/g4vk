@@ -26,7 +26,7 @@ import json
 import re
 import sys
 
-DEBUG_B = "nostatecache,noprogcache,forcereloc,nobindcache"
+DEBUG_B = "nostatecache,forcereloc"
 # Mode N: the dirty tracking off (every group of every draw packed and
 # compared, as before it); its stream must equal mode A's per draw.
 DEBUG_N = "nodirty"
