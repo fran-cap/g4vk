@@ -1561,7 +1561,10 @@ struct g4vk_bind_cache_entry {
    } tables[G4VK_BIND_CACHE_TABLES];
 };
 
-/* Everything emit_rt_surfaces() reads.  Filled after a memset (memcmp). */
+/* The inputs of the render-target SURFACE_STATEs: they are packed from it
+ * alone (genX_draw_bindings.c rt_key, pack_rt_surface).  Filled after a
+ * memset (memcmp).  Layers include the rendering's layer offset.
+ */
 struct g4vk_rt_key {
    struct {
       const struct g4vk_image *image;   /* NULL: a null surface */
@@ -1569,9 +1572,12 @@ struct g4vk_rt_key {
       uint8_t write_mask, blend_enable;
       uint8_t pad[2];
    } rt[G4VK_MAX_RTS];
+   /* Null surfaces: the depth buffer as emitted (a redirected layer's
+    * temporary), and without one the size of the rendering.
+    */
    const struct g4vk_image *ds_image;
    uint32_t ds_level, ds_layer;
-   uint32_t layer_offset, origin_x, origin_y, width, height, samples;
+   uint32_t width, height, samples;
    uint8_t count, dual_src, logic_op;
 };
 

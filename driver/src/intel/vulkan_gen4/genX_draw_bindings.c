@@ -661,149 +661,204 @@ write_disables(VkColorComponentFlags mask)
           (mask & VK_COLOR_COMPONENT_A_BIT ? 0 : 0x8);
 }
 
-/* Render-target SURFACE_STATEs of FS binding-table slots 0 .. @count-1
- * (null surfaces where nothing is rendered to).
+/* The inputs of the render-target surfaces of FS binding-table slots 0 ..
+ * @count-1: attachments, write masks and blending, and for the null surfaces
+ * (slots nothing is rendered to) the depth buffer or the size.
  */
-static bool
-emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-                 uint32_t count, bool dual_src, uint32_t *ss_off)
+static void
+rt_key(const struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+       uint32_t count, bool dual_src, struct g4vk_rt_key *key)
 {
-   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   const struct isl_device *isl_dev = &device->physical->isl_dev;
    const struct g4vk_rendering *r = &cmd->state.rendering;
 
+   memset(key, 0, sizeof(*key));
+   key->count = count;
+   key->dual_src = dual_src;
+   key->logic_op = ds->logic_op_enable;
+   for (uint32_t i = 0; i < MIN2(count, ds->rt_count); i++) {
+      if (ds->rt_src[i] < 0)
+         continue;
+      const struct g4vk_attachment *rt = &r->color[ds->rt_src[i]];
+      if (rt->image == NULL)
+         continue;
+      key->rt[i].image = rt->image;
+      key->rt[i].format = rt->format;
+      key->rt[i].level = rt->level;
+      key->rt[i].layer = rt->layer + r->layer_offset;
+      key->rt[i].write_mask = ds->write_mask[i];
+      key->rt[i].blend_enable = ds->blend_enable[i];
+   }
+   if (r->ds.image != NULL) {
+      key->ds_image = r->ds.image;
+      key->ds_level = r->ds.level;
+      key->ds_layer = r->ds.layer + r->layer_offset;
+      /* A depth layer redirected to its layer-0 temporary
+       * (ds_redirect_begin): the depth buffer is the temporary at level 0,
+       * element 0 (emit_framebuffer), and so is the null surface.
+       */
+      for (uint32_t d = 0; d < r->ds_redirect_count; d++) {
+         if (r->ds_redirect[d].layer == key->ds_layer) {
+            key->ds_image = r->ds_redirect[d].temp;
+            key->ds_level = 0;
+            key->ds_layer = 0;
+            break;
+         }
+      }
+   }
+   key->width = r->width;
+   key->height = r->height;
+   key->samples = r->samples;
+}
+
+/* The null SURFACE_STATE of @key in @ss.  With a depth buffer: its level-0
+ * size, LOD and Minimum Array Element, as crocus emit_null_fb_surface().  A
+ * null render target at array element 0 with depth at a later layer hangs
+ * G45 in a depth-only draw (measured; artifacts/m5a/hangs).
+ */
+static void
+pack_null_rt_surface(const struct isl_device *isl_dev,
+                     const struct g4vk_rt_key *key, void *ss)
+{
+   const struct g4vk_image *dsi = key->ds_image;
+   struct isl_surf face;
+   uint64_t face_off;
+   uint32_t fx, fy;
+   if (dsi == NULL) {
+      const uint32_t scale = key->samples == 4 ? 2 : 1;
+      isl_null_fill_state(isl_dev, ss,
+                          .size = isl_extent3d(MAX2(key->width, 1) * scale,
+                                               MAX2(key->height, 1) * scale,
+                                               1));
+   } else if (face_image_surf(isl_dev, dsi, key->ds_level, key->ds_layer,
+                              &face, &face_off, &fx, &fy)) {
+      /* Depth on a cube face: a single-image 2D depth buffer at the tile of
+       * the face, grown by the position of the face in that tile
+       * (emit_framebuffer: reached through Depth Coordinate Offset or, when
+       * that is not 8-pixel aligned, through the drawing rectangle origin).
+       * The null surface takes the Width and Height 3DSTATE_DEPTH_BUFFER
+       * has in both cases (PRM Vol. 4 SURFACE_STATE Surface Type: they
+       * "must match the depth buffer's corresponding state for all render
+       * target surfaces, including null").
+       */
+      isl_null_fill_state(isl_dev, ss,
+                          .size = isl_extent3d(
+                             face.logical_level0_px.width + fx,
+                             face.logical_level0_px.height + fy, 1));
+   } else {
+      isl_null_fill_state(isl_dev, ss,
+                          .size = isl_extent3d(
+                             dsi->surf.logical_level0_px.width,
+                             dsi->surf.logical_level0_px.height, 1),
+                          .levels = key->ds_level,
+                          .minimum_array_element = key->ds_layer);
+   }
+}
+
+/* The SURFACE_STATE of render target @i of @key, which has an image, in
+ * @ss, with the address dword holding *@delta; the caller adds the
+ * relocation of *@bo + *@delta (as g4vk_image_view_fill_surface).  NULL, or
+ * what is refused.  Takes neither the command buffer nor the draw state, so
+ * that the surface depends on nothing but the key.
+ */
+static const char *
+pack_rt_surface(const struct isl_device *isl_dev,
+                const struct g4vk_rt_key *key, uint32_t i, void *ss,
+                struct g4vk_bo **bo, uint32_t *delta)
+{
+   const struct g4vk_image *image = key->rt[i].image;
+   const enum isl_format format = g4vk_get_surface_format(key->rt[i].format);
+   struct isl_view view = {
+      .format = format,
+      .base_level = key->rt[i].level,
+      .levels = 1,
+      .base_array_layer = key->rt[i].layer,
+      .array_len = 1,
+      .swizzle = ISL_SWIZZLE_IDENTITY,
+      .usage = ISL_SURF_USAGE_RENDER_TARGET_BIT,
+   };
+   struct isl_surf face;
+   uint64_t offset_B = 0;
+   uint32_t x_sa = 0, y_sa = 0;
+   const bool is_face = face_image_surf(isl_dev, image, view.base_level,
+                                        view.base_array_layer, &face,
+                                        &offset_B, &x_sa, &y_sa);
+   if (is_face) {
+      /* SURFACE_STATE X/Y Offset: tiled surfaces only (isl). */
+      if ((x_sa != 0 || y_sa != 0) && face.tiling == ISL_TILING_LINEAR)
+         return "rendering to a face of a linear cube image";
+      view.base_level = 0;
+      view.base_array_layer = 0;
+   }
+   /* Logic ops hang or misrender on anything but UNORM (G45 PRM Vol. 2
+    * 9.1.11); the feature is not claimed, internal use only.
+    */
+   if (key->logic_op &&
+       (isl_format_get_layout(format)->channels.r.type != ISL_UNORM ||
+        isl_format_is_srgb(format)))
+      return "logic ops on non-UNORM render targets";
+   /* The colour write mask and blend enable live in SURFACE_STATE on Gen4.
+    * Integer formats are never blended (Vulkan ignores blending for them);
+    * a logic op replaces blending.  A dual-source FS always blends RT 0
+    * (see dummy_blend).
+    */
+   const bool blend = (key->rt[i].blend_enable || (key->dual_src && i == 0)) &&
+                      !key->logic_op && !isl_format_has_int_channel(format);
+   *bo = image->bo;
+   *delta = image->offset + offset_B;
+   isl_surf_fill_state(isl_dev, ss,
+                       .surf = is_face ? &face : &image->surf,
+                       .view = &view,
+                       .address = *delta,
+                       .mocs = 0,
+                       .x_offset_sa = x_sa,
+                       .y_offset_sa = y_sa,
+                       .write_disables = write_disables(key->rt[i].write_mask),
+                       .blend_enable = blend);
+   return NULL;
+}
+
+/* The render-target SURFACE_STATEs of @key, by offset in @ss_off; the null
+ * slots share one.  @cmd only receives them (state space, relocations,
+ * errors): what they hold comes from @key.
+ */
+static bool
+emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct g4vk_rt_key *key,
+                 uint32_t *ss_off)
+{
+   const struct isl_device *isl_dev =
+      &g4vk_cmd_buffer_device(cmd)->physical->isl_dev;
+
    uint32_t null_ss = 0;
-   for (uint32_t i = 0; i < count; i++) {
-      const struct g4vk_attachment *rt =
-         i < ds->rt_count && ds->rt_src[i] >= 0 &&
-         r->color[ds->rt_src[i]].image != NULL ? &r->color[ds->rt_src[i]]
-                                               : NULL;
-      if (rt == NULL && null_ss != 0) {
+   for (uint32_t i = 0; i < key->count; i++) {
+      const bool null = key->rt[i].image == NULL;
+      if (null && null_ss != 0) {
          ss_off[i] = null_ss;
          continue;
       }
 
-      void *ss = g4vk_cmd_buffer_state_alloc(cmd, isl_dev->ss.size,
-                                             isl_dev->ss.align, &ss_off[i]);
+      uint32_t *ss = g4vk_cmd_buffer_state_alloc(cmd, isl_dev->ss.size,
+                                                 isl_dev->ss.align,
+                                                 &ss_off[i]);
       if (ss == NULL)
          return false;
       g4vk_stat_cmd(cmd, surface_states, 1);
       g4vk_stat_cmd(cmd, ss_packed, 1);
 
-      if (rt == NULL) {
-         /* With a depth buffer: its level-0 size, LOD and Minimum Array
-          * Element, as crocus emit_null_fb_surface().  A null render
-          * target at array element 0 with depth at a later layer hangs
-          * G45 in a depth-only draw (measured; artifacts/m5a/hangs).
-          */
-         const struct g4vk_image *dsi = r->ds.image;
-         uint32_t ds_level = r->ds.level;
-         uint32_t ds_layer = r->ds.layer + r->layer_offset;
-         /* A depth layer redirected to its layer-0 temporary
-          * (ds_redirect_begin): the depth buffer is the temporary at level
-          * 0, element 0 (emit_framebuffer), and so is the null surface.
-          */
-         for (uint32_t d = 0; dsi != NULL && d < r->ds_redirect_count; d++) {
-            if (r->ds_redirect[d].layer == ds_layer) {
-               dsi = r->ds_redirect[d].temp;
-               ds_level = 0;
-               ds_layer = 0;
-               break;
-            }
-         }
-         struct isl_surf face;
-         uint64_t face_off;
-         uint32_t fx, fy;
-         if (dsi != NULL &&
-             face_image_surf(isl_dev, dsi, ds_level, ds_layer, &face,
-                             &face_off, &fx, &fy)) {
-            /* Depth on a cube face: a single-image 2D depth buffer at
-             * the tile of the face, grown by the position of the face in
-             * that tile (emit_framebuffer: reached through Depth
-             * Coordinate Offset or, when that is not 8-pixel aligned,
-             * through the drawing rectangle origin).  The null surface
-             * takes the Width and Height 3DSTATE_DEPTH_BUFFER has in
-             * both cases (PRM Vol. 4 SURFACE_STATE Surface Type: they
-             * "must match the depth buffer's corresponding state for all
-             * render target surfaces, including null").
-             */
-            isl_null_fill_state(isl_dev, ss,
-                                .size = isl_extent3d(
-                                   face.logical_level0_px.width + fx,
-                                   face.logical_level0_px.height + fy,
-                                   1));
-         } else {
-            isl_null_fill_state(isl_dev, ss,
-                                .size = dsi ?
-                                   isl_extent3d(
-                                      dsi->surf.logical_level0_px.width,
-                                      dsi->surf.logical_level0_px.height, 1) :
-                                   isl_extent3d(MAX2(r->width, 1) *
-                                                g4vk_rendering_scale(r),
-                                                MAX2(r->height, 1) *
-                                                g4vk_rendering_scale(r), 1),
-                                .levels = dsi ? ds_level : 0,
-                                .minimum_array_element = dsi ? ds_layer : 0);
-         }
+      if (null) {
+         pack_null_rt_surface(isl_dev, key, ss);
          null_ss = ss_off[i];
          continue;
       }
-
-      struct g4vk_image *image = rt->image;
-      const enum isl_format format = g4vk_get_surface_format(rt->format);
-      struct isl_view view = {
-         .format = format,
-         .base_level = rt->level,
-         .levels = 1,
-         .base_array_layer = rt->layer + r->layer_offset,
-         .array_len = 1,
-         .swizzle = ISL_SWIZZLE_IDENTITY,
-         .usage = ISL_SURF_USAGE_RENDER_TARGET_BIT,
-      };
-      struct isl_surf face;
-      uint64_t offset_B = 0;
-      uint32_t x_sa = 0, y_sa = 0;
-      const bool is_face = face_image_surf(isl_dev, image, view.base_level,
-                                           view.base_array_layer, &face,
-                                           &offset_B, &x_sa, &y_sa);
-      if (is_face) {
-         /* SURFACE_STATE X/Y Offset: tiled surfaces only (isl). */
-         if ((x_sa != 0 || y_sa != 0) && face.tiling == ISL_TILING_LINEAR) {
-            refuse(cmd, "rendering to a face of a linear cube image");
-            return false;
-         }
-         view.base_level = 0;
-         view.base_array_layer = 0;
-      }
-      const uint64_t address =
-         g4vk_cmd_buffer_reloc(cmd, (char *)ss + isl_dev->ss.addr_offset,
-                               image->bo, image->offset + offset_B, true);
-      /* The colour write mask and blend enable live in SURFACE_STATE on
-       * Gen4.  Integer formats are never blended (Vulkan ignores blending
-       * for them); a logic op replaces blending.
-       */
-      /* A dual-source FS always blends RT 0 (see dummy_blend). */
-      const bool blend = (ds->blend_enable[i] || (dual_src && i == 0)) &&
-                         !ds->logic_op_enable &&
-                         !isl_format_has_int_channel(format);
-      /* Logic ops hang or misrender on anything but UNORM (G45 PRM Vol. 2
-       * 9.1.11); the feature is not claimed, internal use only.
-       */
-      if (ds->logic_op_enable &&
-          (isl_format_get_layout(format)->channels.r.type != ISL_UNORM ||
-           isl_format_is_srgb(format))) {
-         refuse(cmd, "logic ops on non-UNORM render targets");
+      struct g4vk_bo *bo;
+      uint32_t delta;
+      const char *refusal = pack_rt_surface(isl_dev, key, i, ss, &bo, &delta);
+      if (refusal != NULL) {
+         refuse(cmd, refusal);
          return false;
       }
-      isl_surf_fill_state(isl_dev, ss,
-                          .surf = is_face ? &face : &image->surf,
-                          .view = &view,
-                          .address = address,
-                          .mocs = 0,
-                          .x_offset_sa = x_sa,
-                          .y_offset_sa = y_sa,
-                          .write_disables = write_disables(ds->write_mask[i]),
-                          .blend_enable = blend);
+      /* Gen4 Surface Base Address is the whole address dword. */
+      uint32_t *addr = ss + isl_dev->ss.addr_offset / 4;
+      *addr = g4vk_cmd_buffer_reloc(cmd, addr, bo, delta, true);
    }
    return true;
 }
@@ -834,9 +889,9 @@ emit_rt_surfaces(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
  *   serial makes the invalid cases behave as without the cache too.
  * - Input attachments under multiview read the layer of the view being
  *   drawn: part of the key.
- * - The render-target surfaces depend on the rendering's attachments and
- *   on the draw's write masks, blend enables, logic op and dual-source
- *   blending, all in struct g4vk_rt_key.
+ * - The render-target surfaces are packed from struct g4vk_rt_key alone
+ *   (the rendering's attachments and the draw's write masks, blend enables,
+ *   logic op and dual-source blending).
  * Validity: the offsets point into the current state BO and execbuf, so
  * every entry belongs to an epoch that g4vk_cmd_buffer_invalidate_gfx()
  * ends.  Internal draws (their own descriptor state or internal textures)
@@ -950,40 +1005,8 @@ emit_rt_surfaces_cached(struct g4vk_cmd_buffer *cmd,
                         bool *reused)
 {
    struct g4vk_bind_cache *bc = &cmd->state.bind_cache;
-   const struct g4vk_rendering *r = &cmd->state.rendering;
-
    struct g4vk_rt_key key;
-   memset(&key, 0, sizeof(key));
-   key.count = count;
-   key.dual_src = dual_src;
-   key.logic_op = ds->logic_op_enable;
-   for (uint32_t i = 0; i < count; i++) {
-      /* The slot's attachment as emit_rt_surfaces() selects it. */
-      const struct g4vk_attachment *rt =
-         i < ds->rt_count && ds->rt_src[i] >= 0 &&
-         r->color[ds->rt_src[i]].image != NULL ? &r->color[ds->rt_src[i]]
-                                               : NULL;
-      if (rt == NULL)
-         continue;
-      key.rt[i].image = rt->image;
-      key.rt[i].format = rt->format;
-      key.rt[i].level = rt->level;
-      key.rt[i].layer = rt->layer;
-      key.rt[i].write_mask = ds->write_mask[i];
-      key.rt[i].blend_enable = ds->blend_enable[i];
-   }
-   /* Null surfaces: the depth buffer, the size, the drawing rectangle
-    * origin; every surface: the layer offset.
-    */
-   key.ds_image = r->ds.image;
-   key.ds_level = r->ds.level;
-   key.ds_layer = r->ds.layer;
-   key.layer_offset = r->layer_offset;
-   key.origin_x = r->origin_x;
-   key.origin_y = r->origin_y;
-   key.width = r->width;
-   key.height = r->height;
-   key.samples = r->samples;
+   rt_key(cmd, ds, count, dual_src, &key);
 
    /* Found, or replace a dead entry, else the least recently used. */
    struct g4vk_rt_cache_entry *victim = NULL;
@@ -1008,7 +1031,7 @@ emit_rt_surfaces_cached(struct g4vk_cmd_buffer *cmd,
    }
 
    *reused = false;
-   if (!emit_rt_surfaces(cmd, ds, count, dual_src, rt_ss))
+   if (!emit_rt_surfaces(cmd, &key, rt_ss))
       return false;
    memcpy(&victim->key, &key, sizeof(key));
    memcpy(victim->ss, rt_ss, count * 4);
@@ -1165,8 +1188,9 @@ emit_bindings_uncached(struct g4vk_cmd_buffer *cmd,
    uint32_t rt_ss[G4VK_MAX_RTS];
    uint32_t ss[G4VK_MAX_STAGE_SURFACES];
    assert(ds->fs->bind.surface_start <= G4VK_MAX_RTS);
-   if (!emit_rt_surfaces(cmd, ds, ds->fs->bind.surface_start,
-                         p->fs_pd->dual_src_blend, rt_ss))
+   struct g4vk_rt_key key;
+   rt_key(cmd, ds, ds->fs->bind.surface_start, p->fs_pd->dual_src_blend, &key);
+   if (!emit_rt_surfaces(cmd, &key, rt_ss))
       return false;
    memset(out->vs_sizes, 0, sizeof(out->vs_sizes));
    memset(out->fs_sizes, 0, sizeof(out->fs_sizes));
