@@ -25,98 +25,33 @@
  * with the name of the first group that differs from what is in force
  * (check_draw).
  *
- * Correctness argument: every input of every group, the entry points that
- * change it, and how the change reaches the draw.  "fill" names the part of
- * struct draw_state filled from it (fill_app_state, F_*); groups in
- * brackets are added only when the group before them comes out different
- * (emit_draw_body).
+ * Correctness argument: every input of every group, what changes it, and how
+ * the change reaches the draw.  Most changes set a bit, and the rules are
+ * two tables that the code runs, with what sets each bit beside its row:
+ * dirty_rules for the bits of state.dirty, dyn_rules for the runtime's
+ * dynamic-state bits.  "Fill" (F_*) is the part of struct draw_state filled
+ * again (fill_app_state).  The inputs without a row:
  *
- *  input                     changed by                  reaches the draw as
- *  ------------------------  --------------------------  -------------------------
- *  state.vs / state.fs       vkCmdBindPipeline,          G4VK_DIRTY_SHADERS
- *                            vkCmdBindShadersEXT          (compare-and-set,
- *                            (g4vk_cmd_bind_shaders)      g4vk_shader.c):
- *                                                         F_SHADERS; G_PROG,
- *                                                         G_BIND, G_UNITS,
- *                                                         G_CURBE, G_CLAMP,
- *                                                         G_VE, G_VB
- *  dynamic state, by         vkCmdSet*, vkCmdBindPipeline dyn->dirty (the
- *  MESA_VK_DYNAMIC_* (the    (vk_cmd_set_dynamic_         runtime compares
- *  switch in dirty_groups)   graphics_state copies only   before it sets a
- *                            what differs)                bit), dirty_groups:
- *    VI, VI_BINDINGS_VALID,                               F_VI | F_VB; G_VE, G_VB
- *    VI_BINDING_STRIDES
- *    IA_*                                                 F_IA; G_PROG, G_UNITS,
- *                                                         G_CLAMP, G_IB
- *    VP_VIEWPORT(S|_COUNT),                               F_VP; G_VP, G_PROG
- *    VP_SCISSOR(S|_COUNT)                                 (flip_y, unfilled bias)
- *    RS_* read by fill                                    F_RS; G_PROG, G_UNITS,
- *                                                         G_CLAMP
- *    MS_RASTERIZATION_SAMPLES,                            F_MS; G_PROG (a sample
- *    MS_SAMPLE_MASK, MS_ALPHA_*                           count change of a pass
- *                                                         without attachments
- *                                                         also clears fb_emitted)
- *    DS_*                                                 F_DS; G_PROG, G_UNITS
- *    CB_* but BLEND_CONSTANTS                             F_CB; G_BIND (RT
- *                                                         surfaces), G_UNITS
- *    CB_BLEND_CONSTANTS                                   F_CC; G_CCOLOR
- *    state not read by g4vk                               nothing (listed)
- *    anything else                                        fill all; all groups
- *  rendering (attachments,   vkCmdBeginRendering, End-   G4VK_DIRTY_ALL from
- *  size, samples, layer      Rendering (render passes    rendering_begin/_end
- *  offset, origin)           and subpasses through the   (clears at the start
- *                            runtime)                    emit the framebuffer
- *                                                         before the first
- *                                                         draw); fill all
- *                            internal draws (meta_begin, state.fb_emitted false
- *                            meta_end),
- *                            set_layer_offset (multiview (every other writer of
- *                            and layered clears), the    state.rendering clears
- *                            F_MS sample count of a      it; prepare_app_draw):
- *                            pass without attachments    fill all; all groups
- *  descriptor sets, their    vkCmdBindDescriptorSets     G4VK_DIRTY_DESC (sets,
- *  serials (contents) and    (bind_descriptor_sets)      serials and offsets
- *  dynamic offsets                                       compared): G_BIND,
- *                                                         G_PROG if the shaders'
- *                                                         variant keys read
- *                                                         descriptors (texture
- *                                                         bits, UBO push masks),
- *                                                         G_CURBE if the
- *                                                         programs in force push
- *                                                         UBO ranges (their
- *                                                         source: buffer, offset,
- *                                                         dynamic offset, range)
- *  device-writable alias     vkBindBufferMemory2 of a    device->ubo_alias_gen
- *  over a pushable UBO's     writable buffer, vkBind-    moved since G_PROG ran,
- *  memory (g4vk_memory.c)    ImageMemory2                checked by every draw
- *                                                         while programs push:
- *                                                         G4VK_DIRTY_DESC
- *  adaptive UBO push choice  the draw's size, the        ubo_adapt_draw
- *  (ubo_adapt.cur_pull, read prepare_app_draw estimate   (prepare_app_draw):
- *  by ubo_push_mask)         ("Adaptive UBO push")       G4VK_DIRTY_UBO_CHOICE
- *                                                         when it changes:
- *                                                         G_PROG, G_CURBE; while
- *                                                         it pulls, a descriptor
- *                                                         bind runs G_PROG only
- *                                                         if texture_key reads
- *                                                         descriptors
- *  push constants            vkCmdPushConstants          G4VK_DIRTY_PUSH
- *                                                         (memcmp): G_CURBE
- *  vertex buffers            vkCmdBindVertexBuffers      G4VK_DIRTY_VB: F_VB;
- *                                                         G_VB
- *  index buffer              vkCmdBindIndexBuffer        G4VK_DIRTY_IB: G_IB
- *  occlusion statistics      vkCmdBegin/EndQuery         G4VK_DIRTY_STATS (on
- *                            (g4vk_query.c)              0 <-> 1): F_STATS;
- *                                                         G_PROG, G_UNITS
- *  emitted copies, state BO  reset, segment split (indi- G4VK_DIRTY_BATCH from
- *  offsets, binding-cache    rect draws, CPU jobs: events, g4vk_cmd_buffer_
- *  epoch                     compute), state BO switch,  invalidate_gfx, and
- *                            render context, STATE_BASE_ from every internal
- *                            ADDRESS, framebuffer        draw (emit_internal_
- *                            emission; internal draws    draw): every emitted
- *                            (clears, resolves, blits,   group (G_EMITTED), by
- *                            lowered copies)             compare
- *  recording start           vkBeginCommandBuffer, reset G4VK_DIRTY_ALL
+ *  - The rendering (attachments, size, samples, layer offset, origin).
+ *    vkCmdBeginRendering and EndRendering (render passes and subpasses
+ *    through the runtime) set G4VK_DIRTY_ALL (rendering_begin, rendering_end:
+ *    clears at the start emit the framebuffer before the first draw).  Every
+ *    other writer of state.rendering clears state.fb_emitted, which the draw
+ *    tests (prepare_app_draw): internal draws (meta_begin, meta_end),
+ *    set_layer_offset (multiview and layered clears) and the F_MS sample
+ *    count of a pass without attachments.  Either way: fill all, all groups.
+ *  - A device-writable alias bound over a pushable UBO's memory
+ *    (vkBindBufferMemory2 of a writable buffer, vkBindImageMemory2;
+ *    g4vk_memory.c): device->ubo_alias_gen moved since G_PROG ran, which
+ *    every draw checks while programs push: G4VK_DIRTY_DESC.
+ *  - The emitted copies, their offsets in the state BO and the binding
+ *    cache's epoch: G4VK_DIRTY_BATCH from g4vk_cmd_buffer_invalidate_gfx
+ *    (reset, segment split by indirect draws and CPU jobs (events, compute),
+ *    state BO switch, render context, STATE_BASE_ADDRESS, framebuffer
+ *    emission) and from every internal draw (emit_internal_draw: clears,
+ *    resolves, blits, lowered copies).  emit_draw_body reads it: every
+ *    emitted group (G_EMITTED), by compare.
+ *  - Recording start (vkBeginCommandBuffer, reset): G4VK_DIRTY_ALL.
  *
  * Derived inputs (emit_draw_body): G_PROG coming out different adds
  * G_BIND, G_UNITS, G_CURBE, G_CLAMP, G_VE, G_VB; viewport offsets that
@@ -386,8 +321,132 @@ fill_app_state(struct g4vk_cmd_buffer *cmd, struct draw_state *ds, uint32_t f)
    return true;
 }
 
+/* What a changed input makes an application draw do again.  An input without a
+ * row does everything, so a row left out costs time, never correctness; a row
+ * that names too little is what checkdirty and run-toggle.sh find.
+ */
+struct dirty_rule {
+   uint16_t fills;    /* F_* */
+   uint16_t groups;   /* G_* */
+};
+
+#define RULE_ALL { F_ALL, G_ALL }
+
+/* By bit of state.dirty (G4VK_DIRTY_BATCH and _ALL are not looked up). */
+#define DIRTY_BIT(name) __builtin_ctz(G4VK_DIRTY_##name)
+static const struct dirty_rule dirty_rules[32] = {
+   [0 ... 31] = RULE_ALL,
+   /* state.vs, state.fs: vkCmdBindPipeline, vkCmdBindShadersEXT
+    * (compare-and-set, g4vk_shader.c).  Everything that reads them, which the
+    * viewports, the blend constants and the index buffer do not.
+    */
+   [DIRTY_BIT(SHADERS)]    = { F_SHADERS, G_PROG | G_PROG_READERS },
+   /* Descriptor sets, their serials (contents) and dynamic offsets:
+    * vkCmdBindDescriptorSets (compared).  Some add groups: dirty_groups.
+    */
+   [DIRTY_BIT(DESC)]       = { 0, G_BIND },
+   /* vkCmdPushConstants (memcmp). */
+   [DIRTY_BIT(PUSH)]       = { 0, G_CURBE },
+   /* vkCmdBindVertexBuffers. */
+   [DIRTY_BIT(VB)]         = { F_VB, G_VB },
+   /* vkCmdBindIndexBuffer. */
+   [DIRTY_BIT(IB)]         = { 0, G_IB },
+   /* Occlusion statistics on or off: vkCmdBegin/EndQuery (g4vk_query.c). */
+   [DIRTY_BIT(STATS)]      = { F_STATS, G_PROG | G_UNITS },
+   /* The other variants: ubo_adapt_draw ("Adaptive UBO push").  A different
+    * variant adds its readers, G_CURBE among them.
+    */
+   [DIRTY_BIT(UBO_CHOICE)] = { 0, G_PROG | G_CURBE },
+};
+
+/* By MESA_VK_DYNAMIC_*: vkCmdSet* and vkCmdBindPipeline.  The runtime
+ * compares before it sets a bit, and vk_cmd_set_dynamic_graphics_state
+ * copies only what differs.
+ */
+#define RULE_VI { F_VI | F_VB, G_VE | G_VB }
+#define RULE_IA { F_IA, G_PROG | G_UNITS | G_CLAMP | G_IB }
+#define RULE_VP { F_VP, G_VP | G_PROG }   /* flip_y, unfilled bias */
+#define RULE_RS { F_RS, G_PROG | G_UNITS | G_CLAMP }
+#define RULE_MS { F_MS, G_PROG }          /* may also clear fb_emitted */
+#define RULE_DS { F_DS, G_PROG | G_UNITS }
+#define RULE_CB { F_CB, G_BIND | G_UNITS }   /* render-target surfaces */
+#define RULE_CC { F_CC, G_CCOLOR }
+#define NOT_READ { 0, 0 }
+static const struct dirty_rule
+dyn_rules[MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX] = {
+   [0 ... MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX - 1] = RULE_ALL,
+   [MESA_VK_DYNAMIC_VI]                                = RULE_VI,
+   [MESA_VK_DYNAMIC_VI_BINDINGS_VALID]                 = RULE_VI,
+   [MESA_VK_DYNAMIC_VI_BINDING_STRIDES]                = RULE_VI,
+   [MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY]             = RULE_IA,
+   [MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE]       = RULE_IA,
+   [MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT]                 = RULE_VP,
+   [MESA_VK_DYNAMIC_VP_VIEWPORTS]                      = RULE_VP,
+   [MESA_VK_DYNAMIC_VP_SCISSOR_COUNT]                  = RULE_VP,
+   [MESA_VK_DYNAMIC_VP_SCISSORS]                       = RULE_VP,
+   [MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE]             = RULE_RS,
+   [MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE]              = RULE_RS,
+   [MESA_VK_DYNAMIC_RS_POLYGON_MODE]                   = RULE_RS,
+   [MESA_VK_DYNAMIC_RS_CULL_MODE]                      = RULE_RS,
+   [MESA_VK_DYNAMIC_RS_FRONT_FACE]                     = RULE_RS,
+   [MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE]              = RULE_RS,
+   [MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS]             = RULE_RS,
+   [MESA_VK_DYNAMIC_RS_LINE_WIDTH]                     = RULE_RS,
+   [MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES]          = RULE_MS,
+   [MESA_VK_DYNAMIC_MS_SAMPLE_MASK]                    = RULE_MS,
+   [MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE]       = RULE_MS,
+   [MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE]            = RULE_MS,
+   [MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE]              = RULE_DS,
+   [MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE]             = RULE_DS,
+   [MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP]               = RULE_DS,
+   [MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE]       = RULE_DS,
+   [MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE]            = RULE_DS,
+   [MESA_VK_DYNAMIC_DS_STENCIL_OP]                     = RULE_DS,
+   [MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK]           = RULE_DS,
+   [MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK]             = RULE_DS,
+   [MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE]              = RULE_DS,
+   [MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE]                = RULE_CB,
+   [MESA_VK_DYNAMIC_CB_LOGIC_OP]                       = RULE_CB,
+   [MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT]               = RULE_CB,
+   [MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES]            = RULE_CB,
+   [MESA_VK_DYNAMIC_CB_BLEND_ENABLES]                  = RULE_CB,
+   [MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS]                = RULE_CB,
+   [MESA_VK_DYNAMIC_CB_WRITE_MASKS]                    = RULE_CB,
+   [MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS]                = RULE_CC,
+   /* Rasterizer discard: read at the start of the draw entry points, before
+    * any of this.
+    */
+   [MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE]      = NOT_READ,
+   [MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX]        = NOT_READ,
+   [MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS]           = NOT_READ,
+   [MESA_VK_DYNAMIC_TS_DOMAIN_ORIGIN]                  = NOT_READ,
+   [MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE] = NOT_READ,
+   [MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE]              = NOT_READ,
+   [MESA_VK_DYNAMIC_DR_RECTANGLES]                     = NOT_READ,
+   [MESA_VK_DYNAMIC_DR_MODE]                           = NOT_READ,
+   [MESA_VK_DYNAMIC_DR_ENABLE]                         = NOT_READ,
+   [MESA_VK_DYNAMIC_RS_CONSERVATIVE_MODE]              = NOT_READ,
+   [MESA_VK_DYNAMIC_RS_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE] = NOT_READ,
+   [MESA_VK_DYNAMIC_RS_RASTERIZATION_ORDER_AMD]        = NOT_READ,
+   [MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX]               = NOT_READ,
+   [MESA_VK_DYNAMIC_RS_RASTERIZATION_STREAM]           = NOT_READ,
+   [MESA_VK_DYNAMIC_RS_LINE_MODE]                      = NOT_READ,
+   [MESA_VK_DYNAMIC_RS_LINE_STIPPLE_ENABLE]            = NOT_READ,
+   [MESA_VK_DYNAMIC_RS_LINE_STIPPLE]                   = NOT_READ,
+   [MESA_VK_DYNAMIC_FSR]                               = NOT_READ,
+   [MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE]        = NOT_READ,
+   [MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS]               = NOT_READ,
+   [MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_BOUNDS]       = NOT_READ,
+   [MESA_VK_DYNAMIC_RP_MULTIVIEW_MASK]                 = NOT_READ,
+   [MESA_VK_DYNAMIC_RP_ATTACHMENTS]                    = NOT_READ,
+   [MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE]   = NOT_READ,
+   [MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP]              = NOT_READ,
+   [MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP]              = NOT_READ,
+   [MESA_VK_DYNAMIC_CB_BLEND_ADVANCED]                 = NOT_READ,
+};
+
 /* The groups (G_*) and the parts of the draw state (F_* in *@fills) the
- * changes since the last application draw reach (the table above); clears
+ * changes since the last application draw reach, by the rules above; clears
  * the dirty bits it consumed.  Out of line: only draws after a change get
  * here.
  */
@@ -409,146 +468,27 @@ dirty_groups(struct g4vk_cmd_buffer *cmd, uint32_t *fills)
       return G_ALL;
    }
 
-   /* New shaders: everything that reads them (the viewports, the blend
-    * constants and the index buffer do not).
-    */
-   if (d & G4VK_DIRTY_SHADERS) {
-      f |= F_SHADERS;
-      g |= G_PROG | G_PROG_READERS;
+   u_foreach_bit(b, d & ~G4VK_DIRTY_BATCH) {
+      f |= dirty_rules[b].fills;
+      g |= dirty_rules[b].groups;
    }
-
    if (d & G4VK_DIRTY_DESC) {
-      /* Pulled by the adaptive choice, the variant keys read no UBO
-       * descriptors (ubo_push_mask is 0).
+      /* The programs, if the shaders' variant keys read descriptors: texture
+       * bits and UBO push masks, or the texture bits alone while the adaptive
+       * choice pulls (ubo_push_mask is 0).
        */
       const struct app_draw *ad = app_draw(cmd);
       const bool reads = cmd->state.ubo_adapt.cur_pull ? ad->prog_reads_tex :
                                                          ad->prog_reads_desc;
-      g |= G_BIND | (reads ? G_PROG : 0);
       /* Pushed UBO ranges come from the bound buffers at their offsets. */
-      if (cmd->state.ubo_push_in_force)
-         g |= G_CURBE;
-   }
-   if (d & G4VK_DIRTY_PUSH)
-      g |= G_CURBE;
-   /* The other variants ("Adaptive UBO push"); a different variant adds
-    * its readers, G_CURBE among them.
-    */
-   if (d & G4VK_DIRTY_UBO_CHOICE)
-      g |= G_PROG | G_CURBE;
-   if (d & G4VK_DIRTY_VB) {
-      f |= F_VB;
-      g |= G_VB;
-   }
-   if (d & G4VK_DIRTY_IB)
-      g |= G_IB;
-   if (d & G4VK_DIRTY_STATS) {
-      f |= F_STATS;
-      g |= G_PROG | G_UNITS;
+      g |= (reads ? G_PROG : 0) |
+           (cmd->state.ubo_push_in_force ? G_CURBE : 0);
    }
 
    unsigned i;
    BITSET_FOREACH_SET(i, dyn->dirty, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX) {
-      switch (i) {
-      case MESA_VK_DYNAMIC_VI:
-      case MESA_VK_DYNAMIC_VI_BINDINGS_VALID:
-      case MESA_VK_DYNAMIC_VI_BINDING_STRIDES:
-         f |= F_VI | F_VB;
-         g |= G_VE | G_VB;
-         break;
-      case MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY:
-      case MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE:
-         f |= F_IA;
-         g |= G_PROG | G_UNITS | G_CLAMP | G_IB;
-         break;
-      case MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT:
-      case MESA_VK_DYNAMIC_VP_VIEWPORTS:
-      case MESA_VK_DYNAMIC_VP_SCISSOR_COUNT:
-      case MESA_VK_DYNAMIC_VP_SCISSORS:
-         f |= F_VP;
-         g |= G_VP | G_PROG;
-         break;
-      case MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE:
-      case MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE:
-      case MESA_VK_DYNAMIC_RS_POLYGON_MODE:
-      case MESA_VK_DYNAMIC_RS_CULL_MODE:
-      case MESA_VK_DYNAMIC_RS_FRONT_FACE:
-      case MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE:
-      case MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS:
-      case MESA_VK_DYNAMIC_RS_LINE_WIDTH:
-         f |= F_RS;
-         g |= G_PROG | G_UNITS | G_CLAMP;
-         break;
-      case MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES:
-      case MESA_VK_DYNAMIC_MS_SAMPLE_MASK:
-      case MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE:
-      case MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE:
-         f |= F_MS;
-         g |= G_PROG;
-         break;
-      case MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE:
-      case MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE:
-      case MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP:
-      case MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_ENABLE:
-      case MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE:
-      case MESA_VK_DYNAMIC_DS_STENCIL_OP:
-      case MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK:
-      case MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK:
-      case MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE:
-         f |= F_DS;
-         g |= G_PROG | G_UNITS;
-         break;
-      case MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE:
-      case MESA_VK_DYNAMIC_CB_LOGIC_OP:
-      case MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT:
-      case MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES:
-      case MESA_VK_DYNAMIC_CB_BLEND_ENABLES:
-      case MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS:
-      case MESA_VK_DYNAMIC_CB_WRITE_MASKS:
-         f |= F_CB;
-         g |= G_BIND | G_UNITS;
-         break;
-      case MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS:
-         f |= F_CC;
-         g |= G_CCOLOR;
-         break;
-      /* Not read by the draw path (rasterizer discard: at the start of the
-       * draw entry points, before any of this).
-       */
-      case MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX:
-      case MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS:
-      case MESA_VK_DYNAMIC_TS_DOMAIN_ORIGIN:
-      case MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE:
-      case MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE:
-      case MESA_VK_DYNAMIC_DR_RECTANGLES:
-      case MESA_VK_DYNAMIC_DR_MODE:
-      case MESA_VK_DYNAMIC_DR_ENABLE:
-      case MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE:
-      case MESA_VK_DYNAMIC_RS_CONSERVATIVE_MODE:
-      case MESA_VK_DYNAMIC_RS_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE:
-      case MESA_VK_DYNAMIC_RS_RASTERIZATION_ORDER_AMD:
-      case MESA_VK_DYNAMIC_RS_PROVOKING_VERTEX:
-      case MESA_VK_DYNAMIC_RS_RASTERIZATION_STREAM:
-      case MESA_VK_DYNAMIC_RS_LINE_MODE:
-      case MESA_VK_DYNAMIC_RS_LINE_STIPPLE_ENABLE:
-      case MESA_VK_DYNAMIC_RS_LINE_STIPPLE:
-      case MESA_VK_DYNAMIC_FSR:
-      case MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE:
-      case MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS:
-      case MESA_VK_DYNAMIC_DS_DEPTH_BOUNDS_TEST_BOUNDS:
-      case MESA_VK_DYNAMIC_RP_MULTIVIEW_MASK:
-      case MESA_VK_DYNAMIC_RP_ATTACHMENTS:
-      case MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE:
-      case MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP:
-      case MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP:
-      case MESA_VK_DYNAMIC_CB_BLEND_ADVANCED:
-         break;
-      default:
-         /* A state this table does not know: everything. */
-         f = F_ALL;
-         g = G_ALL;
-         break;
-      }
+      f |= dyn_rules[i].fills;
+      g |= dyn_rules[i].groups;
    }
    BITSET_ZERO(dyn->dirty);
    *fills = f;
