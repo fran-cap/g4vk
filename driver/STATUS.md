@@ -8217,3 +8217,35 @@ First use, 24 pipelines, release, median of 5 (items 1-3 build):
 The cold case is the known limit above (small draws, push constants and a
 UBO). Quake3e from a cold start: 53 of 68 compiles at pipeline creation, 64
 compiles in 1.0.1, total compile time 89-90 ms against 85-91 ms.
+
+### Validator: views of one image by level and layer (S-10, B-06)
+
+Validator only; the release library is byte-identical to the one of dbd4a04
+(the build name differs, since `validate/` is part of the driver hash).
+
+B-06 (sampled after a write without a texture-cache invalidate) and S-10
+(sampled while rendered to, WARN) compared surfaces that select their level
+and layer through LOD and Minimum Array Element by byte range from the common
+base, so every layered mip generation was reported: each draw samples one
+level and renders to the next, and the barrier of the blit comes before its
+first layer. Views of one layout (same base, element size, LOD-0 size, pitch
+and tiling) are now compared by levels and layers (`p4_coverage`); everything
+else as before. The tile-row comparison also took a texture view with Surface
+Min LOD above 0 for level 0, which could have hidden a finding; it no longer
+applies to such views.
+
+Findings in mode A, dbd4a04 against this change, same streams:
+
+| Case list | B-06 | S-10 |
+|---|---|---|
+| quick tier without the new line | 0, 0 | 239, 197 |
+| new line `mipgen` (`generate_mipmaps.from_previous_level`, 1/8) | 300, 0 | 372, 0 |
+| denser copy, blit, resolve and view cases | 180, 0 | 265, 7 |
+
+Every finding that went away is of a `generate_mipmaps` case and none is
+new. The S-10 left are render passes that read an attachment they write.
+Real violations stay findings: rule tests with a common level, a common layer
+and another layout; and in a captured mip generation, clearing the
+texture-cache flush of one level change gives B-06 for the six draws of that
+level, of all six level changes for all 30. The driver was right in every case
+looked at. Not covered: a depth buffer is still compared by byte range.

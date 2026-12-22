@@ -76,6 +76,7 @@ p4_format(uint32_t format, struct p4_format *out)
    out->name = isl_format_get_short_name(f);
    out->bpb = l->bpb;
    out->bw = MAX2(l->bw, 1);
+   out->bh = MAX2(l->bh, 1);
    out->sample = isl_format_supports_sampling(&g45_devinfo, f) && !pdf_empty_row(format);
    out->filter = isl_format_supports_filtering(&g45_devinfo, f) && !pdf_empty_row(format);
    out->render = isl_format_supports_rendering(&g45_devinfo, f) && !pdf_empty_row(format);
@@ -295,7 +296,8 @@ static const char *const surftype_names[8] = {
 };
 
 struct surf {
-   uint32_t type, format, width, height, depth, lod, min_array, rt_extent;
+   uint32_t type, format, width, height, depth, lod, min_lod;
+   uint32_t min_array, rt_extent;
    uint32_t pitch, x_offset, y_offset;
    bool tiled, ymajor, blend;
    uint32_t cube_faces;
@@ -310,6 +312,7 @@ get_surf(const struct g4val_ctx *ctx, const uint32_t *ss, struct surf *s)
    s->height = (uint32_t)g4val_get(ss, F(RENDER_SURFACE_STATE, HEIGHT)) + 1;
    s->depth = (uint32_t)g4val_get(ss, F(RENDER_SURFACE_STATE, DEPTH)) + 1;
    s->lod = (uint32_t)g4val_get(ss, F(RENDER_SURFACE_STATE, MIP_COUNT_LOD));
+   s->min_lod = (uint32_t)g4val_get(ss, F(RENDER_SURFACE_STATE, MIN_LOD));
    s->min_array = (uint32_t)g4val_get(ss, F(RENDER_SURFACE_STATE, MIN_ARRAY_ELEMENT));
    s->rt_extent = (uint32_t)g4val_get(ss, F(RENDER_SURFACE_STATE, RT_VIEW_EXTENT));
    s->pitch = (uint32_t)g4val_get(ss, F(RENDER_SURFACE_STATE, PITCH)) + 1;
@@ -644,9 +647,54 @@ g4val_check_S_09(struct g4val_ctx *ctx, const struct g4val_event *ev)
    }
 }
 
+static void
+xtile_rows(const struct g4val_surface_use *su, const struct surf *s,
+           struct p4_xtile_rows *out)
+{
+   const uint32_t cpp = p4_format_cpp(s->format);
+   if (s->type != SURFTYPE_2D || !s->tiled || s->ymajor || s->depth != 1 ||
+       s->lod != 0 || s->min_lod != 0 || s->min_array != 0 || cpp == 0 ||
+       s->pitch % 512 != 0 || su->base.offset % 4096 != 0)
+      return;
+   out->valid = true;
+   out->tiles_per_row = s->pitch / 512;
+   out->tile = su->base.offset / 4096;
+   out->c0 = s->x_offset * cpp / 512;
+   out->c1 = ((s->x_offset + s->width) * cpp - 1) / 512;
+   out->y0 = s->y_offset;
+   out->y1 = s->y_offset + s->height;
+}
+
+static void
+subresources(const struct g4val_surface_use *su, const struct surf *s, bool rt,
+             struct p4_subresources *out)
+{
+   struct p4_format fmt;
+   p4_format(s->format, &fmt);
+   if (s->type != SURFTYPE_2D || !fmt.known || s->x_offset != 0 ||
+       s->y_offset != 0)
+      return;
+   *out = (struct p4_subresources) {
+      .valid = true,
+      .base = su->base.offset,
+      .bpb = fmt.bpb,
+      .bw = fmt.bw,
+      .bh = fmt.bh,
+      .width = s->width,
+      .height = s->height,
+      .pitch = s->pitch,
+      .tiled = s->tiled,
+      .ymajor = s->ymajor,
+      .level0 = rt ? s->lod : s->min_lod,
+      .levels = rt ? 1 : s->lod + 1,
+      .layer0 = s->min_array,
+      .layers = rt ? s->rt_extent + 1 : s->depth,
+   };
+}
+
 void
-p4_xtile_rows(const struct g4val_ctx *ctx, const struct g4val_surface_use *su,
-              struct p4_xtile_rows *out)
+p4_coverage(const struct g4val_ctx *ctx, const struct g4val_surface_use *su,
+            bool rt, struct p4_coverage *out)
 {
    memset(out, 0, sizeof(*out));
    if (su == NULL || su->null || su->ss.dw == NULL ||
@@ -654,23 +702,28 @@ p4_xtile_rows(const struct g4val_ctx *ctx, const struct g4val_surface_use *su,
       return;
    struct surf s;
    get_surf(ctx, su->ss.dw, &s);
-   const uint32_t cpp = p4_format_cpp(s.format);
-   if (s.type != SURFTYPE_2D || !s.tiled || s.ymajor || s.depth != 1 ||
-       s.lod != 0 || s.min_array != 0 || cpp == 0 || s.pitch % 512 != 0 ||
-       su->base.offset % 4096 != 0)
-      return;
-   out->valid = true;
-   out->tiles_per_row = s.pitch / 512;
-   out->tile = su->base.offset / 4096;
-   out->c0 = s.x_offset * cpp / 512;
-   out->c1 = ((s.x_offset + s.width) * cpp - 1) / 512;
-   out->y0 = s.y_offset;
-   out->y1 = s.y_offset + s.height;
+   xtile_rows(su, &s, &out->rows);
+   subresources(su, &s, rt, &out->sub);
 }
 
-bool
-p4_xtile_rows_apart(const struct p4_xtile_rows *a,
-                    const struct p4_xtile_rows *b)
+static bool
+subresources_apart(const struct p4_subresources *a,
+                   const struct p4_subresources *b)
+{
+   if (!a->valid || !b->valid || a->base != b->base || a->bpb != b->bpb ||
+       a->bw != b->bw || a->bh != b->bh || a->width != b->width ||
+       a->height != b->height || a->pitch != b->pitch ||
+       a->tiled != b->tiled || a->ymajor != b->ymajor)
+      return false;
+   return a->level0 >= b->level0 + b->levels ||
+          b->level0 >= a->level0 + a->levels ||
+          a->layer0 >= b->layer0 + b->layers ||
+          b->layer0 >= a->layer0 + a->layers;
+}
+
+static bool
+xtile_rows_apart(const struct p4_xtile_rows *a,
+                 const struct p4_xtile_rows *b)
 {
    if (!a->valid || !b->valid || a->tiles_per_row != b->tiles_per_row)
       return false;
@@ -700,6 +753,13 @@ p4_xtile_rows_apart(const struct p4_xtile_rows *a,
    return true;
 }
 
+bool
+p4_coverage_apart(const struct p4_coverage *a, const struct p4_coverage *b)
+{
+   return xtile_rows_apart(&a->rows, &b->rows) ||
+          subresources_apart(&a->sub, &b->sub);
+}
+
 /* Byte range of a resolved surface in its object. */
 static bool
 overlaps(const struct g4val_ref *a, const struct g4val_ref *b)
@@ -709,8 +769,9 @@ overlaps(const struct g4val_ref *a, const struct g4val_ref *b)
 }
 
 /* S-10 (WARN): a surface the draw samples is not also one of its render
- * targets or its depth buffer (same object, overlapping bytes; X-tiled
- * single-image surfaces: a shared row of a tile, p4_xtile_rows).
+ * targets or its depth buffer (same object, overlapping bytes, and for a
+ * render target no proof that they share no texel, p4_coverage_apart: a mip
+ * generation samples one level while it renders to the next).
  */
 void
 g4val_check_S_10(struct g4val_ctx *ctx, const struct g4val_event *ev)
@@ -735,10 +796,10 @@ g4val_check_S_10(struct g4val_ctx *ctx, const struct g4val_event *ev)
             continue;
          if (!overlaps(&src->base, &rt->base))
             continue;
-         struct p4_xtile_rows a, b;
-         p4_xtile_rows(ctx, src, &a);
-         p4_xtile_rows(ctx, rt, &b);
-         if (!p4_xtile_rows_apart(&a, &b))
+         struct p4_coverage a, b;
+         p4_coverage(ctx, src, false, &a);
+         p4_coverage(ctx, rt, true, &b);
+         if (!p4_coverage_apart(&a, &b))
             g4val_finding(ctx, G4VAL_RULE_S_10, ev->pkt, ctx->state.btp.seq,
                           "%s surface %u is read while render target %u writes "
                           "the same bytes of object %u", bt_name(pr->bt),

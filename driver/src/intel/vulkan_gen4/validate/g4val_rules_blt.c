@@ -155,11 +155,11 @@ g4val_check_B_05(struct g4val_ctx *ctx, const struct g4val_event *ev)
  * render cache flush") and s.8.6 (p.169: "both the render and texture
  * caches must be flushed before a BLT destination surface can be reused
  * as a texture source").  "The surface" is its memory: a render target
- * and a texture of the same object that share no row of a tile
- * (p4_xtile_rows: the levels and faces a mipmap generation or a cube
- * upload walks through, each a single-image surface at its tile plus X/Y
- * Offset) share no cache line, and the earlier flush and invalidate of
- * the rows of the texture still hold.
+ * and a texture of the same object that share no texel (p4_coverage_apart:
+ * the levels, layers and faces a mipmap generation or a cube upload walks
+ * through, each selected by LOD and Minimum Array Element or a single-image
+ * surface at its tile plus X/Y Offset) are not the same surface, and the
+ * earlier flush and invalidate of the texels of the texture still hold.
  *
  * Written ranges of the execbuf live in a session array (rule_session),
  * emptied at the first event of each execbuf (scratch word 0).
@@ -169,7 +169,7 @@ struct written {
    uint64_t offset, size;
    uint32_t seq;            /* writing command */
    bool blt;
-   struct p4_xtile_rows rows;   /* of a render target (else not valid) */
+   struct p4_coverage cover;    /* of a render target (else not valid) */
 };
 
 static struct util_dynarray *
@@ -193,15 +193,15 @@ b06_list(struct g4val_ctx *ctx)
 
 static void
 b06_add(struct util_dynarray *list, const struct g4val_ref *r, uint32_t seq,
-        bool blt, const struct p4_xtile_rows *rows)
+        bool blt, const struct p4_coverage *cover)
 {
    if (r->bo == G4VAL_NONE || r->size == 0)
       return;
    struct written w = {
       .bo = r->bo, .offset = r->offset, .size = r->size, .seq = seq, .blt = blt,
    };
-   if (rows != NULL)
-      w.rows = *rows;
+   if (cover != NULL)
+      w.cover = *cover;
    util_dynarray_append(list, w);
 }
 
@@ -237,9 +237,9 @@ g4val_check_B_06(struct g4val_ctx *ctx, const struct g4val_event *ev)
    }
    if (su->bt == G4VAL_BT_PS && p4_is_rt(f, su->index)) {
       if (!su->null) {
-         struct p4_xtile_rows rows;
-         p4_xtile_rows(ctx, su, &rows);
-         b06_add(list, &su->base, seq, false, &rows);
+         struct p4_coverage cover;
+         p4_coverage(ctx, su, true, &cover);
+         b06_add(list, &su->base, seq, false, &cover);
       }
       return;
    }
@@ -258,14 +258,14 @@ g4val_check_B_06(struct g4val_ctx *ctx, const struct g4val_event *ev)
    }
 
    const struct g4val_state *st = &ctx->state;
-   struct p4_xtile_rows rows;
-   p4_xtile_rows(ctx, su, &rows);
+   struct p4_coverage cover;
+   p4_coverage(ctx, su, false, &cover);
    util_dynarray_foreach(list, struct written, w) {
       if (w->seq == seq || w->bo != su->base.bo ||
           w->offset >= su->base.offset + su->base.size ||
           su->base.offset >= w->offset + w->size)
          continue;
-      if (p4_xtile_rows_apart(&w->rows, &rows))
+      if (p4_coverage_apart(&w->cover, &cover))
          continue;
       const bool flushed = st->render_flush_seq != G4VAL_NONE &&
                            st->render_flush_seq > w->seq;

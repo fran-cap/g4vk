@@ -383,6 +383,91 @@ g4t_mutate_s10_sample_render_target(struct g4t_mutation *m)
             m->info.obj[G4T_OBJ_RT]);
 }
 
+/* The texture as a view of the render target's image (64 x 64 x 4 bytes, two
+ * levels, two layers): @min_lod and @levels, @min_layer and @layers.  The
+ * render target is @rt_lod and @rt_layer of it, as isl fills it.
+ */
+static void
+views_of_rt(struct g4t_mutation *m, uint32_t rt_lod, uint32_t rt_layer,
+            uint32_t min_lod, uint32_t levels, uint32_t min_layer,
+            uint32_t layers)
+{
+   const struct g4val_field *f = F(RENDER_SURFACE_STATE, BASE);
+   set_addr(g4t_st(m->cap, &m->info, G4T_ST_SS_TEX), f, obj_gtt(m, G4T_OBJ_RT));
+   retarget(m->cap, m->info.obj[G4T_OBJ_STATE],
+            m->info.st_offset[G4T_ST_SS_TEX] + 4 * f->dword,
+            m->info.obj[G4T_OBJ_RT]);
+   st_set(m, G4T_ST_SS_TEX, F(RENDER_SURFACE_STATE, WIDTH), 64 - 1);
+   st_set(m, G4T_ST_SS_TEX, F(RENDER_SURFACE_STATE, HEIGHT), 64 - 1);
+   st_set(m, G4T_ST_SS_TEX, F(RENDER_SURFACE_STATE, PITCH), 512 - 1);
+   st_set(m, G4T_ST_SS_TEX, F(RENDER_SURFACE_STATE, TILED), 1);
+   st_set(m, G4T_ST_SS_TEX, F(RENDER_SURFACE_STATE, MIN_LOD), min_lod);
+   st_set(m, G4T_ST_SS_TEX, F(RENDER_SURFACE_STATE, MIP_COUNT_LOD), levels - 1);
+   st_set(m, G4T_ST_SS_TEX, F(RENDER_SURFACE_STATE, MIN_ARRAY_ELEMENT), min_layer);
+   st_set(m, G4T_ST_SS_TEX, F(RENDER_SURFACE_STATE, DEPTH), layers - 1);
+   st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, MIN_LOD), rt_lod);
+   st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, MIP_COUNT_LOD), rt_lod);
+   st_set(m, G4T_ST_SS_RT, F(RENDER_SURFACE_STATE, MIN_ARRAY_ELEMENT), rt_layer);
+   /* Inside the level rendered to (C-12). */
+   pkt_set(m, G4T_PKT_DRAWING_RECT, F(3DSTATE_DRAWING_RECTANGLE, XMAX),
+           (64 >> rt_lod) - 1);
+   pkt_set(m, G4T_PKT_DRAWING_RECT, F(3DSTATE_DRAWING_RECTANGLE, YMAX),
+           (64 >> rt_lod) - 1);
+}
+
+/* The golden execbuf again without a depth buffer, which would have to be at
+ * the render target's LOD (S-07).
+ */
+static void
+no_depth(struct g4t_mutation *m)
+{
+   m->opts.depth = false;
+   m->cap = g4t_build_golden(m->mem_ctx, &m->opts, &m->info);
+}
+
+/* S-10: level 1 is rendered to and among the levels sampled. */
+void
+g4t_mutate_s10_sample_rt_level(struct g4t_mutation *m)
+{
+   no_depth(m);
+   views_of_rt(m, 1, 0, 0, 2, 0, 1);
+}
+
+/* S-10: layer 1 is rendered to and among the layers sampled. */
+void
+g4t_mutate_s10_sample_rt_layer(struct g4t_mutation *m)
+{
+   no_depth(m);
+   views_of_rt(m, 0, 1, 0, 1, 0, 2);
+}
+
+/* S-10: other levels, but not of one layout (another LOD-0 width), so
+ * nothing shows that they are apart.
+ */
+void
+g4t_mutate_s10_other_layout(struct g4t_mutation *m)
+{
+   no_depth(m);
+   views_of_rt(m, 1, 0, 0, 1, 0, 1);
+   st_set(m, G4T_ST_SS_TEX, F(RENDER_SURFACE_STATE, WIDTH), 32 - 1);
+}
+
+/* Clean: one step of a mip generation, level 0 to level 1 of layer 1. */
+void
+g4t_mutate_s10_mip_step(struct g4t_mutation *m)
+{
+   no_depth(m);
+   views_of_rt(m, 1, 1, 0, 1, 1, 1);
+}
+
+/* Clean: layer 0 to layer 1 of one level. */
+void
+g4t_mutate_s10_layer_step(struct g4t_mutation *m)
+{
+   no_depth(m);
+   views_of_rt(m, 0, 1, 0, 1, 0, 1);
+}
+
 /* S-11: a NULL render target at Minimum Array Element 0 with the depth
  * buffer at element 1 (both 64 x 64, two layers; the depth view extent
  * equals its Depth, C-16).
@@ -488,6 +573,30 @@ g4t_mutate_b05_blt_after_draw(struct g4t_mutation *m)
    g4t_nop_pkt(m->cap, &m->info, G4T_PKT_FLUSH_DRAW);
 }
 
+/* The draw once more after the last packet, without a texture-cache
+ * invalidate between, and the golden MI_FLUSH after it (the execbuf ends
+ * with a flush, O-15).
+ */
+static void
+repeat_draw(struct g4t_mutation *m)
+{
+   uint8_t *batch = g4val_capture_map_rw(m->cap, m->info.obj[G4T_OBJ_BATCH]);
+   if (batch == NULL)
+      return;
+   const uint32_t at = m->info.pkt_offset[G4T_PKT_BBE];
+   const uint32_t prim = m->info.pkt_offset[G4T_PKT_PRIMITIVE];
+   const uint32_t n = m->info.pkt_dwords[G4T_PKT_PRIMITIVE];
+   const uint32_t flush = m->info.pkt_offset[G4T_PKT_FLUSH_DRAW];
+   const uint32_t nf = m->info.pkt_dwords[G4T_PKT_FLUSH_DRAW];
+   memcpy(batch + at, batch + prim, 4 * n);
+   memcpy(batch + at + 4 * n, batch + flush, 4 * nf);
+   const uint32_t end = at + 4 * (n + nf);
+   const uint32_t bbe = G4VAL_MI_BBE;
+   memcpy(batch + end, &bbe, 4);
+   memset(batch + end + 4, 0, 4);
+   m->cap->batch_len = (end + 4 + 7) & ~7u;
+}
+
 /* B-06: unannotated; XY_COLOR_BLT fills the texture, MI_FLUSH, then the
  * draw is repeated (no texture-cache invalidate between).
  */
@@ -505,23 +614,45 @@ g4t_mutate_b06_sample_after_blt(struct g4t_mutation *m)
             m->info.pkt_offset[G4T_PKT_COLOR_BLT] + 4 * f->dword,
             m->info.obj[G4T_OBJ_TEXTURE]);
    m->cap->bos[m->info.obj[G4T_OBJ_TEXTURE]].exec_flags |= 1ull << 2;  /* EXEC_OBJECT_WRITE */
+   repeat_draw(m);
+}
 
-   uint8_t *batch = g4val_capture_map_rw(m->cap, m->info.obj[G4T_OBJ_BATCH]);
-   if (batch == NULL)
-      return;
-   /* The second draw and the golden MI_FLUSH after it (the execbuf ends
-    * with a flush, O-15), then the end of the batch.
-    */
-   const uint32_t at = m->info.pkt_offset[G4T_PKT_BBE];
-   const uint32_t prim = m->info.pkt_offset[G4T_PKT_PRIMITIVE];
-   const uint32_t n = m->info.pkt_dwords[G4T_PKT_PRIMITIVE];
-   const uint32_t flush = m->info.pkt_offset[G4T_PKT_FLUSH_DRAW];
-   const uint32_t nf = m->info.pkt_dwords[G4T_PKT_FLUSH_DRAW];
-   memcpy(batch + at, batch + prim, 4 * n);
-   memcpy(batch + at + 4 * n, batch + flush, 4 * nf);
-   const uint32_t end = at + 4 * (n + nf);
-   const uint32_t bbe = G4VAL_MI_BBE;
-   memcpy(batch + end, &bbe, 4);
-   memset(batch + end + 4, 0, 4);
-   m->cap->batch_len = (end + 4 + 7) & ~7u;
+/* B-06 with the views of views_of_rt: unannotated (so that every texture
+ * counts as sampled), and the draw repeated: the second samples what the
+ * first wrote where the views share a level and layer.
+ */
+static void
+repeat_draw_with_views(struct g4t_mutation *m, uint32_t rt_lod,
+                       uint32_t rt_layer, uint32_t min_lod, uint32_t levels,
+                       uint32_t min_layer, uint32_t layers)
+{
+   m->opts.annotate = false;
+   no_depth(m);
+   const uint32_t k[] = { RT_WRITE(0, 4, 1) };
+   wm_kernel(m, k, 1);
+   views_of_rt(m, rt_lod, rt_layer, min_lod, levels, min_layer, layers);
+   repeat_draw(m);
+}
+
+/* B-06: the second draw samples levels 0 and 1, the first wrote level 1. */
+void
+g4t_mutate_b06_sample_written_level(struct g4t_mutation *m)
+{
+   repeat_draw_with_views(m, 1, 0, 0, 2, 0, 1);
+}
+
+/* B-06: the second draw samples layers 0 and 1, the first wrote layer 1. */
+void
+g4t_mutate_b06_sample_written_layer(struct g4t_mutation *m)
+{
+   repeat_draw_with_views(m, 0, 1, 0, 1, 0, 2);
+}
+
+/* Clean: what a layered mip generation does between its barriers: the
+ * second draw samples level 0 of layer 1, the first wrote level 1 of layer 0.
+ */
+void
+g4t_mutate_b06_mip_step(struct g4t_mutation *m)
+{
+   repeat_draw_with_views(m, 1, 0, 0, 1, 1, 1);
 }
