@@ -93,7 +93,8 @@
  *                 buffer (the end of a render pass).
  *   xsbatexinv    STATE_BASE_ADDRESS's texture cache invalidate right
  *                 after the render context's. *
- * noidivlower and nofpowlower change the compiled code, so they are taken
+ * noidivlower, nofpowlower, cubesoft, flattencf (with its G4VK_FLATTEN
+ * level) and xbigkernel change the compiled code, so they are taken
  * from the first parse in the process (the first physical device, before
  * its compiler is set up) and never change afterwards; they are part of
  * the pipeline cache UUID (g4vk_device.c), so a VkPipelineCache saved
@@ -210,6 +211,11 @@
  *                       them submitted before since their recording
  *   variant_lookups     VS/FS/CLIP/SF variant hash lookups
  *   variant_compiles, compile_ns
+ *   variant_waits       lookups that waited for another thread's compile of
+ *                       the same key (g4vk_shader.c variant_get)
+ *   variant_restores    VS/FS variants taken from pipeline cache data instead
+ *                       of being compiled (g4vk_shader.c "Serialized
+ *                       shaders")
  *   gem_creates, gem_create_bytes, mmaps
  *   bo_cache_hits, bo_cache_misses   g4vk_bo_cache_get calls served from
  *                       the device's BO cache, and those that created a BO
@@ -260,7 +266,8 @@
  */
 #define G4VK_DEV_STATS(X)                                                   \
    X(cmd_submits) X(cmd_resubmits)                                          \
-   X(variant_lookups) X(variant_compiles) X(compile_ns) X(cf_flattened)     \
+   X(variant_lookups) X(variant_compiles) X(compile_ns) X(variant_waits)    \
+   X(variant_restores) X(cf_flattened)                                      \
    X(gem_creates) X(gem_create_bytes) X(mmaps)                              \
    X(bo_cache_hits) X(bo_cache_misses) X(bo_cached_bytes)                   \
    X(cmd_bo_kept_hits)                                                      \
@@ -292,6 +299,11 @@ enum g4vk_stat {
  */
 extern int g4vk_perf;
 extern uint64_t g4vk_debug;
+
+/* The flattening level G4VK_DEBUG=flattencf starts every VS/FS variant at
+ * (G4VK_FLATTEN), 0 without it; fixed at the first parse too.
+ */
+extern unsigned g4vk_forced_flatten;
 
 #define G4VK_DEBUG_NOSTATECACHE (1ull << 0)
 #define G4VK_DEBUG_NOPROGCACHE  (1ull << 1)
@@ -363,7 +375,7 @@ extern uint64_t g4vk_debug;
 #define G4VK_DEBUG_CHECKREPACK  (1ull << 34)
 /* A VS/FS variant that did not fit the mask stacks: one warning-level line
  * with its nesting before and after and the flattening level that fitted
- * (g4vk_shader.c variant_get).
+ * (g4vk_shader.c variant_build).
  */
 #define G4VK_DEBUG_CFNOTE       (1ull << 35)
 /* Experiment (can hang the X200s): accept VS/FS kernels whose jumps the
@@ -439,9 +451,13 @@ extern uint64_t g4vk_debug;
  * parameters).  Read at device creation.
  */
 #define G4VK_DEBUG_NOWAITSPIN   (1ull << 54)
-/* The bits fixed at the first parse (see above). */
+/* The bits fixed at the first parse (see above): every switch that changes
+ * the code compiled for a variant key.  A switch that only changes the keys
+ * (novarylink, noubopush, ...) does not belong here.
+ */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
-                                  G4VK_DEBUG_CUBESOFT)
+                                  G4VK_DEBUG_CUBESOFT | G4VK_DEBUG_FLATTENCF | \
+                                  G4VK_DEBUG_XBIGKERNEL)
 
 struct g4vk_cmd_stats {
    uint64_t v[G4VK_STAT_CMD_COUNT];

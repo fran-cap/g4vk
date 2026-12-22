@@ -662,10 +662,11 @@ g4vk_physical_device_init_uuids(struct g4vk_physical_device *pdevice)
                        "build-id too short.  It needs to be a SHA");
    }
 
-   /* The pipeline cache UUID depends on the driver build, the PCI ID and
-    * the lowering switches (G4VK_DEBUG noidivlower/nofpowlower change the
-    * NIR the cached shaders hold).  Without a switch the hash input is the
-    * same as before the switches existed.
+   /* The pipeline cache UUID depends on everything that shapes the NIR and the
+    * kernels a cached shader holds besides its key: the driver build (elk
+    * and the structure layouts are part of it), the PCI ID, the lowering
+    * and compile switches of G4VK_DEBUG, and the elk options of INTEL_DEBUG
+    * and INTEL_PRECISE_TRIG (elk_get_compiler_config_value).
     */
    blake3_hasher ctx;
    uint8_t blake3[BLAKE3_KEY_LEN];
@@ -675,10 +676,12 @@ g4vk_physical_device_init_uuids(struct g4vk_physical_device *pdevice)
    _mesa_blake3_update(&ctx, build_id_data(note), build_id_len);
    _mesa_blake3_update(&ctx, &pdevice->info.pci_device_id,
                        sizeof(pdevice->info.pci_device_id));
-   /* 32 bits, as before the debug word was widened: the same UUIDs. */
-   const uint32_t lowering = (uint32_t)(g4vk_debug & G4VK_DEBUG_LOWERING_BITS);
-   if (lowering != 0)
-      _mesa_blake3_update(&ctx, &lowering, sizeof(lowering));
+   const uint64_t options[] = {
+      g4vk_debug & G4VK_DEBUG_LOWERING_BITS,
+      g4vk_forced_flatten,
+      elk_get_compiler_config_value(pdevice->compiler),
+   };
+   _mesa_blake3_update(&ctx, options, sizeof(options));
    _mesa_blake3_final(&ctx, blake3);
    memcpy(pdevice->pipeline_cache_uuid, blake3, VK_UUID_SIZE);
 
@@ -783,7 +786,7 @@ g4vk_physical_device_try_create(struct vk_instance *vk_instance,
    isl_device_init(&pdevice->isl_dev, &pdevice->info);
    pdevice->local_fd = fd;
 
-   /* G4VK_DEBUG=noidivlower/nofpowlower shape the compiler options and the
+   /* The lowering switches of G4VK_DEBUG shape the compiler options and the
     * pipeline cache UUID: parsed (and latched) before either.
     */
    g4vk_stats_parse_env();

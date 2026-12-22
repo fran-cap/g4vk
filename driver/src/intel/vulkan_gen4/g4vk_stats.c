@@ -16,6 +16,7 @@
 
 int g4vk_perf;
 uint64_t g4vk_debug;
+unsigned g4vk_forced_flatten;
 
 static const char *const stat_names[G4VK_STAT_COUNT] = {
 #define G4VK_STAT_NAME(name) #name,
@@ -87,6 +88,11 @@ static void
 latch_lowering(void)
 {
    lowering_bits = parse_debug() & G4VK_DEBUG_LOWERING_BITS;
+   if (lowering_bits & G4VK_DEBUG_FLATTENCF) {
+      g4vk_forced_flatten =
+         CLAMP(debug_get_num_option("G4VK_FLATTEN", G4VK_FLATTEN_LEVELS),
+               1, G4VK_FLATTEN_LEVELS);
+   }
 }
 
 void
