@@ -137,8 +137,9 @@ foreach _gfx_ver : ['45']
   g4vk_per_hw_ver_libs += static_library(
     'g4vk_per_hw_ver@0@'.format(_gfx_ver),
     [files('genX_cmd_buffer.c', 'genX_draw.c', 'genX_draw_bindings.c',
-           'genX_draw_programs.c', 'genX_draw_workarounds.c', 'genX_meta.c',
-           'genX_blt.c', 'genX_draw.h', 'genX_draw_internal.h', 'genX_emit.h',
+           'genX_draw_programs.c', 'genX_draw_ubo.c',
+           'genX_draw_workarounds.c', 'genX_meta.c', 'genX_blt.c',
+           'genX_draw.h', 'genX_draw_internal.h', 'genX_emit.h',
            'g4vk_capture.c', 'sim/g4sim_capture_format.h'),
      g4vk_entrypoints[0]],
     include_directories : [inc_include, inc_src, inc_intel],
