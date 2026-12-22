@@ -1,4 +1,4 @@
-# g4vk status (release 1.0.1)
+# g4vk status (release 1.0.2 plus the refactor round)
 
 Driver: `src/intel/vulkan_gen4` (prefix `g4vk_`, ICD `intel_gen4_icd.json`,
 library `libvulkan_intel_gen4.so`). Accepts only devinfo ver 4 / platform g4x
@@ -8109,6 +8109,28 @@ unexpected result and no hang, and costs nothing measurable in the
 small-frame loops. `current` is the fixed release build
 (g4vk-86a48a034fbd-release-core2). The baseline is unchanged.
 
+## Release 1.0.2 (1.0.1 plus one fix; verified on the X200s, 2026-12-22)
+
+`emit_draw_body` always copies the programs just looked up into the draw
+context. Before, it kept the old ones when the variant addresses were equal;
+the context outlives a recording, so after a shader was destroyed a variant
+that got a freed one's address was drawn with the freed prog_data. The code
+dates from the dirty tracking (76d4cdb). 1.0.1 was not seen failing (0 of 25
+runs of the case list that failed 25 of 25 on the later development tree).
+
+Build g4vk-f8fee99fa5ff (release library sha256 e7e95a6ba109, debugoptimized
+4259c3d71a7b). No warnings in `vulkan_gen4`; simtest and shim-gate pass.
+
+| Check on the X200s | Result |
+|---|---|
+| The 250-case list, cold shader cache, 25 runs per build type | 0 of 50 failed |
+| g4bench `run-toggle.sh`, `run-bindcache.sh` | 54 of 54, 16 of 16 same |
+| CTS, debugoptimized: rasterization, draw, dynamic_state, clipping, fragment_operations, api.object_management, api.command_buffers, wsi.xlib complete; renderpasses 1/2, graphicsfuzz 1/3, glsl 1/5, pipeline.monolithic 1/9 | 23010 Pass, 10 ExpectedFail, 4 Warn (as 1.0.1), no unexpected result, no hang |
+| g4bench medians of 5, ms per frame, 1.0.1 and 1.0.2 | `1000 same` 0.349, 0.349; `10 same` 0.147, 0.149; `1000 all` 9.190, 9.274 (+0.9 %) |
+| Quake3e 640x480, 3 runs each | 266.6-267.1 fps with 1.0.1, 267.2-267.4 with 1.0.2 |
+
+No full sweep on this build. The baseline is unchanged.
+
 ## Refactor round (after 1.0.1; verified on the X200s, 2026-12-22)
 
 Six structural changes, no new feature. Final build g4vk-97aebcc8dbf8.
@@ -8159,7 +8181,7 @@ or a switch listed under item 5, describe the builds they measured.
    `genX_draw_state.c`) that the code runs. A state without a row does
    everything; a row that names too little aborts under `checkdirty`.
 
-### Fixed: draws with the prog_data of a destroyed shader (also in 1.0.1)
+### Fixed: draws with the prog_data of a destroyed shader (in 1.0.1, fixed in 1.0.2)
 
 `emit_draw_body` kept the programs of the last draw context when the variant
 addresses were equal. The context outlives a recording, so a variant that got

@@ -2,9 +2,6 @@
 
 ## Unreleased
 
-- **Fix (also affects 1.0.1).** A command buffer recorded again after a
-  shader was destroyed could draw with that shader's freed data if a new
-  shader got the same address: a refused draw, possibly wrong rendering.
 - **Less first-use stutter.** Fragment shaders and the clip and setup
   kernels compile at pipeline creation for the predicted state, and
   `VkPipelineCache` data holds compiled code. Creating a pipeline without a
@@ -16,6 +13,16 @@
 - **Structure.** `genX_draw.c` is split into six files; variant keys,
   render-target surfaces and dirty rules each have one source.
   `driver/STATUS.md` "Refactor round".
+
+## 1.0.2 (2026-12-22)
+
+Bug fix release: 1.0.1 plus one fix.
+
+- **Draws with a destroyed shader's data.** A command buffer recorded again
+  after a shader was destroyed could draw with that shader's freed data if a
+  new shader got the same address: a refused draw, possibly wrong rendering.
+  Found in the development tree; not seen failing with 1.0.1, which has the
+  same code.
 
 ## 1.0.1 (2026-11-29)
 

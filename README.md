@@ -151,7 +151,7 @@ Limitations:
 | Path | Content |
 |---|---|
 | [`driver/STATUS.md`](driver/STATUS.md) | implemented, emulated, refused; verification per milestone and round |
-| [`CHANGELOG.md`](CHANGELOG.md) | milestones up to 1.0.1 |
+| [`CHANGELOG.md`](CHANGELOG.md) | milestones up to 1.0.2 |
 | [`docs/install.md`](docs/install.md) | install from a tarball, select per process, remove |
 | [`docs/toolchain.md`](docs/toolchain.md) | build environment, build scripts, host-side tests |
 | [`docs/release-1.0.md`](docs/release-1.0.md) | release checklist and the audit of the expected failures |
