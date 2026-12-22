@@ -82,8 +82,8 @@ Examined and left unchanged (class b: same hardware programming or
 commonly known sequences, independent text; genxml-pack code and code
 that only uses Mesa headers or links Mesa libraries):
 
-- Driver (21): `g4vk_bo.h`, `g4vk_capture.c`, `g4vk_cmd_draw.c`,
-  `g4vk_genX.h` (per-generation include idiom only),
+- Driver (22): `g4vk_bo.h`, `g4vk_capture.c`, `g4vk_cmd_draw.c`,
+  `g4vk_draw_cache.h`, `g4vk_genX.h` (per-generation include idiom only),
   `g4vk_nir_flatten.c`, `g4vk_nir_msaa.c`, `g4vk_nir_tex.c`,
   `g4vk_nir_tex.h`, `g4vk_objects.c` (entry-point boilerplate only),
   `g4vk_query.c` (crocus's Gen4 PS_DEPTH_COUNT technique, no shared code),

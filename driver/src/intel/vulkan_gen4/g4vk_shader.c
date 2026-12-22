@@ -2219,7 +2219,7 @@ g4vk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
 
 /* ------------------------------------------------------------------------
  * Pipeline binds: the pipeline's static state into the command buffer's
- * dynamic state (struct g4vk_dyn_track in g4vk_private.h).
+ * dynamic state (struct g4vk_dyn_track in g4vk_draw_cache.h).
  *
  * vk_dynamic_graphics_state_copy() compares every field the pipeline sets
  * and copies those that differ, setting their dirty bits; the draw path

@@ -87,6 +87,7 @@ g4vk_files = files(
   'g4vk_compute.c',
   'g4vk_descriptor_set.c',
   'g4vk_device.c',
+  'g4vk_draw_cache.h',
   'g4vk_formats.c',
   'g4vk_genX.h',
   'g4vk_image.c',
