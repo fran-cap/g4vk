@@ -8184,10 +8184,11 @@ Final build unless noted; no hang, error state clear, no segfault.
 | 24 pipelines drawn cold and from a stored cache | same image, also as 1.0.1 (earlier builds: 4 threads, damaged and foreign cache data) |
 | Host: simtest, shim-gate, validate quick | PASS, PASS, CLEAN |
 
-Not run on this code: a full CTS sweep, and the groups `synchronization`,
-`api.object_management`, `api.command_buffers`, `memory.pipeline_barrier`
-and `pipeline.monolithic.cache` in full (clean on the build with items 1-3
-or 1, 2, 3 and 5). The baseline is unchanged.
+Full sweep (`driver/tools/cts/sweep.sh`, `sweep-plan.txt`) on the final
+release build, 2026-12-22: 55 groups, 20861 s, 171497 Pass, 292 ExpectedFail,
+4 Warn, 0 lines in `failures.csv`, no hang, no segfault; every case has the
+result it had with 1.0.1. The `pipeline` group ran at 1/2, as in every sweep.
+The baseline is unchanged.
 
 g4bench, release builds, median ms per frame of 9 interleaved runs:
 
@@ -8243,7 +8244,8 @@ Findings in mode A, dbd4a04 against this change, same streams:
 | denser copy, blit, resolve and view cases | 180, 0 | 265, 7 |
 
 Every finding that went away is of a `generate_mipmaps` case and none is
-new. The S-10 left are render passes that read an attachment they write.
+new. The S-10 left are all in render-pass cases, presumably passes that read
+an attachment they write; they were not decoded.
 Real violations stay findings: rule tests with a common level, a common layer
 and another layout; and in a captured mip generation, clearing the
 texture-cache flush of one level change gives B-06 for the six draws of that
