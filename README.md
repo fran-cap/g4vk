@@ -1,13 +1,10 @@
 # g4vk: Vulkan 1.1 for the Intel GM45  
 
-`g4vk` is a Vulkan 1.1 driver for Intel GM45 / GMA 4500MHD integrated  
-graphics chipsets. It is a userspace, out of tree Vulkan ICD only (library `libvulkan_intel_gen4.so`,
-manifest `intel_gen4_icd.json`) pinned to Mesa's tree.  
+`g4vk` is a Vulkan 1.1 driver for Intel GM45 / GMA 4500MHD integrated graphics chipsets.    
 
-**WARNING: G4VK IS NOT FULLY COMPLIANT WITH VULKAN 1.1** 
-Several features are emulated in the CPU.  
-On load the log will report `conformanceVersion` 0.0.0.0
-and logs a "not conformant" warning at start-up. 
+**WARNING: G4VK IS NOT FULLY COMPLIANT WITH VULKAN 1.1**   
+Several features are emulated in the CPU (see below table).    
+g4bvk reports `conformanceVersion` 0.0.0.0 and logs as "not conformant" so make sure your program can support this.   
 
 ## Status
 
@@ -16,15 +13,15 @@ Project status is tracked in [`driver/STATUS.md`](driver/STATUS.md).
 Current status:
 
 1. Advertises Vulkan 1.1 with `VK_KHR_swapchain` (X11, xcb and xlib) and
-   `VK_KHR_vulkan_memory_model`
+   `VK_KHR_vulkan_memory_model`  
 2. Vertex and fragment shaders run on the GPU through Mesa's `elk`
-   compiler. Compute shaders run on the CPU in an embedded llvmpipe.
-3. 4x multisampling is ordered-grid supersampling on a surface of twice
+   compiler.  
+   Compute shaders run on the CPU in an embedded llvmpipe.  
+4. 4x multisampling is ordered-grid supersampling on a surface of twice
    the width and height (on the cpu).
-4. Vulkan CTS 1.4.7.1 was ran on a x200s sucessfully with 0 known failures
-   several test suite failures with the CTS suite itself, see:
+5. Vulkan CTS 1.4.7.1 was ran on a x200s successfully w/ some test suite issues waived:
    ([`driver/ci/g4vk-gm45-waivers.txt`](driver/ci/g4vk-gm45-waivers.txt)).
-5. Tested with: Quake3e with OpenArena data, and mpv.
+6. Tested with Quake3e  using OpenArena, and mpv playing a video.
 
 ### What is emulated
 
@@ -46,7 +43,7 @@ Current status:
 
 Not implemented:
 Geometry and tessellation shaders,
-storage writes and atomics in vertex and fragment shaders, pipeline
+storage writes, atomics in vertex and fragment shaders, pipeline
 statistics queries, `independentBlend`, `logicOp`, `depthClamp`,
 `depthBounds`, wide lines, large points, multiple viewports, cull
 distances, ETC2/ASTC, sparse and protected memory, host-cached memory,
@@ -55,22 +52,15 @@ Wayland surfaces.
 ### CTS state
 
 - Suite: dEQP-VK 1.4.7.1
-- The release build ran a full sweep of all 55
-  groups, with both halves of `pipeline.*`: about 200,000 passing cases.
-- Known Failure Count: 326: 292 are tests that write
-  storage memory from a vertex or fragment shader without requiring the
-  optional feature that allows it (seven test families), 32 are multiview
-  multisample tests that assume the standard sample locations without
-  checking the property, 1 is the conformance-version check, 1 depends on
-  the version of the Vulkan loader.
-- Constructs found to hang the GPU are lowered or refused in the driver
+- Full sweep of all 55 groups aprox. 200,000 passing cases.  
+- Known Failure Count: 326: 292 tests that write
+  storage memory from a vertex or fragment shader, 32 multiview
+  multisample tests, 1 confrmance-version check, 1 version of the Vulkan loader check.
+- Constructs found to hang the GPU are lowered or refused in the driver (see compliance notes)  
 
 ## Performance against crocus (openGL)
 
-All numbers are from one ThinkPad X200s, measured in the sessions recorded
-in `driver/STATUS.md`. The comparison is the OpenGL driver for the same hardware
-(crocus, Mesa 23.2.1 of Ubuntu 22.04) running the OpenGL counterpart of
-each workload.
+Measured on a x200s vs Crocus:
 
 | Workload | g4vk | crocus | Ahead |
 |---|---|---|---|
@@ -92,31 +82,10 @@ each workload.
 | Bare 800x600 clear (ms) | 0.659 | 0.683 | g4vk |
 | Bare 256x256 clear (ms) | 0.129 | 0.167 | g4vk |
 
-Figures are from release 1.0.1 at the normal power management. vkmark's
-blur scene samples an sRGB texture and glmark2's does not; the sRGB decode
-costs either driver about 21 %. On the same shader and texture the two
-drivers are within 0.6 % of each other in four variants, each ahead in
-two. Frames that wait for a very short GPU job use an adaptive wait
-(`G4VK_DEBUG=nowaitspin` turns it off), which keeps one core busier in
-such loops.
-
-## Developed and tested on
-
-| | |
-|---|---|
-| Machine | Lenovo ThinkPad X200s |
-| GPU | Intel GM45 Express (Mobile 4 Series), GMA 4500MHD, PCI 8086:2a42, revision 07 |
-| CPU, memory | Core 2 Duo L9400 (1.86 GHz, Penryn), 8 GiB RAM (upgraded on 2026-11-28, after all recorded results, which ran with 3.8 GiB), no swap |
-| Panel | 1440x900 |
-| System | Lubuntu 22.04 (Ubuntu 22.04.5, glibc 2.35), kernel 6.8, Xorg with the modesetting driver |
-| Mesa | 27.0.0-devel at the commit pinned in `toolchain/versions.env` |
-| Vulkan loader | 1.3.204 (distribution) |
-
 ## Build
 
-Builds run in an Ubuntu 22.04 container (Docker Desktop on Windows is the
-path that was used; a WSL chroot path exists) and produce a relocatable
-tarball for `-march=core2`:
+Builds run in an Ubuntu 22.04 container and produce a relocatable
+tarball for `-march=core2`:  
 
 ```powershell
 .\toolchain\run.ps1 -Action check     # prerequisites
@@ -126,13 +95,13 @@ tarball for `-march=core2`:
 
 The driver sources under `driver/src/intel/vulkan_gen4/` are overlaid
 onto the pinned Mesa checkout and wired in by `driver/mesa-wiring.patch`
-and the numbered patches under `driver/patches/`. Details, options and
-the host-side test actions: [`docs/toolchain.md`](docs/toolchain.md).
+and the numbered patches under `driver/patches/`.   
+Details, options, actions @: [`docs/toolchain.md`](docs/toolchain.md).  
 
 ## Install, select, remove
 
-[`docs/install.md`](docs/install.md) has the full procedure. In short, on
-the laptop:
+[`docs/install.md`](docs/install.md) has the full procedure. 
+TL;DR:  
 
 ```sh
 bash x200-install.sh x200-mesa-<version>.tar.zst      # unpacks into ~/x200-mesa
@@ -143,8 +112,8 @@ vkcube
 
 Without the environment script the Vulkan loader does not see the driver.
 `x200_off` (or closing the shell) undoes the selection;
-`rm -rf ~/x200-mesa` removes the installation. There is no distribution
-package.
+`rm -rf ~/x200-mesa` removes the installation.   
+There is no distribution package.  
 
 ## Known limits
 
@@ -165,18 +134,8 @@ package.
 - 4x sample positions are an ordered grid, not the standard pattern.
 - The X server keeps using the distribution's Mesa; only processes started
   with the environment set use this build.
-
-## How this was developed
-
-The code, the patches to Mesa, the tools and the documentation in this
-repository were written by an AI coding assistant (large language model)
-directed by the repository owner. They were not written by hand and
-then assisted; the model produced them. Verification is by execution: a
-change counts as working only after it ran on the ThinkPad X200s, with
-the kernel log and the GPU error state checked after every run, and
-`driver/STATUS.md` records for each claim where and how it was verified.
-
-Consequences a reader should know:
+  
+Limitations:
 
 - The patches under `driver/patches/` carry a `Generated-by: LLM` trailer,
   as Mesa's contribution policy asks for AI-generated changes.
@@ -186,9 +145,6 @@ Consequences a reader should know:
   the defects found in upstream components along the way are collected in
   [`docs/research/08-upstream-bug-candidates.md`](docs/research/08-upstream-bug-candidates.md)
   as pointers for a human to evaluate, not as reports.
-- Session names such as `hw-int12` in the documents identify the hardware
-  test session a result comes from; the raw logs of those sessions are
-  not part of the repository.
 
 ## Documents
 
@@ -205,26 +161,15 @@ Consequences a reader should know:
 | [`docs/hardware/`](docs/hardware/) | inventory of the test machine |
 | [`NOTICE.md`](NOTICE.md), [`LICENSE`](LICENSE) | licences and origins |
 
-## Licence
+## License
 
-MIT, as Mesa; see [`LICENSE`](LICENSE) (copyright "g4vk
-contributors"). Two groups of files keep the licence of their source,
-and none of them is part of the driver library:
+MIT; see [`LICENSE`](LICENSE)
+Other licenses not considered part of the library:
 
-- simulator test inputs derived from the Vulkan CTS: 21 GraphicsFuzz
-  shader tests and two draw captures, Apache-2.0, each with the copyright
-  notice of its CTS source;
-- six files of the `g4bench` benchmark tool (three shaders derived from
-  vkmark and their SPIR-V arrays), LGPL-2.1-or-later, Copyright © 2017
-  Collabora Ltd.
+- simulator test inputs derived from the Vulkan CTS: 21 GraphicsFuzz shader tests and two draw captures, Apache-2.0  
+- `g4bench` benchmark tool: , LGPL-2.1-or-later, Copyright © 2017 Collabora Ltd.
 
-[`NOTICE.md`](NOTICE.md) lists them by path; the licence texts are in
-[`LICENSES/`](LICENSES/). Upstream reports and patches that could come
-out of this work are listed for the owner in
-[`docs/upstream-candidates.md`](docs/upstream-candidates.md); nothing has
-been submitted.
-
-No binaries are published: the driver is built from source with the
-toolchain in this repository (section "Build" above,
-[`docs/toolchain.md`](docs/toolchain.md)), and installed from the
-resulting tarball ([`docs/install.md`](docs/install.md)).
+Additonal info:
+[`NOTICE.md`](NOTICE.md)
+[`LICENSES/`](LICENSES/).
+[`docs/upstream-candidates.md`](docs/upstream-candidates.md)
