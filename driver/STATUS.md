@@ -85,17 +85,14 @@ reports success for work that was not done.
 | `INTEL_DEBUG=bat` | implemented | prints every submitted batch BO with the Gen4.5 decoder, including the unit states, kernels, viewports, binding tables and surface states it points at. Under the shim every BO has address 0, so pointed-at state is decoded from the wrong BO; only hardware decodes are meaningful |
 | `INTEL_DEBUG=vs,fs` | implemented | elk dumps the NIR and the generated kernels per application-shader variant (the internal shaders are not dumped) |
 | `G4VK_PERF=1` / `=2` | implemented | performance counters (`g4vk_stats.h`): recording counters per command buffer (draws, state and batch bytes, relocations, BOs, segments, host operations, flushes, barriers, emit groups, surface and sampler states, program lookups), folded into the device totals at every submission; device counters for variant lookups and compiles, GEM creates and mmaps, execbufs (objects, relocation entries, presumed-offset mismatches, ioctl time), GEM waits and host-operation time. Non-zero deltas go to stderr about once per second (`g4vk perf: +1.000s name=value ...`), totals at device destroy (`g4vk perf total:`). `=2` adds the time inside each draw's emission (`draw_ns`). `bt_emitted`/`bt_reused`, `ss_packed`/`ss_copied`/`ss_reused`, `samp_emitted`/`samp_reused` and `skip_bindings` count the binding cache (package D); `exec_no_reloc`/`exec_no_reloc_refused` count the NO_RELOC decision; `bo_cache_hits`/`misses` count BO cache lookups and `bo_cached_bytes` the bytes handed out from the cache. Off: one branch on a global per hook. The hand benchmark that reports against them is `driver/tools/g4bench` |
-| `G4VK_DEBUG=nostatecache` | implemented | the draw state cache forgets the emitted state before every draw and re-emits everything, in the order and with the bytes of the build before the cache, for A/B runs (`driver/tools/g4bench/run-toggle.sh`) |
-| `G4VK_DEBUG=nobindcache` | implemented | the bindings as before performance package D: no binding cache, SURFACE_STATEs packed per draw through isl instead of copied from view templates, and the variant key bits of views and samplers computed per draw (see Descriptors and binding tables), for A/B runs |
-| Program signature cache | implemented | `genX(draw_get_programs)` compares a signature of every input of the variant keys and the CLIP/SF kernel keys (shaders, internal texture swizzle, primitive class, polygon and cull mode, front face, viewport flip, depth bias enable, depth/stencil test and write enables, depth/stencil aspects, the render targets the FS can write, samples, sample mask, alpha-to-coverage, statistics; bias values, viewport size, depth range and depth format only for unfilled triangles with depth bias) with those of the last 8 application draws (least recently used replaced) or of the last internal draw, and reuses the programs of an equal one. For application draws the signature includes what the keys read from descriptors, by value: per texture slot the view's precomputed key bits (views of one format and swizzle compare equal), per sampler slot the sampler; so alternating pipelines, rebinding sets and switching between textures hit. Internal draws whose keys would read descriptors are not cached. With `G4VK_DEBUG=nobindcache` one application entry, identified by `desc_serial` (bumped at every bind) when the keys read descriptors, as before package D. Reset at command-buffer reset and begin. `G4VK_DEBUG=noprogcache` disables it; `G4VK_PERF` counts `signature_hits` |
+| `G4VK_DEBUG=nostatecache` | implemented | every draw-time cache off: the emitted state is forgotten before every draw and emitted again, programs are looked up per draw, bindings are packed without the binding cache, the view templates or the stored key bits, sampler arrays are not shared and the pipeline dynamic state is copied in full at every bind. The reference side of `driver/tools/g4bench/run-toggle.sh`, `run-bindcache.sh` and the validator's mode B; since the refactor round it covers what `noprogcache`, `nobindcache`, `nosamplershare` and `nodynskip` switched off |
+| Program signature cache | implemented | `genX(draw_get_programs)` compares a signature of every input of the variant keys and the CLIP/SF kernel keys (shaders, internal texture swizzle, primitive class, polygon and cull mode, front face, viewport flip, depth bias enable, depth/stencil test and write enables, depth/stencil aspects, the render targets the FS can write, samples, sample mask, alpha-to-coverage, statistics; bias values, viewport size, depth range and depth format only for unfilled triangles with depth bias) with those of the last 8 application draws (least recently used replaced) or of the last internal draw, and reuses the programs of an equal one. For application draws the signature includes what the keys read from descriptors, by value: per texture slot the view's precomputed key bits (views of one format and swizzle compare equal), per sampler slot the sampler; so alternating pipelines, rebinding sets and switching between textures hit. Internal draws whose keys would read descriptors are not cached. The keys are built from the compared inputs alone (`g4vk_prog_key.c`), so a missed input does not compile. Reset at command-buffer reset and begin. `G4VK_DEBUG=nostatecache` disables it; `G4VK_PERF` counts `signature_hits` |
 | `G4VK_DEBUG=forcereloc` | implemented | never sets `I915_EXEC_NO_RELOC`, for A/B runs against the NO_RELOC submission |
 | `G4VK_DEBUG=linearscanout` | implemented | native swapchain images laid out linear (the behaviour before X-tiled scanout), for A/B runs; also the fallback if X-tiled scanout misbehaves |
 | `G4VK_DEBUG=capture` | implemented (shim) | (bit 9) one `.g4c` draw capture per executed draw for the g4sim simulator (`g4vk_capture.c`, format `sim/g4sim_capture_format.h`): the VS, FS, CLIP and SF kernels as uploaded with their variant keys, the prog_data fields of the payloads (register blocks, dispatch enables, CURBE/URB layouts, `urb_setup`, VUE map, params), the unit-state fields that shape the thread payloads, the CURBE as committed, vertex elements, vertex and index data of the draw's range (inside the bound ranges), the 3DPRIMITIVE parameters, viewport, scissor, drawing rectangle and render targets. The kernels and state are serialised when the draw is recorded; the vertex and index data (and indirect parameters, one file per command) are read by a CPU job after the segment holding the draw has executed, so every captured draw ends its batch and the batch counters differ from a run without it. `G4VK_CAPTURE_DIR`, `_FILTER` (app, internal, all), `_RANGE`, `_MAX`, `_MAX_BYTES`, `_NOTE`. Not captured: surfaces and samplers (tier 2), refused draws. Off: one predictable branch per draw. Under the shim `api.smoke.triangle` and g4bench `draws` give captures that `g4sim info` prints with disassembly, and with the variable unset g4bench `draws 64 all` gives the same counters as the build before. Not run on the X200s yet |
 | `G4VK_DEBUG=noidivlower` | experiment switch | (bit 10) skips both `nir_lower_idiv` calls (`g4vk_preprocess_nir`, `g4vk_nir_lower_tex_emu`), so integer division and modulo reach elk's Gen4 math-box path, which is wrong for a uniform first operand (After M6 acceptance). For the simulator's regression tests and hardware A/B runs only; never a fix. Latched at the first physical device of the process and part of the pipeline cache UUID, so no cached shader of the other setting is reused. Built and run under the shim only; the hardware A/B run is pending |
 | `G4VK_DEBUG=noubopush` | experiment switch | (bit 31) no UBO range is pushed into CURBE: every UBO read is pulled, as before the UBO range push (`ubo_push` key masks 0). For hardware A/B runs and the image compare of the g4bench UBO classes |
-| `G4VK_DEBUG=noubopushadapt` | experiment switch | (bit 36; the word is 64-bit since bits 0-31 were all assigned or reserved, bits 32-35 are taken by the gap-misc switches, and the draw capture header records bits 0-31 only) no adaptive choice: every draw whose UBO is pushable takes the push variant, as after the first UBO push round ("UBO range push, second round"). For hardware A/B runs. Host-verified only |
-| `G4VK_DEBUG=nopcrewrite`, `noclearmerge`, `noprogkeep` | experiment switches | (bits 37, 38, 40) undo one perf-small change each: the adaptive UBO push does not price the CURBE rewrite of push-constant draws; depth/stencil load-op and `vkCmdClearAttachments` clears get a draw of their own; the internal program-cache entry is dropped at every reset ("Small frames and clears"). For hardware A/B runs. Measured on the X200s (hw-int13): each default gains or is level, none costs anywhere, so all three stay the default |
-| `G4VK_DEBUG=xbltclear` | experiment switch, off by default | (bit 39) load-op clears of whole single-sampled linear or X-tiled 16/32-bit colour levels with `XY_COLOR_BLT`, in renderings without a depth/stencil clear ("Small frames and clears"). Run on the X200s (hw-int13): no hang, images equal to default, CTS clear/render-pass groups clean, but slower (`draws 10 same` +0.036 ms, 800x600 clear +0.07 ms); stays off |
+| Other `G4VK_DEBUG` switches | implemented | tests and diagnostics: `nodirty`, `checkdirty`, `flattencf`, `cubesoft`, `nocubelayout`, `checkrepack`, `cfnote`, `xdepthlayer` (can hang the GPU; only for `driver/tools/depthlayer --direct`); workaround: `nowaitspin`. The switches of settled rounds were removed ("Refactor round"); sections below that name one refer to the builds they measured |
 | `G4VK_DEBUG=nofpowlower` | experiment switch | (bit 11) leaves the compiler option `lower_fpow` false, so `pow` reaches elk's Gen4 POW message (same defect as `noidivlower`). Same latching, cache UUID and verification state as `noidivlower` |
 | Every other device entrypoint | fails | generated stub (`g4vk_stubs_gen.py`): logs "vkX is not implemented yet" once; VkResult commands return `VK_ERROR_FEATURE_NOT_PRESENT`, `vkCmd*` commands put the command buffer into that error state, others return 0 or do nothing |
 
@@ -210,7 +207,7 @@ Advertised: the extension, and the features `vulkanMemoryModel`,
 
 | Item | Status | Notes |
 |---|---|---|
-| Pipelines | implemented | common `vk_pipeline` on `vk_device_shader_ops` (`g4vk_shader.c`). A `vk_shader` keeps the lowered NIR, its binding map and a variant cache; VS, FS, CLIP and SF kernels are compiled by elk at draw time per key (crocus-style), cached per key, and live in their own BOs. No GS kernel: no Vulkan topology needs the Gen4 fixed-function GS. A pipeline without a fragment shader draws with an internal empty one |
+| Pipelines | implemented | common `vk_pipeline` on `vk_device_shader_ops` (`g4vk_shader.c`). A `vk_shader` keeps the lowered NIR, its binding map and a variant cache; VS, FS, CLIP and SF kernels are compiled by elk per key (crocus-style) and cached per key: at pipeline creation for the inputs predicted from the pipeline state, at the draw for any other key. `vkGetPipelineCacheData` stores the VS and FS variants compiled so far ("Refactor round"). No GS kernel: no Vulkan topology needs the Gen4 fixed-function GS. A pipeline without a fragment shader draws with an internal empty one |
 | Shader stages | VS + FS (+ compute on the CPU) | refused at creation (`VK_ERROR_FEATURE_NOT_PRESENT`): other stages, storage writes and atomics in VS/FS (`vertexPipelineStoresAndAtomics` and `fragmentStoresAndAtomics` are false), cube and multisampled storage images in VS/FS, dynamically indexed arrays of images or samplers, cull distances; texture operations listed under Textures. `bitCount` and `bitfieldReverse` are lowered to shifts and adds (`nir_lower_alu`): elk emits CBIT/BFREV, which Gen4 lacks (its generator asserts ver >= 7; GL never exposes them on Gen4-6), and does not run that pass itself; before M5b part 2 any VS/FS using them aborted. Elk never emits constant-data relocations here (`supports_shader_constants` is false on Gen4: constant arrays are lowered to scratch/uniform code), so non-constant indexing into constant arrays works. Since M6: `OpQuantizeToF16`, `packHalf2x16` and `unpackHalf2x16` are 32-bit integer code in VS/FS (`g4vk_nir_lower_half_floats`; elk emits F32TO16/F16TO32, Gen7+ only, and aborted); `EarlyFragmentTests` drops the `gl_FragDepth` write (the test uses the interpolated depth); a pixel shader computing depth into a depth array layer or mip level other than 0 renders into a layer-0 temporary that is copied in and back (the direct form hangs the G45, see open item 16); a fragment input the VS does not write reads 0 (elk's Gen4 URB setup has no slot for it and asserted in `interp_reg`; `glsl.linkage.varying.rules.vertex_declare_fragment_use`); the SF URB entry may take the 5-bit field's 32 units (i965's table said 12, which crocus does not enforce; 15 vec4 varyings need 16, `pipeline.monolithic.max_varyings.*`); integer division and modulo are ALU code (`nir_lower_idiv`), not elk's Gen4 math-box INT_QUOTIENT/INT_REMAINDER sends, which gave wrong results (`value % pushC.bufferSize` in a SIMD16 FS loop: the uniform divisor went in as the first operand, every odd-x pixel wrong; `memory.pipeline_barrier.graphics.host_write_{uniform_buffer,uniform_texel_buffer,storage_texel_buffer}.*`, `all.1024_*`); `OpKill`/`OpTerminateInvocation` in a FS become demote plus a return that `nir_lower_returns` turns into loop exits (elk's Gen4 discard leaves the channel running and its HALT jumps only for a fully dead subspan, so `while (true) { discard; }` next to a returned pixel looped forever: a GPU hang, `graphicsfuzz.while-inside-switch`); demotes inside loops are collected into a flag and applied by one demote at the end of the shader (elk follows each demote with a HALT that, taken inside a loop, skips the WHILE and leaves the loop's entries on the EU mask stack: measured, after `glsl.discard.dynamic_loop_*` a few pixels of later control-flow shaders were wrong, `glsl.functions.control_flow.return_after_loop_sequence_fragment` and three `glsl.loops.*` cases, in every sweep, while passing alone); a VS/FS whose generated code nests IF deeper than 16 or loops deeper than 8 (the EU's mask stacks hold 16 entries, deeper nesting needs an overflow system routine, PRM G45 Vol. 4; `do` pushes two entries. Measured: 36 nested loops hang the GPU, `graphicsfuzz.cov-dfdx-dfdy-after-nested-loops`) is compiled again with its control flow flattened until it fits (open item 17). The scan walks the generated code, 8 bytes for a compacted instruction and 16 otherwise; before the flattening it refused 7 of the 757 `graphicsfuzz` cases under the shim (loop depths 10 to 36, and one at if depth 17) and nothing in `glsl.*` |
 | Shader built-ins | implemented | `gl_FragCoord` (pixel centre: elk's Gen4 payload is the pixel corner, so `nir_lower_wpos_center` runs after `elk_preprocess_nir`, which creates the `load_frag_coord` it rewrites; before M5a's fix it ran earlier, found nothing, and `gl_FragCoord.xy` read x.0, measured), `gl_FrontFacing`, `gl_PointCoord` (computed by the SF kernel: points are sprites with an upper-left origin and no texture-coordinate replacement; before M6 the SF key had no point sprite, the FS read an URB slot nobody set up, and `glsl.builtin_var.simple.pointcoord` failed), `gl_PointSize` (size 1 only: `largePoints` is not claimed), discard, derivatives, `gl_FragDepth`, flat/noperspective interpolation, `VertexIndex`/`InstanceIndex`/`BaseVertex`/`BaseInstance`/`DrawIndex`, `ViewIndex` (CURBE parameter `G4VK_PARAM_VIEW_INDEX`); `gl_SampleID`, `gl_SamplePosition`, `gl_SampleMaskIn`, `gl_SampleMask` and the interpolation functions (see "Multisampling") |
 | Clip distances | implemented | `gl_ClipDistance[8]` from the VS (`shaderClipDistance`, `maxClipDistances` 8): the CLIP kernel gets one user plane per element (`nr_userclip`), reads the distances from the VUE (`elk_clip_tri.c` load_clip_distance) and `UserClipDistanceClipTestEnableBitmask` selects them. elk's pre-Gen6 VS takes the outcodes from the register of the component-0 store only, so the compact array is rewritten as two whole vec4 outputs (`lower_clip_distance_vec4`). FS reads of `gl_ClipDistance` work. Cull distances: not claimed |
@@ -219,7 +216,7 @@ Advertised: the extension, and the features `vulkanMemoryModel`,
 | Storage buffers and storage images in VS/FS | implemented (read-only) | lowered in NIR before elk, which has no SSBO or image messages below Gen7: `load_ssbo` becomes `load_ubo` on an `R32G32B32A32_FLOAT` buffer surface of the descriptor range (`G4VK_BIND_SSBO`, bounds-checked like UBOs); `imageLoad` becomes `txf` and `imageSize` `txs` on a sampled-view surface with an internal sampler; storage texel buffers are `txf` on a buffer surface. `OpArrayLength` and texel-buffer sizes are CURBE parameters (`G4VK_PARAM_BUFFER_SIZE`): resinfo on a Gen4 `SURFTYPE_BUFFER` returns 1 in the VS (measured, 64 elements). Memory barriers are removed (nothing in VS/FS writes). Hand test: every 32-bit pattern (NaNs, denormals, infinities, sign bits) reads back bit-exact through the FLOAT surfaces, in the FS sampler path and the VS data-port path, so no UINT surface is needed. At most 4 per stage of each; with them a stage has up to 64 surfaces (`G4VK_MAX_STAGE_SURFACES`, was 31) |
 | Occlusion queries | implemented | as crocus on Gen4/5 (`crocus_query.c`): `PIPE_CONTROL` with the PS_DEPTH_COUNT post-sync write and a depth stall at begin and at end, the result the difference; a `PIPE_CONTROL` immediate write marks availability. GGTT destinations (Gen4 PIPE_CONTROL). While a query is active the application's draws (not the driver's clear and copy draws) set `WM_STATE` and `CC_STATE` Statistics Enable and the FS key's `stats_wm` (docs/research/07 B3). Precise (`occlusionQueryPrecise`: the count is exact). Multiview: the views after the first are written as available with 0. `vkGetQueryPoolResults` reads the mapped pool on the CPU (WAIT: GEM_WAIT on the pool BO, then a poll; a query still unavailable 10 s after the GPU stopped using the pool returns `VK_ERROR_DEVICE_LOST`, which the spec allows for a wait that cannot end); `vkCmdCopyQueryPoolResults` is a CPU job |
 | Input attachments | implemented | `nir_lower_input_attachments` (txf at the fragment coordinate) on a one-layer sampled view of the attachment (`G4VK_BIND_INPUT_ATTACHMENT`); `subpassInputMS` as a 2D fetch on the 2W x 2H surface |
-| Draw-time state | implemented | `genX_draw.c`: VS/GS(off)/CLIP/SF/WM/CC unit states and viewports in a per-command-buffer state BO, `3DSTATE_PIPELINED_POINTERS`, `URB_FENCE`, `CS_URB_STATE`, `CONSTANT_BUFFER` (CURBE: FS parameters, clip planes, VS parameters), per-stage binding tables and samplers, vertex elements/buffers, index buffer, `3DPRIMITIVE`. Draw state cache: viewports, unit states, CURBE contents and the pointer, constant, vertex-element, vertex-buffer and index-buffer commands are packed and compared with the copy the previous draw left in the same execbuf and state BO (bytes plus relocation targets), and reused when equal; a changed unit state always goes to a new offset. The cache is forgotten at state base address and render context emission, at every framebuffer emission (conservative), at segment splits, state-BO switches and command-buffer reset; barriers, BLTs and query `PIPE_CONTROL`s keep it. Binding tables, surfaces and sampler arrays come from the binding cache (see Descriptors and binding tables), so their offsets, and with them the VS/WM units and the pointer group, stay the same while the bindings do. `G4VK_DEBUG=nostatecache` disables it (and empties the binding cache before every draw). `3DSTATE_DEPTH_BUFFER` and `3DSTATE_DRAWING_RECTANGLE` once per render pass and view, after an `MI_FLUSH`. Each draw is one function call (`emit_draw`) with the state fully known, which is the per-draw hook where M5b's CPU pre/post steps (host operations) attach |
+| Draw-time state | implemented | `genX_draw_emit.c`: VS/GS(off)/CLIP/SF/WM/CC unit states and viewports in a per-command-buffer state BO, `3DSTATE_PIPELINED_POINTERS`, `URB_FENCE`, `CS_URB_STATE`, `CONSTANT_BUFFER` (CURBE: FS parameters, clip planes, VS parameters), per-stage binding tables and samplers, vertex elements/buffers, index buffer, `3DPRIMITIVE`. Draw state cache: viewports, unit states, CURBE contents and the pointer, constant, vertex-element, vertex-buffer and index-buffer commands are packed and compared with the copy the previous draw left in the same execbuf and state BO (bytes plus relocation targets), and reused when equal; a changed unit state always goes to a new offset. The cache is forgotten at state base address and render context emission, at every framebuffer emission (conservative), at segment splits, state-BO switches and command-buffer reset; barriers, BLTs and query `PIPE_CONTROL`s keep it. Binding tables, surfaces and sampler arrays come from the binding cache (see Descriptors and binding tables), so their offsets, and with them the VS/WM units and the pointer group, stay the same while the bindings do. `G4VK_DEBUG=nostatecache` disables it (and empties the binding cache before every draw). `3DSTATE_DEPTH_BUFFER` and `3DSTATE_DRAWING_RECTANGLE` once per render pass and view, after an `MI_FLUSH`. Each draw is one function call (`emit_draw`) with the state fully known, which is the per-draw hook where M5b's CPU pre/post steps (host operations) attach |
 | Conventions | implemented | see "Depth convention"; 8 sub-pixel bits (SF_STATE Vertex Sub Pixel Precision Select 0; `subPixelPrecisionBits` 8, the CTS reference rasterizer snaps to it); upper-left origin, no Y flip (negative viewport height flips), first-vertex provoking vertex, point rasterization rule UPPER_LEFT, viewport 0 and scissor 0 only (`multiViewport` not claimed) |
 | Topologies | point/line list/strip, triangle list/strip/fan, primitive restart | adjacency and patches refused |
 | Polygon modes | FILL, LINE, POINT (`fillModeNonSolid`) | LINE/POINT through the CLIP kernel's unfilled path (crocus `do_unfilled`): the VS variant writes a constant edge flag (`copy_edgeflag` in the key, crocus_lower_default_edgeflags), the kernel culls by winding and emits lines or points, the SF kernel is built for `UNFILLED_TRIS`. elk's "ccw" is a non-negative NDC cross product, Vulkan clockwise for a positive viewport height; the mapping flips with a negative height (hand test below) |
@@ -616,7 +613,7 @@ requirements), with the planned route. Closed items keep their number.
     `maxVertexInputBindingStride` 2048, one byte above the U11
     `VERTEX_BUFFER_STATE.BufferPitch`.) A binding of stride 2048 that a
     draw reads is repacked per draw by a CPU job into a temporary buffer
-    of a legal stride (`vb_repack`, genX_draw.c): the binding's attributes
+    of a legal stride (`vb_repack`, genX_draw_workarounds.c): the binding's attributes
     packed at 4-byte aligned offsets, row r of the temporary = index r of
     the source, so indices, `gl_VertexIndex`, instancing and the draw
     parameters are unchanged; rows copied: the vertex range of a
@@ -659,7 +656,7 @@ requirements), with the planned route. Closed items keep their number.
 16. (closed after the performance milestone by the fallback below,
     verified on the X200s in hw-int10.) An application pixel shader computing depth into a
     depth array layer or mip level other than 0 renders into a layer-0
-    temporary instead (`ds_redirect_begin`, genX_draw.c): at the first such
+    temporary instead (`ds_redirect_begin`, genX_draw_workarounds.c): at the first such
     draw of a rendering, the attachment's level and layer (per view in
     multiview) is copied into a single-level, single-layer depth/stencil
     temporary of the level's size (render area; depth, and stencil when the
@@ -809,7 +806,7 @@ requirements), with the planned route. Closed items keep their number.
     before the gap-rest round: that round raised the VS/CLIP entry limit
     to the PRM field range (32), and on the X200s the 6-unit draw then
     reached the same GRF overflow (`geom vue6`/`vue6line`), so the limit
-    is back at i965's 5 units (`genX_draw.c` `urb_limits`). The exact
+    is back at i965's 5 units (`genX_draw_emit.c` `urb_limits`). The exact
     number of outputs that still fits with 8 clip distances is not
     measured (the CTS `clipping.*` cases, with few outputs, pass). Route:
     a CLIP kernel that keeps fewer vertices or only the clipped
@@ -857,7 +854,7 @@ requirements), with the planned route. Closed items keep their number.
     (3902 instructions, spills) passes. The jump overflow is the likely
     cause, not proven (no kernel of 32768 to 43095 instructions has run).
     Effect: the six cases fail instead of timing out (baseline row N,
-    6 Fail). `G4VK_DEBUG=xbigkernel` lets such kernels through (hangs).
+    6 Fail). `G4VK_DEBUG=xbigkernel` let such kernels through (hangs; removed since).
     Routes (not designed): an elk change that splits blocks beyond the
     range or reaches the target through an intermediate jump; the bound could be
     16-byte units if G4X code is never compacted (these kernels are 16
@@ -2034,8 +2031,8 @@ dynamic state dirty bitset is consumed per draw. A draw with nothing dirty
 emits the draw parameters, their vertex buffer and 3DPRIMITIVE only;
 otherwise only the groups the changed inputs reach run, and a group that
 comes out different adds its readers. The draw state cache stays
-underneath every group that runs. The input-to-group map is the comment
-table "Dirty tracking" in `genX_draw.c`. Switches: `G4VK_DEBUG=nodirty`
+underneath every group that runs. The input-to-group map is the tables
+`dirty_rules` and `dyn_rules` in `genX_draw_state.c`, which the code runs. Switches: `G4VK_DEBUG=nodirty`
 (every group of every draw, as before); `G4VK_DEBUG=checkdirty` (always
 in buildtype=debug) rebuilds the whole state after every draw that
 skipped a group and aborts with the name of the first group that differs.
@@ -5323,7 +5320,7 @@ fenced by a kernel size bound until the gap-bigkernel round; since then
 the fence is the driver's `jump_mismatch` check (`g4vk_shader.c`): every VS
 and FS jump of the generated code is compared with its structural target
 after elk patch 0009 has rerouted the long ones, and a kernel with a
-mismatch is refused (`G4VK_DEBUG=xbigkernel` overrides, experiment only).
+mismatch is refused (no override since the refactor round).
 It is ordinary code, not an assert, so it is in the release build.
 
 Re-checked on the release build of g4vk-b7fcfef7dea3 (hw-release, the
@@ -8111,3 +8108,112 @@ crash, the reached groups and the full sweep with no Flake, no
 unexpected result and no hang, and costs nothing measurable in the
 small-frame loops. `current` is the fixed release build
 (g4vk-86a48a034fbd-release-core2). The baseline is unchanged.
+
+## Refactor round (after 1.0.1; verified on the X200s, 2026-12-22)
+
+Six structural changes, no new feature. Final build g4vk-97aebcc8dbf8.
+Sections above that name `genX_draw.c` for something listed under item 4,
+or a switch listed under item 5, describe the builds they measured.
+
+1. **Compile at pipeline creation, variants in the pipeline cache.**
+   * `vkCreateGraphicsPipelines` predicts the inputs of the first draw from
+     the pipeline state (`g4vk_prog_key.c` "Prediction") and compiles the
+     VS, FS, CLIP and SF programs for them. A wrong guess costs a compile at
+     the first draw, never a wrong result. A VS or FS that elk cannot
+     compile, also without the guessed descriptor state, fails the creation.
+   * `vkGetPipelineCacheData` stores the VS and FS variants compiled so far.
+     The data is hashed, restored kernels pass the mask-stack and jump
+     checks again, damaged data is rejected; the cache UUID covers the
+     driver build and every compile switch. CLIP/SF kernels are not stored.
+   * Compiles run outside the variant cache lock; a thread that needs a key
+     being compiled waits for that compile.
+   * `G4VK_PERF`: `pipeline_compiles`, `draw_compiles`, `variant_waits`,
+     `variant_restores`.
+   * Known limits: a small draw that sets push constants and reads a UBO
+     uses the FS that pulls its UBOs, which is not predicted; a pipeline
+     that hits the pipeline cache is not predicted; views without four plain
+     channels and an active occlusion query miss; compute shader blobs
+     (`g4vk_compute.c`) have no hash.
+2. **Keys from the gathered inputs only.** The VS, FS, CLIP and SF keys are
+   built from `struct g4vk_prog_inputs` (`g4vk_prog_key.c`), which
+   `genX_draw_programs.c gather_inputs` fills and the program cache
+   compares; the key builders get no command buffer, draw state or
+   descriptor. Render-target SURFACE_STATEs are packed from
+   `struct g4vk_rt_key` alone, which now holds the redirected depth layer.
+3. **Internal draws keep the pass's rendering.** Resolves, blits, lowered
+   copies and depth/stencil copies are bracketed by `meta_begin` and
+   `meta_end` (`genX_meta.c`); callers save nothing. The draw fallback of
+   `shadow_copy` is covered too, but no image reaches it.
+4. **`genX_draw.c` split:** entry points `genX_draw.c`, draw state and dirty
+   tracking `genX_draw_state.c`, units, CURBE, vertex input and primitives
+   `genX_draw_emit.c`, UBO push `genX_draw_ubo.c`, depth redirects, shadow
+   copies and vertex repacking `genX_draw_workarounds.c`, the driver's own
+   draws `genX_meta.c`; shared parts `genX_draw_internal.h`, the per-command-
+   buffer caches `g4vk_draw_cache.h`.
+5. **32 of 48 `G4VK_DEBUG` switches removed;** their bits stay reserved.
+   `nostatecache` now switches off every draw-time cache. Command streams at
+   default switches are those of the build before (309 workloads of the
+   validator's quick tier); a deliberate fault in each absorbed cache is
+   detected.
+6. **Dirty rules as tables** (`dirty_rules`, `dyn_rules` in
+   `genX_draw_state.c`) that the code runs. A state without a row does
+   everything; a row that names too little aborts under `checkdirty`.
+
+### Fixed: draws with the prog_data of a destroyed shader (also in 1.0.1)
+
+`emit_draw_body` kept the programs of the last draw context when the variant
+addresses were equal. The context outlives a recording, so a variant that got
+the address of a freed one was drawn with the freed prog_data. Seen in
+`dEQP-VK.rasterization.fill_rules.clipped_partly` after 137 other cases
+("draw refused: the VUE or the constants do not fit in the URB", garbage
+CURBE length). The code dates from the dirty tracking (76d4cdb). With a cold
+shader cache, debugoptimized: 25 of 25 runs of the case list failed before
+the fix, 0 of 25 after; the items 1-3 build 11 of 25 before, 0 of 25 after;
+1.0.1 0 of 25 without the fix. The differential validator did not find it:
+its workloads did not reuse a variant address.
+
+### Results on the X200s
+
+Final build unless noted; no hang, error state clear, no segfault.
+
+| Check | Result |
+|---|---|
+| 16 CTS groups (draw, dynamic_state, multiview, clipping, rasterization, query_pool, ubo, fragment_operations, wsi.xlib, conditional_rendering complete; renderpasses 1/2, graphicsfuzz 1/3, copy/clear 1/4, texture 1/4, glsl 1/5, pipeline.monolithic 1/9) | 38605 Pass, 42 ExpectedFail, no unexpected result; conditional_rendering all Skip |
+| g4bench `run-toggle.sh`, `run-bindcache.sh`, default and `checkdirty` | 54 of 54 and 16 of 16 same in each |
+| depthlayer | 14 of 14 |
+| 24 pipelines drawn cold and from a stored cache | same image, also as 1.0.1 (earlier builds: 4 threads, damaged and foreign cache data) |
+| Host: simtest, shim-gate, validate quick | PASS, PASS, CLEAN |
+
+Not run on this code: a full CTS sweep, and the groups `synchronization`,
+`api.object_management`, `api.command_buffers`, `memory.pipeline_barrier`
+and `pipeline.monolithic.cache` in full (clean on the build with items 1-3
+or 1, 2, 3 and 5). The baseline is unchanged.
+
+g4bench, release builds, median ms per frame of 9 interleaved runs:
+
+| case | 1.0.1 | items 1, 2, 3, 5 | final |
+|---|---|---|---|
+| `draws 1000 pipe` | 7.889 | 7.716 | 7.556 |
+| `draws 1000 tex` | 1.519 | 1.506 | 1.512 |
+| `draws 1000 pc` | 1.183 | 1.165 | 1.169 |
+| `draws 1000 ubo` | 1.241 | 1.218 | 1.243 |
+| `draws 1000 same` | 0.351 | 0.352 | 0.352 |
+| `draws 1000 all` | 9.118 | 9.115 | 9.250 (+1.4 %) |
+| `draws 10 same` | 0.148 | 0.147 | 0.148 |
+
+The `all` case lost its time with the split; the cause is not known (the
+emitters are still inlined and of equal size). Quake3e 640x480: 267.1-268.2
+fps with 1.0.1, 267.7-268.7 final.
+
+First use, 24 pipelines, release, median of 5 (items 1-3 build):
+
+| | 1.0.1 | with item 1 |
+|---|---|---|
+| creation, cold | 175 ms | 440 ms |
+| first draws, cold | 335 ms | 297 ms |
+| creation, warm | 6.6 ms | 8.9 ms |
+| first draws, warm | 332 ms | 9.0 ms |
+
+The cold case is the known limit above (small draws, push constants and a
+UBO). Quake3e from a cold start: 53 of 68 compiles at pipeline creation, 64
+compiles in 1.0.1, total compile time 89-90 ms against 85-91 ms.

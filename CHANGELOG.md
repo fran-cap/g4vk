@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **Fix (also affects 1.0.1).** A command buffer recorded again after a
+  shader was destroyed could draw with that shader's freed data if a new
+  shader got the same address: a refused draw, possibly wrong rendering.
+- **Less first-use stutter.** Fragment shaders and the clip and setup
+  kernels compile at pipeline creation for the predicted state, and
+  `VkPipelineCache` data holds compiled code. Creating a pipeline without a
+  warm cache takes longer in exchange.
+- **A shader the compiler cannot handle fails pipeline creation** instead
+  of the recording of the first draw.
+- **Debug switches.** 32 `G4VK_DEBUG` switches of finished measurements are
+  gone; `nowaitspin` and the diagnostic ones stay.
+- **Structure.** `genX_draw.c` is split into six files; variant keys,
+  render-target surfaces and dirty rules each have one source.
+  `driver/STATUS.md` "Refactor round".
+
 ## 1.0.1 (2026-11-29)
 
 Performance release: g4vk is ahead of crocus on the X200s in every
