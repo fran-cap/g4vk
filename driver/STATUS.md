@@ -1,4 +1,4 @@
-# g4vk status (milestone M6: texture compression, full-coverage sweep)
+# g4vk status (release 1.0.1)
 
 Driver: `src/intel/vulkan_gen4` (prefix `g4vk_`, ICD `intel_gen4_icd.json`,
 library `libvulkan_intel_gen4.so`). Accepts only devinfo ver 4 / platform g4x

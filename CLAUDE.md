@@ -34,6 +34,9 @@ Vulkan loader.
 edit it. Changes to Mesa go into `driver/mesa-wiring.patch` or a small numbered patch under
 `driver/patches/`, applied by `toolchain/build-mesa.sh`.
 
+`driver/STATUS.md` is over 8000 lines. List its headings (`grep -n '^##' driver/STATUS.md`) and read
+only the sections that matter; later sections supersede earlier milestone ones.
+
 ## Build
 
 ```powershell
@@ -44,7 +47,8 @@ edit it. Changes to Mesa go into `driver/mesa-wiring.patch` or a small numbered 
 ```
 
 - Builds run in Docker Desktop on the Windows host. Run one build container at a time and cap it
-  (`--memory 6g`, low `-j`); an uncapped build has hung the whole WSL VM before.
+  with `-Memory 4g -Jobs 2` (the script defaults to 6g and more jobs); an uncapped build
+  has hung the whole WSL VM before.
 - Restarting WSL or Docker affects unrelated work on the host. Ask the user first, every time.
 - A driver change is expected to build with zero warnings in `vulkan_gen4`, in both build types.
 - The release build type is the shipped one and is what runs as `current` on the laptop; debugoptimized
