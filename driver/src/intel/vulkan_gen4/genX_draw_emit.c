@@ -1,0 +1,2392 @@
+/* Copyright © 2026 g4vk contributors
+ * Copyright © 2017 Intel Corporation
+ * Copyright © 2015 Intel Corporation
+ * SPDX-License-Identifier: MIT
+ * Derived in part from Mesa: crocus crocus_state.c; hasvk genX_pipeline.c.
+ *
+ * 3D pipeline state and draws: the Gen4 paths of crocus_state.c
+ * (crocus_upload_render_state and the GFX_VER < 6 unit-state code), with
+ * Vulkan conventions:
+ *
+ *  - clip-space Z in [0, 1].  CLIP_STATE.APIMode = D3D makes the
+ *    fixed-function clip test flag z < 0 (PRM V2 VertexClipTest pseudocode,
+ *    docs/research/05).  The elk CLIP kernel would clip such primitives
+ *    against its built-in GL near plane z = -w; with a non-zero
+ *    nr_userclip in the key it instead reads all plane equations from
+ *    CURBE (elk_clip_tri.c/elk_clip_line.c, deref_4f(plane_ptr)), where the
+ *    near plane is (0, 0, 1, 0), i.e. z >= 0.  The user planes are only
+ *    selected for the VS's gl_ClipDistance elements
+ *    (UserClipDistanceClipTestEnableBitmask), whose distances the kernel
+ *    reads from the VUE.  No VS change, no depth range remapping, no
+ *    precision loss;
+ *  - upper-left origin, Y not flipped: SF_VIEWPORT is the Vulkan viewport
+ *    transform as written, so a negative height flips;
+ *  - first-vertex provoking vertex (crocus's flatshade_first values);
+ *  - front face as in hasvk (VK_FRONT_FACE_COUNTER_CLOCKWISE -> 1).
+ *
+ * Everything a draw depends on is in the same execbuf as that draw: the
+ * unit states (VS, GS, CLIP, SF, WM, CC), viewports, binding tables,
+ * surface and sampler state, CURBE and the draw-parameter vertex buffer are
+ * written into the state BO and pointed at by 3DSTATE_PIPELINED_POINTERS /
+ * 3DSTATE_BINDING_TABLE_POINTERS, followed by URB_FENCE, CS_URB_STATE and
+ * CONSTANT_BUFFER (docs/research/07 A3/E3: CONSTANT_BUFFER after every
+ * URB_FENCE and in every batch).  What equals the previous draw's copy is
+ * not written or emitted again (the draw state cache, struct
+ * g4vk_gfx_emitted; G4VK_DEBUG=nostatecache turns it off).
+ * PIPELINE_SELECT and the invariant state are emitted once per command
+ * buffer, STATE_BASE_ADDRESS once per state BO; 3DSTATE_PIPELINED_POINTERS
+ * and 3DSTATE_BINDING_TABLE_POINTERS always follow it (A2).  The
+ * non-pipelined 3DSTATE_DEPTH_BUFFER and 3DSTATE_DRAWING_RECTANGLE are
+ * emitted once per render pass (state.fb_emitted).
+ *
+ * Programs: VS and FS variants from the bound vk_shaders, CLIP and SF
+ * kernels from the device cache (g4vk_shader.c).  No GS: Vulkan has no
+ * quads or line loops, the primitives that need the Gen4 fixed-function
+ * GS kernel.
+ */
+
+#include "genX_draw_internal.h"
+
+/* Uses GFX_VER: after gen_macros.h. */
+#include "common/intel_guardband.h"
+
+/* ------------------------------------------------------------------------
+ * Vulkan -> hardware enums
+ * ------------------------------------------------------------------------ */
+
+static uint32_t
+translate_blend_factor(VkBlendFactor f)
+{
+   switch (f) {
+   case VK_BLEND_FACTOR_ZERO:                     return BLENDFACTOR_ZERO;
+   case VK_BLEND_FACTOR_ONE:                      return BLENDFACTOR_ONE;
+   case VK_BLEND_FACTOR_SRC_COLOR:                return BLENDFACTOR_SRC_COLOR;
+   case VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR:      return BLENDFACTOR_INV_SRC_COLOR;
+   case VK_BLEND_FACTOR_DST_COLOR:                return BLENDFACTOR_DST_COLOR;
+   case VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR:      return BLENDFACTOR_INV_DST_COLOR;
+   case VK_BLEND_FACTOR_SRC_ALPHA:                return BLENDFACTOR_SRC_ALPHA;
+   case VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA:      return BLENDFACTOR_INV_SRC_ALPHA;
+   case VK_BLEND_FACTOR_DST_ALPHA:                return BLENDFACTOR_DST_ALPHA;
+   case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA:      return BLENDFACTOR_INV_DST_ALPHA;
+   case VK_BLEND_FACTOR_CONSTANT_COLOR:           return BLENDFACTOR_CONST_COLOR;
+   case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return BLENDFACTOR_INV_CONST_COLOR;
+   case VK_BLEND_FACTOR_CONSTANT_ALPHA:           return BLENDFACTOR_CONST_ALPHA;
+   case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA: return BLENDFACTOR_INV_CONST_ALPHA;
+   case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE:       return BLENDFACTOR_SRC_ALPHA_SATURATE;
+   case VK_BLEND_FACTOR_SRC1_COLOR:               return BLENDFACTOR_SRC1_COLOR;
+   case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR:     return BLENDFACTOR_INV_SRC1_COLOR;
+   case VK_BLEND_FACTOR_SRC1_ALPHA:               return BLENDFACTOR_SRC1_ALPHA;
+   case VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA:     return BLENDFACTOR_INV_SRC1_ALPHA;
+   default:                                       return BLENDFACTOR_ONE;
+   }
+}
+
+static bool
+translate_blend_op(VkBlendOp op, uint32_t *out)
+{
+   switch (op) {
+   case VK_BLEND_OP_ADD:              *out = BLENDFUNCTION_ADD; return true;
+   case VK_BLEND_OP_SUBTRACT:         *out = BLENDFUNCTION_SUBTRACT; return true;
+   case VK_BLEND_OP_REVERSE_SUBTRACT: *out = BLENDFUNCTION_REVERSE_SUBTRACT; return true;
+   case VK_BLEND_OP_MIN:              *out = BLENDFUNCTION_MIN; return true;
+   case VK_BLEND_OP_MAX:              *out = BLENDFUNCTION_MAX; return true;
+   default:                           return false;
+   }
+}
+
+static uint32_t
+translate_cull_mode(VkCullModeFlags cull)
+{
+   switch (cull & VK_CULL_MODE_FRONT_AND_BACK) {
+   case VK_CULL_MODE_FRONT_BIT:      return CULLMODE_FRONT;
+   case VK_CULL_MODE_BACK_BIT:       return CULLMODE_BACK;
+   case VK_CULL_MODE_FRONT_AND_BACK: return CULLMODE_BOTH;
+   default:                          return CULLMODE_NONE;
+   }
+}
+
+/* VkCompareOp is ordered like the Gen compare functions except that it
+ * starts at NEVER.
+ */
+static uint32_t
+translate_compare(VkCompareOp op)
+{
+   static const uint32_t map[] = {
+      [VK_COMPARE_OP_NEVER]            = COMPAREFUNCTION_NEVER,
+      [VK_COMPARE_OP_LESS]             = COMPAREFUNCTION_LESS,
+      [VK_COMPARE_OP_EQUAL]            = COMPAREFUNCTION_EQUAL,
+      [VK_COMPARE_OP_LESS_OR_EQUAL]    = COMPAREFUNCTION_LEQUAL,
+      [VK_COMPARE_OP_GREATER]          = COMPAREFUNCTION_GREATER,
+      [VK_COMPARE_OP_NOT_EQUAL]        = COMPAREFUNCTION_NOTEQUAL,
+      [VK_COMPARE_OP_GREATER_OR_EQUAL] = COMPAREFUNCTION_GEQUAL,
+      [VK_COMPARE_OP_ALWAYS]           = COMPAREFUNCTION_ALWAYS,
+   };
+   return op < ARRAY_SIZE(map) ? map[op] : COMPAREFUNCTION_ALWAYS;
+}
+
+static uint32_t
+translate_stencil_op(VkStencilOp op)
+{
+   static const uint32_t map[] = {
+      [VK_STENCIL_OP_KEEP]                = STENCILOP_KEEP,
+      [VK_STENCIL_OP_ZERO]                = STENCILOP_ZERO,
+      [VK_STENCIL_OP_REPLACE]             = STENCILOP_REPLACE,
+      [VK_STENCIL_OP_INCREMENT_AND_CLAMP] = STENCILOP_INCRSAT,
+      [VK_STENCIL_OP_DECREMENT_AND_CLAMP] = STENCILOP_DECRSAT,
+      [VK_STENCIL_OP_INVERT]              = STENCILOP_INVERT,
+      [VK_STENCIL_OP_INCREMENT_AND_WRAP]  = STENCILOP_INCR,
+      [VK_STENCIL_OP_DECREMENT_AND_WRAP]  = STENCILOP_DECR,
+   };
+   return op < ARRAY_SIZE(map) ? map[op] : STENCILOP_KEEP;
+}
+
+/* ------------------------------------------------------------------------
+ * URB and CURBE layout (crocus_calculate_urb_fence, calculate_curbe_offsets)
+ * ------------------------------------------------------------------------ */
+
+static const struct {
+   uint32_t min_entry_size;
+   uint32_t max_entry_size;
+} urb_limits[URB_CS + 1] = {
+   /* VS and CLIP (their entries are VUEs): the URB Entry Allocation Size
+    * field of VS_STATE / CLIP_STATE takes [1,32] (PRM G45 Vol 2, VS_STATE
+    * p.119, CLIP_STATE p.168; i965's table says 5, the 3-slot Gen4 header
+    * and the 17 slots GL 2.1 can write).  g4vk's largest VUE is 22 slots,
+    * 6 units: 16 generic outputs, gl_ClipDistance (2 slots), the edge
+    * flag of polygon modes LINE/POINT and the header.  Between the
+    * gap-rest round and the gap-rest2 round the limit was 5 again: elk's
+    * CLIP kernel for such a VUE with 8 user planes needed more than the
+    * 128 GRFs of CLIP_STATE's 3-bit GRF Register Count (hw-int9, g4bench
+    * geom vue6: 12 blocks, 13 with polygon mode LINE).  Since gap-rest2 the
+    * FS clips by discard when the kernel would not fit
+    * (genX_draw_programs.c), and compute_layouts still refuses any kernel
+    * above 128 GRFs.
+    */
+   { 1, 32 },  /* vs */
+   { 1, 5 },   /* gs (no GS entries, see compute_urb_layout) */
+   { 1, 32 },  /* clp */
+   /* SF: up to the 5-bit URB Entry Allocation Size field (gen45.xml
+    * SF_STATE).  i965's table says 12, which crocus does not enforce
+    * either; elk asks for 16 with 15 vec4 varyings (nr_setup_regs * 2,
+    * dEQP-VK.pipeline.monolithic.max_varyings.*, maxVertexOutputComponents
+    * 64).
+    */
+   { 1, 32 },  /* sf */
+   { 1, 32 },  /* cs */
+};
+
+static bool
+urb_layout_fits(struct urb_layout *l)
+{
+   l->vs_start = 0;
+   l->gs_start = l->nr[URB_VS] * l->vsize;
+   l->clip_start = l->gs_start + l->nr[URB_GS] * l->vsize;
+   l->sf_start = l->clip_start + l->nr[URB_CLP] * l->vsize;
+   l->cs_start = l->sf_start + l->nr[URB_SF] * l->sfsize;
+   return l->cs_start + l->nr[URB_CS] * l->csize <= l->size;
+}
+
+/* The partition (PRM G45 Vol 2 s.2.7.6-2.7.7 "URB Entry Management" and
+ * "Thread Initiation Management", PDF pp.52-57; field ranges in VS_STATE
+ * p.120, GS_STATE p.132, CLIP_STATE p.168, SF_STATE p.228):
+ * - GS: 0 entries.  The GS unit is disabled (PIPELINED_POINTERS GS Enable
+ *   0), its entries are "Only required if GS stage is ENABLED" and
+ *   "ignored" otherwise, and "if a stage does not require any URB
+ *   allocation, its fence value should be set equal to the fence value of
+ *   the preceding stage".  crocus reserves 8 whenever it could run its
+ *   fixed-function GS (quads, line loops), which no Vulkan topology needs.
+ *   SNA's Gen4 render path runs with GS 0 (research-techniques.md s.4.7).
+ * - VS: 64 entries when they fit (the maximum of [8, 12, 16, 32, 64] on
+ *   CTG-B+), else 32, as crocus; 2 vertices per thread, so 32 threads.
+ * - CLIP: 10 entries, 2 threads, as crocus (two threads need an even count;
+ *   each holds the 3-5 handles of a strip or fan object, s.2.7.7.2).
+ * - CS: 4 entries, as crocus.
+ * - SF: every row left, up to 64 entries ("Range [1,64]").  crocus keeps 8,
+ *   which caps the SF unit at 8 setup threads of the 24 the field allows
+ *   ("a larger number of possibly-concurrent threads will better ensure the
+ *   GENX cores are fully utilized", s.2.7.7.2); one entry holds the result
+ *   of one setup thread until the WM has rasterised the object.  At least 8
+ *   (crocus) with 64 VS entries, else the VS gets 32.
+ * - Last, the minimum crocus falls back to (GS 0 instead of 4).
+ * Constrained: fewer than 64 VS or 24 SF entries.
+ *
+ * Hysteresis (crocus_calculate_urb_fence; PRM s.2.7.6: "One possible reason
+ * for allocating more space than required in a fenced URB region is to
+ * allow for some expansion/contraction of URB entries within that region
+ * without requiring reprogramming of adjacent regions"): a layout @prev
+ * that is not constrained is kept while every entry size fits in it, so
+ * pipelines with smaller VUEs, setup entries or CURBEs than the last one
+ * do not re-fence.  Threads read and write less than the allocation size
+ * (s.2.7.6), and CONSTANT_BUFFER's length is the CURBE's, not the entry's.
+ * The result for an equal @prev is @prev itself, so checkdirty's rebuild
+ * with the layout in force as @prev reproduces it.  @prev is the last
+ * layout of the command buffer's application draws (G_PROG, "Dirty
+ * tracking"); it survives a reset, which changes only which of the layouts
+ * that fit is used.
+ */
+static bool
+compute_urb_layout(const struct intel_device_info *devinfo, uint32_t vsize,
+                   uint32_t sfsize, uint32_t csize,
+                   const struct urb_layout *prev, struct urb_layout *l)
+{
+   const struct urb_layout want = {
+      .vsize = MAX2(vsize, urb_limits[URB_VS].min_entry_size),
+      .sfsize = MAX2(sfsize, urb_limits[URB_SF].min_entry_size),
+      .csize = MAX2(csize, urb_limits[URB_CS].min_entry_size),
+      .size = devinfo->urb.size,
+   };
+   if (want.vsize > urb_limits[URB_VS].max_entry_size ||
+       want.sfsize > urb_limits[URB_SF].max_entry_size ||
+       want.csize > urb_limits[URB_CS].max_entry_size)
+      return false;
+
+   *l = want;
+   if (prev != NULL && prev->size == want.size &&
+       (prev->constrained ?
+        prev->vsize == want.vsize && prev->sfsize == want.sfsize &&
+        prev->csize == want.csize :
+        prev->vsize >= want.vsize && prev->sfsize >= want.sfsize &&
+        prev->csize >= want.csize)) {
+      *l = *prev;
+      return true;
+   }
+
+   static const struct {
+      uint32_t vs, clip, cs, min_sf;
+   } tries[] = {
+      { 64, 10, 4, 8 },
+      { 32, 10, 4, 8 },
+      { 16,  5, 1, 1 },
+   };
+   for (uint32_t i = 0; i < ARRAY_SIZE(tries); i++) {
+      const uint32_t fixed = (tries[i].vs + tries[i].clip) * l->vsize +
+                             tries[i].cs * l->csize;
+      if (fixed + tries[i].min_sf * l->sfsize > l->size)
+         continue;
+      l->nr[URB_VS] = tries[i].vs;
+      l->nr[URB_GS] = 0;
+      l->nr[URB_CLP] = tries[i].clip;
+      l->nr[URB_CS] = tries[i].cs;
+      l->nr[URB_SF] = MIN2((l->size - fixed) / l->sfsize, 64);
+      l->constrained = l->nr[URB_VS] < 64 || l->nr[URB_SF] < 24;
+      const bool fits = urb_layout_fits(l);
+      assert(fits);
+      return fits;
+   }
+   return false;
+}
+
+/* CURBE in 512-bit units (16 dwords): FS parameters, the CLIP kernel's
+ * plane equations, VS parameters.  The pre-gen6 VS reads at least one
+ * register "or the GPU would hang" (elk_vec4.cpp, crocus
+ * calculate_curbe_offsets).  The total is limited to 32 units (CS_URB_STATE,
+ * docs/research/07 C14); elk keeps FS <= 16 and VS <= 32 registers.
+ */
+#define CLIP_PLANE_COUNT 14  /* 6 fixed + 8 user planes */
+
+static void
+compute_curbe_layout(const struct elk_vs_prog_data *vs,
+                     const struct elk_fs_prog_data *fs,
+                     const struct elk_clip_prog_data *clip,
+                     struct curbe_layout *c)
+{
+   const uint32_t wm_size = DIV_ROUND_UP(fs->base.curb_read_length, 2);
+   const uint32_t clip_size = DIV_ROUND_UP(clip->curb_read_length, 2);
+   const uint32_t vs_size =
+      MAX2(DIV_ROUND_UP(vs->base.base.curb_read_length, 2), 1);
+   c->wm_start = 0;
+   c->clip_start = wm_size;
+   c->vs_start = wm_size + clip_size;
+   c->total = wm_size + clip_size + vs_size;
+}
+
+/* Clip planes as the CLIP kernel reads them with nr_userclip > 0: the six
+ * view-volume planes in elk_clip_init_planes() order (far, near, -y, +y,
+ * -x, +x) with the Vulkan near plane z >= 0, then the user planes, whose
+ * equations are loaded but not used: the kernel takes gl_ClipDistance from
+ * the VUE for them (vertex_src_mask 0x3fc0).
+ */
+static const float clip_planes[CLIP_PLANE_COUNT][4] = {
+   {  0,  0, -1, 1 },
+   {  0,  0,  1, 0 },
+   {  0, -1,  0, 1 },
+   {  0,  1,  0, 1 },
+   { -1,  0,  0, 1 },
+   {  1,  0,  0, 1 },
+   {  0,  0,  0, 1 }, {  0,  0,  0, 1 }, {  0,  0,  0, 1 }, {  0,  0,  0, 1 },
+   {  0,  0,  0, 1 }, {  0,  0,  0, 1 }, {  0,  0,  0, 1 }, {  0,  0,  0, 1 },
+};
+
+/* @sizes: the stage's buffer sizes by surface slot (emit_binding_table). */
+static void
+fill_params(uint32_t *dst, const uint32_t *param, uint32_t nr_params,
+            const uint8_t *push, uint32_t view_index, const uint32_t *sizes)
+{
+   for (uint32_t i = 0; i < nr_params; i++) {
+      const uint32_t p = param[i];
+      if (G4VK_PARAM_IS_PUSH(p) &&
+          G4VK_PARAM_PUSH_OFFSET(p) + 4 <= G4VK_MAX_PUSH_SIZE)
+         memcpy(&dst[i], push + G4VK_PARAM_PUSH_OFFSET(p), 4);
+      else if (p == G4VK_PARAM_VIEW_INDEX)
+         dst[i] = view_index;
+      else if (G4VK_PARAM_IS_BUFFER_SIZE(p) &&
+               G4VK_PARAM_BUFFER_SIZE_SLOT(p) < G4VK_MAX_STAGE_SURFACES)
+         dst[i] = sizes[G4VK_PARAM_BUFFER_SIZE_SLOT(p)];
+      else
+         dst[i] = 0;   /* ELK_PARAM_BUILTIN_ZERO: the only builtin used */
+   }
+}
+
+static uint32_t
+translate_logic_op(VkLogicOp op)
+{
+   switch (op) {
+   case VK_LOGIC_OP_CLEAR:         return LOGICOP_CLEAR;
+   case VK_LOGIC_OP_AND:           return LOGICOP_AND;
+   case VK_LOGIC_OP_AND_REVERSE:   return LOGICOP_AND_REVERSE;
+   case VK_LOGIC_OP_COPY:          return LOGICOP_COPY;
+   case VK_LOGIC_OP_AND_INVERTED:  return LOGICOP_AND_INVERTED;
+   case VK_LOGIC_OP_NO_OP:         return LOGICOP_NOOP;
+   case VK_LOGIC_OP_XOR:           return LOGICOP_XOR;
+   case VK_LOGIC_OP_OR:            return LOGICOP_OR;
+   case VK_LOGIC_OP_NOR:           return LOGICOP_NOR;
+   case VK_LOGIC_OP_EQUIVALENT:    return LOGICOP_EQUIV;
+   case VK_LOGIC_OP_INVERT:        return LOGICOP_INVERT;
+   case VK_LOGIC_OP_OR_REVERSE:    return LOGICOP_OR_REVERSE;
+   case VK_LOGIC_OP_COPY_INVERTED: return LOGICOP_COPY_INVERTED;
+   case VK_LOGIC_OP_OR_INVERTED:   return LOGICOP_OR_INVERTED;
+   case VK_LOGIC_OP_NAND:          return LOGICOP_NAND;
+   case VK_LOGIC_OP_SET:           return LOGICOP_SET;
+   default:                        return LOGICOP_COPY;
+   }
+}
+
+/* ------------------------------------------------------------------------
+ * Emission
+ * ------------------------------------------------------------------------ */
+
+/* PIPELINE_SELECT and the state crocus_init_render_context() emits, once
+ * per command buffer.
+ */
+static void
+emit_render_context(struct g4vk_cmd_buffer *cmd)
+{
+   /* docs/research/07 A5: the pipeline must be flushed (MI_FLUSH) before
+    * PIPELINE_SELECT.
+    */
+   g4vk_emit_mi_flush(cmd, true);
+   g4vk_emit(cmd, GENX(PIPELINE_SELECT), sel) {
+      sel.PipelineSelection = _3D;
+   }
+   /* Host writes, CPU jobs and earlier batches since the last segment. */
+   g4vk_emit_texture_cache_invalidate(cmd);
+   g4vk_emit(cmd, GENX(STATE_SIP), sip);
+   /* G4X has 3DSTATE_AA_LINE_PARAMETERS (A13): legacy coverage. */
+   g4vk_emit(cmd, GENX(3DSTATE_AA_LINE_PARAMETERS), aa);
+   g4vk_emit(cmd, GENX(3DSTATE_POLY_STIPPLE_OFFSET), pso);
+   g4vk_emit(cmd, GENX(3DSTATE_VF_STATISTICS), vfs) {
+      vfs.StatisticsEnable = false;
+   }
+   cmd->state.render_ready = true;
+   g4vk_cmd_buffer_invalidate_gfx(cmd);
+   g4vk_stat_cmd(cmd, emit_render_context, 1);
+}
+
+void
+genX(cmd_buffer_ensure_render_context)(struct g4vk_cmd_buffer *cmd)
+{
+   if (!cmd->state.render_ready)
+      emit_render_context(cmd);
+}
+
+/* @flush: draws may have run since the last MI_FLUSH with State/Instruction
+ * Cache Invalidate (a state BO switch inside a segment).
+ */
+static void
+emit_state_base_address(struct g4vk_cmd_buffer *cmd, bool flush)
+{
+   /* G45 PRM Vol. 1a STATE_BASE_ADDRESS: "MI_FLUSH command with ISC
+    * invalidate bit set should always be programmed prior to
+    * STATE_BASE_ADDRESS command".  The units read indirect state through
+    * the instruction/state cache; the new state BO puts other state at the
+    * offsets the old one used.
+    */
+   if (flush)
+      g4vk_emit_mi_flush(cmd, true);
+   const bool after_context = !flush;
+   /* General State Base Address 0: unit states, kernels, viewports,
+    * samplers, scratch and CURBE are addressed by relocated absolute
+    * addresses.  Surface State Base Address is the current state BO.
+    */
+   g4vk_emit(cmd, GENX(STATE_BASE_ADDRESS), sba) {
+      sba.GeneralStateBaseAddressModifyEnable = true;
+      sba.GeneralStateBaseAddress = g4vk_abs(0);
+      sba.SurfaceStateBaseAddressModifyEnable = true;
+      sba.SurfaceStateBaseAddress = g4vk_state_addr(cmd, 0);
+      sba.IndirectObjectBaseAddressModifyEnable = true;
+      sba.IndirectObjectBaseAddress = g4vk_abs(0);
+      sba.GeneralStateAccessUpperBoundModifyEnable = true;
+      sba.GeneralStateAccessUpperBound = g4vk_abs(0xfffff000);
+      sba.IndirectObjectAccessUpperBoundModifyEnable = true;
+   }
+   /* The sampler caches binding-table entries and SURFACE_STATEs by their
+    * offset from Surface State Base Address, and STATE_BASE_ADDRESS does
+    * not drop them (crocus flush_after_state_base_change: the texture
+    * cache invalidate is what works).  A state BO switch inside a segment
+    * puts new surfaces at offsets the old BO used: without the invalidate
+    * a draw sampled the texture of the surface that sat at the same
+    * offset in the previous state BO (measured, g4bench draws all with
+    * G4B_SETS=4 and the binding cache, whose surfaces stay at low offsets
+    * and stay cached).  Only after PIPELINE_SELECT, which
+    * emit_render_context has emitted before any of this.
+    * Left out right after the render context's own texture cache
+    * invalidate (perf-frame2): nothing has sampled since, so the caches
+    * hold nothing to drop.
+    */
+   if (after_context)
+      g4vk_stat_cmd(cmd, flushes_trimmed, 1);
+   else
+      g4vk_emit_texture_cache_invalidate(cmd);
+   cmd->state.sba_valid = true;
+   /* A2: PIPELINED_POINTERS and BINDING_TABLE_POINTERS follow every
+    * STATE_BASE_ADDRESS.  Every place that clears sba_valid invalidates
+    * already; this keeps the rule independent of them.
+    */
+   g4vk_cmd_buffer_invalidate_gfx(cmd);
+   g4vk_stat_cmd(cmd, emit_sba, 1);
+}
+
+/* docs/research/07 A1, PRM-G45 V1a s.3.4.1 note 5: URB_FENCE (3 dwords)
+ * must not cross a 64-byte cacheline.  It does when it starts at more than
+ * 52 bytes into a cacheline; pad with MI_NOOP to the next one.  (crocus
+ * applies i965's dword-count test "& 15 > 12" to a byte count, which is
+ * always a multiple of 4, so its padding never happens; not copied.)
+ * Batch BOs are page aligned, so the offset in the BO decides.
+ */
+static void
+emit_urb_fence(struct g4vk_cmd_buffer *cmd, const struct urb_layout *l)
+{
+   if (!g4vk_cmd_buffer_reserve(cmd, 16 + GENX(URB_FENCE_length)))
+      return;
+
+   const uint32_t in_line = cmd->current->used % 64;
+   if (in_line > 64 - GENX(URB_FENCE_length) * 4) {
+      const uint32_t pad = (64 - in_line) / 4;
+      uint32_t *dw = g4vk_cmd_buffer_emit_dwords(cmd, pad);
+      if (dw == NULL)
+         return;
+      memset(dw, 0, pad * 4);   /* MI_NOOP */
+   }
+   assert(cmd->current->used % 64 <= 64 - GENX(URB_FENCE_length) * 4);
+
+   g4vk_emit(cmd, GENX(URB_FENCE), urb) {
+      urb.VSUnitURBReallocationRequest = true;
+      urb.GSUnitURBReallocationRequest = true;
+      urb.CLIPUnitURBReallocationRequest = true;
+      urb.SFUnitURBReallocationRequest = true;
+      urb.VFEUnitURBReallocationRequest = true;
+      urb.CSUnitURBReallocationRequest = true;
+      urb.VSFence = l->gs_start;
+      urb.GSFence = l->clip_start;
+      urb.CLIPFence = l->sf_start;
+      urb.SFFence = l->cs_start;
+      urb.CSFence = l->size;
+   }
+}
+
+/* 3DSTATE_DEPTH_BUFFER (through isl, which uses the 6-dword gfx5 layout
+ * G4X shares, isl_priv.h) and 3DSTATE_DRAWING_RECTANGLE, once per render
+ * pass.  Both are non-pipelined; the render cache is flushed first so a
+ * depth buffer change never overlaps rendering to the previous one.
+ */
+static void
+emit_framebuffer(struct g4vk_cmd_buffer *cmd, bool after_context)
+{
+   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
+   const struct isl_device *isl_dev = &device->physical->isl_dev;
+   const struct g4vk_rendering *r = &cmd->state.rendering;
+
+   /* Left out when the render context was emitted in the same prologue
+    * (@after_context; perf-frame2): nothing has rendered since its
+    * MI_FLUSH, so the render cache holds nothing of another depth buffer
+    * or drawing rectangle.
+    */
+   if (after_context)
+      g4vk_stat_cmd(cmd, flushes_trimmed, 1);
+   else
+      g4vk_emit_mi_flush(cmd, false);
+
+   if (r->ds.image != NULL) {
+      struct g4vk_image *image = r->ds.image;
+      uint32_t level = r->ds.level, layer = r->ds.layer + r->layer_offset;
+      /* A layer redirected to its layer-0 temporary (computed depth into a
+       * layer or level other than 0, ds_redirect_begin).
+       */
+      struct g4vk_image *temp = ds_redirect_temp(r, layer);
+      if (temp != NULL) {
+         image = temp;
+         level = 0;
+         layer = 0;
+      }
+      uint32_t *dw = g4vk_cmd_buffer_emit_dwords(cmd, isl_dev->ds.size / 4);
+      if (dw == NULL)
+         return;
+      struct isl_view view = {
+         .format = image->surf.format,
+         .base_level = level,
+         .levels = 1,
+         .base_array_layer = layer,
+         .array_len = 1,
+         .swizzle = ISL_SWIZZLE_IDENTITY,
+         .usage = ISL_SURF_USAGE_DEPTH_BIT,
+      };
+      struct isl_surf face;
+      uint64_t offset_B = 0;
+      uint32_t x_sa = 0, y_sa = 0;
+      const bool is_face = face_image_surf(isl_dev, image, view.base_level,
+                                           view.base_array_layer, &face,
+                                           &offset_B, &x_sa, &y_sa);
+      bool use_origin = false;
+      cmd->state.rendering.ds_native_select =
+         !is_face && (view.base_level != 0 || view.base_array_layer != 0);
+      if (is_face) {
+         /* 3DSTATE_DEPTH_BUFFER::Depth Coordinate Offset X/Y [DevCTG+]:
+          * "The 3 LSBs of both offsets must be zero".  Otherwise the depth
+          * buffer starts at the tile and the face is reached through the
+          * Drawing Rectangle Origin, which moves gl_FragCoord too: only
+          * the internal writes that set r->origin_* do that.
+          */
+         if (x_sa % 8 != 0 || y_sa % 8 != 0) {
+            if (r->origin_x != x_sa || r->origin_y != y_sa ||
+                r->color_count != 0) {
+               refuse(cmd, "a depth/stencil cube face not 8-pixel aligned "
+                           "in its tile");
+               return;
+            }
+            use_origin = true;
+         }
+         /* Either way the depth coordinates reach (x_sa, y_sa) + the face
+          * size, which have to be inside the depth buffer's Width/Height.
+          */
+         face.logical_level0_px.width += x_sa;
+         face.logical_level0_px.height += y_sa;
+         face.phys_level0_sa.width += x_sa;
+         face.phys_level0_sa.height += y_sa;
+         view.base_level = 0;
+         view.base_array_layer = 0;
+      }
+      const uint64_t address =
+         g4vk_cmd_buffer_reloc(cmd, (char *)dw + isl_dev->ds.depth_offset,
+                               image->bo, image->offset + offset_B, true);
+      const struct isl_depth_stencil_hiz_emit_info info = {
+         .view = &view,
+         .depth_surf = is_face ? &face : &image->surf,
+         .depth_address = address,
+         .mocs = 0,
+      };
+      isl_emit_depth_stencil_hiz_s(isl_dev, dw, &info);
+      if (is_face && !use_origin) {
+         /* Not an isl_emit_depth_stencil_hiz input: DWord 5 holds Depth
+          * Coordinate Offset Y (31:16) and X (15:0).
+          */
+         dw[5] = (y_sa << 16) | x_sa;
+      }
+   } else {
+      g4vk_emit(cmd, GENX(3DSTATE_DEPTH_BUFFER), db) {
+         db.SurfaceType = SURFTYPE_NULL;
+         db.SurfaceFormat = D32_FLOAT;
+      }
+   }
+
+   g4vk_emit(cmd, GENX(3DSTATE_DRAWING_RECTANGLE), rect) {
+      rect.ClippedDrawingRectangleXMin = r->origin_x;
+      rect.ClippedDrawingRectangleYMin = r->origin_y;
+      const uint32_t sc = g4vk_rendering_scale(r);
+      rect.ClippedDrawingRectangleXMax = r->origin_x + MAX2(r->width, 1) * sc - 1;
+      rect.ClippedDrawingRectangleYMax = r->origin_y + MAX2(r->height, 1) * sc - 1;
+      rect.DrawingRectangleOriginX = r->origin_x;
+      rect.DrawingRectangleOriginY = r->origin_y;
+   }
+   cmd->state.fb_emitted = true;
+   /* Conservative, not a documented rule: after the MI_FLUSH and the
+    * non-pipelined depth buffer and drawing rectangle the next draw emits
+    * every group again.  Once per render pass (and per view and internal
+    * draw), and the viewports and units change with the framebuffer size
+    * anyway.
+    */
+   g4vk_cmd_buffer_invalidate_gfx(cmd);
+   g4vk_stat_cmd(cmd, emit_fb, 1);
+}
+
+static uint32_t
+scratch_encoding(const struct g4vk_variant *v)
+{
+   return v->scratch_bo != NULL ? util_logbase2(v->scratch_per_thread) - 10 : 0;
+}
+
+/* ------------------------------------------------------------------------
+ * The draw
+ * ------------------------------------------------------------------------ */
+
+/* System values the VS reads through vertex elements. */
+static bool
+vs_needs_sgvs(const struct elk_vs_prog_data *vs_pd)
+{
+   return vs_pd->uses_vertexid || vs_pd->uses_instanceid ||
+          vs_pd->uses_firstvertex || vs_pd->uses_baseinstance;
+}
+
+static bool
+vs_needs_draw_params(const struct elk_vs_prog_data *vs_pd)
+{
+   return vs_pd->uses_firstvertex || vs_pd->uses_baseinstance;
+}
+
+static bool
+vs_needs_derived(const struct elk_vs_prog_data *vs_pd)
+{
+   return vs_pd->uses_drawid || vs_pd->uses_is_indexed_draw;
+}
+
+/* @prev: the URB layout in force for the hysteresis (compute_urb_layout),
+ * or NULL.
+ */
+bool
+genX(compute_layouts)(struct g4vk_cmd_buffer *cmd,
+                      const struct draw_programs *p,
+                      const struct urb_layout *prev, struct urb_layout *urb,
+                      struct curbe_layout *curbe)
+{
+   const struct intel_device_info *devinfo =
+      &g4vk_cmd_buffer_device(cmd)->physical->info;
+
+   compute_curbe_layout(p->vs_pd, p->fs_pd, p->clip_pd, curbe);
+   if (curbe->total > 32 ||
+       !compute_urb_layout(devinfo, p->vs_pd->base.urb_entry_size,
+                           p->sf_pd->urb_entry_size, curbe->total, prev,
+                           urb)) {
+      mesa_loge("g4vk: URB: VS entry %u, SF entry %u, CURBE %u units",
+                p->vs_pd->base.urb_entry_size, p->sf_pd->urb_entry_size,
+                curbe->total);
+      refuse(cmd, "the VUE or the constants do not fit in the URB");
+      return false;
+   }
+   /* The GRF Register Count of VS_STATE, CLIP_STATE and SF_STATE is 3 bits
+    * of 16-register blocks: at most 128 GRFs.  elk's Gen4 CLIP and SF
+    * kernels for a VUE of 20 or more slots with user clip distances need
+    * more (on the X200s 15 generic outputs and 8 clip distances gave 12
+    * blocks, open item 20); the field would wrap.
+    */
+   if (p->vs_pd->base.total_grf > 128 || p->clip_pd->total_grf > 128 ||
+       p->sf_pd->total_grf > 128) {
+      mesa_loge("g4vk: GRFs: VS %u, CLIP %u, SF %u",
+                p->vs_pd->base.total_grf, p->clip_pd->total_grf,
+                p->sf_pd->total_grf);
+      refuse(cmd, "a CLIP or SF kernel needs more than 128 registers");
+      return false;
+   }
+   return true;
+}
+
+/* All indirect state of this draw goes into one state BO, including the
+ * per-draw parameters of a multi-draw: 16 bytes at 16-byte alignment per
+ * command, only when the VS reads draw parameters (else none are
+ * allocated; see emit_indirect_primitives).
+ */
+static bool
+reserve_draw_state(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                   const struct draw_programs *p,
+                   const struct curbe_layout *curbe,
+                   const struct draw_indirect *ind)
+{
+   const uint32_t ind_params_bytes =
+      ind != NULL && (vs_needs_draw_params(p->vs_pd) ||
+                      vs_needs_derived(p->vs_pd)) ?
+      16 * ind->count + 16 : 0;
+   /* This draw's own bound (DRAW_STATE_BOUND), never less than the
+    * constant internal draws' callers count on.
+    */
+   const uint32_t state_bytes =
+      DRAW_STATE_BOUND(ds->vs->bind.surface_start +
+                       ds->vs->bind.surface_count +
+                       ds->fs->bind.surface_start +
+                       ds->fs->bind.surface_count,
+                       ds->vs->bind.sampler_count +
+                       ds->fs->bind.sampler_count,
+                       curbe->total);
+   return g4vk_cmd_buffer_state_reserve(cmd, MAX2(state_bytes,
+                                                  (uint32_t)DRAW_STATE_BYTES) +
+                                        ind_params_bytes);
+}
+
+/* The per-command-buffer, per-state-BO and per-rendering state, when it is
+ * not in the batch yet.
+ */
+static void
+emit_draw_prologue(struct g4vk_cmd_buffer *cmd)
+{
+   /* emit_render_context ends with nothing drawn since its MI_FLUSH. */
+   const bool flushed = !cmd->state.render_ready;
+   if (!cmd->state.render_ready)
+      emit_render_context(cmd);
+   if (!cmd->state.sba_valid)
+      emit_state_base_address(cmd, !flushed);
+   if (!cmd->state.fb_emitted)
+      emit_framebuffer(cmd, flushed);
+}
+
+/* ------------------------------------------------------------------------
+ * Draw state cache (struct g4vk_gfx_emitted, design: pack, compare,
+ * commit).  Indirect state is packed into cmd->pack.scratch, its address
+ * dwords' relocations pending, and compared with the last committed copy:
+ * bytes, and the relocation targets, deltas and places (bytes alone are
+ * not enough: two kernel BOs never submitted both have presumed offset 0,
+ * so two different programs can pack to the same dwords).  Equal and still
+ * valid: the copy's offset is used again and the pending relocations are
+ * dropped.  Otherwise the packed bytes go to a new offset, never over the
+ * old copy (Gen4 units may still be reading it).
+ *
+ * The emitted copies and the commands referring to them are valid only
+ * within one execbuf and one state BO: g4vk_cmd_buffer_invalidate_gfx()
+ * runs at reset, at every split, at every state BO switch, in
+ * emit_render_context, emit_state_base_address and emit_framebuffer.  A
+ * skipped command relies on the earlier one in the same execbuf, whose
+ * relocations the kernel applies to that execbuf like any other; objects
+ * do not move during an execbuf.
+ * ------------------------------------------------------------------------ */
+
+static bool
+packed_equal(const struct g4vk_packed *a, const struct g4vk_packed *b)
+{
+   if (a->ndw != b->ndw || a->nreloc != b->nreloc ||
+       memcmp(a->dw, b->dw, a->ndw * 4) != 0)
+      return false;
+   for (uint32_t i = 0; i < a->nreloc; i++) {
+      if (a->target[i] != b->target[i] || a->delta[i] != b->delta[i] ||
+          a->reloc_dw[i] != b->reloc_dw[i])
+         return false;
+   }
+   return true;
+}
+
+/* checkdirty's compare: as packed_equal, but each address dword relative
+ * to the presumed offset it was packed with.  A target can get a new
+ * presumed offset between the draw that packed a copy and a later draw
+ * that keeps it (another submission placed or moved the object while this
+ * command buffer was being recorded, e.g. a pipeline's kernel used by
+ * another thread).  The copy kept is still right: its relocation records
+ * the address its dword holds, so the submission relocates it
+ * (g4vk_queue.c, NO_RELOC only when every presumed value is current).
+ */
+static bool
+packed_equal_placed(const struct g4vk_packed *a, const struct g4vk_packed *b)
+{
+   if (a->ndw != b->ndw || a->nreloc != b->nreloc)
+      return false;
+   uint32_t da[G4VK_PACKED_MAX_DWORDS], db[G4VK_PACKED_MAX_DWORDS];
+   memcpy(da, a->dw, a->ndw * 4);
+   memcpy(db, b->dw, b->ndw * 4);
+   for (uint32_t i = 0; i < a->nreloc; i++) {
+      if (a->target[i] != b->target[i] || a->delta[i] != b->delta[i] ||
+          a->reloc_dw[i] != b->reloc_dw[i])
+         return false;
+      const uint32_t k = a->reloc_dw[i] & 0x7f;
+      if (k >= a->ndw)
+         return false;
+      da[k] -= a->presumed[i];
+      db[k] -= b->presumed[i];
+   }
+   return memcmp(da, db, a->ndw * 4) == 0;
+}
+
+/* G4VK_DEBUG=checkdirty (check_draw, "Dirty tracking"): a group of
+ * the draw just recorded is not what the inputs in force give.
+ */
+void ATTRIBUTE_NOINLINE
+genX(dirty_check_failed)(const char *group)
+{
+   mesa_loge("g4vk: checkdirty: %s differs from what the state in force "
+             "gives: a missing dirty bit "
+             "(genX_draw_state.c \"Dirty tracking\")",
+             group);
+   abort();
+}
+
+/* The name of the emitted copy @last (checkdirty's message). */
+static const char *
+packed_name(const struct g4vk_cmd_buffer *cmd, const struct g4vk_packed *last)
+{
+   static const char *const vp[] = { "SF_VIEWPORT", "CLIP_VIEWPORT",
+                                     "CC_VIEWPORT" };
+   static const char *const unit[] = { "VS_STATE", "GS_STATE", "CLIP_STATE",
+                                       "SF_STATE", "WM_STATE",
+                                       "COLOR_CALC_STATE" };
+   const struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   if (last >= e->vp && last < e->vp + ARRAY_SIZE(e->vp))
+      return vp[last - e->vp];
+   if (last >= e->unit && last < e->unit + ARRAY_SIZE(e->unit))
+      return unit[last - e->unit];
+   return "packed state";
+}
+
+/* Before packing into cmd->pack.scratch: nothing may be pending there. */
+static void *
+pack_scratch(struct g4vk_cmd_buffer *cmd)
+{
+   if (cmd->pack.reloc_count != 0) {
+      /* A driver bug: relocations of something never committed. */
+      g4vk_cmd_invalid(cmd);
+      g4vk_cmd_buffer_pack_reset(cmd);
+   }
+   return cmd->pack.scratch;
+}
+
+/* @ndw dwords just packed at pack_scratch(), with their pending
+ * relocations: the copy in @last at *@last_off again if equal and @valid,
+ * else committed to the current state BO at @alignment and remembered in
+ * @last.  *@offset receives the offset used.  Returns whether it was
+ * committed.
+ */
+static bool
+pack_commit(struct g4vk_cmd_buffer *cmd, bool valid, uint32_t ndw,
+            uint32_t alignment, struct g4vk_packed *last, uint32_t *last_off,
+            uint32_t *offset)
+{
+   struct g4vk_packed cur;
+   memset(&cur, 0, sizeof(cur));
+   const uint32_t nreloc = cmd->pack.reloc_count;
+   const bool cacheable = ndw <= G4VK_PACKED_MAX_DWORDS &&
+                          nreloc <= G4VK_PACKED_MAX_RELOCS;
+   if (cacheable) {
+      cur.ndw = ndw;
+      cur.nreloc = nreloc;
+      memcpy(cur.dw, cmd->pack.scratch, ndw * 4);
+      for (uint32_t i = 0; i < nreloc; i++) {
+         const struct g4vk_reloc *r = &cmd->pack.relocs[i];
+         cur.reloc_dw[i] = (r->offset / 4) | (r->write ? 0x80 : 0);
+         cur.target[i] = r->target;
+         cur.delta[i] = r->delta;
+         cur.presumed[i] = (uint32_t)r->presumed;
+      }
+   }
+   if (unlikely(cmd->state.dirty_check)) {
+      /* checkdirty: compare only (check_draw), addresses by target. */
+      if (!(valid && cacheable && last->ndw != 0 &&
+            packed_equal_placed(&cur, last)))
+         genX(dirty_check_failed)(packed_name(cmd, last));
+      g4vk_cmd_buffer_pack_reset(cmd);
+      *offset = *last_off;
+      return false;
+   }
+   if (valid && cacheable && last->ndw != 0 && packed_equal(&cur, last)) {
+      g4vk_cmd_buffer_pack_reset(cmd);
+      *offset = *last_off;
+      return false;
+   }
+
+   *offset = 0;
+   if (!g4vk_cmd_buffer_state_commit(cmd, cmd->pack.scratch, ndw * 4,
+                                     alignment, offset)) {
+      last->ndw = 0;
+      return true;
+   }
+   *last = cur;     /* ndw 0 if not cacheable: never reused */
+   *last_off = *offset;
+   return true;
+}
+
+/* Viewports (crocus SF_CL_VIEWPORT / CC_VIEWPORT, Gen4 split form). */
+static void
+emit_viewports(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+               struct draw_units *u)
+{
+   const struct g4vk_rendering *r = &cmd->state.rendering;
+   const uint32_t sc = g4vk_rendering_scale(r);
+   const float fb_w = r->width * sc, fb_h = r->height * sc;
+   const VkViewport *vp = &ds->viewport;
+   const float m00 = vp->width / 2.0f, m30 = vp->x + vp->width / 2.0f;
+   const float m11 = vp->height / 2.0f, m31 = vp->y + vp->height / 2.0f;
+   struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   const bool valid = e->valid & G4VK_EMIT_VP;
+   bool changed = false;
+
+   g4vk_pack(cmd, GENX(SF_VIEWPORT), pack_scratch(cmd), v) {
+      v.ViewportMatrixElementm00 = m00;
+      v.ViewportMatrixElementm11 = m11;
+      v.ViewportMatrixElementm22 = vp->maxDepth - vp->minDepth;
+      v.ViewportMatrixElementm30 = m30;
+      v.ViewportMatrixElementm31 = m31;
+      v.ViewportMatrixElementm32 = vp->minDepth;
+
+      /* Scissor clipped to the framebuffer; an empty one is min > max
+       * (crocus_set_scissor_states).
+       */
+      const int64_t x0 = MAX2(ds->scissor.offset.x, 0);
+      const int64_t y0 = MAX2(ds->scissor.offset.y, 0);
+      const int64_t x1 = MIN2((int64_t)ds->scissor.offset.x +
+                              ds->scissor.extent.width,
+                              (int64_t)r->width * sc);
+      const int64_t y1 = MIN2((int64_t)ds->scissor.offset.y +
+                              ds->scissor.extent.height,
+                              (int64_t)r->height * sc);
+      if (x1 <= x0 || y1 <= y0) {
+         v.ScissorRectangle.ScissorRectangleXMin = 1;
+         v.ScissorRectangle.ScissorRectangleXMax = 0;
+         v.ScissorRectangle.ScissorRectangleYMin = 1;
+         v.ScissorRectangle.ScissorRectangleYMax = 0;
+      } else {
+         v.ScissorRectangle.ScissorRectangleXMin = x0;
+         v.ScissorRectangle.ScissorRectangleXMax = x1 - 1;
+         v.ScissorRectangle.ScissorRectangleYMin = y0;
+         v.ScissorRectangle.ScissorRectangleYMax = y1 - 1;
+      }
+   }
+   changed |= pack_commit(cmd, valid, GENX(SF_VIEWPORT_length), 32,
+                          &e->vp[0], &e->vp_off[0], &u->sf_vp);
+
+   float gb_xmin, gb_xmax, gb_ymin, gb_ymax;
+   intel_calculate_guardband_size(0, fb_w, 0, fb_h, m00, m11, m30, m31,
+                                  &gb_xmin, &gb_xmax, &gb_ymin, &gb_ymax);
+   g4vk_pack(cmd, GENX(CLIP_VIEWPORT), pack_scratch(cmd), v) {
+      v.XMinClipGuardband = gb_xmin;
+      v.XMaxClipGuardband = gb_xmax;
+      v.YMinClipGuardband = gb_ymin;
+      v.YMaxClipGuardband = gb_ymax;
+   }
+   changed |= pack_commit(cmd, valid, GENX(CLIP_VIEWPORT_length), 32,
+                          &e->vp[1], &e->vp_off[1], &u->clip_vp);
+
+   g4vk_pack(cmd, GENX(CC_VIEWPORT), pack_scratch(cmd), v) {
+      v.MinimumDepth = MIN2(vp->minDepth, vp->maxDepth);
+      v.MaximumDepth = MAX2(vp->minDepth, vp->maxDepth);
+   }
+   changed |= pack_commit(cmd, valid, GENX(CC_VIEWPORT_length), 32,
+                          &e->vp[2], &e->vp_off[2], &u->cc_vp);
+
+   /* All three are known now (committed or equal to the known copy). */
+   e->valid |= G4VK_EMIT_VP;
+   if (changed)
+      g4vk_stat_cmd(cmd, emit_viewports, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_viewports, 1);
+}
+
+/* Unit state @i (VS, GS, CLIP, SF, WM, CC) of @ndw dwords just packed at
+ * pack_scratch(): reused or committed (pack_commit).
+ */
+enum { UNIT_VS, UNIT_GS, UNIT_CLIP, UNIT_SF, UNIT_WM, UNIT_CC };
+
+static bool
+commit_unit(struct g4vk_cmd_buffer *cmd, uint32_t i, uint32_t ndw,
+            uint32_t alignment, struct draw_units *u, uint32_t *offset)
+{
+   struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   const bool committed =
+      pack_commit(cmd, e->valid & G4VK_EMIT_UNITS, ndw, alignment,
+                  &e->unit[i], &e->unit_off[i], offset);
+   u->units_changed |= committed;
+   return committed;
+}
+
+/* VS_STATE (crocus INIT_THREAD_DISPATCH_FIELDS + GFX_VER < 6). */
+static void
+emit_vs_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+             const struct draw_programs *p, const struct urb_layout *urb,
+             const struct curbe_layout *curbe,
+             const struct draw_bindings *b, struct draw_units *u)
+{
+   const struct intel_device_info *devinfo =
+      &g4vk_cmd_buffer_device(cmd)->physical->info;
+   const struct elk_vue_prog_data *vue = &p->vs_pd->base;
+
+   g4vk_pack(cmd, GENX(VS_STATE), pack_scratch(cmd), vs) {
+      vs.KernelStartPointer = g4vk_ro(p->vs->bo, p->vs->offset);
+      vs.GRFRegisterCount = DIV_ROUND_UP(vue->total_grf, 16) - 1;
+      vs.FloatingPointMode = vue->base.use_alt_mode;
+      vs.BindingTableEntryCount = MIN2(b->vs_bt_count, 255);
+      if (p->vs->scratch_bo != NULL) {
+         vs.PerThreadScratchSpace = scratch_encoding(p->vs);
+         vs.ScratchSpaceBasePointer = g4vk_rw(p->vs->scratch_bo, 0);
+      }
+      vs.DispatchGRFStartRegisterForURBData = vue->base.dispatch_grf_start_reg;
+      vs.VertexURBEntryReadLength = vue->urb_read_length;
+      vs.VertexURBEntryReadOffset = 0;
+      vs.ConstantURBEntryReadLength = vue->base.curb_read_length;
+      vs.ConstantURBEntryReadOffset = curbe->vs_start * 2;
+      vs.NumberofURBEntries = urb->nr[URB_VS];
+      vs.URBEntryAllocationSize = urb->vsize - 1;
+      vs.MaximumNumberofThreads =
+         CLAMP(urb->nr[URB_VS] / 2, 1, devinfo->max_vs_threads) - 1;
+      vs.StatisticsEnable = false;
+      /* No VS sampler prefetch: crocus leaves SamplerCount 0 on Gen4 and
+       * calls 0 a "hardware requirement" on Ironlake.
+       */
+      vs.SamplerCount = 0;
+      if (ds->vs->bind.sampler_count > 0)
+         vs.SamplerStatePointer = g4vk_state_addr(cmd, b->vs_samp);
+      vs.Enable = true;
+   }
+   if (commit_unit(cmd, UNIT_VS, GENX(VS_STATE_length), 32, u, &u->vs))
+      g4vk_stat_cmd(cmd, emit_vs, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_vs, 1);
+}
+
+/* GS_STATE, disabled (no ff_gs kernel is needed for Vulkan topologies). */
+static void
+emit_gs_unit(struct g4vk_cmd_buffer *cmd, struct draw_units *u)
+{
+   g4vk_pack(cmd, GENX(GS_STATE), pack_scratch(cmd), gs) {
+      gs.DispatchGRFStartRegisterForURBData = 1;
+      gs.MaximumVPIndex = 0;
+   }
+   if (commit_unit(cmd, UNIT_GS, GENX(GS_STATE_length), 32, u, &u->gs))
+      g4vk_stat_cmd(cmd, emit_gs, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_gs, 1);
+}
+
+static void
+emit_clip_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+               const struct draw_programs *p, const struct urb_layout *urb,
+               const struct curbe_layout *curbe, struct draw_units *u)
+{
+   g4vk_pack(cmd, GENX(CLIP_STATE), pack_scratch(cmd), clip) {
+      clip.KernelStartPointer = g4vk_ro(p->clip->bo, p->clip->offset);
+      clip.FloatingPointMode = FLOATING_POINT_MODE_Alternate;
+      clip.SingleProgramFlow = true;
+      clip.GRFRegisterCount = DIV_ROUND_UP(p->clip_pd->total_grf, 16) - 1;
+      clip.VertexURBEntryReadLength = p->clip_pd->urb_read_length;
+      clip.ConstantURBEntryReadLength = p->clip_pd->curb_read_length;
+      clip.DispatchGRFStartRegisterForURBData = 1;
+      clip.VertexURBEntryReadOffset = 0;
+      clip.ConstantURBEntryReadOffset = curbe->clip_start * 2;
+      clip.NumberofURBEntries = urb->nr[URB_CLP];
+      clip.URBEntryAllocationSize = urb->vsize - 1;
+      if (urb->nr[URB_CLP] >= 10) {
+         /* Half of the entries go to each of the two threads. */
+         assert(urb->nr[URB_CLP] % 2 == 0);
+         clip.MaximumNumberofThreads = 2 - 1;
+      } else {
+         assert(urb->nr[URB_CLP] >= 5);
+         clip.MaximumNumberofThreads = 1 - 1;
+      }
+      clip.VertexPositionSpace = VPOS_NDCSPACE;
+      clip.UserClipFlagsMustClipEnable = true;
+      clip.GuardbandClipTestEnable = true;
+      clip.ClipperViewportStatePointer = g4vk_state_addr(cmd, u->clip_vp);
+      clip.ScreenSpaceViewportXMin = -1.0f;
+      clip.ScreenSpaceViewportXMax = 1.0f;
+      clip.ScreenSpaceViewportYMin = -1.0f;
+      clip.ScreenSpaceViewportYMax = 1.0f;
+      clip.ViewportXYClipTestEnable = true;
+      clip.ViewportZClipTestEnable = ds->depth_clip;
+      /* G45: no negative-RHW workaround flag (docs/research/07 B1).  The
+       * VS's gl_ClipDistance outcodes; without any, the CURBE user plane is
+       * never selected.
+       */
+      clip.UserClipDistanceClipTestEnableBitmask = p->clip_test_mask;
+      /* Vulkan clip-space Z in [0, 1]: z < 0 must-clip, and the CLIP
+       * kernel clips against the CURBE near plane z >= 0.
+       */
+      clip.APIMode = APIMODE_D3D;
+      clip.ClipMode = p->clip_pd->clip_mode;
+      clip.NegativeWClipTestEnable = true;
+   }
+   if (commit_unit(cmd, UNIT_CLIP, GENX(CLIP_STATE_length), 32, u, &u->clip))
+      g4vk_stat_cmd(cmd, emit_clip, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_clip, 1);
+}
+
+static void
+emit_sf_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+             const struct draw_programs *p, const struct urb_layout *urb,
+             struct draw_units *u)
+{
+   const uint32_t sc = g4vk_rendering_scale(&cmd->state.rendering);
+
+   g4vk_pack(cmd, GENX(SF_STATE), pack_scratch(cmd), sf) {
+      sf.KernelStartPointer = g4vk_ro(p->sf->bo, p->sf->offset);
+      sf.FloatingPointMode = FLOATING_POINT_MODE_Alternate;
+      sf.GRFRegisterCount = DIV_ROUND_UP(p->sf_pd->total_grf, 16) - 1;
+      sf.DispatchGRFStartRegisterForURBData = 3;
+      sf.VertexURBEntryReadOffset = ELK_SF_URB_ENTRY_READ_OFFSET;
+      sf.VertexURBEntryReadLength = p->sf_pd->urb_read_length;
+      sf.URBEntryAllocationSize = urb->sfsize - 1;
+      sf.NumberofURBEntries = urb->nr[URB_SF];
+      /* Upper-left origin, no Y flip: hasvk's Vulkan value (crocus uses
+       * UPPER_RIGHT for GL's flipped window coordinates).
+       */
+      sf.PointRasterizationRule = RASTRULE_UPPER_LEFT;
+      sf.SetupViewportStateOffset = g4vk_state_addr(cmd, u->sf_vp);
+      sf.MaximumNumberofThreads = MIN2(24, urb->nr[URB_SF]) - 1;
+      sf.SpritePointEnable = false;
+      sf.DestinationOriginHorizontalBias = 0.5f;
+      sf.DestinationOriginVerticalBias = 0.5f;
+      sf.LineEndCapAntialiasingRegionWidth = _05pixels;
+      sf.LastPixelEnable = false;
+      sf.AntialiasingEnable = false;
+      sf.LineWidth = roundf(ds->line_width);
+      sf.PointWidth = (float)sc;
+      sf.PointWidthSource = State;
+      sf.AALineDistanceMode = AALINEDISTANCE_TRUE;   /* G4X, A13 */
+      /* RECTLIST: "Viewport Mapping must be DISABLED" (blorp); the clear's
+       * vertices are in screen space already.
+       */
+      sf.ViewportTransformEnable = !ds->rectlist;
+      sf.FrontWinding = ds->front_ccw ? 1 : 0;
+      sf.ScissorRectangleEnable = true;
+      sf.CullMode = translate_cull_mode(ds->cull_mode);
+      /* First-vertex provoking vertex (crocus flatshade_first). */
+      sf.TriangleFanProvokingVertexSelect = 1;
+      sf.TriangleStripListProvokingVertexSelect = 0;
+      sf.LineStripListProvokingVertexSelect = 0;
+   }
+   if (commit_unit(cmd, UNIT_SF, GENX(SF_STATE_length), 32, u, &u->sf))
+      g4vk_stat_cmd(cmd, emit_sf, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_sf, 1);
+}
+
+static void
+compute_derived(const struct draw_state *ds, const struct draw_programs *p,
+                struct draw_derived *d)
+{
+   d->writes_color = false;
+   d->blend = false;
+   u_foreach_bit(i, p->color_outputs) {
+      d->writes_color |= ds->write_mask[i] != 0;
+      d->blend |= ds->blend_enable[i];
+   }
+   d->blend &= !ds->logic_op_enable;
+   d->dummy_blend = !d->blend && p->fs_pd->dual_src_blend;
+   d->writes_depth = p->fs_pd->computed_depth_mode != ELK_PSCDEPTH_OFF;
+   /* (Polygon mode LINE/POINT: the CLIP kernel applies the bias.) */
+   d->depth_bias = ds->depth_bias &&
+                   ds->reduced == MESA_PRIM_TRIANGLES &&
+                   ds->polygon_mode == VK_POLYGON_MODE_FILL;
+}
+
+static bool
+emit_wm_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+             const struct draw_programs *p, const struct curbe_layout *curbe,
+             const struct draw_bindings *b, const struct draw_derived *d,
+             struct draw_units *u)
+{
+   const struct intel_device_info *devinfo =
+      &g4vk_cmd_buffer_device(cmd)->physical->info;
+   const struct elk_fs_prog_data *fs = p->fs_pd;
+
+   /* Measured: an application pixel shader computing depth (gl_FragDepth
+    * plus a colour output) into Minimum Array Element 1 of a 1024x1024x3
+    * D24S8 image hangs the G45 (GPU HANG ecode 4:1:fdfffffd, the
+    * 3DPRIMITIVE never retires; dEQP-VK.renderpasses.renderpass2.
+    * suballocation.low_resolution_z.fuzz.4).  The same draw does not hang
+    * at layer 0, nor with a shader that does not compute depth at layer 1;
+    * it still hangs with early depth test off, the depth function ALWAYS,
+    * depth writes off or thread dispatch forced on.  Rendering the layer
+    * through Depth Coordinate Offset instead hung the internal depth upload
+    * (dEQP-VK.api.image_clearing.dedicated_allocation.
+    * clear_depth_stencil_image.2d.multiple_layers.
+    * d24_unorm_s8_uint_separate_layouts_depth_64x11).  Root cause unknown
+    * (driver/tools/depthlayer separates the differences).  Application
+    * draws of such shaders render into a layer-0 temporary of the layer
+    * instead (ds_redirect_begin); the internal depth write (ds_write)
+    * keeps Minimum Array Element, as the copy tests have run it.  This
+    * refusal is the safety net for a draw that was not redirected;
+    * G4VK_DEBUG=xdepthlayer (the experiment) draws directly.
+    */
+   if (d->writes_depth && cmd->state.rendering.ds_native_select &&
+       cmd->state.rendering.has_depth &&
+       ds->fs != g4vk_cmd_buffer_device(cmd)->copy.depth_fs &&
+       likely(!(g4vk_debug & G4VK_DEBUG_XDEPTHLAYER))) {
+      refuse(cmd, "a pixel shader computing depth into a depth array "
+                  "layer or mip level other than 0 (hangs the G45)");
+      return false;
+   }
+   g4vk_pack(cmd, GENX(WM_STATE), pack_scratch(cmd), wm) {
+      wm._8PixelDispatchEnable = fs->dispatch_8;
+      wm._16PixelDispatchEnable = fs->dispatch_16;
+      wm._32PixelDispatchEnable = fs->dispatch_32;
+      /* Gen4: one kernel only (A12). */
+      if (elk_wm_state_has_ksp(wm, 0)) {
+         wm.KernelStartPointer0 = g4vk_ro(p->fs->bo, p->fs->offset);
+         wm.GRFRegisterCount0 = elk_fs_prog_data_reg_blocks(fs, wm, 0);
+         wm.DispatchGRFStartRegisterForConstantSetupData0 =
+            fs->base.dispatch_grf_start_reg;
+      }
+      if (p->fs->scratch_bo != NULL) {
+         wm.PerThreadScratchSpace = scratch_encoding(p->fs);
+         wm.ScratchSpaceBasePointer = g4vk_rw(p->fs->scratch_bo, 0);
+      }
+      wm.ConstantURBEntryReadLength = fs->base.curb_read_length;
+      wm.ConstantURBEntryReadOffset = curbe->wm_start * 2;
+      wm.SetupURBEntryReadLength = fs->num_varying_inputs * 2;
+      wm.SetupURBEntryReadOffset = 0;
+      wm.EarlyDepthTestEnable = true;
+      wm.LineAntialiasingRegionWidth = _05pixels;
+      wm.LineEndCapAntialiasingRegionWidth = _10pixels;
+      wm.DepthCoefficientURBReadOffset = 1;
+      if (d->depth_bias) {
+         /* Bias = Constant * r + Scale * MaxDepthSlope with r the format's
+          * minimum resolvable difference, as Vulkan defines it: the factor
+          * goes in unscaled (anv, hasvk).  crocus doubles it for GL; doubled,
+          * a constant factor of 100 on D16 measured 199.5 steps instead of
+          * 100 (m5ahand bias test).
+          */
+         wm.GlobalDepthOffsetEnable = true;
+         wm.GlobalDepthOffsetConstant = ds->bias_constant;
+         wm.GlobalDepthOffsetScale = ds->bias_slope;
+      }
+      /* PS_DEPTH_COUNT for occlusion queries (crocus stats_wm). */
+      wm.StatisticsEnable = ds->statistics;
+      if (fs->base.use_alt_mode)
+         wm.FloatingPointMode = FLOATING_POINT_MODE_Alternate;
+      wm.BindingTableEntryCount = MIN2(b->fs_bt_count, 255);
+      if (ds->fs->bind.sampler_count > 0) {
+         /* A prefetch hint, [0,4] groups of 4; entries from 16 on are
+          * reached through the message header (driver/patches/0005).
+          */
+         wm.SamplerCount = DIV_ROUND_UP(MIN2(ds->fs->bind.sampler_count, 16), 4);
+         wm.SamplerStatePointer = g4vk_state_addr(cmd, b->fs_samp);
+      }
+      wm.MaximumNumberofThreads = devinfo->max_wm_threads - 1;
+      wm.PixelShaderUsesSourceDepth = fs->uses_src_depth;
+      wm.PixelShaderKillsPixel = fs->uses_kill;
+      wm.ThreadDispatchEnable = d->writes_color || d->writes_depth ||
+                                fs->uses_kill;
+      wm.PixelShaderComputedDepth = d->writes_depth;
+   }
+   if (commit_unit(cmd, UNIT_WM, GENX(WM_STATE_length), 32, u, &u->wm))
+      g4vk_stat_cmd(cmd, emit_wm, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_wm, 1);
+   return true;
+}
+
+/* COLOR_CALC_STATE: depth, stencil, one blend state for RT 0 (crocus
+ * set_blend_entry_bits / set_depth_stencil_bits).
+ */
+static bool
+emit_cc_unit(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+             const struct draw_programs *p, const struct draw_derived *d,
+             struct draw_units *u)
+{
+   uint32_t rgb_op = BLENDFUNCTION_ADD, a_op = BLENDFUNCTION_ADD;
+   if (d->blend &&
+       (!translate_blend_op(ds->op_rgb, &rgb_op) ||
+        !translate_blend_op(ds->op_a, &a_op))) {
+      refuse(cmd, "advanced blend operations");
+      return false;
+   }
+   g4vk_pack(cmd, GENX(COLOR_CALC_STATE), pack_scratch(cmd), cc) {
+      cc.AlphaTestFormat = ALPHATEST_FLOAT32;
+      /* Vulkan clamps the source colour of fixed-point attachments before
+       * blending (and the result after): RTFORMAT clamps UNORM to [0, 1],
+       * SNORM to [-1, 1] and leaves float formats alone.  crocus leaves
+       * these 0 on Gen4 (GL clamps in the shader instead).
+       */
+      cc.PreBlendColorClampEnable = true;
+      cc.PostBlendColorClampEnable = true;
+      cc.ColorClampRange = COLORCLAMP_RTFORMAT;
+      if (ds->logic_op_enable) {
+         cc.LogicOpEnable = true;
+         cc.LogicOpFunction = translate_logic_op(ds->logic_op);
+      }
+      if (d->dummy_blend) {
+         /* crocus set_blend_entry_bits: Gen4/GM45 cannot run a dual-source
+          * FS with ColorBufferBlendEnable 0; blend src * 1 + dst * 0.
+          */
+         cc.ColorBufferBlendEnable = true;
+         cc.ColorBlendFunction = BLENDFUNCTION_ADD;
+         cc.AlphaBlendFunction = BLENDFUNCTION_ADD;
+         cc.SourceBlendFactor = BLENDFACTOR_ONE;
+         cc.DestinationBlendFactor = BLENDFACTOR_ZERO;
+         cc.SourceAlphaBlendFactor = BLENDFACTOR_ONE;
+         cc.DestinationAlphaBlendFactor = BLENDFACTOR_ZERO;
+      } else if (d->blend) {
+         uint32_t src_rgb = translate_blend_factor(ds->src_rgb);
+         uint32_t dst_rgb = translate_blend_factor(ds->dst_rgb);
+         uint32_t src_a = translate_blend_factor(ds->src_a);
+         uint32_t dst_a = translate_blend_factor(ds->dst_a);
+         /* MIN/MAX ignore the factors in Vulkan; program ONE, as i965. */
+         if (rgb_op == BLENDFUNCTION_MIN || rgb_op == BLENDFUNCTION_MAX)
+            src_rgb = dst_rgb = BLENDFACTOR_ONE;
+         if (a_op == BLENDFUNCTION_MIN || a_op == BLENDFUNCTION_MAX)
+            src_a = dst_a = BLENDFACTOR_ONE;
+
+         cc.ColorBufferBlendEnable = true;
+         cc.ColorBlendFunction = rgb_op;
+         cc.AlphaBlendFunction = a_op;
+         cc.SourceBlendFactor = src_rgb;
+         cc.DestinationBlendFactor = dst_rgb;
+         cc.SourceAlphaBlendFactor = src_a;
+         cc.DestinationAlphaBlendFactor = dst_a;
+         cc.IndependentAlphaBlendEnable =
+            rgb_op != a_op || src_rgb != src_a || dst_rgb != dst_a;
+      }
+
+      if (p->depth_test) {
+         cc.DepthTestEnable = true;
+         cc.DepthTestFunction = translate_compare(ds->depth_compare);
+         cc.DepthBufferWriteEnable = p->depth_write;
+      }
+      if (p->stencil_test) {
+         cc.StencilTestEnable = true;
+         cc.StencilBufferWriteEnable = p->stencil_write;
+         cc.StencilTestFunction = translate_compare(ds->front.compare);
+         cc.StencilFailOp = translate_stencil_op(ds->front.fail);
+         cc.StencilPassDepthFailOp = translate_stencil_op(ds->front.depth_fail);
+         cc.StencilPassDepthPassOp = translate_stencil_op(ds->front.pass);
+         cc.StencilReferenceValue = ds->front.reference;
+         cc.StencilTestMask = ds->front.compare_mask;
+         cc.StencilWriteMask = ds->front.write_mask;
+         cc.DoubleSidedStencilEnable = true;
+         cc.BackfaceStencilTestFunction = translate_compare(ds->back.compare);
+         cc.BackfaceStencilFailOp = translate_stencil_op(ds->back.fail);
+         cc.BackfaceStencilPassDepthFailOp =
+            translate_stencil_op(ds->back.depth_fail);
+         cc.BackfaceStencilPassDepthPassOp = translate_stencil_op(ds->back.pass);
+         cc.BackfaceStencilReferenceValue = ds->back.reference;
+         cc.BackfaceStencilTestMask = ds->back.compare_mask;
+         cc.BackfaceStencilWriteMask = ds->back.write_mask;
+      }
+      cc.StatisticsEnable = ds->statistics;
+      cc.CCViewportStatePointer = g4vk_state_addr(cmd, u->cc_vp);
+   }
+   if (commit_unit(cmd, UNIT_CC, GENX(COLOR_CALC_STATE_length), 64, u, &u->cc))
+      g4vk_stat_cmd(cmd, emit_cc, 1);
+   else
+      g4vk_stat_cmd(cmd, skip_cc, 1);
+   return true;
+}
+
+/* The six unit states, in this order (VS, GS, CLIP, SF, WM, CC), each
+ * reused when equal to the copy the last draw committed or pointed at.
+ */
+static bool
+emit_units(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+           const struct draw_programs *p, const struct urb_layout *urb,
+           const struct curbe_layout *curbe, const struct draw_bindings *b,
+           const struct draw_derived *d, struct draw_units *u)
+{
+   emit_vs_unit(cmd, ds, p, urb, curbe, b, u);
+   emit_gs_unit(cmd, u);
+   emit_clip_unit(cmd, ds, p, urb, curbe, u);
+   emit_sf_unit(cmd, ds, p, urb, u);
+   if (!emit_wm_unit(cmd, ds, p, curbe, b, d, u) ||
+       !emit_cc_unit(cmd, ds, p, d, u))
+      return false;
+   /* All six are known now. */
+   cmd->state.emitted.valid |= G4VK_EMIT_UNITS;
+   return true;
+}
+
+/* CURBE: FS parameters, clip planes, VS parameters.  Filled on the stack
+ * and compared with the last committed contents; equal, the same offset
+ * is used again (u->curbe_changed false).  No relocations: plain data.
+ * Pushed UBO ranges are tags here, copied at submit ("UBO range push"),
+ * their sources from @pcache when it is valid (NULL: always looked up).
+ */
+static bool
+emit_curbe(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+           const struct draw_programs *p, const struct curbe_layout *curbe,
+           const struct draw_bindings *b, struct draw_units *u,
+           struct ubo_push_cache *pcache)
+{
+   const struct g4vk_rendering *r = &cmd->state.rendering;
+   struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   /* compute_layouts refuses more than 32 units. */
+   assert(curbe->total <= 32);
+   const uint32_t ndw = MIN2(curbe->total, 32) * 16;
+   uint32_t curbe_map[32 * 16];
+   STATIC_ASSERT(sizeof(curbe_map) == sizeof(e->curbe_data));
+   memset(curbe_map, 0, ndw * 4);
+   const uint32_t view_index = r->view_mask ? r->layer_offset : 0;
+   fill_params(curbe_map + curbe->wm_start * 16, p->fs->param,
+               p->fs_pd->base.nr_params, ds->push, view_index, b->fs_sizes);
+   if (p->clip_pd->curb_read_length > 0) {
+      /* 6 + nr_userclip planes, as much as the kernel's CURBE area holds. */
+      memcpy(curbe_map + curbe->clip_start * 16, clip_planes,
+             MIN2(sizeof(clip_planes),
+                  (curbe->vs_start - curbe->clip_start) * 64));
+   }
+   fill_params(curbe_map + curbe->vs_start * 16, p->vs->param,
+               p->vs_pd->base.base.nr_params, ds->push, view_index,
+               b->vs_sizes);
+   struct ubo_push_src push[8];
+   uint32_t npush = 0;
+   if (unlikely(p->fs->ubo_push_count | p->vs->ubo_push_count)) {
+      if (pcache != NULL && pcache->valid) {
+         npush = pcache->n;
+         memcpy(push, pcache->src, npush * sizeof(push[0]));
+         for (uint32_t i = 0; i < npush; i++)
+            write_ubo_tag(curbe_map, &push[i]);
+      } else {
+         genX(fill_ubo_push)(ds, ds->fs, &p->fs_pd->base, curbe_map,
+                             curbe->wm_start * 16, curbe->clip_start * 16,
+                             push, &npush);
+         genX(fill_ubo_push)(ds, ds->vs, &p->vs_pd->base.base, curbe_map,
+                             curbe->vs_start * 16, ndw, push, &npush);
+         if (pcache != NULL) {
+            pcache->n = npush;
+            memcpy(pcache->src, push, npush * sizeof(push[0]));
+            pcache->valid = true;
+         }
+      }
+   }
+
+   if ((e->valid & G4VK_EMIT_CURBE) && e->curbe_len == curbe->total &&
+       memcmp(e->curbe_data, curbe_map, ndw * 4) == 0) {
+      u->curbe = e->curbe;
+      u->curbe_changed = false;
+      g4vk_stat_cmd(cmd, skip_curbe, 1);
+      return true;
+   }
+   if (unlikely(cmd->state.dirty_check))
+      genX(dirty_check_failed)("CURBE");
+
+   /* An earlier copy of this epoch with the same contents: the parameters
+    * and clip planes are its bytes, and pushed ranges are equal tags, i.e.
+    * the same source bytes copied once at this segment's submit (the epoch
+    * is one segment and one state BO, so that copy precedes this draw's
+    * execution as the first draw's own did; "UBO range push").  Only
+    * CURBEs with pushed ranges are kept and looked up: a hit there saves
+    * the copy at submit, while for plain parameters (push constants change
+    * per draw) the four compares and the extra copy cost more than the
+    * state space they save (X200s, hw-int10: draws 1000 pc +0.17 ms per
+    * frame under noubopush).  A CURBE without tags never equals one with.
+    */
+   const uint64_t epoch = cmd->state.bind_cache.epoch;
+   for (uint32_t i = 0; npush > 0 && ndw > 0 && i < G4VK_CURBE_MRU; i++) {
+      if (e->curbe_mru[i].epoch == epoch &&
+          e->curbe_mru[i].len == curbe->total &&
+          memcmp(e->curbe_mru[i].data, curbe_map, ndw * 4) == 0) {
+         u->curbe = e->curbe_mru[i].offset;
+         memcpy(e->curbe_data, curbe_map, ndw * 4);
+         e->curbe_len = curbe->total;
+         e->curbe = u->curbe;
+         e->valid |= G4VK_EMIT_CURBE;
+         u->curbe_changed = true;
+         g4vk_stat_cmd(cmd, curbe_mru_hits, 1);
+         return true;
+      }
+   }
+
+   uint32_t *dst = g4vk_cmd_buffer_state_alloc_raw(cmd, ndw * 4, 64,
+                                                   &u->curbe);
+   if (dst == NULL)
+      return false;
+   memcpy(dst, curbe_map, ndw * 4);
+   if (npush > 0 && !genX(record_ubo_push)(cmd, u->curbe, push, npush))
+      return false;
+   memcpy(e->curbe_data, curbe_map, ndw * 4);
+   e->curbe_len = curbe->total;
+   e->curbe = u->curbe;
+   e->valid |= G4VK_EMIT_CURBE;
+   u->curbe_changed = true;
+   g4vk_stat_cmd(cmd, emit_curbe, 1);
+   if (npush == 0)
+      return true;
+   /* The allocation may have switched the state BO (a new epoch). */
+   const uint32_t slot = e->curbe_mru_next++ % G4VK_CURBE_MRU;
+   e->curbe_mru[slot].epoch = cmd->state.bind_cache.epoch;
+   e->curbe_mru[slot].offset = u->curbe;
+   e->curbe_mru[slot].len = curbe->total;
+   memcpy(e->curbe_mru[slot].data, curbe_map, ndw * 4);
+   return true;
+}
+
+/* Draw parameters: (first vertex, base instance, draw id, is indexed),
+ * read by the SGVS elements as two R32G32_UINT (crocus draw_params and
+ * derived_draw_params) from a pitch-0 buffer.
+ */
+static bool
+alloc_draw_params(struct g4vk_cmd_buffer *cmd, const struct g4vk_draw *draw,
+                  const struct draw_programs *p, struct draw_units *u)
+{
+   u->params = 0;
+   u->params_vb = UINT32_MAX;
+   if (!vs_needs_draw_params(p->vs_pd) && !vs_needs_derived(p->vs_pd))
+      return true;
+   int32_t *params = g4vk_cmd_buffer_state_alloc_raw(cmd, 16, 16, &u->params);
+   if (params == NULL)
+      return false;
+   params[0] = draw->indexed ? draw->vertex_offset : (int32_t)draw->first;
+   params[1] = draw->first_instance;
+   params[2] = 0;
+   params[3] = draw->indexed ? -1 : 0;
+   /* VB 16: the hardware has 17 (PRM V2 VERTEX_BUFFER_STATE "Range:
+    * [0,16]"), Vulkan bindings use 0-15 (maxVertexInputBindings 16).
+    */
+   u->params_vb = 16;
+   return true;
+}
+
+static void
+emit_constant_buffer(struct g4vk_cmd_buffer *cmd,
+                     const struct curbe_layout *curbe,
+                     const struct draw_units *u)
+{
+   g4vk_emit(cmd, GENX(CONSTANT_BUFFER), cb) {
+      cb.Valid = true;
+      cb.BufferLength = curbe->total - 1;
+      cb.BufferStartingAddress = g4vk_state_addr(cmd, u->curbe);
+   }
+}
+
+/* PIPELINED_POINTERS, BINDING_TABLE_POINTERS, then URB_FENCE,
+ * CS_URB_STATE and CONSTANT_BUFFER, as far as they changed:
+ * - PIPELINED_POINTERS, URB_FENCE, CS_URB_STATE and CONSTANT_BUFFER as
+ *   one group whenever a unit state was committed, the URB layout or CURBE
+ *   size differs, or the group is not known (crocus_state.c
+ *   CROCUS_DIRTY_GEN5_PIPELINED_POINTERS, which also sets the CURBE dirty:
+ *   CONSTANT_BUFFER after every URB_FENCE, A3).  The URB entry counts and
+ *   sizes are also unit-state fields, so a URB change commits units too.
+ * - Otherwise CONSTANT_BUFFER alone when the CURBE moved (crocus
+ *   CROCUS_DIRTY_GEN4_CURBE).  E3 (a reload in every batch) holds because
+ *   every execbuf starts with the group unknown (g4vk_cmd_buffer_split).
+ * - BINDING_TABLE_POINTERS on its own compare; after STATE_BASE_ADDRESS
+ *   both are unknown (A2).
+ * With nothing known (G4VK_DEBUG=nostatecache) this is the sequence every
+ * draw emitted before the cache.
+ */
+static void
+emit_pointers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+              const struct urb_layout *urb, const struct curbe_layout *curbe,
+              const struct draw_bindings *b, const struct draw_units *u)
+{
+   struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   struct g4vk_urb_key key;
+   memset(&key, 0, sizeof(key));
+   STATIC_ASSERT(sizeof(key.nr) == sizeof(urb->nr));
+   memcpy(key.nr, urb->nr, sizeof(key.nr));
+   key.vsize = urb->vsize;
+   key.sfsize = urb->sfsize;
+   key.csize = urb->csize;
+   key.no_clip = ds->rectlist;
+
+   const bool need_psp = !(e->valid & G4VK_EMIT_PSP) || u->units_changed ||
+                    memcmp(&key, &e->urb, sizeof(key)) != 0;
+   const bool need_btp = !(e->valid & G4VK_EMIT_BTP) ||
+                    b->vs_bt != e->vs_bt || b->fs_bt != e->fs_bt;
+   if (unlikely(cmd->state.dirty_check)) {
+      if (need_psp || need_btp || u->curbe_changed)
+         genX(dirty_check_failed)(need_btp ? "BINDING_TABLE_POINTERS" :
+                                  "PIPELINED_POINTERS, URB_FENCE, "
+                                  "CONSTANT_BUFFER");
+      return;
+   }
+
+   if (need_psp) {
+      g4vk_emit(cmd, GENX(3DSTATE_PIPELINED_POINTERS), pp) {
+         pp.PointertoVSState = g4vk_state_addr(cmd, u->vs);
+         pp.GSEnable = false;
+         pp.PointertoGSState = g4vk_state_addr(cmd, u->gs);
+         /* A RECTLIST clear: the VUEs go from the VS straight to the SF
+          * (the rectangle lies inside the framebuffer, nothing to clip).
+          */
+         pp.ClipEnable = !ds->rectlist;
+         pp.PointertoCLIPState = g4vk_state_addr(cmd, u->clip);
+         pp.PointertoSFState = g4vk_state_addr(cmd, u->sf);
+         pp.PointertoWMState = g4vk_state_addr(cmd, u->wm);
+         pp.PointertoColorCalcState = g4vk_state_addr(cmd, u->cc);
+      }
+   }
+
+   if (need_btp) {
+      g4vk_emit(cmd, GENX(3DSTATE_BINDING_TABLE_POINTERS), btp) {
+         btp.PointertoVSBindingTable = b->vs_bt;
+         btp.PointertoPSBindingTable = b->fs_bt;
+      }
+      e->vs_bt = b->vs_bt;
+      e->fs_bt = b->fs_bt;
+      e->valid |= G4VK_EMIT_BTP;
+      g4vk_stat_cmd(cmd, emit_btp, 1);
+   } else {
+      g4vk_stat_cmd(cmd, skip_btp, 1);
+   }
+
+   if (need_psp) {
+      emit_urb_fence(cmd, urb);
+      g4vk_emit(cmd, GENX(CS_URB_STATE), cs) {
+         cs.NumberofURBEntries = urb->nr[URB_CS];
+         cs.URBEntryAllocationSize = urb->csize - 1;
+      }
+      /* After URB_FENCE (A3) and in every batch (E3). */
+      emit_constant_buffer(cmd, curbe, u);
+      e->urb = key;
+      e->valid |= G4VK_EMIT_PSP;
+      g4vk_stat_cmd(cmd, emit_psp, 1);
+   } else {
+      g4vk_stat_cmd(cmd, skip_psp, 1);
+      if (u->curbe_changed) {
+         emit_constant_buffer(cmd, curbe, u);
+         g4vk_stat_cmd(cmd, emit_curbe_only, 1);
+      }
+   }
+}
+
+static void
+emit_constant_color(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds)
+{
+   struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   if ((e->valid & G4VK_EMIT_CC_COLOR) &&
+       memcmp(e->blend_constants, ds->blend_constants,
+              sizeof(e->blend_constants)) == 0) {
+      g4vk_stat_cmd(cmd, skip_cc_color, 1);
+      return;
+   }
+   if (unlikely(cmd->state.dirty_check))
+      genX(dirty_check_failed)("3DSTATE_CONSTANT_COLOR");
+   g4vk_emit(cmd, GENX(3DSTATE_CONSTANT_COLOR), cc) {
+      cc.BlendConstantColorRed = ds->blend_constants[0];
+      cc.BlendConstantColorGreen = ds->blend_constants[1];
+      cc.BlendConstantColorBlue = ds->blend_constants[2];
+      cc.BlendConstantColorAlpha = ds->blend_constants[3];
+   }
+   memcpy(e->blend_constants, ds->blend_constants,
+          sizeof(e->blend_constants));
+   e->valid |= G4VK_EMIT_CC_COLOR;
+   g4vk_stat_cmd(cmd, emit_cc_color, 1);
+}
+
+/* Only draws with depth bias read the clamp, so draws without leave the
+ * last value (and its validity) alone.
+ */
+static void
+emit_depth_offset_clamp(struct g4vk_cmd_buffer *cmd,
+                        const struct draw_state *ds,
+                        const struct draw_derived *d)
+{
+   if (!d->depth_bias)
+      return;
+   struct g4vk_gfx_emitted *e = &cmd->state.emitted;
+   if ((e->valid & G4VK_EMIT_BIAS_CLAMP) &&
+       memcmp(&e->bias_clamp, &ds->bias_clamp, sizeof(e->bias_clamp)) == 0) {
+      g4vk_stat_cmd(cmd, skip_bias_clamp, 1);
+      return;
+   }
+   if (unlikely(cmd->state.dirty_check))
+      genX(dirty_check_failed)("3DSTATE_GLOBAL_DEPTH_OFFSET_CLAMP");
+   g4vk_emit(cmd, GENX(3DSTATE_GLOBAL_DEPTH_OFFSET_CLAMP), clamp) {
+      clamp.GlobalDepthOffsetClamp = ds->bias_clamp;
+   }
+   e->bias_clamp = ds->bias_clamp;
+   e->valid |= G4VK_EMIT_BIAS_CLAMP;
+   g4vk_stat_cmd(cmd, emit_bias_clamp, 1);
+}
+
+/* Vertex elements, in location order: the VS reads its inputs from
+ * consecutive VUE slots in that order (elk_nir_lower_vs_inputs);
+ * DestinationElementOffset = i * 4 (A11).  The VS always reads at least
+ * one slot, so an empty input gets one constant element (crocus).  Then
+ * the SGVS element (base vertex, base instance, VertexID, InstanceID) and
+ * the derived one (draw id, is indexed), as crocus for GFX_VER < 8.
+ * *used_bindings: the vertex buffers the elements read.  Packed on the
+ * stack and emitted only when it differs from the packet in the batch.
+ */
+static bool
+emit_vertex_elements(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                     const struct draw_programs *p,
+                     const struct draw_units *u, uint32_t *used_bindings)
+{
+   const struct elk_vs_prog_data *vs_pd = p->vs_pd;
+   const bool needs_sgvs = vs_needs_sgvs(vs_pd);
+   const bool needs_draw_params = vs_needs_draw_params(vs_pd);
+   const bool needs_derived = vs_needs_derived(vs_pd);
+   const uint64_t inputs = vs_pd->inputs_read >> VERT_ATTRIB_GENERIC0;
+   const uint32_t ve_count =
+      util_bitcount64(inputs) + needs_sgvs + needs_derived;
+   const uint32_t ve_emitted = MAX2(ve_count, 1);
+   *used_bindings = 0;
+
+   struct g4vk_gfx_emitted *em = &cmd->state.emitted;
+   const uint32_t len = 1 + GENX(VERTEX_ELEMENT_STATE_length) * ve_emitted;
+   uint32_t packed[ARRAY_SIZE(em->ve_dw)];
+   STATIC_ASSERT(ARRAY_SIZE(em->ve_dw) >=
+                 1 + GENX(VERTEX_ELEMENT_STATE_length) *
+                     (MESA_VK_MAX_VERTEX_ATTRIBUTES + 2));
+   if (len > ARRAY_SIZE(packed)) {
+      /* Not reachable: at most 32 generic inputs plus two elements. */
+      refuse(cmd, "more vertex elements than vertex attributes");
+      return false;
+   }
+   uint32_t *ve = packed;
+   {
+      struct GENX(3DSTATE_VERTEX_ELEMENTS) h = {
+         GENX(3DSTATE_VERTEX_ELEMENTS_header),
+      };
+      h.DWordLength = 1 + GENX(VERTEX_ELEMENT_STATE_length) * ve_emitted - 2;
+      GENX(3DSTATE_VERTEX_ELEMENTS_pack)(cmd, ve, &h);
+      ve++;
+   }
+   uint32_t ve_index = 0;
+   if (ve_count == 0) {
+      struct GENX(VERTEX_ELEMENT_STATE) e = {
+         .Valid = true,
+         .SourceElementFormat = ISL_FORMAT_R32G32B32A32_FLOAT,
+         .Component0Control = VFCOMP_STORE_0,
+         .Component1Control = VFCOMP_STORE_0,
+         .Component2Control = VFCOMP_STORE_0,
+         .Component3Control = VFCOMP_STORE_1_FP,
+      };
+      GENX(VERTEX_ELEMENT_STATE_pack)(cmd, ve, &e);
+   }
+   u_foreach_bit64(loc, inputs) {
+      if (!(ds->attribs_valid & BITFIELD_BIT(loc))) {
+         refuse(cmd, "the vertex shader reads an attribute with no "
+                     "vertex input description");
+         return false;
+      }
+      const struct draw_ve *a = &ds->ve[loc];
+      if (ds->vb[a->binding].bo == NULL) {
+         refuse(cmd, "an attribute reads an unbound vertex buffer");
+         return false;
+      }
+      const struct isl_format_layout *fmtl =
+         isl_format_get_layout(a->format);
+      uint32_t comp[4] = { VFCOMP_STORE_SRC, VFCOMP_STORE_SRC,
+                           VFCOMP_STORE_SRC, VFCOMP_STORE_SRC };
+      switch (isl_format_get_num_channels(a->format)) {
+      case 0: comp[0] = VFCOMP_STORE_0; FALLTHROUGH;
+      case 1: comp[1] = VFCOMP_STORE_0; FALLTHROUGH;
+      case 2: comp[2] = VFCOMP_STORE_0; FALLTHROUGH;
+      case 3:
+         comp[3] = isl_format_has_int_channel(a->format) ?
+                   VFCOMP_STORE_1_INT : VFCOMP_STORE_1_FP;
+         break;
+      }
+      if (fmtl->channels.r.bits > 32) {
+         refuse(cmd, "64-bit vertex attributes");
+         return false;
+      }
+      struct GENX(VERTEX_ELEMENT_STATE) e = {
+         .VertexBufferIndex = a->binding,
+         .Valid = true,
+         .SourceElementFormat = a->format,
+         .SourceElementOffset = a->offset,
+         .Component0Control = comp[0],
+         .Component1Control = comp[1],
+         .Component2Control = comp[2],
+         .Component3Control = comp[3],
+         .DestinationElementOffset = ve_index * 4,
+      };
+      GENX(VERTEX_ELEMENT_STATE_pack)(cmd, ve, &e);
+      ve += GENX(VERTEX_ELEMENT_STATE_length);
+      ve_index++;
+      *used_bindings |= BITFIELD_BIT(a->binding);
+   }
+   if (needs_sgvs) {
+      const uint32_t base_ctrl =
+         needs_draw_params ? VFCOMP_STORE_SRC : VFCOMP_STORE_0;
+      struct GENX(VERTEX_ELEMENT_STATE) e = {
+         .VertexBufferIndex = needs_draw_params ? u->params_vb : 0,
+         .Valid = true,
+         .SourceElementFormat = ISL_FORMAT_R32G32_UINT,
+         .SourceElementOffset = 0,
+         .Component0Control = base_ctrl,
+         .Component1Control = base_ctrl,
+         .Component2Control = vs_pd->uses_vertexid ? VFCOMP_STORE_VID
+                                                   : VFCOMP_STORE_0,
+         .Component3Control = vs_pd->uses_instanceid ? VFCOMP_STORE_IID
+                                                     : VFCOMP_STORE_0,
+         .DestinationElementOffset = ve_index * 4,
+      };
+      GENX(VERTEX_ELEMENT_STATE_pack)(cmd, ve, &e);
+      ve += GENX(VERTEX_ELEMENT_STATE_length);
+      ve_index++;
+   }
+   if (needs_derived) {
+      struct GENX(VERTEX_ELEMENT_STATE) e = {
+         .VertexBufferIndex = u->params_vb,
+         .Valid = true,
+         .SourceElementFormat = ISL_FORMAT_R32G32_UINT,
+         .SourceElementOffset = 8,
+         .Component0Control = VFCOMP_STORE_SRC,
+         .Component1Control = VFCOMP_STORE_SRC,
+         .Component2Control = VFCOMP_STORE_0,
+         .Component3Control = VFCOMP_STORE_0,
+         .DestinationElementOffset = ve_index * 4,
+      };
+      GENX(VERTEX_ELEMENT_STATE_pack)(cmd, ve, &e);
+   }
+
+   if ((em->valid & G4VK_EMIT_VE) && em->ve_len == len &&
+       memcmp(em->ve_dw, packed, len * 4) == 0) {
+      g4vk_stat_cmd(cmd, skip_ve, 1);
+      return true;
+   }
+   if (unlikely(cmd->state.dirty_check))
+      genX(dirty_check_failed)("3DSTATE_VERTEX_ELEMENTS");
+   uint32_t *dw = g4vk_cmd_buffer_emit_dwords(cmd, len);
+   if (dw == NULL)
+      return false;
+   memcpy(dw, packed, len * 4);
+   memcpy(em->ve_dw, packed, len * 4);
+   em->ve_len = len;
+   em->valid |= G4VK_EMIT_VE;
+   g4vk_stat_cmd(cmd, emit_ve, 1);
+   return true;
+}
+
+/* A 3DSTATE_VERTEX_BUFFERS of the draw-parameter buffer alone: 16 bytes
+ * at @offset in the current state BO on VB @index, pitch 0.
+ */
+static bool
+emit_params_vb(struct g4vk_cmd_buffer *cmd, uint32_t index, uint32_t offset)
+{
+   uint32_t *vbs = g4vk_cmd_buffer_emit_dwords(
+      cmd, 1 + GENX(VERTEX_BUFFER_STATE_length));
+   if (vbs == NULL)
+      return false;
+   struct GENX(3DSTATE_VERTEX_BUFFERS) h = {
+      GENX(3DSTATE_VERTEX_BUFFERS_header),
+   };
+   h.DWordLength = 1 + GENX(VERTEX_BUFFER_STATE_length) - 2;
+   GENX(3DSTATE_VERTEX_BUFFERS_pack)(cmd, vbs, &h);
+   struct GENX(VERTEX_BUFFER_STATE) s = {
+      .VertexBufferIndex = index,
+      .BufferAccessType = VERTEXDATA,
+      .BufferPitch = 0,
+      .BufferStartingAddress = g4vk_state_addr(cmd, offset),
+      .MaxIndex = 0,
+   };
+   GENX(VERTEX_BUFFER_STATE_pack)(cmd, vbs + 1, &s);
+   g4vk_stat_cmd(cmd, emit_vb, 1);
+   return true;
+}
+
+static bool
+vb_key_equal(const struct g4vk_vb_key *a, const struct g4vk_vb_key *b)
+{
+   return a->bo == b->bo && a->offset == b->offset && a->pitch == b->pitch &&
+          a->max_index == b->max_index && a->inst == b->inst;
+}
+
+/* The application vertex buffers the elements read, plus the draw
+ * parameters (VB 16).  The key of each binding is everything its
+ * VERTEX_BUFFER_STATE encodes (BO, offset, pitch, MaxIndex, which covers
+ * size and attribute extent, and the access type with its step rate).
+ * When every used binding equals what the batch holds, only the draw
+ * parameters (new every draw) are sent, in a packet of their own as the
+ * indirect loop does.  A skipped binding relies on the earlier packet's
+ * relocation, which the kernel applies in the same execbuf (BOs do not
+ * move during one; the cache does not survive a split).
+ */
+static bool
+emit_vertex_buffers(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                    uint32_t used_bindings, const struct draw_units *u)
+{
+   struct g4vk_gfx_emitted *em = &cmd->state.emitted;
+   struct g4vk_vb_key keys[ARRAY_SIZE(em->vb)];
+   STATIC_ASSERT(ARRAY_SIZE(em->vb) >= MESA_VK_MAX_VERTEX_BINDINGS);
+   STATIC_ASSERT(ARRAY_SIZE(em->vb) <= 32);   /* vb_mask */
+   bool known = (em->valid & G4VK_EMIT_VB) &&
+                (used_bindings & ~em->vb_mask) == 0;
+
+   u_foreach_bit(b, used_bindings) {
+      const struct draw_vb *vb = &ds->vb[b];
+      if (vb->stride > 2047) {
+         /* BufferPitch is U11 (PRM V2 VERTEX_BUFFER_STATE). */
+         refuse(cmd, "a vertex binding stride above 2047 bytes");
+         return false;
+      }
+      /* MaxIndex: 0 disables bounds checking; otherwise the last valid
+       * index (inclusive), an index whose every attribute of this
+       * binding lies inside the buffer (robustBufferAccess).  The
+       * smallest checkable buffer has two entries (PRM V2), so
+       * one-entry buffers are unchecked.
+       */
+      uint32_t attr_end = 0;
+      u_foreach_bit(a, ds->attribs_valid) {
+         if (ds->ve[a].binding == b) {
+            attr_end = MAX2(attr_end, ds->ve[a].offset +
+                            isl_format_get_layout(ds->ve[a].format)->bpb / 8);
+         }
+      }
+      uint32_t max_index = 0;
+      if (vb->stride > 0 && vb->size >= MAX2(attr_end, vb->stride)) {
+         const uint64_t n =
+            (vb->size - MAX2(attr_end, vb->stride)) / vb->stride + 1;
+         if (n >= 2)
+            max_index = MIN2(n - 1, UINT32_MAX);
+      }
+      keys[b] = (struct g4vk_vb_key) {
+         .bo = vb->bo,
+         .offset = vb->offset,
+         .pitch = vb->stride,
+         .max_index = max_index,
+         .inst = vb->per_instance,
+      };
+      known &= vb_key_equal(&keys[b], &em->vb[b]);
+   }
+
+   if (unlikely(cmd->state.dirty_check)) {
+      if (used_bindings != 0 && !known)
+         genX(dirty_check_failed)("3DSTATE_VERTEX_BUFFERS");
+      return true;
+   }
+   const bool params = u->params_vb != UINT32_MAX;
+   if (used_bindings != 0 && known) {
+      g4vk_stat_cmd(cmd, skip_vb, 1);
+      return !params || emit_params_vb(cmd, u->params_vb, u->params);
+   }
+
+   const uint32_t vb_count = util_bitcount(used_bindings) + params;
+   if (vb_count == 0)
+      return true;
+
+   uint32_t *vbs = g4vk_cmd_buffer_emit_dwords(
+      cmd, 1 + GENX(VERTEX_BUFFER_STATE_length) * vb_count);
+   if (vbs == NULL)
+      return false;
+   struct GENX(3DSTATE_VERTEX_BUFFERS) h = {
+      GENX(3DSTATE_VERTEX_BUFFERS_header),
+   };
+   h.DWordLength = 1 + GENX(VERTEX_BUFFER_STATE_length) * vb_count - 2;
+   GENX(3DSTATE_VERTEX_BUFFERS_pack)(cmd, vbs, &h);
+   vbs++;
+
+   if (!(em->valid & G4VK_EMIT_VB))
+      em->vb_mask = 0;
+   u_foreach_bit(b, used_bindings) {
+      const struct g4vk_vb_key *k = &keys[b];
+      struct GENX(VERTEX_BUFFER_STATE) s = {
+         .VertexBufferIndex = b,
+         .BufferAccessType = k->inst ? INSTANCEDATA : VERTEXDATA,
+         .BufferPitch = k->pitch,
+         .BufferStartingAddress = g4vk_ro(k->bo, k->offset),
+         .MaxIndex = k->max_index,
+         .InstanceDataStepRate = k->inst ? 1 : 0,
+      };
+      GENX(VERTEX_BUFFER_STATE_pack)(cmd, vbs, &s);
+      vbs += GENX(VERTEX_BUFFER_STATE_length);
+      em->vb[b] = *k;
+   }
+   em->vb_mask |= used_bindings;
+   em->valid |= G4VK_EMIT_VB;
+   if (params) {
+      struct GENX(VERTEX_BUFFER_STATE) s = {
+         .VertexBufferIndex = u->params_vb,
+         .BufferAccessType = VERTEXDATA,
+         .BufferPitch = 0,
+         .BufferStartingAddress = g4vk_state_addr(cmd, u->params),
+         .MaxIndex = 0,
+      };
+      GENX(VERTEX_BUFFER_STATE_pack)(cmd, vbs, &s);
+   }
+   g4vk_stat_cmd(cmd, emit_vb, 1);
+   return true;
+}
+
+/* 3DSTATE_INDEX_BUFFER on its own compare: BO, offset, size (the ending
+ * address), index type and the cut-index enable.  Non-indexed draws leave
+ * it alone.
+ */
+static bool
+emit_index_buffer(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                  const struct g4vk_draw *draw)
+{
+   if (!draw->indexed)
+      return true;
+
+   const struct g4vk_ib_binding *ib = &cmd->state.ib;
+   if (ib->bo == NULL || ib->size == 0) {
+      refuse(cmd, "an indexed draw without an index buffer");
+      return false;
+   }
+   struct g4vk_gfx_emitted *em = &cmd->state.emitted;
+   if ((em->valid & G4VK_EMIT_IB) && em->ib.bo == ib->bo &&
+       em->ib.offset == ib->offset && em->ib.size == ib->size &&
+       em->ib.type == ib->type && em->ib_restart == ds->primitive_restart) {
+      g4vk_stat_cmd(cmd, skip_ib, 1);
+      return true;
+   }
+   if (unlikely(cmd->state.dirty_check))
+      genX(dirty_check_failed)("3DSTATE_INDEX_BUFFER");
+   g4vk_emit(cmd, GENX(3DSTATE_INDEX_BUFFER), ibs) {
+      ibs.CutIndexEnable = ds->primitive_restart;
+      ibs.IndexFormat = ib->type == VK_INDEX_TYPE_UINT8_KHR ? INDEX_BYTE :
+                        ib->type == VK_INDEX_TYPE_UINT16 ? INDEX_WORD :
+                                                           INDEX_DWORD;
+      ibs.BufferStartingAddress = g4vk_ro(ib->bo, ib->offset);
+      ibs.BufferEndingAddress = g4vk_ro(ib->bo, ib->offset + ib->size - 1);
+   }
+   em->ib = *ib;
+   em->ib_restart = ds->primitive_restart;
+   em->valid |= G4VK_EMIT_IB;
+   g4vk_stat_cmd(cmd, emit_ib, 1);
+   return true;
+}
+
+static void
+emit_primitive(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+               const struct g4vk_draw *draw)
+{
+   g4vk_emit(cmd, GENX(3DPRIMITIVE), prim) {
+      prim.VertexAccessType = draw->indexed ? RANDOM : SEQUENTIAL;
+      prim.PrimitiveTopologyType = ds->topology;
+      prim.VertexCountPerInstance = draw->vertex_count;
+      prim.StartVertexLocation = draw->first;
+      prim.InstanceCount = draw->instance_count;
+      prim.StartInstanceLocation = draw->first_instance;
+      prim.BaseVertexLocation = draw->indexed ? draw->vertex_offset : 0;
+   }
+}
+
+/* Indirect: one placeholder 3DPRIMITIVE (MI_NOOPs until the host
+ * operation writes it) per command, each with its own draw parameters
+ * (draw id i) on VB 16; those of command 0 are bound by
+ * emit_vertex_buffers.
+ */
+static void
+emit_indirect_primitives(struct g4vk_cmd_buffer *cmd,
+                         const struct draw_state *ds,
+                         const struct g4vk_draw *draw,
+                         const struct draw_indirect *ind,
+                         const struct draw_units *u)
+{
+   for (uint32_t i = 0; i < ind->count; i++) {
+      struct g4vk_batch_bo *params_state = NULL;
+      uint32_t off = u->params;
+      if (u->params_vb != UINT32_MAX) {
+         if (i > 0) {
+            int32_t *params = g4vk_cmd_buffer_state_alloc(cmd, 16, 16, &off);
+            if (params == NULL)
+               return;
+            params[2] = i;
+            params[3] = draw->indexed ? -1 : 0;
+            /* VB 16 is not in the draw state cache: nothing to update. */
+            if (!emit_params_vb(cmd, u->params_vb, off))
+               return;
+         }
+         params_state = cmd->state_bo;
+      }
+
+      uint32_t *prim = g4vk_cmd_buffer_emit_dwords(cmd,
+                                                   GENX(3DPRIMITIVE_length));
+      if (prim == NULL)
+         return;
+      memset(prim, 0, GENX(3DPRIMITIVE_length) * 4);   /* MI_NOOP */
+
+      const struct g4vk_host_op op = {
+         .kind = G4VK_HOST_OP_INDIRECT_DRAW,
+         .draw = {
+            .batch = cmd->current,
+            .prim_offset = (char *)prim - (char *)cmd->current->bo->map,
+            .params_state = params_state,
+            .params_offset = off,
+            .bo = ind->bo,
+            .offset = ind->offset + (uint64_t)i * ind->stride,
+            .count_bo = ind->count_bo,
+            .count_offset = ind->count_offset,
+            .index = i,
+            .topology = ds->topology,
+            .indexed = draw->indexed,
+         },
+      };
+      if (!g4vk_cmd_buffer_add_host_op(cmd, &op))
+         return;
+   }
+}
+
+/* G4VK_DEBUG=capture: hands the draw to g4vk_capture.c.  Out of line, so
+ * that the draw path pays one predictable branch when the bit is unset.
+ */
+static void ATTRIBUTE_NOINLINE
+capture_draw(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+             const struct g4vk_draw *draw, const struct draw_indirect *ind,
+             const struct draw_programs *p, const struct urb_layout *urb,
+             const struct curbe_layout *curbe, const struct draw_bindings *b,
+             const struct draw_derived *d, const struct draw_units *u)
+{
+   const struct draw_capture dc = {
+      .ds = ds,
+      .draw = draw,
+      .p = p,
+      .urb = urb,
+      .curbe = curbe,
+      .b = b,
+      .ind_bo = ind != NULL ? ind->bo : NULL,
+      .ind_offset = ind != NULL ? ind->offset : 0,
+      .ind_count = ind != NULL ? ind->count : 0,
+      .ind_stride = ind != NULL ? ind->stride : 0,
+      .count_bo = ind != NULL ? ind->count_bo : NULL,
+      .count_offset = ind != NULL ? ind->count_offset : 0,
+      .params_vb = u->params_vb,
+      .sf_cull_mode = translate_cull_mode(ds->cull_mode),
+      .thread_dispatch = d->writes_color || d->writes_depth ||
+                         p->fs_pd->uses_kill,
+      .writes_depth = d->writes_depth,
+      .depth_bias = d->depth_bias,
+      .curbe_offset = u->curbe,
+      .ubo_pushed = (p->vs->ubo_push_count | p->fs->ubo_push_count) != 0,
+   };
+   genX(capture_draw)(cmd, &dc);
+}
+
+/* One draw: the groups in @g (G_*), re-derived into @c, then the commands.
+ * A group not in @g is in force as @c holds it (the dirty tracking's
+ * guarantee); a group that comes out different adds the groups that read
+ * it.  Every stage that fails has recorded the error on @cmd.
+ */
+void
+genX(emit_draw_body)(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                     struct draw_ctx *c, uint32_t g,
+                     const struct g4vk_draw *draw,
+                     const struct draw_indirect *ind)
+{
+   /* G4VK_DEBUG=nostatecache: nothing is reused from earlier draws (nor
+    * in genX_draw_programs.c and genX_draw_bindings.c).
+    */
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NOSTATECACHE))
+      g4vk_cmd_buffer_invalidate_gfx(cmd);
+
+   struct draw_state scaled;
+   ds = scale_draw_state(&cmd->state.rendering, ds, &scaled);
+
+   if (g & G_PROG) {
+      struct draw_programs p;
+      g4vk_stat_cmd(cmd, get_programs, 1);
+      if (!genX(draw_get_programs)(cmd, ds, &p))
+         return;
+      if (!programs_equal(&p, &c->p)) {
+         g |= G_PROG_READERS;
+         c->p = p;
+      }
+      /* The layout of the last draw of this context is the hysteresis's
+       * @prev (an internal draw's context starts zeroed: none).
+       */
+      const struct urb_layout prev = c->urb;
+      if (!genX(compute_layouts)(cmd, &c->p, &prev, &c->urb, &c->curbe))
+         return;
+      /* Application draws: whether a later alias generation has to make
+       * the next draw choose again ("UBO range push").
+       */
+      if (ds->desc == &cmd->state.desc) {
+         cmd->state.ubo_push_in_force =
+            (c->p.vs->ubo_push_count | c->p.fs->ubo_push_count) != 0;
+      }
+   }
+   if (!reserve_draw_state(cmd, ds, &c->p, &c->curbe, ind))
+      return;
+   emit_draw_prologue(cmd);
+   /* Forgotten state (here, or since the last draw): every emitted group
+    * again, by compare.
+    */
+   if (cmd->state.dirty & G4VK_DIRTY_BATCH) {
+      g |= G_EMITTED;
+      cmd->state.dirty &= ~G4VK_DIRTY_BATCH;
+   }
+
+   struct draw_units *u = &c->u;
+   u->units_changed = false;
+   u->curbe_changed = false;
+   if (g & G_VP) {
+      const uint32_t sf_vp = u->sf_vp, clip_vp = u->clip_vp, cc_vp = u->cc_vp;
+      emit_viewports(cmd, ds, u);
+      /* The unit states point at them. */
+      if (u->sf_vp != sf_vp || u->clip_vp != clip_vp || u->cc_vp != cc_vp)
+         g |= G_UNITS;
+   }
+
+   if (g & G_BIND) {
+      /* Entry counts and sampler offsets are unit-state fields (VS_STATE,
+       * WM_STATE); the binding-table offsets are not: only
+       * BINDING_TABLE_POINTERS reads them, and the pointer group runs with
+       * G_BIND.  The buffer sizes are CURBE parameters (not compared when
+       * G_CURBE runs anyway).
+       */
+      const uint32_t vs_n = ds->vs->bind.surface_count;
+      const uint32_t fs_n = ds->fs->bind.surface_count;
+      const bool sizes = !(g & G_CURBE);
+      uint32_t vs_sizes[G4VK_MAX_STAGE_SURFACES];
+      uint32_t fs_sizes[G4VK_MAX_STAGE_SURFACES];
+      const uint32_t old[4] = { c->b.vs_bt_count, c->b.fs_bt_count,
+                                c->b.vs_samp, c->b.fs_samp };
+      if (sizes) {
+         memcpy(vs_sizes, c->b.vs_sizes, vs_n * 4);
+         memcpy(fs_sizes, c->b.fs_sizes, fs_n * 4);
+      }
+      if (!genX(draw_emit_bindings)(cmd, ds, &c->p, &c->b))
+         return;
+      if (c->b.vs_bt_count != old[0] || c->b.fs_bt_count != old[1] ||
+          c->b.vs_samp != old[2] || c->b.fs_samp != old[3])
+         g |= G_UNITS;
+      if (sizes && (memcmp(c->b.vs_sizes, vs_sizes, vs_n * 4) != 0 ||
+                    memcmp(c->b.fs_sizes, fs_sizes, fs_n * 4) != 0))
+         g |= G_CURBE;
+   }
+
+   if (g & (G_UNITS | G_CLAMP))
+      compute_derived(ds, &c->p, &c->d);
+   /* The pushed ranges' sources follow the programs and the bindings. */
+   if (g & (G_PROG | G_BIND))
+      c->push.valid = false;
+   if (((g & G_UNITS) &&
+        !emit_units(cmd, ds, &c->p, &c->urb, &c->curbe, &c->b, &c->d, u)) ||
+       ((g & G_CURBE) &&
+        !emit_curbe(cmd, ds, &c->p, &c->curbe, &c->b, u, &c->push)) ||
+       !alloc_draw_params(cmd, draw, &c->p, u))
+      return;
+
+   /* ---- Commands ---- */
+
+   if (g & (G_PROG | G_BIND | G_UNITS | G_CURBE))
+      emit_pointers(cmd, ds, &c->urb, &c->curbe, &c->b, u);
+   if (g & G_CCOLOR)
+      emit_constant_color(cmd, ds);
+   if (g & G_CLAMP)
+      emit_depth_offset_clamp(cmd, ds, &c->d);
+
+   if (g & G_VE) {
+      uint32_t used_bindings;
+      if (!emit_vertex_elements(cmd, ds, &c->p, u, &used_bindings))
+         return;
+      if (used_bindings != c->used_bindings) {
+         c->used_bindings = used_bindings;
+         g |= G_VB;
+      }
+   }
+   if (g & G_VB) {
+      if (!emit_vertex_buffers(cmd, ds, c->used_bindings, u))
+         return;
+   } else if (u->params_vb != UINT32_MAX &&
+              !emit_params_vb(cmd, u->params_vb, u->params)) {
+      return;
+   }
+   if (draw->indexed) {
+      if ((g & G_IB) || !c->ib_ok) {
+         if (!emit_index_buffer(cmd, ds, draw))
+            return;
+         c->ib_ok = true;
+      }
+   } else if (g & G_IB) {
+      c->ib_ok = false;
+   }
+   c->ran = g;
+
+   if (ind == NULL)
+      emit_primitive(cmd, ds, draw);
+   else
+      emit_indirect_primitives(cmd, ds, draw, ind, u);
+
+   if (unlikely(g4vk_debug & G4VK_DEBUG_CAPTURE))
+      capture_draw(cmd, ds, draw, ind, &c->p, &c->urb, &c->curbe, &c->b,
+                   &c->d, u);
+}
+
+/* Clears, resolves, blits, depth/stencil copies: every group, with a
+ * context of their own.  They leave other contents in the emitted copies
+ * of the draw state cache, so the next application draw compares every
+ * emitted group again.
+ */
+void
+genX(emit_internal_draw)(struct g4vk_cmd_buffer *cmd,
+                         const struct draw_state *ds,
+                         const struct g4vk_draw *draw)
+{
+   struct draw_ctx c;
+   memset(&c, 0, sizeof(c));
+   emit_draw(cmd, ds, &c, G_ALL, draw, NULL);
+   cmd->state.dirty |= G4VK_DIRTY_BATCH;
+}
+
+/* check_draw's compare with what the batch holds: the derived state, then
+ * every emitted group of @ds in compare-only mode (cmd->state.dirty_check);
+ * @c is the context of the draw just recorded.
+ */
+void ATTRIBUTE_NOINLINE
+genX(draw_check_emitted)(struct g4vk_cmd_buffer *cmd,
+                         const struct draw_state *ds,
+                         const struct draw_programs *p,
+                         const struct urb_layout *urb,
+                         const struct curbe_layout *curbe,
+                         const struct draw_ctx *c,
+                         const struct g4vk_draw *draw)
+{
+   struct draw_derived d;
+   compute_derived(ds, p, &d);
+   if (memcmp(&d, &c->d, sizeof(d)) != 0)
+      genX(dirty_check_failed)("derived unit state (blend, depth writes)");
+
+   struct draw_units u = c->u;
+   u.units_changed = false;
+   u.curbe_changed = false;
+   cmd->state.dirty_check = true;
+   emit_viewports(cmd, ds, &u);
+   if (u.sf_vp != c->u.sf_vp || u.clip_vp != c->u.clip_vp ||
+       u.cc_vp != c->u.cc_vp)
+      genX(dirty_check_failed)("viewport offsets");
+   emit_units(cmd, ds, p, urb, curbe, &c->b, &d, &u);
+   emit_curbe(cmd, ds, p, curbe, &c->b, &u, NULL);
+   emit_pointers(cmd, ds, urb, curbe, &c->b, &u);
+   emit_constant_color(cmd, ds);
+   emit_depth_offset_clamp(cmd, ds, &d);
+   uint32_t used_bindings;
+   emit_vertex_elements(cmd, ds, p, &u, &used_bindings);
+   if (used_bindings != c->used_bindings)
+      genX(dirty_check_failed)("vertex elements: bindings read");
+   emit_vertex_buffers(cmd, ds, used_bindings, &u);
+   if (draw->indexed)
+      emit_index_buffer(cmd, ds, draw);
+   cmd->state.dirty_check = false;
+}
+
+void
+genX(host_op_indirect_draw)(const struct g4vk_host_op *op)
+{
+   assert(op->kind == G4VK_HOST_OP_INDIRECT_DRAW);
+
+   /* VkDrawIndirectCommand {vertexCount, instanceCount, firstVertex,
+    * firstInstance}; VkDrawIndexedIndirectCommand {indexCount,
+    * instanceCount, firstIndex, vertexOffset, firstInstance}.  Read through
+    * the write-combined (uncached) map.
+    */
+   uint32_t *dw = (uint32_t *)((char *)op->draw.batch->bo->map +
+                               op->draw.prim_offset);
+   if (op->draw.count_bo != NULL) {
+      uint32_t draw_count;
+      memcpy(&draw_count,
+             (const char *)op->draw.count_bo->map + op->draw.count_offset,
+             sizeof(draw_count));
+      if (op->draw.index >= draw_count) {
+         memset(dw, 0, GENX(3DPRIMITIVE_length) * 4);
+         return;
+      }
+   }
+
+   uint32_t v[5] = { 0 };
+   memcpy(v, (const char *)op->draw.bo->map + op->draw.offset,
+          (op->draw.indexed ? 5 : 4) * sizeof(uint32_t));
+   const uint32_t count = v[0], instances = v[1], first = v[2];
+   const int32_t vertex_offset = op->draw.indexed ? (int32_t)v[3] : 0;
+   const uint32_t first_instance = op->draw.indexed ? v[4] : v[3];
+
+   if (count == 0 || instances == 0) {
+      /* Nothing to draw (genX(cmd_buffer_draw) skips these too). */
+      memset(dw, 0, GENX(3DPRIMITIVE_length) * 4);
+      return;
+   }
+
+   if (op->draw.params_state != NULL) {
+      int32_t *params = (int32_t *)((char *)op->draw.params_state->bo->map +
+                                    op->draw.params_offset);
+      params[0] = op->draw.indexed ? vertex_offset : (int32_t)first;
+      params[1] = first_instance;
+   }
+
+   struct GENX(3DPRIMITIVE) prim = {
+      GENX(3DPRIMITIVE_header),
+      .VertexAccessType = op->draw.indexed ? RANDOM : SEQUENTIAL,
+      .PrimitiveTopologyType = op->draw.topology,
+      .VertexCountPerInstance = count,
+      .StartVertexLocation = first,
+      .InstanceCount = instances,
+      .StartInstanceLocation = first_instance,
+      .BaseVertexLocation = vertex_offset,
+   };
+   GENX(3DPRIMITIVE_pack)(NULL, dw, &prim);
+}
