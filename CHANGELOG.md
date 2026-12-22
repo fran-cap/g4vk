@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.2 (2026-12-22)
+
+Bug fix release: 1.0.1 plus one fix.
+
+- **Draws with a destroyed shader's data.** A command buffer recorded again
+  after a shader was destroyed could draw with that shader's freed data if a
+  new shader got the same address: a refused draw, possibly wrong rendering.
+  Found in the development tree; not seen failing with 1.0.1, which has the
+  same code.
+
 ## 1.0.1 (2026-11-29)
 
 Performance release: g4vk is ahead of crocus on the X200s in every
