@@ -58,7 +58,7 @@ g4vk_tex_key_slot(const struct g4vk_tex_key *gk, uint32_t index)
    return s == 0xff || s - 1u >= G4VK_TEX_KEY_LOD_SLOTS ? -1 : (int)s - 1;
 }
 
-/* Integer border colours in the shader (genX_draw.c texture_key,
+/* Integer border colours in the shader (g4vk_prog_key.c texture_key,
  * g4vk_shader.c apply_int_border), carried in struct g4vk_tex_key (until
  * M5b part 2 in elk's gfx6_gather_wa[], a one-byte PACKED enum that
  * dropped the texture bits, so the substitution never ran).  Per sampler

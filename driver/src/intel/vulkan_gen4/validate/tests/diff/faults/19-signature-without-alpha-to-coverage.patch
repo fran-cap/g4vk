@@ -1,14 +1,20 @@
-Fault 19: the program signature omits alpha to coverage.  Not for commit;
-see README.
+Fault 19: the program cache compares signatures without
+alpha_to_coverage, so that a draw that differs from an earlier
+one only there reuses its programs.  Not for commit; see README.
 
 --- a/src/intel/vulkan_gen4/genX_draw_programs.c
 +++ b/src/intel/vulkan_gen4/genX_draw_programs.c
-@@ -378,7 +378,7 @@
+@@ -392,7 +392,12 @@
+ static inline bool
+ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+ {
+-   return memcmp(a, b, sizeof(*a)) == 0;
++   /* FAULT 19 (g4val P5): alpha_to_coverage not compared. */
++   struct g4vk_prog_sig x, y;
++   memcpy(&x, a, sizeof(x));
++   memcpy(&y, b, sizeof(y));
++   x.alpha_to_coverage = y.alpha_to_coverage = 0;
++   return memcmp(&x, &y, sizeof(x)) == 0;
+ }
  
-    sig->samples = ds->samples;
-    sig->sample_mask = ds->sample_mask;
--   sig->alpha_to_coverage = ds->alpha_to_coverage;
-+   (void)0; /* FAULT 19 (g4val P5): alpha to coverage left out of the signature. */
-    sig->statistics = ds->statistics;
- 
-    /* The CLIP kernel's depth offset of unfilled triangles. */
+ /* The signature cache as before package D: one entry for application

@@ -4,7 +4,7 @@
  *
  * Texture operations Gen4 has no message for, lowered per variant with the
  * sampler state of the draw (G4VK_TS_* / G4VK_TX_* in the key, filled by
- * genX_draw_programs.c texture_key() for shaders with G4VK_SHADER_TEX_EMU):
+ * g4vk_prog_key.c texture_key() for shaders with G4VK_SHADER_TEX_EMU):
  *
  * - Cube maps.  Every cube-compatible image has the 2D-array layout
  *   (g4vk_image.c), so every cube lookup is lowered here: the face is

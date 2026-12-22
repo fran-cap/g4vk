@@ -8,8 +8,8 @@
  *  - genX_draw.c: the draw itself (unit states, viewports, CURBE, URB,
  *    vertex input, 3DPRIMITIVE), application draws, clears and the
  *    internal copy, resolve and blit draws;
- *  - genX_draw_programs.c: the VS/FS variant keys and the CLIP/SF kernels
- *    of a draw, genX(draw_get_programs);
+ *  - genX_draw_programs.c: the VS/FS variants and the CLIP/SF kernels of a
+ *    draw, genX(draw_get_programs); their keys: g4vk_prog_key.c;
  *  - genX_draw_bindings.c: binding tables, SURFACE_STATE and
  *    SAMPLER_STATE of a draw, genX(draw_emit_bindings).
  *

@@ -1,14 +1,20 @@
-Fault 21: the program signature omits the render-target validity mask. (The loop body is left empty.)  Not for commit;
-see README.
+Fault 21: the program cache compares signatures without
+rt_valid, so that a draw that differs from an earlier
+one only there reuses its programs.  Not for commit; see README.
 
 --- a/src/intel/vulkan_gen4/genX_draw_programs.c
 +++ b/src/intel/vulkan_gen4/genX_draw_programs.c
-@@ -373,7 +373,7 @@
-    for (uint32_t i = 0; i < MIN2(ds->rt_count, ds->fs->bind.surface_start);
-         i++) {
-       if (ds->rt_src[i] >= 0 && r->color[ds->rt_src[i]].image != NULL)
--         sig->rt_valid |= 1u << i;
-+         (void)0; /* FAULT 21 (g4val P5): the render-target validity mask left out of the signature. */
-    }
+@@ -392,7 +392,12 @@
+ static inline bool
+ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+ {
+-   return memcmp(a, b, sizeof(*a)) == 0;
++   /* FAULT 21 (g4val P5): rt_valid not compared. */
++   struct g4vk_prog_sig x, y;
++   memcpy(&x, a, sizeof(x));
++   memcpy(&y, b, sizeof(y));
++   x.rt_valid = y.rt_valid = 0;
++   return memcmp(&x, &y, sizeof(x)) == 0;
+ }
  
-    sig->samples = ds->samples;
+ /* The signature cache as before package D: one entry for application

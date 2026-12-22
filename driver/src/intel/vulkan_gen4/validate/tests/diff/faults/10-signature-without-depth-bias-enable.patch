@@ -1,14 +1,20 @@
-Fault 10: the program signature omits the depth bias enable.  Not for commit;
-see README.
+Fault 10: the program cache compares signatures without
+depth_bias, so that a draw that differs from an earlier
+one only there reuses its programs.  Not for commit; see README.
 
 --- a/src/intel/vulkan_gen4/genX_draw_programs.c
 +++ b/src/intel/vulkan_gen4/genX_draw_programs.c
-@@ -357,7 +357,7 @@
-    sig->cull_mode = ds->cull_mode;
-    sig->front_ccw = ds->front_ccw;
-    sig->flip_y = ds->viewport.height < 0.0f;
--   sig->depth_bias = ds->depth_bias;
-+   (void)0; /* FAULT 10 (g4val P5): the depth bias enable left out of the signature. */
+@@ -392,7 +392,12 @@
+ static inline bool
+ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+ {
+-   return memcmp(a, b, sizeof(*a)) == 0;
++   /* FAULT 10 (g4val P5): depth_bias not compared. */
++   struct g4vk_prog_sig x, y;
++   memcpy(&x, a, sizeof(x));
++   memcpy(&y, b, sizeof(y));
++   x.depth_bias = y.depth_bias = 0;
++   return memcmp(&x, &y, sizeof(x)) == 0;
+ }
  
-    /* Depth/stencil as the hardware does it (iz_lookup). */
-    sig->depth_test = ds->depth_test;
+ /* The signature cache as before package D: one entry for application

@@ -1,14 +1,20 @@
-Fault 9: the program signature omits the depth write enable.  Not for commit;
-see README.
+Fault 9: the program cache compares signatures without
+depth_write, so that a draw that differs from an earlier
+one only there reuses its programs.  Not for commit; see README.
 
 --- a/src/intel/vulkan_gen4/genX_draw_programs.c
 +++ b/src/intel/vulkan_gen4/genX_draw_programs.c
-@@ -361,7 +361,7 @@
+@@ -392,7 +392,12 @@
+ static inline bool
+ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+ {
+-   return memcmp(a, b, sizeof(*a)) == 0;
++   /* FAULT 9 (g4val P5): depth_write not compared. */
++   struct g4vk_prog_sig x, y;
++   memcpy(&x, a, sizeof(x));
++   memcpy(&y, b, sizeof(y));
++   x.depth_write = y.depth_write = 0;
++   return memcmp(&x, &y, sizeof(x)) == 0;
+ }
  
-    /* Depth/stencil as the hardware does it (iz_lookup). */
-    sig->depth_test = ds->depth_test;
--   sig->depth_write = ds->depth_write;
-+   (void)0; /* FAULT 9 (g4val P5): the depth write enable left out of the signature. */
-    sig->stencil_test = ds->stencil_test;
-    sig->stencil_write = ds->front.write_mask || ds->back.write_mask;
-    sig->has_depth = r->has_depth;
+ /* The signature cache as before package D: one entry for application

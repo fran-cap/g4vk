@@ -1,15 +1,21 @@
-Fault 5: the program signature omits the fragment shader, so a draw
-after a pipeline switch that changes only the FS reuses the previous
-WM program.
+Fault 5: the program cache compares signatures without
+fs, fs_serial, so that a draw that differs from an earlier
+one only there reuses its programs.  Not for commit; see README.
 
 --- a/src/intel/vulkan_gen4/genX_draw_programs.c
 +++ b/src/intel/vulkan_gen4/genX_draw_programs.c
-@@ -344,7 +344,7 @@
+@@ -392,7 +392,13 @@
+ static inline bool
+ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+ {
+-   return memcmp(a, b, sizeof(*a)) == 0;
++   /* FAULT 5 (g4val P5): fs, fs_serial not compared. */
++   struct g4vk_prog_sig x, y;
++   memcpy(&x, a, sizeof(x));
++   memcpy(&y, b, sizeof(y));
++   x.fs = y.fs = 0;
++   x.fs_serial = y.fs_serial = 0;
++   return memcmp(&x, &y, sizeof(x)) == 0;
+ }
  
-    memset(sig, 0, sizeof(*sig));
-    sig->vs = ds->vs;
--   sig->fs = ds->fs;
-+   /* FAULT 5 (g4val P5): the fragment shader left out of the signature. */
- 
-    /* texture_key(): with an internal texture, only its swizzle. */
-    sig->internal_tex = ds->internal_tex_ss != 0;
+ /* The signature cache as before package D: one entry for application

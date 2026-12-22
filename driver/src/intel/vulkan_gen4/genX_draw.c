@@ -3537,11 +3537,11 @@ genX(cmd_buffer_ds_redirect_end)(struct g4vk_cmd_buffer *cmd)
  * G_BIND, G_UNITS, G_CURBE.
  *
  * Inputs of G_PROG without an entry of their own: the varying linking of
- * the VS and FS variants (genX_draw_programs.c get_programs: drop_outputs,
- * flat_inputs) is a function of state.vs and state.fs alone
- * (G4VK_DIRTY_SHADERS; the program signature holds both); the URB layout's
- * hysteresis reads the layout of the previous application draw, which only
- * G_PROG writes (compute_urb_layout; check_draw passes the layout in force).
+ * the VS and FS variants (g4vk_prog_key.c: drop_outputs, flat_inputs) is
+ * a function of state.vs and state.fs alone (G4VK_DIRTY_SHADERS; the
+ * program signature holds both); the URB layout's hysteresis reads the
+ * layout of the previous application draw, which only G_PROG writes
+ * (compute_urb_layout; check_draw passes the layout in force).
  *
  * Not inputs: pipeline barriers and MI_FLUSH (no group reads them, and
  * the cache keeps its state across them as before), BLT commands, queries'
@@ -4170,9 +4170,9 @@ draw_views(const struct g4vk_cmd_buffer *cmd)
  * switch_ns, so alternating patterns settle on one variant.
  *
  * The choice of a draw (cur_pull = small and mode pull) is read by
- * ubo_push_mask (genX_draw_programs.c), which the program signature's
- * descriptor words include; a change sets G4VK_DIRTY_UBO_CHOICE, so G_PROG
- * chooses the variants again, with G_CURBE ("Dirty tracking").  While a
+ * ubo_push_mask (genX_draw_programs.c), whose result the program signature
+ * includes; a change sets G4VK_DIRTY_UBO_CHOICE, so G_PROG chooses the
+ * variants again, with G_CURBE ("Dirty tracking").  While a
  * draw pulls by this choice its variant keys read no UBO descriptors, so a
  * descriptor bind then runs G_PROG only for texture key bits (as with
  * noubopush).  G4VK_DEBUG=noubopushadapt

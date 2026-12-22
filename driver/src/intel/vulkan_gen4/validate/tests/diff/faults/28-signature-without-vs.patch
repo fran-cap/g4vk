@@ -1,14 +1,21 @@
-Fault 28: the program signature omits the vertex shader.  Not for commit;
-see README.
+Fault 28: the program cache compares signatures without
+vs, vs_serial, so that a draw that differs from an earlier
+one only there reuses its programs.  Not for commit; see README.
 
 --- a/src/intel/vulkan_gen4/genX_draw_programs.c
 +++ b/src/intel/vulkan_gen4/genX_draw_programs.c
-@@ -343,7 +343,7 @@
-    const struct g4vk_rendering *r = &cmd->state.rendering;
+@@ -392,7 +392,13 @@
+ static inline bool
+ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+ {
+-   return memcmp(a, b, sizeof(*a)) == 0;
++   /* FAULT 28 (g4val P5): vs, vs_serial not compared. */
++   struct g4vk_prog_sig x, y;
++   memcpy(&x, a, sizeof(x));
++   memcpy(&y, b, sizeof(y));
++   x.vs = y.vs = 0;
++   x.vs_serial = y.vs_serial = 0;
++   return memcmp(&x, &y, sizeof(x)) == 0;
+ }
  
-    memset(sig, 0, sizeof(*sig));
--   sig->vs = ds->vs;
-+   (void)0; /* FAULT 28 (g4val P5): the vertex shader left out of the signature. */
-    sig->fs = ds->fs;
- 
-    /* texture_key(): with an internal texture, only its swizzle. */
+ /* The signature cache as before package D: one entry for application

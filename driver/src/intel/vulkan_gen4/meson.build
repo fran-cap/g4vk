@@ -96,6 +96,8 @@ g4vk_files = files(
   'g4vk_nir_msaa.c',
   'g4vk_nir_tex.c',
   'g4vk_objects.c',
+  'g4vk_prog_key.c',
+  'g4vk_prog_key.h',
   'g4vk_query.c',
   'g4vk_private.h',
   'g4vk_queue.c',

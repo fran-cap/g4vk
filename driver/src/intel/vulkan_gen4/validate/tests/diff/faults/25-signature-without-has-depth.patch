@@ -1,14 +1,20 @@
-Fault 25: the program signature omits whether the rendering has a depth aspect.  Not for commit;
-see README.
+Fault 25: the program cache compares signatures without
+has_depth, so that a draw that differs from an earlier
+one only there reuses its programs.  Not for commit; see README.
 
 --- a/src/intel/vulkan_gen4/genX_draw_programs.c
 +++ b/src/intel/vulkan_gen4/genX_draw_programs.c
-@@ -364,7 +364,7 @@
-    sig->depth_write = ds->depth_write;
-    sig->stencil_test = ds->stencil_test;
-    sig->stencil_write = ds->front.write_mask || ds->back.write_mask;
--   sig->has_depth = r->has_depth;
-+   (void)0; /* FAULT 25 (g4val P5): whether the rendering has a depth aspect left out of the signature. */
-    sig->has_stencil = r->has_stencil;
+@@ -392,7 +392,12 @@
+ static inline bool
+ sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+ {
+-   return memcmp(a, b, sizeof(*a)) == 0;
++   /* FAULT 25 (g4val P5): has_depth not compared. */
++   struct g4vk_prog_sig x, y;
++   memcpy(&x, a, sizeof(x));
++   memcpy(&y, b, sizeof(y));
++   x.has_depth = y.has_depth = 0;
++   return memcmp(&x, &y, sizeof(x)) == 0;
+ }
  
-    /* The render targets of color_outputs_valid, before the mask with the
+ /* The signature cache as before package D: one entry for application

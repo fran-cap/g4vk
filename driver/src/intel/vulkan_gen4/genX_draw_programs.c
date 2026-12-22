@@ -3,112 +3,18 @@
  * SPDX-License-Identifier: MIT
  * Derived in part from Mesa: crocus crocus_program.c.
  *
- * The programs of a draw: the state-dependent parts of the VS and FS
- * variant keys (texture swizzles and emulation bits, depth/stencil, render
- * targets, multisampling) and the CLIP and SF kernel keys, looked up or
- * compiled through g4vk_shader.c, unless the draw's signature equals that
- * of a recent draw (struct g4vk_prog_sig, struct g4vk_prog_cache).
+ * The programs of a draw: gathers everything the VS and FS variant keys and
+ * the CLIP and SF kernel keys depend on (struct g4vk_prog_inputs), and looks
+ * the programs up by it (struct g4vk_prog_cache) or builds the keys from it
+ * (g4vk_prog_key.c) and finds or compiles them through g4vk_shader.c.
  */
 
 #include "genX_draw.h"
 
-/* The key bits of a view and a sampler: computed when the object was
- * created, or here again with G4VK_DEBUG=nobindcache (the same functions,
- * so the switch compares the stored bits with fresh ones).
- */
-static inline const struct g4vk_view_key *
-view_key(const struct g4vk_image_view *view, struct g4vk_view_key *tmp)
-{
-   if (likely(!(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)))
-      return &view->key;
-   g4vk_image_view_compute_key(view, tmp);
-   return tmp;
-}
-
-static inline const struct g4vk_sampler_key *
-sampler_key(const struct g4vk_sampler *s, struct g4vk_sampler_key *tmp)
-{
-   if (likely(!(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)))
-      return &s->key;
-   g4vk_sampler_compute_key(s, tmp);
-   return tmp;
-}
-
-/* Fills the swizzles of @key_tex and the driver texture key @gk for the
- * textures and samplers @shader uses (the bits: g4vk_image_view_compute_key,
- * g4vk_sampler_compute_key).
- */
-static bool
-texture_key(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-            const struct g4vk_shader *shader,
-            struct elk_sampler_prog_key_data *key_tex,
-            struct g4vk_tex_key *gk)
-{
-   const struct g4vk_bind_map *map = &shader->bind;
-   /* Sampler state for the emulated texture operations (g4vk_nir_tex.c). */
-   const bool emu = map->flags & G4VK_SHADER_TEX_EMU;
-   if (ds->internal_tex_ss != 0) {
-      if (ds->internal_swizzle != 0 && map->surface_count > 0) {
-         for (uint32_t i = 0; i < map->surface_count; i++)
-            key_tex->swizzles[map->surface_start + i] = ds->internal_swizzle;
-      }
-      return true;
-   }
-   for (uint32_t i = 0; i < map->surface_count; i++) {
-      const struct g4vk_bind_entry *e = &map->surfaces[i];
-      if (e->kind != G4VK_BIND_TEXTURE &&
-          e->kind != G4VK_BIND_INPUT_ATTACHMENT)
-         continue;
-      const struct g4vk_descriptor *d =
-         lookup_descriptor(cmd, ds->desc, e, NULL);
-      if (d == NULL)
-         return false;
-      const struct g4vk_image_view *view = d->image.image_view;
-      const uint32_t index = map->surface_start + i;
-      if (view == NULL || index >= ELK_MAX_SAMPLERS)
-         continue;
-      struct g4vk_view_key tmp;
-      const struct g4vk_view_key *vkey = view_key(view, &tmp);
-      /* (An unsupported format is refused by the surface packing.) */
-      if (!vkey->valid)
-         continue;
-      key_tex->swizzles[index] = vkey->swizzle;
-      gk->tex[index] |= emu ? vkey->tex_emu : vkey->tex;
-   }
-   /* Per sampler, by key slot (the entries of one sampler for several
-    * dimensionality classes share it): unnormalized coordinates (see
-    * g4vk_shader.c), the emulation state and integer border colours.
-    */
-   uint32_t done = 0;
-   for (uint32_t i = 0; i < map->sampler_count; i++) {
-      const int slot = g4vk_sampler_key_slot(map, i);
-      if (map->samplers[i].set == G4VK_BIND_SET_INTERNAL || slot < 0 ||
-          (done & (1u << slot)))
-         continue;
-      done |= 1u << slot;
-      const struct g4vk_descriptor *d =
-         lookup_descriptor(cmd, ds->desc, &map->samplers[i], NULL);
-      if (d == NULL)
-         return false;
-      const struct g4vk_sampler *s = d->image.sampler;
-      if (s == NULL)
-         continue;
-      struct g4vk_sampler_key tmp;
-      const struct g4vk_sampler_key *sk = sampler_key(s, &tmp);
-      if (sk->unnormalized)
-         key_tex->gather_channel_quirk_mask |= 1u << slot;
-      if (emu) {
-         gk->samp[slot] |= sk->ts;
-         memcpy(gk->lod[slot], sk->lod, sizeof(gk->lod[slot]));
-      }
-      /* Integer border colours, substituted in the shader. */
-      gk->samp[slot] |= sk->ib;
-   }
-   return true;
-}
+#include "g4vk_prog_key.h"
 
 /* The descriptor a bind-map entry refers to, or NULL, without refusing
- * (lookup_descriptor() refuses; get_programs() then does).
+ * (lookup_descriptor() refuses).
  */
 static inline const struct g4vk_descriptor *
 peek_descriptor(const struct g4vk_descriptor_state *desc,
@@ -195,306 +101,98 @@ genX(draw_ubo_push_sources)(const struct g4vk_cmd_buffer *cmd)
    return sig;
 }
 
-static bool
-get_programs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-             struct draw_programs *p)
+/* ------------------------------------------------------------------------
+ * Gathering the inputs (struct g4vk_prog_inputs)
+ * ------------------------------------------------------------------------ */
+
+/* The key bits of a view: computed when it was created, or here again with
+ * G4VK_DEBUG=nobindcache (the same function, so the switch compares the
+ * stored bits with fresh ones).
+ */
+static inline const struct g4vk_view_key *
+view_key(const struct g4vk_image_view *view, struct g4vk_view_key *tmp)
 {
-   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   const struct g4vk_rendering *r = &cmd->state.rendering;
+   if (likely(!(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)))
+      return &view->key;
+   g4vk_image_view_compute_key(view, tmp);
+   return tmp;
+}
 
-   /* VS key: only the texture swizzles depend on state (no user clip
-    * planes, no point-size clamp, no attribute workaround formats).
-    */
-   struct g4vk_vs_key vs_key;
-   memset(&vs_key, 0, sizeof(vs_key));
-   if (!texture_key(cmd, ds, ds->vs, &vs_key.elk.base.tex, &vs_key.tex))
-      return false;
-   /* Polygon mode LINE/POINT: the CLIP kernel draws the polygon edges or
-    * vertices and needs an edge flag in the VUE (elk_clip_unfilled.c
-    * asserts VARYING_SLOT_EDGE); the VS variant writes 1.0, every edge
-    * drawn (crocus_lower_default_edgeflags, g4vk_shader.c).
-    */
-   const bool unfilled = ds->reduced == MESA_PRIM_TRIANGLES &&
-                         ds->polygon_mode != VK_POLYGON_MODE_FILL;
-   vs_key.elk.copy_edgeflag = unfilled;
-   /* Varying linking (g4vk_nir_lower.c): generic VS outputs this FS does
-    * not read are left out of the VS variant, and the FS reads the ones the
-    * VS writes with one value for the whole draw flat.  Both are functions
-    * of the (vs, fs) pair, which the program signature holds.
-    */
-   const uint64_t generic = ~BITFIELD64_MASK(VARYING_SLOT_VAR0);
-   const uint64_t fs_reads = ds->fs->nir->info.inputs_read & generic;
-   const bool link = !(g4vk_debug & G4VK_DEBUG_NOVARYLINK);
-   if (link) {
-      vs_key.drop_outputs = ds->vs->nir->info.outputs_written & generic &
-                            ~fs_reads;
-   }
-   vs_key.ubo_push = ubo_push_mask(cmd, ds, ds->vs);
-   p->vs = g4vk_shader_get_vs(device, ds->vs, &vs_key);
-   if (p->vs == NULL) {
-      refuse(cmd, "the vertex shader does not compile");
-      return false;
-   }
-   p->vs_pd = p->vs->prog_data;
-   const struct intel_vue_map *vue_map = &p->vs_pd->base.vue_map;
+/* The samplers' keys computed again, with G4VK_DEBUG=nobindcache only. */
+struct fresh_samplers {
+   struct g4vk_sampler_key key[G4VK_PROG_STAGES][G4VK_MAX_SAMPLER_SLOTS];
+};
 
-   /* Depth/stencil as the hardware will do it (no test without the
-    * aspect).
-    */
-   p->depth_test = ds->depth_test && r->has_depth;
-   p->depth_write = p->depth_test && ds->depth_write;
-   p->stencil_test = ds->stencil_test && r->has_stencil;
-   p->stencil_write = p->stencil_test &&
-                      (ds->front.write_mask || ds->back.write_mask);
-
-   /* WM key with the state-dependent fields of crocus_populate_fs_key()
-    * for Gen4.
-    */
-   const nir_shader *fs_nir = ds->fs->nir;
-   struct g4vk_fs_key g4_key;
-   memset(&g4_key, 0, sizeof(g4_key));
-   struct elk_fs_prog_key fs_key;
-   memset(&fs_key, 0, sizeof(fs_key));
-   if (!texture_key(cmd, ds, ds->fs, &fs_key.base.tex, &g4_key.tex))
-      return false;
-   fs_key.input_slots_valid = vue_map->slots_valid;
-   /* Render targets the FS writes and the rendering has. */
-   for (uint32_t i = 0; i < MIN2(ds->rt_count, ds->fs->bind.surface_start);
-        i++) {
-      if (ds->rt_src[i] >= 0 && r->color[ds->rt_src[i]].image != NULL &&
-          (fs_nir->info.outputs_written &
-           BITFIELD64_BIT(FRAG_RESULT_DATA0 + i)))
-         fs_key.color_outputs_valid |= 1u << i;
-   }
-   fs_key.nr_color_regions = util_last_bit(fs_key.color_outputs_valid);
-   p->color_outputs = fs_key.color_outputs_valid;
-   if (fs_nir->info.fs.uses_discard)
-      fs_key.iz_lookup |= ELK_WM_IZ_PS_KILL_ALPHATEST_BIT;
-   /* docs/research/07 B3: the windower workaround while depth statistics
-    * are on.
-    */
-   fs_key.stats_wm = ds->statistics;
-   if (fs_nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH))
-      fs_key.iz_lookup |= ELK_WM_IZ_PS_COMPUTES_DEPTH_BIT;
-   if (p->depth_test) {
-      fs_key.iz_lookup |= ELK_WM_IZ_DEPTH_TEST_ENABLE_BIT;
-      if (p->depth_write)
-         fs_key.iz_lookup |= ELK_WM_IZ_DEPTH_WRITE_ENABLE_BIT;
-   }
-   if (p->stencil_test) {
-      fs_key.iz_lookup |= ELK_WM_IZ_STENCIL_TEST_ENABLE_BIT;
-      if (p->stencil_write)
-         fs_key.iz_lookup |= ELK_WM_IZ_STENCIL_WRITE_ENABLE_BIT;
-   }
-
-   /* Multisampling, sample masks and alpha-to-coverage (g4vk_nir_msaa.c);
-    * the last two discard, as gl_SampleMask does.
-    */
-   g4_key.samples = ds->samples == 4 ? 4 : 1;
-   g4_key.sample_mask = ds->samples ? ds->sample_mask & 0xf : 0xf;
-   g4_key.alpha_to_coverage = ds->alpha_to_coverage;
-   g4_key.per_sample = (ds->fs->bind.flags & G4VK_SHADER_SAMPLE_SHADING) ||
-                       fs_nir->info.fs.uses_sample_shading;
-   const uint32_t all = (1u << g4_key.samples) - 1;
-   if (g4_key.alpha_to_coverage || (g4_key.sample_mask & all) != all ||
-       (fs_nir->info.outputs_written &
-        BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)))
-      fs_key.iz_lookup |= ELK_WM_IZ_PS_KILL_ALPHATEST_BIT;
-   if (link && !(g4vk_debug & G4VK_DEBUG_NOVARYFLAT)) {
-      g4_key.flat_inputs = (uint32_t)((fs_reads & ds->vs->vs_convergent &
-                                       vue_map->slots_valid) >>
-                                      VARYING_SLOT_VAR0);
-   }
-   g4_key.elk = fs_key;
-   g4_key.ubo_push = ubo_push_mask(cmd, ds, ds->fs);
-   p->fs = g4vk_shader_get_fs(device, ds->fs, &g4_key, vue_map);
-   if (p->fs == NULL) {
-      refuse(cmd, "the fragment shader does not compile");
-      return false;
-   }
-   p->fs_pd = p->fs->prog_data;
-
-   /* CLIP kernel key (crocus_update_compiled_clip, Gen4 branch), with one
-    * user plane so that the plane equations come from CURBE (see the
-    * header comment: Vulkan's z >= 0 near plane).
-    */
-   struct elk_clip_prog_key clip_key;
-   memset(&clip_key, 0, sizeof(clip_key));
-   clip_key.contains_flat_varying = p->fs_pd->contains_flat_varying;
-   clip_key.contains_noperspective_varying =
-      p->fs_pd->contains_noperspective_varying;
-   memcpy(clip_key.interp_mode, p->fs_pd->interp_mode,
-          sizeof(clip_key.interp_mode));
-   clip_key.primitive = ds->reduced;
-   clip_key.attrs = vue_map->slots_valid;
-   clip_key.pv_first = true;
-   /* At least one user plane (see the header: the near plane), one per
-    * gl_ClipDistance element otherwise.
-    */
-   clip_key.nr_userclip =
-      MAX2(util_last_bit(p->vs_pd->base.clip_distance_mask), 1);
-   clip_key.clip_mode = ELK_CLIP_MODE_NORMAL;
-   if (ds->reduced == MESA_PRIM_TRIANGLES &&
-       (ds->cull_mode & VK_CULL_MODE_FRONT_AND_BACK) ==
-       VK_CULL_MODE_FRONT_AND_BACK) {
-      clip_key.clip_mode = ELK_CLIP_MODE_REJECT_ALL;
-   } else if (unfilled) {
-      /* crocus_update_compiled_clip: every triangle goes through the
-       * kernel, which culls by winding and emits lines or points.  elk's
-       * "ccw" is a non-negative NDC cross product (dir.z >= 0,
-       * elk_clip_unfilled.c compute_tri_direction), which is Vulkan's
-       * clockwise when the viewport keeps the NDC y direction (positive
-       * height) and counter-clockwise when a negative height flips it.
-       */
-      const enum elk_clip_fill_mode fill =
-         ds->polygon_mode == VK_POLYGON_MODE_LINE ? ELK_CLIP_FILL_MODE_LINE :
-                                                    ELK_CLIP_FILL_MODE_POINT;
-      const enum elk_clip_fill_mode front =
-         (ds->cull_mode & VK_CULL_MODE_FRONT_BIT) ? ELK_CLIP_FILL_MODE_CULL :
-                                                    fill;
-      const enum elk_clip_fill_mode back =
-         (ds->cull_mode & VK_CULL_MODE_BACK_BIT) ? ELK_CLIP_FILL_MODE_CULL :
-                                                   fill;
-      const bool front_is_elk_ccw =
-         ds->front_ccw == (ds->viewport.height < 0.0f);
-      clip_key.do_unfilled = true;
-      clip_key.clip_mode = ELK_CLIP_MODE_CLIP_NON_REJECTED;
-      clip_key.fill_ccw = front_is_elk_ccw ? front : back;
-      clip_key.fill_cw = front_is_elk_ccw ? back : front;
-      /* Depth bias of the edges/vertices: the WM global depth offset does
-       * not reach the lines and points the kernel emits (measured, m5ahand
-       * "line mode"), so the kernel adds it to NDC z (elk_clip_unfilled.c
-       * compute_offset/apply_one_offset):
-       *    off = max(|dz/dx|, |dz/dy|) (NDC) * factor + units, clamped.
-       * Window z = z_ndc (maxDepth - minDepth) + minDepth and window x/y =
-       * NDC * size / 2, so units = constant * r / (maxDepth - minDepth) and
-       * factor = slope * 2 / size; with a non-square viewport the smaller
-       * side is used (the kernel takes the maximum of both slopes before
-       * scaling), which overestimates m along the longer side.  r is
-       * 2^-16 for D16 and 2^-24 otherwise: exact for D24, and for
-       * D32_SFLOAT the value for depths in [0.5, 1) (smaller depths would
-       * need a smaller r; the kernel cannot take the exponent of each
-       * primitive's depth).
-       */
-      const float range = ds->viewport.maxDepth - ds->viewport.minDepth;
-      if (ds->depth_bias && r->has_depth && range != 0.0f) {
-         const VkFormat zf = r->ds.format;
-         const float mrd = zf == VK_FORMAT_D16_UNORM ? 1.0f / 65536.0f :
-                                                       1.0f / 16777216.0f;
-         const float size = MIN2(fabsf(ds->viewport.width),
-                                 fabsf(ds->viewport.height));
-         clip_key.offset_ccw = clip_key.fill_ccw != ELK_CLIP_FILL_MODE_CULL;
-         clip_key.offset_cw = clip_key.fill_cw != ELK_CLIP_FILL_MODE_CULL;
-         clip_key.offset_units = ds->bias_constant * mrd / range;
-         clip_key.offset_factor = size > 0.0f ?
-                                  ds->bias_slope * 2.0f / size : 0.0f;
-         clip_key.offset_clamp = ds->bias_clamp / range;
+/* What the keys read from descriptors, for both stages (the words and the
+ * samplers of struct g4vk_prog_inputs).  False, and the draw refused, if a
+ * descriptor is missing.
+ */
+static bool
+gather_descriptors(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+                   struct g4vk_prog_inputs *in, struct fresh_samplers *fresh)
+{
+   const struct g4vk_shader *stages[G4VK_PROG_STAGES] = {
+      [G4VK_PROG_VS] = ds->vs,
+      [G4VK_PROG_FS] = ds->fs,
+   };
+   uint32_t n = 0;
+   for (uint32_t s = 0; s < G4VK_PROG_STAGES; s++) {
+      const struct g4vk_bind_map *map = &stages[s]->bind;
+      const bool emu = map->flags & G4VK_SHADER_TEX_EMU;
+      assert(map->surface_count <= G4VK_MAX_STAGE_SURFACES);
+      in->desc_start[s] = n;
+      for (uint32_t i = g4vk_next_key_texture(map, 0); i < map->surface_count;
+           i = g4vk_next_key_texture(map, i + 1)) {
+         const struct g4vk_descriptor *d =
+            lookup_descriptor(cmd, ds->desc, &map->surfaces[i], NULL);
+         if (d == NULL)
+            return false;
+         const struct g4vk_image_view *view = d->image.image_view;
+         struct g4vk_view_key tmp;
+         /* (elk's key covers the first ELK_MAX_SAMPLERS slots.) */
+         in->desc[n++] =
+            view != NULL && map->surface_start + i < ELK_MAX_SAMPLERS ?
+            g4vk_prog_texture_word(view_key(view, &tmp), emu) : 0;
+      }
+      int slot;
+      for (uint32_t i = 0, done = 0;
+           (slot = g4vk_next_key_sampler(map, &i, &done)) >= 0; i++) {
+         const struct g4vk_descriptor *d =
+            lookup_descriptor(cmd, ds->desc, &map->samplers[i], NULL);
+         if (d == NULL)
+            return false;
+         const struct g4vk_sampler *sampler = d->image.sampler;
+         if (sampler == NULL) {
+            in->desc[n++] = 0;
+            in->samp[s][slot] = NULL;
+            continue;
+         }
+         /* Compared by serial, not address: application entries outlive the
+          * recording, and a destroyed sampler's address may be reused.
+          */
+         in->desc[n++] = sampler->serial;
+         in->samp[s][slot] = &sampler->key;
+         if (unlikely(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)) {
+            g4vk_sampler_compute_key(sampler, &fresh->key[s][slot]);
+            in->samp[s][slot] = &fresh->key[s][slot];
+         }
       }
    }
-
-   p->clip = g4vk_get_clip_kernel(device, &clip_key, vue_map);
-   if (p->clip == NULL) {
-      refuse(cmd, "the CLIP kernel does not compile");
-      return false;
-   }
-   p->clip_pd = p->clip->prog_data;
-   p->clip_test_mask = p->vs_pd->base.clip_distance_mask & 0xff;
-
-   /* Clip distances by FS discard.  elk's kernel keeps every VUE slot of
-    * the 3 + 6 + nr_userclip vertices a clipped triangle can have in
-    * registers, and CLIP_STATE's GRF Register Count gives at most 128.
-    * Measured (g4vk-measure, gap-rest2): 1 + (6 + k + 1) / 2 + (9 + k) *
-    * ceil(slots / 2) + 12 GRFs for k user planes, 2 more with polygon mode
-    * LINE/POINT; with 8 clip distances a VUE of at most 12 slots fits (7
-    * generic outputs, 6 with the edge flag).  For a larger one the kernel
-    * clips against the view volume only (nr_userclip 1 for the CURBE
-    * planes with Vulkan's near plane, view_volume_only: 3 + 6 vertices,
-    * driver/patches/0008), the hardware clip test leaves the distances
-    * out, and the FS discards the fragments where an interpolated
-    * distance is negative (g4vk_nir_lower_fs_clip_discard).  That kernel
-    * fits every VUE g4vk can produce: 22 slots (16 generic outputs,
-    * gl_ClipDistance, the edge flag, the header) take 118 GRFs.
-    */
-   if (p->clip_pd->total_grf > 128 && p->clip_test_mask != 0) {
-      g4_key.clip_discard = p->clip_test_mask;
-      g4_key.elk.iz_lookup |= ELK_WM_IZ_PS_KILL_ALPHATEST_BIT;
-      p->fs = g4vk_shader_get_fs(device, ds->fs, &g4_key, vue_map);
-      if (p->fs == NULL) {
-         refuse(cmd, "the fragment shader does not compile");
-         return false;
-      }
-      p->fs_pd = p->fs->prog_data;
-      clip_key.contains_flat_varying = p->fs_pd->contains_flat_varying;
-      clip_key.contains_noperspective_varying =
-         p->fs_pd->contains_noperspective_varying;
-      memcpy(clip_key.interp_mode, p->fs_pd->interp_mode,
-             sizeof(clip_key.interp_mode));
-      clip_key.nr_userclip = 1;
-      clip_key.view_volume_only = true;
-      p->clip = g4vk_get_clip_kernel(device, &clip_key, vue_map);
-      if (p->clip == NULL) {
-         refuse(cmd, "the CLIP kernel does not compile");
-         return false;
-      }
-      p->clip_pd = p->clip->prog_data;
-      p->clip_test_mask = 0;
-   }
-
-   /* SF kernel key (crocus_update_compiled_sf): unfilled triangles when
-    * the VUE has the edge flag (polygon mode LINE/POINT), no two-sided
-    * colour.  Points are sprites with an upper-left origin and no texture
-    * coordinate replacement; the kernel computes gl_PointCoord (PNTC) when
-    * the FS reads it (since M6: without it the FS read an URB slot nobody
-    * set up, dEQP-VK.glsl.builtin_var.simple.pointcoord).
-    */
-   struct elk_sf_prog_key sf_key;
-   memset(&sf_key, 0, sizeof(sf_key));
-   sf_key.attrs = vue_map->slots_valid;
-   switch (ds->reduced) {
-   case MESA_PRIM_POINTS: sf_key.primitive = ELK_SF_PRIM_POINTS; break;
-   case MESA_PRIM_LINES:  sf_key.primitive = ELK_SF_PRIM_LINES; break;
-   default:
-      sf_key.primitive = unfilled ? ELK_SF_PRIM_UNFILLED_TRIS :
-                                    ELK_SF_PRIM_TRIANGLES;
-      break;
-   }
-   if (sf_key.primitive == ELK_SF_PRIM_POINTS) {
-      sf_key.do_point_sprite = true;
-      sf_key.do_point_coord = p->fs_pd->urb_setup[VARYING_SLOT_PNTC] != -1;
-   }
-   sf_key.contains_flat_varying = p->fs_pd->contains_flat_varying;
-   memcpy(sf_key.interp_mode, p->fs_pd->interp_mode,
-          sizeof(sf_key.interp_mode));
-
-   p->sf = g4vk_get_sf_kernel(device, &sf_key, vue_map);
-   if (p->sf == NULL) {
-      refuse(cmd, "the SF kernel does not compile");
-      return false;
-   }
-   p->sf_pd = p->sf->prog_data;
+   in->ndesc = n;
    return true;
 }
 
-/* ------------------------------------------------------------------------
- * Signature cache: most draws of a recording need the programs of one of
- * the last few draws, so get_programs() runs only for a signature not
- * seen recently.
- * ------------------------------------------------------------------------ */
-
-static_assert(sizeof(struct draw_programs) <=
-              G4VK_PROG_CACHE_PROGRAMS_QWORDS * sizeof(uint64_t),
-              "G4VK_PROG_CACHE_PROGRAMS_QWORDS too small");
-
-/* Everything get_programs() and texture_key() read, descriptors aside
- * (struct g4vk_prog_sig).  Each field mirrors one read there; a field is
- * left zero where get_programs() does not read the input, so that state a
- * draw's programs do not depend on causes no miss.
+/* The inputs of the programs of @ds.  A field of the signature is left zero
+ * where the keys do not read it, so that state a draw's programs do not
+ * depend on causes no miss.  False, and the draw refused, if a descriptor
+ * is missing.
  */
-static void
-program_signature(const struct g4vk_cmd_buffer *cmd,
-                  const struct draw_state *ds, struct g4vk_prog_sig *sig)
+static bool
+gather_inputs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+              struct g4vk_prog_inputs *in, struct fresh_samplers *fresh)
 {
    const struct g4vk_rendering *r = &cmd->state.rendering;
+   struct g4vk_prog_sig *sig = &in->sig;
 
    memset(sig, 0, sizeof(*sig));
    sig->vs = ds->vs;
@@ -502,7 +200,7 @@ program_signature(const struct g4vk_cmd_buffer *cmd,
    sig->vs_serial = ds->vs->serial;
    sig->fs_serial = ds->fs->serial;
 
-   /* texture_key(): with an internal texture, only its swizzle. */
+   /* With an internal texture, only its swizzle. */
    sig->internal_tex = ds->internal_tex_ss != 0;
    if (sig->internal_tex)
       sig->internal_swizzle = ds->internal_swizzle;
@@ -550,34 +248,27 @@ program_signature(const struct g4vk_cmd_buffer *cmd,
       sig->min_depth = ds->viewport.minDepth;
       sig->max_depth = ds->viewport.maxDepth;
    }
+
+   sig->ubo_push[G4VK_PROG_VS] = ubo_push_mask(cmd, ds, ds->vs);
+   sig->ubo_push[G4VK_PROG_FS] = ubo_push_mask(cmd, ds, ds->fs);
+
+   /* With an internal texture no descriptors are read. */
+   in->ndesc = 0;
+   return sig->internal_tex || gather_descriptors(cmd, ds, in, fresh);
 }
 
-/* UBO range push: ubo_push_mask() reads descriptors of @shader. */
-static inline bool
-shader_push_reads_descriptors(const struct g4vk_shader *shader)
-{
-   return shader->ubo_cand_count > 0 && !(g4vk_debug & G4VK_DEBUG_NOUBOPUSH);
-}
-
-/* texture_key() or, with @push, ubo_push_mask() reads descriptors of
+/* gather_descriptors() or, with @push, ubo_push_mask() reads descriptors of
  * @shader (when the draw has no internal texture).
  */
 static bool
 shader_reads_descriptors(const struct g4vk_shader *shader, bool push)
 {
-   if (push && shader_push_reads_descriptors(shader))
-      return true;
    const struct g4vk_bind_map *map = &shader->bind;
-   for (uint32_t i = 0; i < map->surface_count; i++) {
-      if (map->surfaces[i].kind == G4VK_BIND_TEXTURE ||
-          map->surfaces[i].kind == G4VK_BIND_INPUT_ATTACHMENT)
-         return true;
-   }
-   for (uint32_t i = 0; i < map->sampler_count; i++) {
-      if (map->samplers[i].set != G4VK_BIND_SET_INTERNAL)
-         return true;
-   }
-   return false;
+   uint32_t i = 0, done = 0;
+   return (push && shader->ubo_cand_count > 0 &&
+           !(g4vk_debug & G4VK_DEBUG_NOUBOPUSH)) ||
+          g4vk_next_key_texture(map, 0) < map->surface_count ||
+          g4vk_next_key_sampler(map, &i, &done) >= 0;
 }
 
 bool
@@ -588,69 +279,120 @@ genX(draw_programs_read_descriptors)(const struct draw_state *ds, bool push)
            shader_reads_descriptors(ds->fs, push));
 }
 
-/* What texture_key() reads from descriptors for both stages, as @n words
- * in @w, in the order texture_key() reads them: per texture or input
- * attachment slot the view's contribution by value (struct g4vk_view_key
- * as texture_key() uses it, 0 if it adds nothing), so that views of the
- * same format and swizzle compare equal; per sampler slot the sampler
- * object (immutable, and its key bits with it); last, if a stage has UBO
- * push candidates, one word with both stages' ubo_push_mask().  Equal
- * words and equal shaders give equal variant keys.  False: not cacheable
- * (a descriptor is missing, which get_programs() refuses, or there are
- * more than G4VK_PROG_DESC_WORDS).
+/* ------------------------------------------------------------------------
+ * The programs for gathered inputs
+ * ------------------------------------------------------------------------ */
+
+/* Finds or compiles the programs for @in, whose shaders are @vs and @fs.
+ * Takes neither the command buffer nor the draw state, so that nothing but
+ * the gathered inputs can select a program.  NULL, or what is refused.
  */
-static bool
-desc_words(const struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-           uint64_t *w, uint32_t *n)
+static const char *
+build_programs(struct g4vk_device *device, struct g4vk_shader *vs,
+               struct g4vk_shader *fs, const struct g4vk_prog_inputs *in,
+               struct draw_programs *p)
 {
-   const struct g4vk_shader *stages[2] = { ds->vs, ds->fs };
-   *n = 0;
-   for (uint32_t s = 0; s < 2; s++) {
-      const struct g4vk_bind_map *map = &stages[s]->bind;
-      const bool emu = map->flags & G4VK_SHADER_TEX_EMU;
-      for (uint32_t i = 0; i < map->surface_count; i++) {
-         const struct g4vk_bind_entry *e = &map->surfaces[i];
-         if (e->kind != G4VK_BIND_TEXTURE &&
-             e->kind != G4VK_BIND_INPUT_ATTACHMENT)
-            continue;
-         const struct g4vk_descriptor *d = peek_descriptor(ds->desc, e);
-         if (d == NULL || *n >= G4VK_PROG_DESC_WORDS)
-            return false;
-         const struct g4vk_image_view *view = d->image.image_view;
-         const uint32_t index = map->surface_start + i;
-         uint64_t word = 0;
-         if (view != NULL && index < ELK_MAX_SAMPLERS && view->key.valid) {
-            word = 1ull << 63 | (uint64_t)view->key.swizzle << 32 |
-                   (emu ? view->key.tex_emu : view->key.tex);
-         }
-         w[(*n)++] = word;
-      }
-      /* One word per sampler (its entries share the key slot). */
-      uint32_t done = 0;
-      for (uint32_t i = 0; i < map->sampler_count; i++) {
-         const int slot = g4vk_sampler_key_slot(map, i);
-         if (map->samplers[i].set == G4VK_BIND_SET_INTERNAL || slot < 0 ||
-             (done & (1u << slot)))
-            continue;
-         done |= 1u << slot;
-         const struct g4vk_descriptor *d =
-            peek_descriptor(ds->desc, &map->samplers[i]);
-         if (d == NULL || *n >= G4VK_PROG_DESC_WORDS)
-            return false;
-         /* By serial, not address: application entries outlive the
-          * recording, and a destroyed sampler's address may be reused.
-          */
-         w[(*n)++] = d->image.sampler != NULL ? d->image.sampler->serial : 0;
-      }
+   static const char no_vs[] = "the vertex shader does not compile";
+   static const char no_fs[] = "the fragment shader does not compile";
+   static const char no_clip[] = "the CLIP kernel does not compile";
+   static const char no_sf[] = "the SF kernel does not compile";
+   assert(vs == in->sig.vs && fs == in->sig.fs);
+
+   struct g4vk_vs_key vs_key;
+   g4vk_prog_vs_key(in, &vs_key);
+   p->vs = g4vk_shader_get_vs(device, vs, &vs_key);
+   if (p->vs == NULL)
+      return no_vs;
+   p->vs_pd = p->vs->prog_data;
+   const struct intel_vue_map *vue_map = &p->vs_pd->base.vue_map;
+
+   struct g4vk_fs_key fs_key;
+   g4vk_prog_fs_key(in, vue_map, &fs_key);
+   /* Render targets and depth/stencil as the FS variant has them. */
+   const uint32_t iz = fs_key.elk.iz_lookup;
+   p->color_outputs = fs_key.elk.color_outputs_valid;
+   p->depth_test = iz & ELK_WM_IZ_DEPTH_TEST_ENABLE_BIT;
+   p->depth_write = iz & ELK_WM_IZ_DEPTH_WRITE_ENABLE_BIT;
+   p->stencil_test = iz & ELK_WM_IZ_STENCIL_TEST_ENABLE_BIT;
+   p->stencil_write = iz & ELK_WM_IZ_STENCIL_WRITE_ENABLE_BIT;
+   p->fs = g4vk_shader_get_fs(device, fs, &fs_key, vue_map);
+   if (p->fs == NULL)
+      return no_fs;
+   p->fs_pd = p->fs->prog_data;
+
+   struct elk_clip_prog_key clip_key;
+   g4vk_prog_clip_key(in, p->vs_pd, p->fs_pd, false, &clip_key);
+   p->clip = g4vk_get_clip_kernel(device, &clip_key, vue_map);
+   if (p->clip == NULL)
+      return no_clip;
+   p->clip_pd = p->clip->prog_data;
+   p->clip_test_mask = p->vs_pd->base.clip_distance_mask & 0xff;
+
+   /* Clip distances by FS discard.  elk's kernel keeps every VUE slot of
+    * the 3 + 6 + nr_userclip vertices a clipped triangle can have in
+    * registers, and CLIP_STATE's GRF Register Count gives at most 128.
+    * Measured (g4vk-measure, gap-rest2): 1 + (6 + k + 1) / 2 + (9 + k) *
+    * ceil(slots / 2) + 12 GRFs for k user planes, 2 more with polygon mode
+    * LINE/POINT; with 8 clip distances a VUE of at most 12 slots fits (7
+    * generic outputs, 6 with the edge flag).  For a larger one the kernel
+    * clips against the view volume only (nr_userclip 1 for the CURBE
+    * planes with Vulkan's near plane, view_volume_only: 3 + 6 vertices,
+    * driver/patches/0008), the hardware clip test leaves the distances
+    * out, and the FS discards the fragments where an interpolated
+    * distance is negative (g4vk_nir_lower_fs_clip_discard).  That kernel
+    * fits every VUE g4vk can produce: 22 slots (16 generic outputs,
+    * gl_ClipDistance, the edge flag, the header) take 118 GRFs.
+    */
+   if (p->clip_pd->total_grf > 128 && p->clip_test_mask != 0) {
+      g4vk_prog_fs_key_clip_discard(&fs_key, p->clip_test_mask);
+      p->fs = g4vk_shader_get_fs(device, fs, &fs_key, vue_map);
+      if (p->fs == NULL)
+         return no_fs;
+      p->fs_pd = p->fs->prog_data;
+      g4vk_prog_clip_key(in, p->vs_pd, p->fs_pd, true, &clip_key);
+      p->clip = g4vk_get_clip_kernel(device, &clip_key, vue_map);
+      if (p->clip == NULL)
+         return no_clip;
+      p->clip_pd = p->clip->prog_data;
+      p->clip_test_mask = 0;
    }
-   if (shader_push_reads_descriptors(ds->vs) ||
-       shader_push_reads_descriptors(ds->fs)) {
-      if (*n >= G4VK_PROG_DESC_WORDS)
-         return false;
-      w[(*n)++] = 1ull << 62 | ubo_push_mask(cmd, ds, ds->vs) |
-                  (uint64_t)ubo_push_mask(cmd, ds, ds->fs) << 8;
+
+   struct elk_sf_prog_key sf_key;
+   g4vk_prog_sf_key(in, p->vs_pd, p->fs_pd, &sf_key);
+   p->sf = g4vk_get_sf_kernel(device, &sf_key, vue_map);
+   if (p->sf == NULL)
+      return no_sf;
+   p->sf_pd = p->sf->prog_data;
+   return NULL;
+}
+
+static bool
+get_programs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
+             const struct g4vk_prog_inputs *in, struct draw_programs *p)
+{
+   const char *refusal =
+      build_programs(g4vk_cmd_buffer_device(cmd), ds->vs, ds->fs, in, p);
+   if (refusal != NULL) {
+      refuse(cmd, refusal);
+      return false;
    }
    return true;
+}
+
+/* ------------------------------------------------------------------------
+ * Signature cache: most draws of a recording need the programs of one of
+ * the last few draws, so get_programs() runs only for a signature not
+ * seen recently.
+ * ------------------------------------------------------------------------ */
+
+static_assert(sizeof(struct draw_programs) <=
+              G4VK_PROG_CACHE_PROGRAMS_QWORDS * sizeof(uint64_t),
+              "G4VK_PROG_CACHE_PROGRAMS_QWORDS too small");
+
+static inline bool
+sig_equal(const struct g4vk_prog_sig *a, const struct g4vk_prog_sig *b)
+{
+   return memcmp(a, b, sizeof(*a)) == 0;
 }
 
 /* The signature cache as before package D: one entry for application
@@ -662,24 +404,18 @@ desc_words(const struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
  * command buffer), so the application's descriptor state is identified by
  * cmd->state.desc_serial, bumped at every bind.  Internal draws pass their
  * own descriptor state, whose contents are not tracked: an entry whose
- * keys read descriptors is not kept for them.
+ * keys read descriptors is not kept for them.  (A UBO push decision can
+ * change without a descriptor bind; the signature holds the masks.)
  */
 static bool
 get_programs_serial(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
-                    const struct g4vk_prog_sig *sig, struct draw_programs *p)
+                    const struct g4vk_prog_inputs *in, struct draw_programs *p)
 {
    const bool app_desc = ds->desc == &cmd->state.desc;
    struct g4vk_prog_cache_entry *e = app_desc ? &cmd->state.prog_cache.app[0] :
                                                 &cmd->state.prog_cache.internal;
 
-   /* (A UBO push decision can change without a descriptor bind: a
-    * device-writable alias bound since, g4vk_buffer_ubo_pushable.  Such
-    * entries are not reused here.)
-    */
-   const bool push = !sig->internal_tex &&
-                     (shader_push_reads_descriptors(ds->vs) ||
-                      shader_push_reads_descriptors(ds->fs));
-   if (e->valid && !push && memcmp(&e->sig, sig, sizeof(*sig)) == 0 &&
+   if (e->valid && sig_equal(&e->sig, &in->sig) &&
        (!e->reads_desc ||
         (app_desc && e->desc_serial == cmd->state.desc_serial))) {
       memcpy(p, e->programs, sizeof(*p));
@@ -688,16 +424,14 @@ get_programs_serial(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    }
 
    e->valid = false;
-   if (!get_programs(cmd, ds, p))
+   if (!get_programs(cmd, ds, in, p))
       return false;
 
-   const bool reads_desc = !sig->internal_tex &&
-                           (shader_reads_descriptors(ds->vs, true) ||
-                            shader_reads_descriptors(ds->fs, true));
+   const bool reads_desc = in->ndesc > 0;
    if (reads_desc && !app_desc)
       return true;
    /* memcpy, not an assignment: the padding is compared too. */
-   memcpy(&e->sig, sig, sizeof(*sig));
+   memcpy(&e->sig, &in->sig, sizeof(e->sig));
    e->reads_desc = reads_desc;
    e->desc_serial = cmd->state.desc_serial;
    e->ndesc = 0;
@@ -706,20 +440,18 @@ get_programs_serial(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    return true;
 }
 
-/* The programs of a recent draw with an equal signature, else
- * get_programs().
+/* The programs of a recent draw with equal inputs, else get_programs().
  *
- * Application draws: the last G4VK_PROG_CACHE_APP_ENTRIES signatures
- * (struct g4vk_prog_sig plus the descriptor words, desc_words()), the
+ * Application draws: the last G4VK_PROG_CACHE_APP_ENTRIES signatures (struct
+ * g4vk_prog_sig plus the descriptor words, struct g4vk_prog_inputs), the
  * least recently used replaced, so that alternating pipelines, rebinding
- * sets and switching between textures of one format all hit.  The words
- * are read at every draw: a set's descriptors can only change between
- * binds through invalid usage, but a rebind or a different set is
- * compared by what it holds, not by when it was bound.  The views and
- * samplers a bound set refers to, the shaders and their variants live at
- * least as long as the recording uses them, so their key bits and
- * pointers identify them.  Internal draws keep their one entry
- * (get_programs_serial).
+ * sets and switching between textures of one format all hit.  The words are
+ * read at every draw: a set's descriptors can only change between binds
+ * through invalid usage, but a rebind or a different set is compared by what
+ * it holds, not by when it was bound.  The views and samplers a bound set
+ * refers to, the shaders and their variants live at least as long as the
+ * recording uses them, so their key bits and pointers identify them.
+ * Internal draws keep their one entry (get_programs_serial).
  */
 bool
 genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
@@ -733,22 +465,23 @@ genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
          p_atomic_read(&g4vk_cmd_buffer_device(cmd)->ubo_alias_gen);
    }
 
+   struct g4vk_prog_inputs in;
+   struct fresh_samplers fresh;
+   if (!gather_inputs(cmd, ds, &in, &fresh))
+      return false;
+
    /* G4VK_DEBUG=noprogcache: every draw builds its keys. */
    if (unlikely(g4vk_debug & G4VK_DEBUG_NOPROGCACHE))
-      return get_programs(cmd, ds, p);
-
-   struct g4vk_prog_cache *pc = &cmd->state.prog_cache;
-   struct g4vk_prog_sig sig;
-   program_signature(cmd, ds, &sig);
+      return get_programs(cmd, ds, &in, p);
 
    if (ds->desc != &cmd->state.desc ||
        unlikely(g4vk_debug & G4VK_DEBUG_NOBINDCACHE))
-      return get_programs_serial(cmd, ds, &sig, p);
+      return get_programs_serial(cmd, ds, &in, p);
 
-   /* texture_key() reads no descriptors with an internal texture. */
-   uint64_t words[G4VK_PROG_DESC_WORDS];
-   uint32_t n = 0;
-   const bool keyed = sig.internal_tex || desc_words(cmd, ds, words, &n);
+   /* More words than an entry holds: not cached. */
+   struct g4vk_prog_cache *pc = &cmd->state.prog_cache;
+   const uint32_t n = in.ndesc;
+   const bool keyed = n <= G4VK_PROG_DESC_WORDS;
 
    /* Found, or replace an empty entry, else the least recently used. */
    struct g4vk_prog_cache_entry *victim = NULL;
@@ -759,9 +492,8 @@ genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
             victim = e;
          continue;
       }
-      if (keyed && e->ndesc == n &&
-          memcmp(&e->sig, &sig, sizeof(sig)) == 0 &&
-          memcmp(e->desc, words, n * sizeof(words[0])) == 0) {
+      if (keyed && e->ndesc == n && sig_equal(&e->sig, &in.sig) &&
+          memcmp(e->desc, in.desc, n * sizeof(in.desc[0])) == 0) {
          memcpy(p, e->programs, sizeof(*p));
          e->lru = ++pc->clock;
          g4vk_stat_cmd(cmd, signature_hits, 1);
@@ -771,14 +503,14 @@ genX(draw_get_programs)(struct g4vk_cmd_buffer *cmd,
          victim = e;
    }
 
-   if (!get_programs(cmd, ds, p))
+   if (!get_programs(cmd, ds, &in, p))
       return false;
    if (!keyed)
       return true;
    /* memcpy, not an assignment: the padding is compared too. */
-   memcpy(&victim->sig, &sig, sizeof(sig));
+   memcpy(&victim->sig, &in.sig, sizeof(in.sig));
    victim->ndesc = n;
-   memcpy(victim->desc, words, n * sizeof(words[0]));
+   memcpy(victim->desc, in.desc, n * sizeof(in.desc[0]));
    victim->reads_desc = false;
    victim->desc_serial = 0;
    memcpy(victim->programs, p, sizeof(*p));
