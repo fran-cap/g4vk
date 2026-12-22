@@ -17,6 +17,10 @@
  * state) makes sure an identical key is never compiled twice.  Every kernel
  * lives in its own BO; KSP is a relocated address (docs/research/07 A12).
  *
+ * A serialized shader (VkPipelineCache) holds the lowered NIR and the
+ * variants compiled so far, and a deserialized one starts with them: see
+ * "Serialized shaders" below.
+ *
  * vk_shader::compile lowers descriptors and push constants
  * (g4vk_nir_lower.c), validates, and compiles the VS once with the default
  * key so that a shader elk cannot compile fails at pipeline creation.
@@ -45,6 +49,7 @@
 #include "util/u_math.h"
 #include "dev/intel_debug.h"
 #include "util/blob.h"
+#include "util/mesa-blake3.h"
 #include "util/u_debug.h"
 #include "util/hash_table.h"
 #include "util/os_time.h"
@@ -1014,14 +1019,21 @@ fail:
  * key.  The locked instruction that took or releases the lock also drains
  * this thread's write-combining buffers, so another thread that finds the
  * variant can submit it.
+ *
+ * A VS or FS variant grows the serialized form of its @shader (NULL for CLIP
+ * and SF): the size the runtime remembers for vkGetPipelineCacheData's size
+ * query is forgotten.
  */
 static bool
-variant_publish(struct g4vk_variant_cache *cache, struct g4vk_variant *v)
+variant_publish(struct g4vk_variant_cache *cache, struct g4vk_shader *shader,
+                struct g4vk_variant *v)
 {
    simple_mtx_assert_locked(&cache->lock);
    if (_mesa_hash_table_insert(cache->table, v->key, v) == NULL)
       return false;
    ralloc_steal(cache->mem_ctx, v);
+   if (shader != NULL)
+      p_atomic_set(&shader->vk.pipeline.cache_obj.data_size, 0);
    return true;
 }
 
@@ -1044,11 +1056,7 @@ variant_build(struct g4vk_device *device, const struct variant_job *job,
    const unsigned *program = NULL;
    const bool shader = job->kind == VARIANT_VS || job->kind == VARIANT_FS;
    /* G4VK_DEBUG=flattencf: every variant flattened (a test switch). */
-   unsigned flatten = 0;
-   if (shader && unlikely(g4vk_debug & G4VK_DEBUG_FLATTENCF)) {
-      flatten = debug_get_num_option("G4VK_FLATTEN", G4VK_FLATTEN_LEVELS);
-      flatten = CLAMP(flatten, 1, G4VK_FLATTEN_LEVELS);
-   }
+   unsigned flatten = shader ? g4vk_forced_flatten : 0;
    int first_depths[2] = { -1, -1 };
    for (;;) {
       void *attempt_ctx = ralloc_context(mem_ctx);
@@ -1210,7 +1218,7 @@ variant_get(struct g4vk_device *device, struct g4vk_variant_cache *cache,
    struct g4vk_variant *v = variant_build(device, job, key, key_bytes);
 
    simple_mtx_lock(&cache->lock);
-   const bool published = v != NULL && variant_publish(cache, v);
+   const bool published = v != NULL && variant_publish(cache, job->shader, v);
    /* From here on a lookup finds the table entry, or starts over. */
    list_del(&pending->link);
    simple_mtx_unlock(&cache->lock);
@@ -1302,20 +1310,291 @@ g4vk_shader_destroy(struct vk_device *vk_device, struct vk_shader *vk_shader,
    vk_shader_free(vk_device, pAllocator, vk_shader);
 }
 
-/* The cached form is the lowered NIR: variants depend on draw-time state
- * and are compiled again after a cache load.
- */
+/* ------------------------------------------------------------------------
+ * Serialized shaders
+ *
+ * What vkGetPipelineCacheData stores for a VS or FS:
+ *
+ *   uint32_t stage
+ *   struct shader_blob_header    size and BLAKE3 of everything after it
+ *   struct g4vk_bind_map
+ *   the lowered NIR              nir_serialize()
+ *   uint32_t variant count       the VS/FS variants compiled so far, in key
+ *   per variant:                 order
+ *      uint32_t program_size
+ *      struct g4vk_{vs,fs}_key
+ *      struct elk_{vs,fs}_prog_data   pointers cleared
+ *      uint32_t param[nr_params]
+ *      the kernel, program_size bytes
+ *
+ * (Compute shaders: g4vk_compute.c, the stage word is common.)
+ *
+ * The kernels are position-independent: their jumps are relative, they have
+ * no relocations (variant_build refuses them), and KSP and the scratch base
+ * are relocated in the unit state at draw time.  The scratch BO is created
+ * again from total_scratch.  CLIP and SF kernels belong to the device and
+ * are not stored.
+ *
+ * Structure layouts and generated code are those of one driver build with one
+ * set of compile switches; the pipeline cache UUID covers both
+ * (g4vk_physical_device_init_uuids), and the runtime drops cache data
+ * with another UUID.  The hash catches damaged data before the NIR reader,
+ * which trusts its input, sees it.  A restored kernel passes the mask-stack
+ * and jump checks again, as no hang may be reachable through the cache,
+ * and the prog_data fields that index memory are checked.  Anything wrong
+ * rejects the binary as a whole, and the runtime compiles the shader anew.
+ *
+ * The runtime serializes a pipeline's shaders at any time after their
+ * creation, next to threads that add variants while recording: the walk
+ * collects them under the cache lock, and a published variant is constant
+ * and lives as long as the shader.
+ * ------------------------------------------------------------------------ */
+
+struct shader_blob_header {
+   uint32_t size;
+   uint8_t blake3[BLAKE3_KEY_LEN];
+};
+static_assert(sizeof(struct shader_blob_header) == 4 + BLAKE3_KEY_LEN,
+              "no padding");
+
+static uint32_t
+stage_key_size(mesa_shader_stage stage)
+{
+   return stage == MESA_SHADER_VERTEX ? sizeof(struct g4vk_vs_key) :
+                                        sizeof(struct g4vk_fs_key);
+}
+
+static uint32_t
+stage_prog_data_size(mesa_shader_stage stage)
+{
+   return stage == MESA_SHADER_VERTEX ? sizeof(struct elk_vs_prog_data) :
+                                        sizeof(struct elk_fs_prog_data);
+}
+
+union stage_prog_data {
+   struct elk_stage_prog_data base;
+   struct elk_vs_prog_data vs;
+   struct elk_fs_prog_data fs;
+};
+
+static int
+variant_key_cmp(const void *a, const void *b)
+{
+   const struct g4vk_variant *x = *(const struct g4vk_variant *const *)a;
+   const struct g4vk_variant *y = *(const struct g4vk_variant *const *)b;
+   const uint32_t *kx = x->key, *ky = y->key;
+   assert(kx[0] == ky[0]);   /* one stage */
+   return memcmp(kx + 1, ky + 1, kx[0]);
+}
+
+static bool
+serialize_variants(struct g4vk_shader *shader, struct blob *blob)
+{
+   const mesa_shader_stage stage = shader->nir->info.stage;
+   struct g4vk_variant_cache *cache = &shader->variants;
+
+   simple_mtx_lock(&cache->lock);
+   const uint32_t max = _mesa_hash_table_num_entries(cache->table);
+   struct g4vk_variant **list = malloc(MAX2(max, 1) * sizeof(*list));
+   uint32_t count = 0;
+   if (list != NULL) {
+      hash_table_foreach(cache->table, entry)
+         list[count++] = entry->data;
+   }
+   simple_mtx_unlock(&cache->lock);
+   if (list == NULL)
+      return false;
+
+   /* The table's order depends on its history. */
+   qsort(list, count, sizeof(*list), variant_key_cmp);
+
+   blob_write_uint32(blob, count);
+   for (uint32_t i = 0; i < count; i++) {
+      const struct g4vk_variant *v = list[i];
+      union stage_prog_data pd;
+      memcpy(&pd, v->prog_data, stage_prog_data_size(stage));
+      pd.base.param = NULL;
+      pd.base.relocs = NULL;
+
+      blob_write_uint32(blob, v->program_size);
+      blob_write_bytes(blob, (const uint32_t *)v->key + 2,
+                       stage_key_size(stage));
+      blob_write_bytes(blob, &pd, stage_prog_data_size(stage));
+      blob_write_bytes(blob, v->param, pd.base.nr_params * sizeof(uint32_t));
+      /* A read of write-combined memory: slow, but a kernel is a few KiB
+       * and this is not a draw path; no second copy is kept for it.
+       */
+      blob_write_bytes(blob, (const char *)v->bo->map + v->offset,
+                       v->program_size);
+   }
+   free(list);
+   return true;
+}
+
 static bool
 g4vk_shader_serialize(struct vk_device *vk_device,
                       const struct vk_shader *vk_shader, struct blob *blob)
 {
-   const struct g4vk_shader *shader =
-      container_of(vk_shader, struct g4vk_shader, vk);
+   /* Not const: the variant cache's lock and the remembered size. */
+   struct g4vk_shader *shader =
+      container_of((struct vk_shader *)vk_shader, struct g4vk_shader, vk);
 
    blob_write_uint32(blob, shader->nir->info.stage);
+   const intptr_t header_offset =
+      blob_reserve_bytes(blob, sizeof(struct shader_blob_header));
+   const size_t start = blob->size;
+
    blob_write_bytes(blob, &shader->bind, sizeof(shader->bind));
    nir_serialize(blob, shader->nir, false);
-   return !blob->out_of_memory;
+   const bool ok = serialize_variants(shader, blob);
+
+   if (!ok || blob->out_of_memory || blob->size - start > UINT32_MAX) {
+      /* A variant added while the runtime was storing an older size leaves
+       * that size behind; the next size query measures again.
+       */
+      p_atomic_set(&shader->vk.pipeline.cache_obj.data_size, 0);
+      return false;
+   }
+
+   if (blob->data != NULL) {   /* NULL: only the size is wanted */
+      struct shader_blob_header header = {
+         .size = blob->size - start,
+      };
+      _mesa_blake3_compute(blob->data + start, header.size, header.blake3);
+      blob_overwrite_bytes(blob, header_offset, &header, sizeof(header));
+   }
+   return true;
+}
+
+/* The fields of a stored prog_data that the draw code sizes or indexes memory
+ * with agree with the kernel, the key's UBO push mask and the shader.
+ */
+static bool
+stored_prog_data_valid(const struct g4vk_shader *shader,
+                       const union stage_prog_data *pd, uint8_t ubo_push,
+                       uint32_t program_size)
+{
+   const struct elk_stage_prog_data *base = &pd->base;
+   const mesa_shader_stage stage = shader->nir->info.stage;
+
+   if (base->program_size != program_size || base->num_relocs != 0 ||
+       base->total_scratch > 2u << 20)
+      return false;
+
+   /* CURBE: the parameters, then the ranges (elk's limit is 32 registers). */
+   if (base->curb_read_length > 32 ||
+       base->nr_params > 8 * base->curb_read_length)
+      return false;
+   struct elk_stage_prog_data want = { 0 };
+   set_ubo_ranges(&want, shader, ubo_push);
+   uint32_t regs = DIV_ROUND_UP(base->nr_params, 8);
+   for (uint32_t i = 0; i < ARRAY_SIZE(base->ubo_ranges); i++) {
+      const struct elk_ubo_range *r = &base->ubo_ranges[i];
+      if (r->length == 0)
+         continue;
+      /* elk only shortens them. */
+      if (r->block != want.ubo_ranges[i].block ||
+          r->start != want.ubo_ranges[i].start ||
+          r->length > want.ubo_ranges[i].length)
+         return false;
+      regs += r->length;
+   }
+   if (regs > base->curb_read_length)
+      return false;
+
+   if (stage == MESA_SHADER_VERTEX) {
+      const struct intel_vue_map *map = &pd->vs.base.vue_map;
+      return map->num_slots >= 0 &&
+             map->num_slots <= (int)ARRAY_SIZE(map->slot_to_varying);
+   }
+   return pd->fs.prog_offset_16 < program_size &&
+          pd->fs.prog_offset_32 < program_size &&
+          pd->fs.urb_setup_attribs_count <=
+             ARRAY_SIZE(pd->fs.urb_setup_attribs);
+}
+
+/* The checks variant_build() made before the kernel was stored, and that the
+ * kernel ends with an instruction (they read whole ones).
+ */
+static bool
+stored_kernel_valid(const uint32_t *code, uint32_t size)
+{
+   uint32_t end = 0;
+   while (end + 8 <= size)
+      end += (code[end / 4] & (1u << 29)) ? 8 : 16;
+   if (size == 0 || end != size)
+      return false;
+
+   int depths[2];
+   char msg[128];
+   return mask_stack_overflow(code, size, depths) == NULL &&
+          ((g4vk_debug & G4VK_DEBUG_XBIGKERNEL) ||
+           jump_mismatch(code, size, msg, sizeof(msg)) == NULL);
+}
+
+/* Reads one stored variant into @shader's cache.  False: the data is wrong.
+ * A variant that cannot be allocated is left out, to be compiled when it is
+ * needed.
+ */
+static bool
+restore_variant(struct g4vk_device *device, struct g4vk_shader *shader,
+                struct blob_reader *blob)
+{
+   const mesa_shader_stage stage = shader->nir->info.stage;
+   const enum variant_kind kind =
+      stage == MESA_SHADER_VERTEX ? VARIANT_VS : VARIANT_FS;
+   const uint32_t key_size = stage_key_size(stage);
+   const uint32_t program_size = blob_read_uint32(blob);
+
+   union {
+      struct g4vk_vs_key vs;
+      struct g4vk_fs_key fs;
+      uint8_t bytes[1];
+   } stored_key;
+   union stage_prog_data pd;
+   blob_copy_bytes(blob, &stored_key, key_size);
+   blob_copy_bytes(blob, &pd, stage_prog_data_size(stage));
+   if (blob->overrun)
+      return false;
+
+   const uint8_t ubo_push = kind == VARIANT_VS ? stored_key.vs.ubo_push :
+                                                 stored_key.fs.ubo_push;
+   if (!stored_prog_data_valid(shader, &pd, ubo_push, program_size))
+      return false;
+   const void *param =
+      blob_read_bytes(blob, pd.base.nr_params * sizeof(uint32_t));
+   const void *program = blob_read_bytes(blob, program_size);
+   if (blob->overrun || !stored_kernel_valid(program, program_size))
+      return false;
+   pd.base.param = (uint32_t *)param;   /* copied by variant_new() */
+   pd.base.relocs = NULL;
+
+   const uint32_t key_bytes = 2 * sizeof(uint32_t) + key_size;
+   uint32_t *key = alloca(key_bytes);
+   key[0] = sizeof(uint32_t) + key_size;
+   key[1] = kind;
+   memcpy(key + 2, &stored_key, key_size);
+
+   struct g4vk_variant_cache *cache = &shader->variants;
+   simple_mtx_lock(&cache->lock);
+   const bool duplicate = _mesa_hash_table_search(cache->table, key) != NULL;
+   simple_mtx_unlock(&cache->lock);
+   if (duplicate)
+      return false;
+
+   struct g4vk_variant *v =
+      variant_new(device, kind, key, key_bytes, program, program_size, &pd,
+                  stage_prog_data_size(stage));
+   if (v == NULL)
+      return true;
+   simple_mtx_lock(&cache->lock);
+   const bool published = variant_publish(cache, shader, v);
+   simple_mtx_unlock(&cache->lock);
+   if (published)
+      g4vk_stat_dev(device, variant_restores, 1);
+   else
+      variant_free(device, v);
+   return true;
 }
 
 static VkResult
@@ -1581,21 +1860,31 @@ g4vk_deserialize_shader(struct vk_device *vk_device, struct blob_reader *blob,
    const mesa_shader_stage stage = blob_read_uint32(blob);
    if (!blob->overrun && stage == MESA_SHADER_COMPUTE)
       return g4vk_cs_deserialize(device, blob, pAllocator, shader_out);
-   if (blob->overrun || stage >= MESA_SHADER_STAGES ||
-       device->physical->compiler->nir_options[stage] == NULL)
+   if (blob->overrun ||
+       (stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT))
+      return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
+   struct shader_blob_header header;
+   blob_copy_bytes(blob, &header, sizeof(header));
+   if (blob->overrun || header.size != blob->end - blob->current)
+      return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   blake3_hash hash;
+   _mesa_blake3_compute(blob->current, header.size, hash);
+   if (memcmp(hash, header.blake3, sizeof(hash)) != 0)
       return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    struct g4vk_bind_map bind;
    blob_copy_bytes(blob, &bind, sizeof(bind));
    if (blob->overrun ||
-       bind.surface_count + bind.surface_start > G4VK_MAX_STAGE_SURFACES ||
+       bind.surface_start > G4VK_MAX_STAGE_SURFACES ||
+       bind.surface_count > G4VK_MAX_STAGE_SURFACES - bind.surface_start ||
        bind.sampler_count > G4VK_MAX_STAGE_SAMPLERS)
       return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
    nir_shader *nir =
       nir_deserialize(NULL, device->physical->compiler->nir_options[stage],
                       blob);
-   if (nir == NULL || blob->overrun) {
+   if (nir == NULL || blob->overrun || nir->info.stage != stage) {
       ralloc_free(nir);
       return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    }
@@ -1604,6 +1893,15 @@ g4vk_deserialize_shader(struct vk_device *vk_device, struct blob_reader *blob,
    VkResult result = shader_create(device, nir, &bind, pAllocator, &shader);
    if (result != VK_SUCCESS)
       return result;
+
+   const uint32_t variant_count = blob_read_uint32(blob);
+   bool valid = !blob->overrun;
+   for (uint32_t i = 0; valid && i < variant_count; i++)
+      valid = restore_variant(device, shader, blob);
+   if (!valid || blob->overrun || blob->current != blob->end) {
+      vk_shader_destroy(&device->vk, &shader->vk, pAllocator);
+      return vk_error(device, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   }
 
    *shader_out = &shader->vk;
    return VK_SUCCESS;
