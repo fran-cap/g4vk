@@ -3194,13 +3194,15 @@ ds_temp_create(struct g4vk_cmd_buffer *cmd, const struct g4vk_image *real,
    return t;
 }
 
-/* Copies the render area of depth layer @layer of @r between the
- * attachment and @temp (@in: into the temporary).
+/* Copies the render area of depth layer @layer of the current rendering
+ * between the attachment and @temp (@in: into the temporary).  The draws of
+ * the copy leave the rendering as it is (meta_begin).
  */
 static void
-ds_redirect_copy(struct g4vk_cmd_buffer *cmd, const struct g4vk_rendering *r,
-                 struct g4vk_image *temp, uint32_t layer, bool in)
+ds_redirect_copy(struct g4vk_cmd_buffer *cmd, struct g4vk_image *temp,
+                 uint32_t layer, bool in)
 {
+   const struct g4vk_rendering *r = &cmd->state.rendering;
    struct g4vk_image *real = r->ds.image;
    VkImageAspectFlags aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
    if (r->has_stencil && vk_format_has_stencil(real->vk.format))
@@ -3268,12 +3270,11 @@ ds_redirect_begin(struct g4vk_cmd_buffer *cmd)
    struct g4vk_image *temp = ds_temp_create(cmd, r->ds.image, r->ds.level);
    if (temp == NULL)
       return false;
-   const struct g4vk_rendering saved = *r;
-   ds_redirect_copy(cmd, &saved, temp, layer, true);
-   *r = saved;
+   ds_redirect_copy(cmd, temp, layer, true);
    r->ds_redirect[r->ds_redirect_count].layer = layer;
    r->ds_redirect[r->ds_redirect_count].temp = temp;
    r->ds_redirect_count++;
+   /* Another depth buffer. */
    cmd->state.fb_emitted = false;
    cmd->state.dirty |= G4VK_DIRTY_ALL;
    g4vk_stat_cmd(cmd, ds_redirects, 1);
@@ -3308,7 +3309,8 @@ ds_redirect_draw(struct g4vk_cmd_buffer *cmd)
  * (struct g4vk_image_view::shadowed) samples the image's 2D-array shadow.
  * Before an application draw whose VS or FS reads such a view, the image is
  * copied into the shadow with the BLT (every level and face: XY_SRC_COPY_BLT
- * per face and level, genX(cmd_buffer_copy_image)), between barriers that
+ * per face and level, genX(cmd_buffer_copy_image), whose draw fallback for
+ * wide pitches leaves the pass's rendering alone too), between barriers that
  * flush the render cache before and invalidate the texture cache after.
  * The copy is skipped when the same command buffer copied the image since
  * the last barrier or rendering begin/end (state.shadow_epoch): valid
@@ -3402,6 +3404,9 @@ shadow_sync_draw(struct g4vk_cmd_buffer *cmd)
       }
    }
    if (copied) {
+      /* Conservative after BLTs alone, which change no 3D state (a draw
+       * fallback has marked both already, meta_end).
+       */
       cmd->state.fb_emitted = false;
       cmd->state.dirty |= G4VK_DIRTY_ALL;
    }
@@ -3411,16 +3416,17 @@ shadow_sync_draw(struct g4vk_cmd_buffer *cmd)
 void
 genX(cmd_buffer_ds_redirect_end)(struct g4vk_cmd_buffer *cmd)
 {
-   const struct g4vk_rendering saved = cmd->state.rendering;
-   for (uint32_t i = 0; i < saved.ds_redirect_count; i++) {
-      ds_redirect_copy(cmd, &saved, saved.ds_redirect[i].temp,
-                       saved.ds_redirect[i].layer, false);
+   struct g4vk_rendering *r = &cmd->state.rendering;
+   for (uint32_t i = 0; i < r->ds_redirect_count; i++) {
+      ds_redirect_copy(cmd, r->ds_redirect[i].temp, r->ds_redirect[i].layer,
+                       false);
    }
-   cmd->state.rendering = saved;
-   cmd->state.rendering.ds_redirect_count = 0;
+   /* The attachment's own layers again: another depth buffer. */
+   r->ds_redirect_count = 0;
    cmd->state.fb_emitted = false;
    cmd->state.dirty |= G4VK_DIRTY_ALL;
 }
+
 /* ------------------------------------------------------------------------
  * Dirty tracking (the early-out of application draws)
  *
@@ -3478,7 +3484,8 @@ genX(cmd_buffer_ds_redirect_end)(struct g4vk_cmd_buffer *cmd)
  *                            runtime)                    emit the framebuffer
  *                                                         before the first
  *                                                         draw); fill all
- *                            internal draws,             state.fb_emitted false
+ *                            internal draws (meta_begin, state.fb_emitted false
+ *                            meta_end),
  *                            set_layer_offset (multiview (every other writer of
  *                            and layered clears), the    state.rendering clears
  *                            F_MS sample count of a      it; prepare_app_draw):
@@ -4695,6 +4702,71 @@ genX(cmd_buffer_clear)(struct g4vk_cmd_buffer *cmd,
 }
 
 /* ------------------------------------------------------------------------
+ * Internal draws with a rendering of their own (resolves, blits, lowered
+ * copies, depth/stencil copies): between meta_begin and meta_end the
+ * attachments, size and samples of cmd->state.rendering are the draw's; the
+ * application's are put back after it.  So these draws can be recorded in
+ * the middle of a pass (the depth redirects, the shadow copies, the
+ * resolves at its end) without their caller saving anything.  Early returns
+ * belong before meta_begin; whatever leaves in between goes through
+ * meta_end.
+ *
+ * What else an internal draw disturbs:
+ * - state.fb_emitted: false after both.  The batch holds another depth
+ *   buffer and drawing rectangle than the rendering in force.
+ * - layer_offset, ds_redirect, ds_native_select: fields of the rendering,
+ *   so the internal draw starts without them (it means the layer it names,
+ *   never its redirected temporary) and the pass gets them back
+ *   (ds_native_select is stale until the framebuffer is emitted again,
+ *   which fb_emitted forces before anything reads it).
+ * - state.dirty: G4VK_DIRTY_BATCH from emit_internal_draw, for the emitted
+ *   copies.  Inside a pass also G4VK_DIRTY_ALL: a clear may emit the
+ *   framebuffer before the next application draw looks at fb_emitted, as in
+ *   rendering_begin (g4vk_cmd_draw.c).  It adds no work: with fb_emitted
+ *   false that draw runs every group anyway.
+ * - the application draw context (state.draw_ctx), the bound state (vs, fs,
+ *   desc, push, vb, ib) and the dynamic state: not touched, internal draws
+ *   have their own draw_state and draw_ctx.
+ * - state.shadow_epoch: left alone here.  The barriers of a copy advance it,
+ *   which costs a shadow copy at worst; shadow_copy, whose barriers must
+ *   not, puts it back itself.
+ *
+ * Outside a pass nothing is copied and the rendering is left zeroed
+ * (inactive), which is what the code testing rendering.active expects.
+ * Clears (genX(cmd_buffer_clear)) do not use this: they draw into the
+ * rendering in force, redirected depth layers included, and only move
+ * layer_offset, back to 0 at their end.
+ * ------------------------------------------------------------------------ */
+
+struct meta_save {
+   bool in_pass;
+   struct g4vk_rendering rendering;   /* set if in_pass */
+};
+
+static void
+meta_begin(struct g4vk_cmd_buffer *cmd, struct meta_save *save,
+           const struct g4vk_rendering *r)
+{
+   save->in_pass = cmd->state.rendering.active;
+   if (save->in_pass)
+      save->rendering = cmd->state.rendering;
+   cmd->state.rendering = *r;
+   cmd->state.fb_emitted = false;
+}
+
+static void
+meta_end(struct g4vk_cmd_buffer *cmd, const struct meta_save *save)
+{
+   if (save->in_pass) {
+      cmd->state.rendering = save->rendering;
+      cmd->state.dirty |= G4VK_DIRTY_ALL;
+   } else {
+      cmd->state.rendering = (struct g4vk_rendering) { 0 };
+   }
+   cmd->state.fb_emitted = false;
+}
+
+/* ------------------------------------------------------------------------
  * Depth/stencil copies.  Depth surfaces are Y-tiled, which the BLT engine
  * cannot address on Gen4 (docs/research/07 D10), so genX_blt.c copies
  * through a linear integer temporary that these draws fill from, or write
@@ -4764,7 +4836,6 @@ genX(cmd_buffer_resolve)(struct g4vk_cmd_buffer *cmd,
                          VkRect2D dst_rect, bool sample_zero)
 {
    struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   struct g4vk_rendering *r = &cmd->state.rendering;
    const enum isl_format fmt = g4vk_get_surface_format(src_format);
    if (fmt == ISL_FORMAT_UNSUPPORTED ||
        g4vk_get_surface_format(dst_format) == ISL_FORMAT_UNSUPPORTED) {
@@ -4788,7 +4859,7 @@ genX(cmd_buffer_resolve)(struct g4vk_cmd_buffer *cmd,
       return;
 
    const VkExtent3D dext = vk_image_mip_level_extent(&dst->vk, dst_level);
-   *r = (struct g4vk_rendering) {
+   const struct g4vk_rendering r = {
       .active = true,
       .area = { { 0, 0 }, { dext.width, dext.height } },
       .width = dext.width,
@@ -4799,7 +4870,8 @@ genX(cmd_buffer_resolve)(struct g4vk_cmd_buffer *cmd,
          .level = dst_level, .layer = dst_layer,
       } },
    };
-   cmd->state.fb_emitted = false;
+   struct meta_save save;
+   meta_begin(cmd, &save, &r);
 
    uint32_t push32[G4VK_MAX_PUSH_SIZE / 4] = {
       (uint32_t)(src_offset.x - dst_rect.offset.x),
@@ -4818,8 +4890,7 @@ genX(cmd_buffer_resolve)(struct g4vk_cmd_buffer *cmd,
    };
    emit_rect_draw(cmd, &ds, 1, &dst_rect, 0.0f);
 
-   *r = (struct g4vk_rendering) { 0 };
-   cmd->state.fb_emitted = false;
+   meta_end(cmd, &save);
    g4vk_emit_mi_flush(cmd, false);
 }
 
@@ -4831,7 +4902,6 @@ genX(cmd_buffer_ds_read)(struct g4vk_cmd_buffer *cmd,
                          struct g4vk_image *temp, VkFormat temp_format)
 {
    struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   struct g4vk_rendering *r = &cmd->state.rendering;
    const uint32_t w = temp->surf.logical_level0_px.width;
    const uint32_t h = temp->surf.logical_level0_px.height;
 
@@ -4841,7 +4911,7 @@ genX(cmd_buffer_ds_read)(struct g4vk_cmd_buffer *cmd,
    if (ss == 0)
       return;
 
-   *r = (struct g4vk_rendering) {
+   const struct g4vk_rendering r = {
       .active = true,
       .area = { { 0, 0 }, { w, h } },
       .width = w,
@@ -4849,7 +4919,8 @@ genX(cmd_buffer_ds_read)(struct g4vk_cmd_buffer *cmd,
       .color_count = 1,
       .color = { { .image = temp, .format = temp_format } },
    };
-   cmd->state.fb_emitted = false;
+   struct meta_save save;
+   meta_begin(cmd, &save, &r);
 
    uint32_t push32[G4VK_MAX_PUSH_SIZE / 4] = {
       (uint32_t)offset.x, (uint32_t)offset.y, mask, shift,
@@ -4864,10 +4935,9 @@ genX(cmd_buffer_ds_read)(struct g4vk_cmd_buffer *cmd,
       .desc = &no_desc,
       .internal_tex_ss = ss,
    };
-   emit_rect_draw(cmd, &ds, 1, &r->area, 0.0f);
+   emit_rect_draw(cmd, &ds, 1, &r.area, 0.0f);
 
-   *r = (struct g4vk_rendering) { 0 };
-   cmd->state.fb_emitted = false;
+   meta_end(cmd, &save);
 }
 
 /* The Drawing Rectangle Origin an internal depth/stencil write to @level /
@@ -4899,7 +4969,6 @@ genX(cmd_buffer_ds_write)(struct g4vk_cmd_buffer *cmd,
                           uint32_t mask, float scale, bool bitcast)
 {
    struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   struct g4vk_rendering *r = &cmd->state.rendering;
 
    if (!g4vk_cmd_buffer_state_reserve(cmd, DRAW_STATE_BYTES + 1024))
       return;
@@ -4910,7 +4979,7 @@ genX(cmd_buffer_ds_write)(struct g4vk_cmd_buffer *cmd,
    const VkExtent3D ext = vk_image_mip_level_extent(&dst->vk, level);
    uint32_t ox, oy;
    ds_write_origin(cmd, dst, level, layer, &ox, &oy);
-   *r = (struct g4vk_rendering) {
+   const struct g4vk_rendering r = {
       .active = true,
       .area = { { 0, 0 }, { ext.width, ext.height } },
       .width = ext.width,
@@ -4923,7 +4992,8 @@ genX(cmd_buffer_ds_write)(struct g4vk_cmd_buffer *cmd,
       .origin_x = ox,
       .origin_y = oy,
    };
-   cmd->state.fb_emitted = false;
+   struct meta_save save;
+   meta_begin(cmd, &save, &r);
 
    /* The FS fetches temp at gl_FragCoord + push[0..1]; gl_FragCoord
     * includes the drawing rectangle origin.
@@ -4945,8 +5015,7 @@ genX(cmd_buffer_ds_write)(struct g4vk_cmd_buffer *cmd,
    };
    emit_rect_draw(cmd, &ds, 1, &rect, 0.0f);
 
-   *r = (struct g4vk_rendering) { 0 };
-   cmd->state.fb_emitted = false;
+   meta_end(cmd, &save);
 }
 
 void
@@ -4956,12 +5025,11 @@ genX(cmd_buffer_stencil_write)(struct g4vk_cmd_buffer *cmd,
                                const struct g4vk_image *temp)
 {
    struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   struct g4vk_rendering *r = &cmd->state.rendering;
 
    const VkExtent3D ext = vk_image_mip_level_extent(&dst->vk, level);
    uint32_t ox, oy;
    ds_write_origin(cmd, dst, level, layer, &ox, &oy);
-   *r = (struct g4vk_rendering) {
+   const struct g4vk_rendering r = {
       .active = true,
       .area = { { 0, 0 }, { ext.width, ext.height } },
       .width = ext.width,
@@ -4974,7 +5042,8 @@ genX(cmd_buffer_stencil_write)(struct g4vk_cmd_buffer *cmd,
       .origin_x = ox,
       .origin_y = oy,
    };
-   cmd->state.fb_emitted = false;
+   struct meta_save save;
+   meta_begin(cmd, &save, &r);
 
    const struct g4vk_descriptor_state no_desc = { 0 };
    for (int bit = -1; bit < 8 && !vk_command_buffer_has_error(&cmd->vk);
@@ -5014,8 +5083,7 @@ genX(cmd_buffer_stencil_write)(struct g4vk_cmd_buffer *cmd,
       emit_rect_draw(cmd, &ds, 1, &rect, 0.0f);
    }
 
-   *r = (struct g4vk_rendering) { 0 };
-   cmd->state.fb_emitted = false;
+   meta_end(cmd, &save);
 }
 
 /* SURFACE_STATE of one level and layer (or 3D slice @z) of @image for the
@@ -5077,7 +5145,6 @@ blit_image(struct g4vk_cmd_buffer *cmd, struct g4vk_image *src,
            const VkImageBlit2 *region, VkFilter filter)
 {
    struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
-   struct g4vk_rendering *r = &cmd->state.rendering;
    const VkImageSubresourceLayers *ssub = &region->srcSubresource;
    const VkImageSubresourceLayers *dsub = &region->dstSubresource;
 
@@ -5177,7 +5244,7 @@ blit_image(struct g4vk_cmd_buffer *cmd, struct g4vk_image *src,
       if (two && ss2 == 0)
          return;
 
-      *r = (struct g4vk_rendering) {
+      const struct g4vk_rendering r = {
          .active = true,
          .area = { { 0, 0 }, { dext.width, dext.height } },
          .width = dext.width,
@@ -5188,7 +5255,8 @@ blit_image(struct g4vk_cmd_buffer *cmd, struct g4vk_image *src,
             .level = dsub->mipLevel, .layer = dst_layer,
          } },
       };
-      cmd->state.fb_emitted = false;
+      struct meta_save save;
+      meta_begin(cmd, &save, &r);
 
       uint32_t push32[G4VK_MAX_PUSH_SIZE / 4] = { 0 };
       memcpy(push32, push_f, sizeof(push_f));
@@ -5213,10 +5281,9 @@ blit_image(struct g4vk_cmd_buffer *cmd, struct g4vk_image *src,
          { dx0, dy0 }, { (uint32_t)(dx1 - dx0), (uint32_t)(dy1 - dy0) },
       };
       emit_rect_draw(cmd, &ds, 1, &rect, 0.0f);
+      meta_end(cmd, &save);
    }
 
-   *r = (struct g4vk_rendering) { 0 };
-   cmd->state.fb_emitted = false;
    /* Render cache to memory for what reads the destination next. */
    g4vk_emit_mi_flush(cmd, false);
 }
