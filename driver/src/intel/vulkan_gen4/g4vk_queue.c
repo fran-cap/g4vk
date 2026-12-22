@@ -733,7 +733,7 @@ run_ubo_pushes(struct g4vk_queue *queue, struct g4vk_cmd_buffer *cmd,
  * type is still recognised as a DRM syncobj (vk_sync_type_is_drm_syncobj
  * compares finish, which is not wrapped).
  *
- * Deferred reset (G4VK_DEBUG=nolazyreset: off).  vkResetFences and the
+ * Deferred reset.  vkResetFences and the
  * runtime's reset of waited binary semaphores cost one SYNCOBJ_RESET ioctl
  * each, and an application's frame resets its fence between the wait and
  * the next submission, the part of the frame the GPU waits for.  A reset
@@ -773,8 +773,7 @@ sync_pdevice(struct vk_device *vk)
 static inline uint32_t
 lazy_handle(struct vk_sync *sync)
 {
-   if (unlikely(g4vk_debug & G4VK_DEBUG_NOLAZYRESET) ||
-       (sync->flags & (VK_SYNC_IS_SHAREABLE | VK_SYNC_IS_SHARED)) ||
+   if ((sync->flags & (VK_SYNC_IS_SHAREABLE | VK_SYNC_IS_SHARED)) ||
        !vk_sync_type_is_drm_syncobj(sync->type))
       return 0;
    const uint32_t h =
@@ -1273,12 +1272,10 @@ g4vk_syncobj_wait_many(struct vk_device *vk, uint32_t wait_count,
     * sync-file import, transfer) are immediate as well, so whatever may
     * legally be waited on has its fence already.  The WSI's present asks
     * for it once per frame (vk_device_copy_semaphore_payloads).
-    * G4VK_DEBUG=nowsicopy goes to the runtime's function, as does DEFERRED
-    * mode.
+    * DEFERRED mode goes to the runtime's function.
     */
    if ((wait_flags & VK_SYNC_WAIT_PENDING) &&
-       vk->submit_mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
-       !(g4vk_debug & G4VK_DEBUG_NOWSICOPY))
+       vk->submit_mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE)
       return VK_SUCCESS;
    for (uint32_t i = 0; i < wait_count; i++) {
       VkResult result = lazy_reset_materialize(vk, waits[i].sync);

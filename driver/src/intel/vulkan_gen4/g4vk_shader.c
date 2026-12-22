@@ -186,8 +186,7 @@ variant_cache_init(struct g4vk_variant_cache *cache)
  * are disjoint, the CPU writes are drained (sfence) before the execbuf
  * that first uses them, and every segment starts with the instruction
  * cache invalidation of emit_render_context.  A kernel larger than a heap
- * BO, and every kernel with G4VK_DEBUG=nokernelheap, gets a BO of its own
- * (offset 0, as before).
+ * BO gets a BO of its own (offset 0).
  */
 #define G4VK_KERNEL_HEAP_SIZE (64 * 1024)
 
@@ -196,8 +195,7 @@ kernel_alloc(struct g4vk_device *device, uint32_t size,
              struct g4vk_bo **bo_out, uint32_t *offset_out)
 {
    VkResult result;
-   if (size > G4VK_KERNEL_HEAP_SIZE / 2 ||
-       unlikely(g4vk_debug & G4VK_DEBUG_NOKERNELHEAP)) {
+   if (size > G4VK_KERNEL_HEAP_SIZE / 2) {
       struct g4vk_bo *bo;
       result = g4vk_bo_create(device, align(size, 4096), &bo);
       if (result != VK_SUCCESS)

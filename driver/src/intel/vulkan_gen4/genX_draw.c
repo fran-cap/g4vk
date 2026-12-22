@@ -513,11 +513,10 @@ emit_state_base_address(struct g4vk_cmd_buffer *cmd, bool flush)
     * and stay cached).  Only after PIPELINE_SELECT, which
     * emit_render_context has emitted before any of this.
     * Left out right after the render context's own texture cache
-    * invalidate (perf-frame2; the xsbatexinv experiment before): nothing
-    * has sampled since, so the caches hold nothing to drop.
-    * G4VK_DEBUG=noflushtrim emits it.
+    * invalidate (perf-frame2): nothing has sampled since, so the caches
+    * hold nothing to drop.
     */
-   if (after_context && g4vk_flush_trim(G4VK_DEBUG_XSBATEXINV))
+   if (after_context)
       g4vk_stat_cmd(cmd, flushes_trimmed, 1);
    else
       g4vk_emit_texture_cache_invalidate(cmd);
@@ -594,12 +593,11 @@ emit_framebuffer(struct g4vk_cmd_buffer *cmd, bool after_context)
    const struct g4vk_rendering *r = &cmd->state.rendering;
 
    /* Left out when the render context was emitted in the same prologue
-    * (@after_context; perf-frame2, the xfbflush experiment before): nothing
-    * has rendered since its MI_FLUSH, so the render cache holds nothing of
-    * another depth buffer or drawing rectangle.  G4VK_DEBUG=noflushtrim
-    * emits it.
+    * (@after_context; perf-frame2): nothing has rendered since its
+    * MI_FLUSH, so the render cache holds nothing of another depth buffer
+    * or drawing rectangle.
     */
-   if (after_context && g4vk_flush_trim(G4VK_DEBUG_XFBFLUSH))
+   if (after_context)
       g4vk_stat_cmd(cmd, flushes_trimmed, 1);
    else
       g4vk_emit_mi_flush(cmd, false);
@@ -4467,9 +4465,8 @@ genX(cmd_buffer_draw_indirect)(struct g4vk_cmd_buffer *cmd,
 }
 
 /* ------------------------------------------------------------------------
- * Clears: a driver draw of one RECTLIST rectangle (perf-frame2; two
- * triangles under G4VK_DEBUG=norectclear) per rectangle with the internal
- * clear shaders.  The colour goes through push constants (raw dwords, so
+ * Clears: a driver draw of one RECTLIST rectangle (perf-frame2) per
+ * rectangle with the internal clear shaders.  The colour goes through push constants (raw dwords, so
  * integer formats clear exactly); depth is the vertex z with the identity
  * depth range and an ALWAYS test, stencil an ALWAYS/REPLACE pass.  The
  * copy, resolve and blit draws below keep two triangles.  The SNA hazard of
@@ -4492,7 +4489,6 @@ genX(cmd_buffer_draw_indirect)(struct g4vk_cmd_buffer *cmd,
  * two primitives (the render cache writes those tiles twice).  The F1
  * hazard above was seen with SNA's own SF kernel; blorp's RECTLIST clears
  * have run on the GM45 under crocus since Gen4 blorp exists.
- * G4VK_DEBUG=norectclear: the triangles.
  */
 static void
 emit_rect_draw(struct g4vk_cmd_buffer *cmd, struct draw_state *ds,
@@ -4662,7 +4658,7 @@ genX(cmd_buffer_clear)(struct g4vk_cmd_buffer *cmd,
             .write_mask = { rt >= 0 ? 0xf : 0 },
             .push = rt_push,
             .desc = &no_desc,
-            .rectlist = !(g4vk_debug & G4VK_DEBUG_NORECTCLEAR),
+            .rectlist = true,
          };
          emit_rect_draw(cmd, &ds, rect_count, rects,
                         depth ? CLAMP(c->depth, 0.0f, 1.0f) : 0.0f);

@@ -260,34 +260,26 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    cmd->state.occlusion_active = 0;
    memset(cmd->state.push, 0, sizeof(cmd->state.push));
    memset(cmd->state.desc_set_serial, 0, sizeof(cmd->state.desc_set_serial));
-   if (unlikely(g4vk_debug & G4VK_DEBUG_NOBEGINFAST)) {
+   /* The counters are only written with G4VK_PERF (g4vk_stat_cmd), which is
+    * fixed for the process.
+    */
+   if (unlikely(g4vk_perf))
       memset(&cmd->stats, 0, sizeof(cmd->stats));
-      /* The runtime resets the dynamic state with the recording. */
-      memset(&cmd->state.dyn, 0, sizeof(cmd->state.dyn));
-   } else {
-      /* The counters are only written with G4VK_PERF (g4vk_stat_cmd),
-       * which is fixed for the process.
-       */
-      if (unlikely(g4vk_perf))
-         memset(&cmd->stats, 0, sizeof(cmd->stats));
-      /* The runtime resets the dynamic state with the recording.  Of the
-       * tracking, only what says which entries are in use: a delta's state
-       * (four whole vk_dynamic_graphics_state copies, most of what the
-       * memset cleared) is read only while its from/to pair matches a bind
-       * (g4vk_cmd_set_dynamic_graphics_state), and every use of a free
-       * entry overwrites it first.
-       */
-      struct g4vk_dyn_track *t = &cmd->state.dyn;
-      BITSET_ZERO(t->pending);
-      memset(t->applied, 0, sizeof(t->applied));
-      for (uint32_t i = 0; i < G4VK_DYN_DELTAS; i++) {
-         t->delta[i].from = NULL;
-         t->delta[i].to = NULL;
-         t->delta[i].lru = 0;
-      }
-      t->clock = 0;
+   /* The runtime resets the dynamic state with the recording.  Of the
+    * tracking, only what says which entries are in use: a delta's state
+    * (four whole vk_dynamic_graphics_state copies) is read only while its
+    * from/to pair matches a bind (g4vk_cmd_set_dynamic_graphics_state), and
+    * every use of a free entry overwrites it first.
+    */
+   struct g4vk_dyn_track *t = &cmd->state.dyn;
+   BITSET_ZERO(t->pending);
+   memset(t->applied, 0, sizeof(t->applied));
+   for (uint32_t i = 0; i < G4VK_DYN_DELTAS; i++) {
+      t->delta[i].from = NULL;
+      t->delta[i].to = NULL;
+      t->delta[i].lru = 0;
    }
-   memset(&cmd->state.flush_at, 0, sizeof(cmd->state.flush_at));
+   t->clock = 0;
    memset(&cmd->state.barrier_at, 0, sizeof(cmd->state.barrier_at));
    /* Nothing derived: the first draw runs every group (genX_draw.c). */
    cmd->state.dirty = G4VK_DIRTY_ALL;
@@ -307,7 +299,6 @@ cmd_buffer_reset_state(struct g4vk_cmd_buffer *cmd)
    cmd->state.ubo_adapt.pend_verts = 0;
    cmd->state.ubo_adapt.pend_rewrites = 0;
    g4vk_cmd_buffer_invalidate_gfx(cmd);
-   g4vk_cmd_buffer_invalidate_programs(cmd);
    g4vk_cmd_buffer_pack_reset(cmd);
 }
 
@@ -485,14 +476,11 @@ g4vk_cmd_buffer_state_alloc(struct g4vk_cmd_buffer *cmd, uint32_t size,
 /* perf-frame2: for callers that write every byte (CURBE, draw parameters,
  * clear vertices): the state BO is written through its write-combined map,
  * where the zeroing was a second write of the same bytes.
- * G4VK_DEBUG=nostateraw zeroes them as before.
  */
 void *
 g4vk_cmd_buffer_state_alloc_raw(struct g4vk_cmd_buffer *cmd, uint32_t size,
                                 uint32_t alignment, uint32_t *offset)
 {
-   if (unlikely(g4vk_debug & G4VK_DEBUG_NOSTATERAW))
-      return g4vk_cmd_buffer_state_alloc(cmd, size, alignment, offset);
    return state_alloc(cmd, size, alignment, offset);
 }
 
@@ -601,12 +589,7 @@ g4vk_cmd_buffer_split(struct g4vk_cmd_buffer *cmd)
     * MI_FLUSH makes the segment's render-cache writes visible to a host
     * operation, which reads them through a WC map once the batch is idle.
     */
-   /* G4VK_DEBUG=xsplitflush (experiment, off by default): no barrier; the
-    * kernel's flush after every batch (gen3_emit_breadcrumb) and the next
-    * segment's render context stand in for it.
-    */
-   if (likely(!(g4vk_debug & G4VK_DEBUG_XSPLITFLUSH)))
-      gfx45_cmd_buffer_emit_barrier(cmd);
+   gfx45_cmd_buffer_emit_barrier(cmd);
    gfx45_cmd_buffer_end_batch(cmd);
    cmd->current = NULL;
    VkResult result = cmd_buffer_add_batch_bo(cmd, G4VK_BATCH_BO_SEGMENT_SIZE);
@@ -783,11 +766,9 @@ g4vk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
     * application that re-records one command buffer.  RELEASE_RESOURCES is
     * what the runtime passes when it recycles a freed command buffer
     * (vk_command_buffer_recycle) and what vkResetCommandPool's flag
-    * becomes; it releases the kept BOs to the cache, as does
-    * G4VK_DEBUG=nocmdkeep (then no BO is kept across a reset, as before).
+    * becomes; it releases the kept BOs to the cache.
     */
    const bool keep = !(flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) &&
-                     !(g4vk_debug & G4VK_DEBUG_NOCMDKEEP) &&
                      !vk_device_is_lost_no_report(cmd->vk.base.device);
    cmd_buffer_free_batches(cmd, keep);
    if (!presubmit)
@@ -809,8 +790,7 @@ g4vk_cmd_buffer_reset(struct vk_command_buffer *vk_cmd,
  * The BOs stay until the reset (cmd_buffer_free_batches: the kept first
  * batch and state BOs are reused without a busy check, which needs the
  * command buffer to be idle).  The reset itself then does the rest
- * (cmd_buffer_reset_runtime_rest, the BOs).  G4VK_DEBUG=nopresubmitreset
- * resets everything in the reset, as before.
+ * (cmd_buffer_reset_runtime_rest, the BOs).
  */
 void
 g4vk_cmd_buffer_submitted(struct g4vk_cmd_buffer *cmd)
@@ -868,9 +848,9 @@ g4vk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    /* After a reset (the implicit one above, vkResetCommandBuffer or a pool
     * reset) the recording state is what cmd_buffer_reset_state leaves, and
     * nothing can record in between; a new command buffer has not been
-    * through it.  G4VK_DEBUG=nobeginfast runs it again regardless.
+    * through it.
     */
-   if (!cmd->state_fresh || unlikely(g4vk_debug & G4VK_DEBUG_NOBEGINFAST))
+   if (!cmd->state_fresh)
       cmd_buffer_reset_state(cmd);
    cmd->state_fresh = false;
    cmd->simultaneous_use =
@@ -878,8 +858,7 @@ g4vk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd->one_time =
       cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
       (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
-      !cmd->simultaneous_use &&
-      !(g4vk_debug & G4VK_DEBUG_NOPRESUBMITRESET);
+      !cmd->simultaneous_use;
 
    /* Secondaries record into the runtime's vk_cmd_queue instead (see
     * g4vk_CreateDevice): every vkCmd* entrypoint enqueues for them, so no
@@ -909,16 +888,6 @@ g4vk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    if (cmd->state.rendering.active)
       g4vk_cmd_invalid(cmd);
 
-   /* G4VK_DEBUG=xtailflush (experiment, off by default): a barrier that is
-    * the last command of the batch is dropped; the kernel flushes after
-    * every batch (gen3_emit_breadcrumb) and invalidates before the next
-    * (MI_FLUSH | MI_INVALIDATE_ISP), whose render context invalidates the
-    * texture cache.  The barrier has no relocations.
-    */
-   if (unlikely(g4vk_debug & G4VK_DEBUG_XTAILFLUSH) && cmd->current != NULL &&
-       cmd->state.barrier_at.batch == cmd->current &&
-       cmd->state.barrier_at.end == cmd->current->used)
-      cmd->current->used = cmd->state.barrier_at.start;
    if (cmd->current != NULL && !vk_command_buffer_has_error(&cmd->vk))
       gfx45_cmd_buffer_end_batch(cmd);
 

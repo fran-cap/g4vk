@@ -76,12 +76,10 @@ g4vk_init_wsi(struct g4vk_physical_device *pdevice)
     *    in its reservation object, the X server's read included.  The CPU
     *    never writes a swapchain image.
     * The acquire semaphore and fence are then the runtime's dummy (already
-    * signalled) sync.  G4VK_DEBUG=nowsiimplicit keeps the WSI's emulation.
+    * signalled) sync.
     */
-   if (!(g4vk_debug & G4VK_DEBUG_NOWSIIMPLICIT)) {
-      pdevice->wsi_device.semaphore_export_handle_types &=
-         ~VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-   }
+   pdevice->wsi_device.semaphore_export_handle_types &=
+      ~VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
 
    pdevice->vk.wsi_device = &pdevice->wsi_device;
    wsi_device_setup_syncobj_fd(&pdevice->wsi_device, pdevice->local_fd);
@@ -95,11 +93,10 @@ g4vk_init_wsi(struct g4vk_physical_device *pdevice)
  * A device with timeline semaphores is in DEFERRED mode (g4vk_CreateDevice):
  * a submission that waits for a timeline point not yet signalled stays in
  * the runtime's queue, and a present behind it would reach the X server
- * before the image's writer has attached its fence: with a wait semaphore
- * under G4VK_DEBUG=nowsicopy (the WSI's own submission is then deferred as
- * well), and without one in any mode.  The WSI's dma-buf semaphore
- * (nowsiimplicit) blocked there, in the sync-file export of a semaphore
- * signalled behind the queue's earlier work; the same is done here: the
+ * before the image's writer has attached its fence.  The WSI's dma-buf
+ * semaphore, which g4vk leaves out, blocked there, in the sync-file export
+ * of a semaphore signalled behind the queue's earlier work; the same is
+ * done here: the
  * present waits until the queue has handed every earlier submission to
  * the kernel (as vk_queue_drain does; vk_queue_flush wakes it).
  */
@@ -126,8 +123,7 @@ VKAPI_ATTR VkResult VKAPI_CALL
 g4vk_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 {
    VK_FROM_HANDLE(vk_queue, queue, _queue);
-   if (queue->submit.mode != VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
-       !(g4vk_debug & G4VK_DEBUG_NOWSIIMPLICIT)) {
+   if (queue->submit.mode != VK_QUEUE_SUBMIT_MODE_IMMEDIATE) {
       VkResult result = g4vk_queue_wait_submitted(queue);
       if (result != VK_SUCCESS)
          return result;
