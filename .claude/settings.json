@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(/third_party/mesa/**)",
+      "Bash(git add -f *)",
+      "Bash(git add --force *)",
+      "Bash(git add * -f)",
+      "Bash(git add * --force)",
+      "Bash(git -C * add -f *)",
+      "Bash(git -C * add --force *)",
+      "PowerShell(git add -f *)",
+      "PowerShell(git add --force *)",
+      "PowerShell(git add * -f)",
+      "PowerShell(git add * --force)",
+      "PowerShell(git -C * add -f *)",
+      "PowerShell(git -C * add --force *)"
+    ]
+  }
+}
