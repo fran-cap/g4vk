@@ -47,8 +47,7 @@ only the sections that matter; later sections supersede earlier milestone ones.
 ```
 
 - Builds run in Docker Desktop on the Windows host. Run one build container at a time and cap it
-  with `-Memory 4g -Jobs 2` (the script defaults to 6g and more jobs); an uncapped build
-  has hung the whole WSL VM before.
+  at 4g and 2 jobs (the defaults of `run.ps1`); an uncapped build has hung the whole WSL VM before.
 - Restarting WSL or Docker affects unrelated work on the host. Ask the user first, every time.
 - A driver change is expected to build with zero warnings in `vulkan_gen4`, in both build types.
 - The release build type is the shipped one and is what runs as `current` on the laptop; debugoptimized

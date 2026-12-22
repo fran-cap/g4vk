@@ -43,7 +43,11 @@
 
 .PARAMETER Memory
     Memory cap of the container (docker --memory and --memory-swap, default
-    6g). An uncapped build has hung the whole WSL VM before. Empty: no cap.
+    4g). An uncapped build has hung the whole WSL VM before. Empty: no cap.
+
+.PARAMETER Jobs
+    Parallel jobs, passed to the script as --jobs (default 2, which goes with
+    the 4g cap). 0: the script's own default, usually from CPU count and RAM.
 
 .PARAMETER March
     Value for -march/-mtune (default core2; "penryn" enables SSE4.1 codegen,
@@ -84,8 +88,8 @@ param(
     [ValidateSet('check', 'image', 'mesa', 'mesa-release', 'cts', 'vulkan-tools', 'all', 'simtest', 'shim-gate', 'validate', 'apps', 'apps-shim', 'texemu', 'shell')]
     [string]$Action = 'check',
     [string]$March = 'core2',
-    [int]$Jobs = 0,
-    [string]$Memory = '6g',
+    [int]$Jobs = 2,
+    [string]$Memory = '4g',
     [string]$Image = 'x200-toolchain:jammy',
     [string]$Volume = 'x200-work',
     # Name of a private slot in the volume (see docs/toolchain.md, "Slots").
