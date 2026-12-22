@@ -1832,7 +1832,7 @@ g4vk_compile_shaders(struct vk_device *vk_device, uint32_t shader_count,
       else if (infos[i].stage == MESA_SHADER_FRAGMENT)
          fs = container_of(shaders_out[i], struct g4vk_shader, vk);
    }
-   if (vs != NULL && fs != NULL && !(g4vk_debug & G4VK_DEBUG_NOVARYLINK)) {
+   if (vs != NULL && fs != NULL) {
       const uint64_t generic = ~BITFIELD64_MASK(VARYING_SLOT_VAR0);
       struct g4vk_vs_key key;
       default_vs_key(&key);

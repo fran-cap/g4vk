@@ -56,22 +56,9 @@
  *                 and compares it with what is in force, and aborts with
  *                 the name of the first group that differs (a missing
  *                 dirty bit).  Always on in buildtype=debug (MESA_DEBUG).
- *   nourbopt      the URB partition as before the geometry round (crocus's
- *                 table: VS/GS/CLIP/SF/CS 64/8/10/8/4 entries, recomputed
- *                 from the entry sizes of every draw, no hysteresis;
- *                 genX_draw.c compute_urb_layout).
- *   novarylink    no VS/FS varying linking: every VS variant writes every
- *                 output and the FS interpolates every input as declared
- *                 (g4vk_nir_lower.c "Varying linking").  Implies novaryflat.
- *   novaryflat    linking removes unread outputs only; draw-uniform outputs
- *                 stay interpolated (removing an unread output changes no
- *                 value: the images are expected to equal novarylink's).
  *   noubopush     no UBO range push: every UBO read of the VS and FS is a
  *                 pull through the buffer's SURFACE_STATE, as before
  *                 (genX_draw.c "UBO range push").
- *   noubopushadapt  no adaptive choice: every draw whose UBO is pushable
- *                 takes the push variant, as before (genX_draw.c "Adaptive
- *                 UBO push"), for A/B runs.
  *
  * Experiment switches for the per-frame fixed cost, off by default; each
  * leaves out one flush that the kernel's flushes around every batch
@@ -314,7 +301,7 @@ extern unsigned g4vk_forced_flatten;
  * (g4vk_CreateImage): all cube views take the emulated path.
  */
 #define G4VK_DEBUG_NOCUBELAYOUT (1ull << 13)
-/* Bits 1, 3, 14 to 18, 21 and 22 are reserved: a retired switch's bit is not
+/* Bits 1, 3, 14 to 18, 21, 22, 28 to 30, 36 and 37 are reserved: a retired switch's bit is not
  * given to another one, as captures of earlier builds record it.
  */
 #define G4VK_DEBUG_NODIRTY      (1ull << 19)
@@ -325,17 +312,8 @@ extern unsigned g4vk_forced_flatten;
 #define G4VK_DEBUG_XSPLITFLUSH  (1ull << 25)
 #define G4VK_DEBUG_XTAILFLUSH   (1ull << 26)
 #define G4VK_DEBUG_XSBATEXINV   (1ull << 27)
-/* The geometry round's A/B switches (see above). */
-#define G4VK_DEBUG_NOURBOPT     (1ull << 28)
-#define G4VK_DEBUG_NOVARYLINK   (1ull << 29)
-#define G4VK_DEBUG_NOVARYFLAT   (1ull << 30)
-/* UBO range push A/B (see above). */
+/* No UBO range push (see above): the reference side of run-toggle.sh. */
 #define G4VK_DEBUG_NOUBOPUSH    (1ull << 31)
-#define G4VK_DEBUG_NOUBOPUSHADAPT (1ull << 36)
-/* perf-small: the adaptive UBO push does not price the CURBE rewrite of a
- * draw that changes only push constants (the model of perf-ubopush2).
- */
-#define G4VK_DEBUG_NOPCREWRITE  (1ull << 37)
 /* perf-small: load-op and vkCmdClearAttachments depth/stencil clears in a
  * draw of their own, not in the first colour clear's draw.
  */
@@ -446,7 +424,7 @@ extern unsigned g4vk_forced_flatten;
 #define G4VK_DEBUG_NOWAITSPIN   (1ull << 54)
 /* The bits fixed at the first parse (see above): every switch that changes
  * the code compiled for a variant key.  A switch that only changes the keys
- * (novarylink, noubopush, ...) does not belong here.
+ * (noubopush) does not belong here.
  */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
                                   G4VK_DEBUG_CUBESOFT | G4VK_DEBUG_FLATTENCF | \

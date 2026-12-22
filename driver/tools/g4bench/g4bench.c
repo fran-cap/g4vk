@@ -53,15 +53,14 @@
  *        vue6line the same with polygon mode LINE (adds the edge flag)
  *        vue5     g15c.vert (fifteen outputs, eight clip distances): 20
  *                 slots, the largest VUE of 5 units
- *        Compare with G4VK_DEBUG=nourbopt, novarylink, novaryflat,
- *        noubopush.
+ *        Compare with G4VK_DEBUG=noubopush.
  *   g4bench mix <N> [frames]
  *        Big draws with a pushable UBO between many small draws with a UBO
  *        each: per frame the phong draw of all N triangles, N/2 flat
  *        one-triangle draws cycling through G4B_SETS sets (default 16 here),
  *        the phong draw again and the other N/2.  For g4vk's adaptive UBO
  *        push (the big draws push, the small ones pull); compare with
- *        G4VK_DEBUG=noubopushadapt and noubopush.
+ *        G4VK_DEBUG=noubopush.
  *   g4bench compute <N> ssbo|img|imgrw [frames] [size]
  *        N dispatches per submit.  ssbo: <size> uints (default 4096) updated
  *        in place; img: imageStore to a <size>x<size> rgba8 image (default

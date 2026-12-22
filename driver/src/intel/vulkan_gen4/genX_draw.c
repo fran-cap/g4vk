@@ -218,8 +218,6 @@ translate_stencil_op(VkStencilOp op)
  * ------------------------------------------------------------------------ */
 
 static const struct {
-   uint32_t min_nr_entries;
-   uint32_t preferred_nr_entries;
    uint32_t min_entry_size;
    uint32_t max_entry_size;
 } urb_limits[URB_CS + 1] = {
@@ -237,17 +235,17 @@ static const struct {
     * (genX_draw_programs.c), and compute_layouts still refuses any kernel
     * above 128 GRFs.
     */
-   { 16, 32, 1, 32 },  /* vs */
-   {  4,  8, 1, 5 },   /* gs (no GS entries, see compute_urb_layout) */
-   {  5, 10, 1, 32 },  /* clp */
+   { 1, 32 },  /* vs */
+   { 1, 5 },   /* gs (no GS entries, see compute_urb_layout) */
+   { 1, 32 },  /* clp */
    /* SF: up to the 5-bit URB Entry Allocation Size field (gen45.xml
     * SF_STATE).  i965's table says 12, which crocus does not enforce
     * either; elk asks for 16 with 15 vec4 varyings (nr_setup_regs * 2,
     * dEQP-VK.pipeline.monolithic.max_varyings.*, maxVertexOutputComponents
     * 64).
     */
-   {  1,  8, 1, 32 },  /* sf */
-   {  1,  4, 1, 32 },  /* cs */
+   { 1, 32 },  /* sf */
+   { 1, 32 },  /* cs */
 };
 
 static bool
@@ -259,29 +257,6 @@ urb_layout_fits(struct urb_layout *l)
    l->sf_start = l->clip_start + l->nr[URB_CLP] * l->vsize;
    l->cs_start = l->sf_start + l->nr[URB_SF] * l->sfsize;
    return l->cs_start + l->nr[URB_CS] * l->csize <= l->size;
-}
-
-/* G4VK_DEBUG=nourbopt: crocus_calculate_urb_fence's table for every draw,
- * the layout before the geometry round.
- */
-static bool
-compute_urb_layout_crocus(struct urb_layout *l)
-{
-   for (int i = 0; i <= URB_CS; i++)
-      l->nr[i] = urb_limits[i].preferred_nr_entries;
-
-   /* G4X: up to 64 VS entries (docs/research/07 A10). */
-   l->nr[URB_VS] = 64;
-   if (urb_layout_fits(l))
-      return true;
-   l->nr[URB_VS] = urb_limits[URB_VS].preferred_nr_entries;
-   if (urb_layout_fits(l))
-      return true;
-
-   for (int i = 0; i <= URB_CS; i++)
-      l->nr[i] = urb_limits[i].min_nr_entries;
-   l->constrained = true;
-   return urb_layout_fits(l);
 }
 
 /* The partition (PRM G45 Vol 2 s.2.7.6-2.7.7 "URB Entry Management" and
@@ -339,9 +314,6 @@ compute_urb_layout(const struct intel_device_info *devinfo, uint32_t vsize,
       return false;
 
    *l = want;
-   if (unlikely(g4vk_debug & G4VK_DEBUG_NOURBOPT))
-      return compute_urb_layout_crocus(l);
-
    if (prev != NULL && prev->size == want.size &&
        (prev->constrained ?
         prev->vsize == want.vsize && prev->sfsize == want.sfsize &&
@@ -4170,7 +4142,7 @@ draw_views(const struct g4vk_cmd_buffer *cmd)
  * (genX(draw_ubo_push_sources); the first source of a recording costs
  * nothing, its CURBE is written in either variant);
  * push_ns also adds REWRITE per small draw since the last step whose push
- * constants changed (open item 21; G4VK_DEBUG=nopcrewrite leaves it out);
+ * constants changed (open item 21);
  * pull_ns adds VERT per small-draw vertex since the last step (draws
  * without a change included); switch_ns adds SWITCH per change between a
  * big and a small draw since the last step (pulling small draws would
@@ -4184,8 +4156,7 @@ draw_views(const struct g4vk_cmd_buffer *cmd)
  * variants again, with G_CURBE ("Dirty tracking").  While a
  * draw pulls by this choice its variant keys read no UBO descriptors, so a
  * descriptor bind then runs G_PROG only for texture key bits (as with
- * noubopush).  G4VK_DEBUG=noubopushadapt
- * always pushes (the behaviour before), noubopush never.
+ * noubopush).  G4VK_DEBUG=noubopush never pushes.
  * ------------------------------------------------------------------------ */
 
 #define UBO_ADAPT_RELOAD_NS 110
@@ -4223,8 +4194,7 @@ ubo_adapt_step(struct g4vk_cmd_buffer *cmd, bool desc)
                     UBO_ADAPT_NEW_NS + UBO_ADAPT_RELOAD_NS;
       a->sig = sig;
    }
-   if (!(g4vk_debug & G4VK_DEBUG_NOPCREWRITE))
-      push += (uint64_t)a->pend_rewrites * UBO_ADAPT_REWRITE_NS;
+   push += (uint64_t)a->pend_rewrites * UBO_ADAPT_REWRITE_NS;
    a->push_ns = a->push_ns - (a->push_ns >> 3) + push;
    a->pull_ns = a->pull_ns - (a->pull_ns >> 3) +
                 a->pend_verts * UBO_ADAPT_VERT_NS;
@@ -4252,8 +4222,7 @@ ubo_adapt_draw(struct g4vk_cmd_buffer *cmd, uint64_t verts)
    struct g4vk_ubo_adapt *a = &cmd->state.ubo_adapt;
    if (unlikely(cmd->state.dirty & (G4VK_DIRTY_SHADERS | G4VK_DIRTY_ALL))) {
       const struct g4vk_shader *vs = cmd->state.vs, *fs = cmd->state.fs;
-      a->active = !(g4vk_debug & (G4VK_DEBUG_NOUBOPUSH |
-                                  G4VK_DEBUG_NOUBOPUSHADAPT)) &&
+      a->active = !(g4vk_debug & G4VK_DEBUG_NOUBOPUSH) &&
                   ((vs != NULL && vs->ubo_cand_count > 0) ||
                    (fs != NULL && fs->ubo_cand_count > 0));
    }
