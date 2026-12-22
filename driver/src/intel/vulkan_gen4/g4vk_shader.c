@@ -1071,13 +1071,12 @@ variant_build(struct g4vk_device *device, const struct variant_job *job,
 
       /* Jumps beyond the 16-bit Jump Count (open item 22, jump_mismatch):
        * patch 0009 reroutes them; a kernel whose jumps still do not
-       * match its structure is refused.  G4VK_DEBUG=xbigkernel lets it
-       * through (experiment).
+       * match its structure is refused.
        */
       char jump_msg[128];
       const char *jump_bad = jump_mismatch(program, program_size, jump_msg,
                                            sizeof(jump_msg));
-      if (jump_bad != NULL && !(g4vk_debug & G4VK_DEBUG_XBIGKERNEL)) {
+      if (jump_bad != NULL) {
          mesa_loge("g4vk: %s shader of %u bytes: %s",
                    job->kind == VARIANT_VS ? "vertex" : "fragment",
                    program_size, jump_bad);
@@ -1526,8 +1525,7 @@ stored_kernel_valid(const uint32_t *code, uint32_t size)
    int depths[2];
    char msg[128];
    return mask_stack_overflow(code, size, depths) == NULL &&
-          ((g4vk_debug & G4VK_DEBUG_XBIGKERNEL) ||
-           jump_mismatch(code, size, msg, sizeof(msg)) == NULL);
+          jump_mismatch(code, size, msg, sizeof(msg)) == NULL;
 }
 
 /* Reads one stored variant into @shader's cache.  False: the data is wrong.

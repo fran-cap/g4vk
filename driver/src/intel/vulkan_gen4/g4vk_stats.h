@@ -60,8 +60,8 @@
  *                 pull through the buffer's SURFACE_STATE, as before
  *                 (genX_draw.c "UBO range push").
  *
- * noidivlower, nofpowlower, cubesoft, flattencf (with its G4VK_FLATTEN
- * level) and xbigkernel change the compiled code, so they are taken
+ * noidivlower, nofpowlower, cubesoft and flattencf (with its G4VK_FLATTEN
+ * level) change the compiled code, so they are taken
  * from the first parse in the process (the first physical device, before
  * its compiler is set up) and never change afterwards; they are part of
  * the pipeline cache UUID (g4vk_device.c), so a VkPipelineCache saved
@@ -284,8 +284,9 @@ extern unsigned g4vk_forced_flatten;
  * (g4vk_CreateImage): all cube views take the emulated path.
  */
 #define G4VK_DEBUG_NOCUBELAYOUT (1ull << 13)
-/* Bits 1, 3, 14 to 18, 21, 22, 28 to 30, 36 and 37 are reserved: a retired switch's bit is not
- * given to another one, as captures of earlier builds record it.
+/* Bits 1, 3 to 7, 14 to 18, 21 to 30 and 36 to 53 are reserved.  Most
+ * belonged to switches since retired; a retired bit is not given to another
+ * switch, as captures of earlier builds record it.
  */
 #define G4VK_DEBUG_NODIRTY      (1ull << 19)
 #define G4VK_DEBUG_CHECKDIRTY   (1ull << 20)
@@ -314,13 +315,6 @@ extern unsigned g4vk_forced_flatten;
  * (g4vk_shader.c variant_build).
  */
 #define G4VK_DEBUG_CFNOTE       (1ull << 35)
-/* Experiment (can hang the X200s): accept VS/FS kernels whose jumps the
- * check in g4vk_shader.c (jump_mismatch) rejects, i.e. a jump that does
- * not reach its structural target through the 16-bit Jump Count.  Without
- * driver/patches/0009 the graphicsfuzz.spv-* shaders (a while 40712 units
- * back) never finished drawing on the GM45 (hw-int12).
- */
-#define G4VK_DEBUG_XBIGKERNEL   (1ull << 41)
 /* perf-frame4: every fence and semaphore wait blocks in SYNCOBJ_WAIT at
  * once, as before, without the adaptive sleep-then-poll of a wait predicted
  * to end soon (g4vk_queue.c "Adaptive wait"; G4VK_WAITSPIN sets its
@@ -332,8 +326,7 @@ extern unsigned g4vk_forced_flatten;
  * (noubopush) does not belong here.
  */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
-                                  G4VK_DEBUG_CUBESOFT | G4VK_DEBUG_FLATTENCF | \
-                                  G4VK_DEBUG_XBIGKERNEL)
+                                  G4VK_DEBUG_CUBESOFT | G4VK_DEBUG_FLATTENCF)
 
 struct g4vk_cmd_stats {
    uint64_t v[G4VK_STAT_CMD_COUNT];

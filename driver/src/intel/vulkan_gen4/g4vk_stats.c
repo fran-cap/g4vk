@@ -41,7 +41,6 @@ static const struct debug_control debug_control[] = {
    { "xdepthlayer", G4VK_DEBUG_XDEPTHLAYER },
    { "checkrepack", G4VK_DEBUG_CHECKREPACK },
    { "cfnote", G4VK_DEBUG_CFNOTE },
-   { "xbigkernel", G4VK_DEBUG_XBIGKERNEL },
    { "nowaitspin", G4VK_DEBUG_NOWAITSPIN },
    { NULL, 0 },
 };
