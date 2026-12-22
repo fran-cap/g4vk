@@ -1055,12 +1055,10 @@ g4vk_CreateDevice(VkPhysicalDevice physicalDevice,
     * submission directly, as before timeline semaphores were added
     * (vk_device_init picks IMMEDIATE for a device without an emulated
     * timeline type).  This runs before any queue exists, so every queue
-    * takes the mode at vk_queue_init.  G4VK_DEBUG=nosubmitimm keeps the
-    * runtime's choice.
+    * takes the mode at vk_queue_init.
     */
    if (device->vk.timeline_mode == VK_DEVICE_TIMELINE_MODE_EMULATED &&
-       !device->vk.enabled_features.timelineSemaphore &&
-       !(g4vk_debug & G4VK_DEBUG_NOSUBMITIMM)) {
+       !device->vk.enabled_features.timelineSemaphore) {
       device->vk.timeline_mode = VK_DEVICE_TIMELINE_MODE_NONE;
       device->vk.submit_mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
    }
@@ -1075,11 +1073,9 @@ g4vk_CreateDevice(VkPhysicalDevice physicalDevice,
     * per present.  The trivial batch also ordered the signal after every
     * earlier execbuf of the queue; the WSI does not rely on that (its
     * helper is unordered by design: only the present's wait semaphores
-    * order it, as the specification has it).  G4VK_DEBUG=nowsicopy
-    * submits it through the queue as before.
+    * order it, as the specification has it).
     */
-   if (!(g4vk_debug & G4VK_DEBUG_NOWSICOPY))
-      device->vk.copy_sync_payloads = g4vk_copy_sync_payloads;
+   device->vk.copy_sync_payloads = g4vk_copy_sync_payloads;
 
    device->physical = pdevice;
    g4vk_stats_device_init(device);

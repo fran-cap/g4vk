@@ -224,16 +224,6 @@ bind_descriptor_sets(struct g4vk_cmd_buffer *cmd,
                      struct g4vk_descriptor_state *desc,
                      const VkBindDescriptorSetsInfoKHR *pInfo)
 {
-   /* Descriptor contents cannot change while bound (no push descriptors;
-    * updating a bound set invalidates the command buffer), so a new value
-    * marks every change of what the draws read (the program signature
-    * cache with G4VK_DEBUG=nobindcache).  The binding cache identifies
-    * the contents by the bound sets and their serials instead
-    * (g4vk_descriptor_set::serial), which survive a rebind of the same
-    * sets.
-    */
-   cmd->state.desc_serial++;
-
    /* Dirty tracking (genX_draw.c) of the graphics bind point only: a set,
     * its serial (contents, g4vk_descriptor_set::serial) or a dynamic
     * offset that differs from what is bound.
@@ -505,8 +495,7 @@ g4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    /* Load-op clears of every layer (or every view) rendered to: one clear
     * draw per colour attachment (each has its own value, and the clear FS
     * writes one target), depth/stencil in the first one's draw, so that
-    * the GPU fills the render area once instead of twice
-    * (G4VK_DEBUG=noclearmerge: a draw of its own after the colour ones).
+    * the GPU fills the render area once instead of twice.
     */
    struct g4vk_clear_params clear = { .layer_count = r->layer_count };
    if (r->has_depth && d_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
@@ -518,38 +507,18 @@ g4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       clear.stencil = s_att->clearValue.depthStencil.stencil;
    }
    bool ds_todo = clear.ds_aspects != 0;
-   const bool merge = !(g4vk_debug & G4VK_DEBUG_NOCLEARMERGE);
-   /* G4VK_DEBUG=xbltclear (experiment): whole-level colour clears of a
-    * rendering without a depth/stencil clear (that one keeps its draw,
-    * with a colour clear merged into it) as BLT fills, the others drawn.
-    */
-   const bool blt = (g4vk_debug & G4VK_DEBUG_XBLTCLEAR) && !ds_todo &&
-                    r->view_mask == 0 && r->area.offset.x == 0 &&
-                    r->area.offset.y == 0;
    for (uint32_t i = 0; i < r->color_count; i++) {
       const VkRenderingAttachmentInfo *att =
          &pRenderingInfo->pColorAttachments[i];
       if (r->color[i].image == NULL ||
           att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR)
          continue;
-      if (blt) {
-         const struct g4vk_attachment *a = &r->color[i];
-         const VkExtent3D ext = vk_image_mip_level_extent(&a->image->vk,
-                                                          a->level);
-         if (r->area.extent.width == ext.width &&
-             r->area.extent.height == ext.height &&
-             gfx45_cmd_buffer_clear_attachment_blt(cmd, a->image, a->format,
-                                                   a->level, a->layer,
-                                                   r->layer_count,
-                                                   &att->clearValue.color))
-            continue;
-      }
       struct g4vk_clear_params c = {
          .color_rts = 1u << i,
          .color = att->clearValue.color,
          .layer_count = r->layer_count,
       };
-      if (ds_todo && merge) {
+      if (ds_todo) {
          c.ds_aspects = clear.ds_aspects;
          c.depth = clear.depth;
          c.stencil = clear.stencil;
@@ -717,7 +686,6 @@ clear_attachments(struct g4vk_cmd_buffer *cmd, uint32_t attachmentCount,
       .base_layer = base_layer,
       .layer_count = layer_count,
    };
-   bool merge = !(g4vk_debug & G4VK_DEBUG_NOCLEARMERGE);
    uint32_t ds_count = 0;
    for (uint32_t a = 0; a < attachmentCount; a++) {
       const VkImageAspectFlags ds = pAttachments[a].aspectMask &
@@ -731,8 +699,7 @@ clear_attachments(struct g4vk_cmd_buffer *cmd, uint32_t attachmentCount,
          ds_clear.stencil = pAttachments[a].clearValue.depthStencil.stencil;
       ds_clear.ds_aspects |= ds;
    }
-   if (ds_count > 1)
-      merge = false;
+   const bool merge = ds_count <= 1;
    bool ds_todo = merge && ds_clear.ds_aspects != 0;
 
    for (uint32_t a = 0; a < attachmentCount; a++) {

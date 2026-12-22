@@ -97,10 +97,8 @@ g4vk_prog_vs_key(const struct g4vk_prog_inputs *in, struct g4vk_vs_key *key)
     * 1.0, every edge drawn (crocus_lower_default_edgeflags, g4vk_shader.c).
     */
    key->elk.copy_edgeflag = g4vk_prog_sig_unfilled(sig);
-   if (!(g4vk_debug & G4VK_DEBUG_NOVARYLINK)) {
-      key->drop_outputs = sig->vs->nir->info.outputs_written &
-                          GENERIC_VARYINGS & ~fs_generic_reads(sig);
-   }
+   key->drop_outputs = sig->vs->nir->info.outputs_written &
+                       GENERIC_VARYINGS & ~fs_generic_reads(sig);
    key->ubo_push = sig->ubo_push[G4VK_PROG_VS];
 }
 
@@ -159,12 +157,10 @@ g4vk_prog_fs_key(const struct g4vk_prog_inputs *in,
       iz |= ELK_WM_IZ_PS_KILL_ALPHATEST_BIT;
    key->elk.iz_lookup = iz;
 
-   if (!(g4vk_debug & (G4VK_DEBUG_NOVARYLINK | G4VK_DEBUG_NOVARYFLAT))) {
-      key->flat_inputs = (uint32_t)((fs_generic_reads(sig) &
-                                     sig->vs->vs_convergent &
-                                     vue_map->slots_valid) >>
-                                    VARYING_SLOT_VAR0);
-   }
+   key->flat_inputs = (uint32_t)((fs_generic_reads(sig) &
+                                  sig->vs->vs_convergent &
+                                  vue_map->slots_valid) >>
+                                 VARYING_SLOT_VAR0);
    key->ubo_push = sig->ubo_push[G4VK_PROG_FS];
 }
 

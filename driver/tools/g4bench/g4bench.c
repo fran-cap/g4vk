@@ -53,15 +53,14 @@
  *        vue6line the same with polygon mode LINE (adds the edge flag)
  *        vue5     g15c.vert (fifteen outputs, eight clip distances): 20
  *                 slots, the largest VUE of 5 units
- *        Compare with G4VK_DEBUG=nourbopt, novarylink, novaryflat,
- *        noubopush.
+ *        Compare with G4VK_DEBUG=noubopush.
  *   g4bench mix <N> [frames]
  *        Big draws with a pushable UBO between many small draws with a UBO
  *        each: per frame the phong draw of all N triangles, N/2 flat
  *        one-triangle draws cycling through G4B_SETS sets (default 16 here),
  *        the phong draw again and the other N/2.  For g4vk's adaptive UBO
  *        push (the big draws push, the small ones pull); compare with
- *        G4VK_DEBUG=noubopushadapt and noubopush.
+ *        G4VK_DEBUG=noubopush.
  *   g4bench compute <N> ssbo|img|imgrw [frames] [size]
  *        N dispatches per submit.  ssbo: <size> uints (default 4096) updated
  *        in place; img: imageStore to a <size>x<size> rgba8 image (default
@@ -76,7 +75,7 @@
  *        Classes: viewport scissor blendconst bias pc vb ib desc pipe
  *        stencil cull clear indirect descalt descupd redund stencilmask
  *        pcpart placed pipedyn.  Run with G4B_DUMP, again with G4VK_DEBUG=nodirty and
- *        nostatecache (run-toggle.sh) or nobindcache (run-bindcache.sh),
+ *        nostatecache (run-toggle.sh, run-bindcache.sh),
  *        and compare the images: any difference is a missed invalidation,
  *        a missed dirty bit (or a stale compare) in the driver.  redund
  *        sets the whole base state again before every draw (nothing
@@ -128,7 +127,7 @@
  *        different varyings: VS variants with and without an output, and
  *        a draw-uniform input read flat or not).  "progs" has more rows than the
  *        target: the last draws over row 0.  Compare with
- *        G4VK_DEBUG=nostatecache,noprogcache.
+ *        G4VK_DEBUG=nostatecache.
  *        UBO classes ("ubos" gives each one row), for the ordering of the
  *        UBO range push of g4vk (genX_draw.c "UBO range push"): b.vert
  *        reads its colour from a dynamic uniform buffer written in another

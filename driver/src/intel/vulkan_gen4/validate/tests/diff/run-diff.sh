@@ -9,7 +9,7 @@
 # Every workload runs twice under the validating drm-shim
 # (libg4vk_val_drm_shim.so, G4VAL_MOVE=none, captures kept):
 #   A  the driver as built (caches on)
-#   B  G4VK_DEBUG=nostatecache,noprogcache,forcereloc,nobindcache
+#   B  G4VK_DEBUG=nostatecache,forcereloc
 # and the captures of each run are recorded with `g4vk-batchcheck record`
 # and compared with `g4vk-batchcheck diff`.  One workload also runs A
 # twice (A/A2) as the nondeterminism control.
@@ -44,7 +44,7 @@ LIB=$STAGE/lib
 ICD=$STAGE/share/vulkan/icd.d/intel_gen4_icd.json
 SHIM=$LIB/libg4vk_val_drm_shim.so
 DEQP_DIR=/work/stage/cts-core2
-DEBUG_B=nostatecache,noprogcache,forcereloc,nobindcache
+DEBUG_B=nostatecache,forcereloc
 FAULTS=/driver/src/intel/vulkan_gen4/validate/tests/diff/faults
 
 mkdir -p "$TMP" "$RES"
@@ -344,9 +344,8 @@ phase_attrib() {
   run_one "$base/ref" "$DEBUG_B" "$G4BENCH" toggle "$c" 1 > /dev/null
   "$CHECK" record --debug "$DEBUG_B" "$base/ref.g4rec" "$base/ref" 2> /dev/null
   local cfg dbg pre i name first=""
-  for cfg in "on:" "nostatecache:nostatecache" "noprogcache:noprogcache" \
-             "nobindcache:nobindcache" "forcereloc:forcereloc" "nopcache:" \
-             "nopcache-noprogcache:noprogcache"; do
+  for cfg in "on:" "nostatecache:nostatecache" "forcereloc:forcereloc" \
+             "nopcache:" "nopcache-nostatecache:nostatecache"; do
     name=${cfg%%:*} dbg=${cfg#*:}
     pre=""; case $name in nopcache*) pre="G4B_NOPCACHE=1" ;; esac
     for i in $(seq 1 "$reps"); do

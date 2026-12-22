@@ -637,7 +637,7 @@ a GM45 (GTT placement, relocations, `NO_RELOC`) and keeps every execbuf as a
 | Mode | Environment | Checks |
 |---|---|---|
 | A | caches on, `G4VAL_MOVE=none` | rules over every capture; record |
-| B | `G4VK_DEBUG=nostatecache,noprogcache,forcereloc,nobindcache`, `G4VAL_MOVE=none` | rules over every capture; record, compared with A (`g4vk-batchcheck diff`) |
+| B | `G4VK_DEBUG=nostatecache,forcereloc`, `G4VAL_MOVE=none` | rules over every capture; record, compared with A (`g4vk-batchcheck diff`) |
 | E | caches on, `G4VAL_MOVE=evict:7` (objects move between execbufs) | rules over every capture |
 
 A workload whose A and B records differ runs in mode A once more: if A and A2

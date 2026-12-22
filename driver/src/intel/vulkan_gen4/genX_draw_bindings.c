@@ -11,7 +11,7 @@
  *
  * SURFACE_STATEs of image and buffer views are copied from the templates
  * packed at view creation (struct g4vk_surface_template) where the view
- * has one; everything else is packed here.  Surfaces and binding tables
+ * has one (not with G4VK_DEBUG=nostatecache); everything else is packed here.  Surfaces and binding tables
  * are packed in the pack scratch and committed in one write to the
  * write-combined state BO.  Application draws take what an earlier draw
  * of the same execbuf and state BO wrote from the binding cache (struct
@@ -127,7 +127,7 @@ emit_texture_surface(struct g4vk_cmd_buffer *cmd,
       input_attachment ? &view->ia_ss : &view->tex_ss;
    struct g4vk_bo *bo = NULL;
    uint32_t delta = 0;
-   if (likely(!(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)) && !per_view &&
+   if (likely(!(g4vk_debug & G4VK_DEBUG_NOSTATECACHE)) && !per_view &&
        t->state != G4VK_TEMPLATE_NONE) {
       if (t->state == G4VK_TEMPLATE_REFUSED) {
          refuse(cmd, t->refusal);
@@ -169,7 +169,7 @@ emit_texel_buffer_surface(struct g4vk_cmd_buffer *cmd,
    const struct g4vk_surface_template *t = &view->ss;
    struct g4vk_bo *bo = NULL;
    uint32_t delta = 0;
-   if (likely(!(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)) &&
+   if (likely(!(g4vk_debug & G4VK_DEBUG_NOSTATECACHE)) &&
        t->state != G4VK_TEMPLATE_NONE) {
       if (t->state == G4VK_TEMPLATE_REFUSED) {
          refuse(cmd, t->refusal);
@@ -369,8 +369,7 @@ check_shared_samplers(const struct g4vk_cmd_buffer *cmd,
 
 /* SAMPLER_STATE array of one stage, each with its border colour
  * (crocus_upload_sampler_state, GFX_VER < 6 branch).  @share (application
- * draws through the binding cache, not G4VK_DEBUG=nosamplershare): an
- * array with the same contents written earlier in this binding-cache
+ * draws through the binding cache): an array with the same contents written earlier in this binding-cache
  * epoch is used again instead (struct g4vk_samp_cache_entry).
  */
 static bool
@@ -1090,7 +1089,6 @@ emit_bindings_cached(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    uint32_t *bt[2] = { &out->vs_bt, &out->fs_bt };
    uint32_t *bt_count[2] = { &out->vs_bt_count, &out->fs_bt_count };
    uint32_t *samp[2] = { &out->vs_samp, &out->fs_samp };
-   const bool share = !(g4vk_debug & G4VK_DEBUG_NOSAMPLERSHARE);
 
    /* Render targets first, as on the uncached path (the refusals come in
     * the same order).
@@ -1126,7 +1124,7 @@ emit_bindings_cached(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    }
    for (uint32_t s = 0; s < 2; s++) {
       if (hit[s] == NULL &&
-          !emit_samplers(cmd, ds, shaders[s], share, samp[s]))
+          !emit_samplers(cmd, ds, shaders[s], true, samp[s]))
          return false;
    }
 
@@ -1176,8 +1174,8 @@ emit_bindings_cached(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    return true;
 }
 
-/* As before the binding cache: everything packed for this draw.  Internal
- * draws, and every draw with G4VK_DEBUG=nobindcache.
+/* Everything packed for this draw: internal draws, and every draw with
+ * G4VK_DEBUG=nostatecache.
  */
 static bool
 emit_bindings_uncached(struct g4vk_cmd_buffer *cmd,
@@ -1211,7 +1209,7 @@ genX(draw_emit_bindings)(struct g4vk_cmd_buffer *cmd,
                          struct draw_bindings *out)
 {
    /* Application draws: the bound descriptor sets, no internal texture. */
-   if (likely(!(g4vk_debug & G4VK_DEBUG_NOBINDCACHE)) &&
+   if (likely(!(g4vk_debug & G4VK_DEBUG_NOSTATECACHE)) &&
        ds->desc == &cmd->state.desc && ds->internal_tex_ss == 0)
       return emit_bindings_cached(cmd, ds, p, out);
    return emit_bindings_uncached(cmd, ds, p, out);

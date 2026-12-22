@@ -436,6 +436,7 @@ static const char *const unit_flag_names[] = {
    "guardband", "vp-xy", "vp-z", "api-d3d", "neg-w", "vp-transform",
    "scissor", "front-ccw",
 };
+/* Bits 1 and 3 are switches of earlier builds. */
 static const char *const debug_names[] = {
    "nostatecache", "noprogcache", "forcereloc", "nobindcache", NULL, NULL,
    NULL, NULL, "linearscanout", "capture", "noidivlower", "nofpowlower",

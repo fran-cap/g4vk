@@ -17,22 +17,23 @@
  * Off, each hook is one predictable branch on a global.
  *
  * G4VK_DEBUG is a comma-separated list:
- *   nostatecache  forget the emitted 3D state before every draw (the draw
- *                 state cache then re-emits everything).
- *   noprogcache   no program signature cache: every draw builds its variant
- *                 keys and looks the variants up (signature_hits stays 0).
+ *   nostatecache  no draw-time cache at all, the reference side of the
+ *                 stale-cache tests (validate, run-toggle.sh,
+ *                 run-bindcache.sh): the emitted 3D state is forgotten
+ *                 before every draw (the draw state cache then re-emits
+ *                 everything); every draw builds its variant keys, with the
+ *                 key bits of its views and samplers computed again, and
+ *                 looks the variants up (signature_hits stays 0); it packs
+ *                 its binding tables, SURFACE_STATEs (through isl, no view
+ *                 templates) and sampler arrays (not shared by contents);
+ *                 every graphics pipeline bind copies the pipeline's dynamic
+ *                 state with the runtime's full compare (g4vk_shader.c
+ *                 g4vk_cmd_set_dynamic_graphics_state).
  *   forcereloc    never set I915_EXEC_NO_RELOC: the kernel walks every
  *                 relocation list on every execbuf (it still skips entries
  *                 whose presumed offset is current).
  *   linearscanout lay out native swapchain images linear, as before X-tiled
  *                 scanout (g4vk_image.c), for A/B runs.
- *   nobindcache   the bindings as before package D: every draw packs its
- *                 binding tables, SURFACE_STATEs (through isl, no view
- *                 templates) and sampler arrays, computes the variant key
- *                 bits of its views and samplers, and the program signature
- *                 cache keeps one application entry valid for one descriptor
- *                 bind (desc_serial).  nostatecache also empties the binding
- *                 cache before every draw (one invalidation for both).
  *   capture       write one .g4c draw capture per executed draw for the
  *                 g4sim simulator (g4vk_capture.c; the environment variables
  *                 G4VK_CAPTURE_* are listed in sim/g4sim_capture_format.h).
@@ -55,46 +56,12 @@
  *                 and compares it with what is in force, and aborts with
  *                 the name of the first group that differs (a missing
  *                 dirty bit).  Always on in buildtype=debug (MESA_DEBUG).
- *   nosamplershare  no sharing of sampler arrays by contents: every binding
- *                 cache miss writes its own SAMPLER_STATE array and border
- *                 colours, as before (genX_draw_bindings.c emit_samplers).
- *   nodynskip     every graphics pipeline bind copies the pipeline's dynamic
- *                 state with the runtime's full compare, as before
- *                 (g4vk_shader.c g4vk_cmd_set_dynamic_graphics_state).
- *   nourbopt      the URB partition as before the geometry round (crocus's
- *                 table: VS/GS/CLIP/SF/CS 64/8/10/8/4 entries, recomputed
- *                 from the entry sizes of every draw, no hysteresis;
- *                 genX_draw.c compute_urb_layout).
- *   novarylink    no VS/FS varying linking: every VS variant writes every
- *                 output and the FS interpolates every input as declared
- *                 (g4vk_nir_lower.c "Varying linking").  Implies novaryflat.
- *   novaryflat    linking removes unread outputs only; draw-uniform outputs
- *                 stay interpolated (removing an unread output changes no
- *                 value: the images are expected to equal novarylink's).
  *   noubopush     no UBO range push: every UBO read of the VS and FS is a
  *                 pull through the buffer's SURFACE_STATE, as before
  *                 (genX_draw.c "UBO range push").
- *   noubopushadapt  no adaptive choice: every draw whose UBO is pushable
- *                 takes the push variant, as before (genX_draw.c "Adaptive
- *                 UBO push"), for A/B runs.
  *
- * Experiment switches for the per-frame fixed cost, off by default; each
- * leaves out one flush that the kernel's flushes around every batch
- * (v6.8 gen3_emit_breadcrumb: MI_FLUSH before the seqno write;
- * ring_request_alloc: MI_FLUSH | MI_INVALIDATE_ISP before the batch) or a
- * neighbouring flush already covers.  For measurement by exclusion on the
- * X200s only, until hardware shows each one safe:
- *   xflushdedup   an MI_FLUSH right after one with at least its
- *                 invalidation (a barrier, then the render context).
- *   xfbflush      the framebuffer's MI_FLUSH when the render context was
- *                 emitted in the same draw prologue.
- *   xsplitflush   the barrier at a segment split.
- *   xtailflush    a barrier that is the last command of the command
- *                 buffer (the end of a render pass).
- *   xsbatexinv    STATE_BASE_ADDRESS's texture cache invalidate right
- *                 after the render context's. *
- * noidivlower, nofpowlower, cubesoft, flattencf (with its G4VK_FLATTEN
- * level) and xbigkernel change the compiled code, so they are taken
+ * noidivlower, nofpowlower, cubesoft and flattencf (with its G4VK_FLATTEN
+ * level) change the compiled code, so they are taken
  * from the first parse in the process (the first physical device, before
  * its compiler is set up) and never change afterwards; they are part of
  * the pipeline cache UUID (g4vk_device.c), so a VkPipelineCache saved
@@ -124,7 +91,7 @@
  *   host_ops, mi_flushes, barriers (genX(cmd_buffer_emit_barrier))
  *   barriers_trimmed    barriers left out right after an equal one
  *   flushes_trimmed     MI_FLUSH and texture invalidates left out right after
- *                       the render context's (perf-frame2, noflushtrim)
+ *                       the render context's (perf-frame2)
  *
  *   emit_* / skip_*     per emit group of a draw: written, and reused
  *                       because unchanged (the draw state cache in
@@ -170,8 +137,6 @@
  *   ds_redirects        depth layers or levels redirected to a layer-0
  *                       temporary for a pixel shader computing depth
  *                       (genX_draw.c "Computed depth into a layer or level")
- *   blt_clears          load-op colour clears done with XY_COLOR_BLT
- *                       (G4VK_DEBUG=xbltclear, genX_blt.c)
  *   curbe_mru_hits      CURBEs not written because an earlier copy of the
  *                       same epoch has the same contents (emit_curbe; counted
  *                       in neither emit_curbe nor skip_curbe)
@@ -202,7 +167,7 @@
    X(dyn_full) X(dyn_delta) X(dyn_skip)                                     \
    X(ubo_pushes) X(curbe_mru_hits)                                          \
    X(ubo_adapt_push) X(ubo_adapt_pull) X(ubo_adapt_switches) X(ubo_adapt_flips) \
-   X(vb_repacks) X(ds_redirects) X(blt_clears)                              \
+   X(vb_repacks) X(ds_redirects)                                            \
    X(draw_ns)
 
 /* Per device:
@@ -314,9 +279,7 @@ extern uint64_t g4vk_debug;
 extern unsigned g4vk_forced_flatten;
 
 #define G4VK_DEBUG_NOSTATECACHE (1ull << 0)
-#define G4VK_DEBUG_NOPROGCACHE  (1ull << 1)
 #define G4VK_DEBUG_FORCERELOC   (1ull << 2)
-#define G4VK_DEBUG_NOBINDCACHE  (1ull << 3)
 #define G4VK_DEBUG_LINEARSCANOUT (1ull << 8)
 #define G4VK_DEBUG_CAPTURE      (1ull << 9)
 #define G4VK_DEBUG_NOIDIVLOWER  (1ull << 10)
@@ -329,40 +292,14 @@ extern unsigned g4vk_forced_flatten;
  * (g4vk_CreateImage): all cube views take the emulated path.
  */
 #define G4VK_DEBUG_NOCUBELAYOUT (1ull << 13)
-/* (14 to 18 are reserved.) */
+/* Bits 1, 3 to 7, 14 to 18, 21 to 30 and 36 to 53 are reserved.  Most
+ * belonged to switches since retired; a retired bit is not given to another
+ * switch, as captures of earlier builds record it.
+ */
 #define G4VK_DEBUG_NODIRTY      (1ull << 19)
 #define G4VK_DEBUG_CHECKDIRTY   (1ull << 20)
-#define G4VK_DEBUG_NOSAMPLERSHARE (1ull << 21)
-#define G4VK_DEBUG_NODYNSKIP    (1ull << 22)
-/* Experiment switches (see above), off by default. */
-#define G4VK_DEBUG_XFLUSHDEDUP  (1ull << 23)
-#define G4VK_DEBUG_XFBFLUSH     (1ull << 24)
-#define G4VK_DEBUG_XSPLITFLUSH  (1ull << 25)
-#define G4VK_DEBUG_XTAILFLUSH   (1ull << 26)
-#define G4VK_DEBUG_XSBATEXINV   (1ull << 27)
-/* The geometry round's A/B switches (see above). */
-#define G4VK_DEBUG_NOURBOPT     (1ull << 28)
-#define G4VK_DEBUG_NOVARYLINK   (1ull << 29)
-#define G4VK_DEBUG_NOVARYFLAT   (1ull << 30)
-/* UBO range push A/B (see above). */
+/* No UBO range push (see above): the reference side of run-toggle.sh. */
 #define G4VK_DEBUG_NOUBOPUSH    (1ull << 31)
-#define G4VK_DEBUG_NOUBOPUSHADAPT (1ull << 36)
-/* perf-small: the adaptive UBO push does not price the CURBE rewrite of a
- * draw that changes only push constants (the model of perf-ubopush2).
- */
-#define G4VK_DEBUG_NOPCREWRITE  (1ull << 37)
-/* perf-small: load-op and vkCmdClearAttachments depth/stencil clears in a
- * draw of their own, not in the first colour clear's draw.
- */
-#define G4VK_DEBUG_NOCLEARMERGE (1ull << 38)
-/* perf-small experiment (off by default): load-op clears of whole colour
- * levels with XY_COLOR_BLT (genX_blt.c).
- */
-#define G4VK_DEBUG_XBLTCLEAR    (1ull << 39)
-/* perf-small: the internal program-cache entry is dropped at every reset
- * (as before), not kept across recordings.
- */
-#define G4VK_DEBUG_NOPROGKEEP   (1ull << 40)
 /* Bits from 32 on: g4vk_debug is 64 bits wide; a capture
  * header records the low 32 (g4sim_capture_format.h).
  */
@@ -386,73 +323,6 @@ extern unsigned g4vk_forced_flatten;
  * (g4vk_shader.c variant_build).
  */
 #define G4VK_DEBUG_CFNOTE       (1ull << 35)
-/* Experiment (can hang the X200s): accept VS/FS kernels whose jumps the
- * check in g4vk_shader.c (jump_mismatch) rejects, i.e. a jump that does
- * not reach its structural target through the 16-bit Jump Count.  Without
- * driver/patches/0009 the graphicsfuzz.spv-* shaders (a while 40712 units
- * back) never finished drawing on the GM45 (hw-int12).
- */
-#define G4VK_DEBUG_XBIGKERNEL   (1ull << 41)
-/* perf-frame: a device without the timelineSemaphore feature enabled
- * submits in the runtime's DEFERRED mode anyway (as every device did since
- * timeline semaphores were added), not in IMMEDIATE mode.
- */
-#define G4VK_DEBUG_NOSUBMITIMM  (1ull << 42)
-/* perf-frame: vkBeginCommandBuffer runs the full recording-state reset a
- * second time after the implicit reset, and clears the pipeline dynamic
- * state tracking and the counters with whole-structure memsets.
- */
-#define G4VK_DEBUG_NOBEGINFAST  (1ull << 43)
-/* perf-frame: a command buffer reset returns its first batch BO and its
- * first state BO to the device's BO cache (GEM_BUSY on the next get), as
- * before, instead of keeping them for the next recording.
- */
-#define G4VK_DEBUG_NOCMDKEEP    (1ull << 44)
-/* perf-frame: every kernel in a BO of its own (offset 0), as before the
- * kernel heap (g4vk_shader.c kernel_alloc).
- */
-#define G4VK_DEBUG_NOKERNELHEAP (1ull << 45)
-/* perf-frame: the application entries of the program signature cache
- * are dropped at every reset (as before), not kept across recordings.
- */
-#define G4VK_DEBUG_NOAPPPROGKEEP (1ull << 46)
-/* perf-frame2: clears draw two triangles per rectangle (TRILIST through
- * the CLIP unit and the SF viewport transform), as before, instead of one
- * RECTLIST rectangle in screen space (genX_draw.c emit_rect_draw).
- */
-#define G4VK_DEBUG_NORECTCLEAR  (1ull << 47)
-/* perf-frame2: every flush as before: a barrier right after an equal one,
- * the framebuffer's MI_FLUSH and STATE_BASE_ADDRESS's texture cache
- * invalidate right after the render context's (the last two are what the
- * xfbflush and xsbatexinv experiments left out; g4vk_flush_trim).
- */
-#define G4VK_DEBUG_NOFLUSHTRIM  (1ull << 48)
-/* perf-frame2: state allocations that the caller writes in full are zeroed
- * first anyway, as before (g4vk_cmd_buffer_state_alloc_raw).
- */
-#define G4VK_DEBUG_NOSTATERAW   (1ull << 49)
-/* perf-frame3: the WSI's present submission without command buffers is
- * an execbuf of the trivial batch through the queue (no copy_sync_payloads),
- * as before.
- */
-#define G4VK_DEBUG_NOWSICOPY    (1ull << 50)
-/* perf-frame3: the WSI emulates implicit sync with sync files (SYNC_FD in
- * its semaphore export types: a dma-buf semaphore per swapchain, sync-file
- * import at present and export at acquire), as before, instead of leaving
- * it to i915 (g4vk_wsi.c).  Read when the physical device is created.
- */
-#define G4VK_DEBUG_NOWSIIMPLICIT (1ull << 51)
-/* perf-frame3: a ONE_TIME_SUBMIT command buffer's recording state is reset
- * in its next reset (vkBeginCommandBuffer), as before, not right after its
- * submission (g4vk_cmd_buffer_submitted).
- */
-#define G4VK_DEBUG_NOPRESUBMITRESET (1ull << 52)
-/* perf-frame3: every binary syncobj reset (vkResetFences, the runtime's
- * reset of waited semaphores) is a SYNCOBJ_RESET ioctl at once, as before,
- * instead of being left to the next signal (g4vk_queue.c "Binary
- * syncobjs").
- */
-#define G4VK_DEBUG_NOLAZYRESET  (1ull << 53)
 /* perf-frame4: every fence and semaphore wait blocks in SYNCOBJ_WAIT at
  * once, as before, without the adaptive sleep-then-poll of a wait predicted
  * to end soon (g4vk_queue.c "Adaptive wait"; G4VK_WAITSPIN sets its
@@ -461,11 +331,10 @@ extern unsigned g4vk_forced_flatten;
 #define G4VK_DEBUG_NOWAITSPIN   (1ull << 54)
 /* The bits fixed at the first parse (see above): every switch that changes
  * the code compiled for a variant key.  A switch that only changes the keys
- * (novarylink, noubopush, ...) does not belong here.
+ * (noubopush) does not belong here.
  */
 #define G4VK_DEBUG_LOWERING_BITS (G4VK_DEBUG_NOIDIVLOWER | G4VK_DEBUG_NOFPOWLOWER | \
-                                  G4VK_DEBUG_CUBESOFT | G4VK_DEBUG_FLATTENCF | \
-                                  G4VK_DEBUG_XBIGKERNEL)
+                                  G4VK_DEBUG_CUBESOFT | G4VK_DEBUG_FLATTENCF)
 
 struct g4vk_cmd_stats {
    uint64_t v[G4VK_STAT_CMD_COUNT];

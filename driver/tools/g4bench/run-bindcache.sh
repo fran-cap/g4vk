@@ -5,7 +5,7 @@
 # usage: run-bindcache.sh <outdir> [draws] [frames]
 #
 # The binding cache test (package D): the descriptor-heavy cases once with
-# the cache and once with G4VK_DEBUG=nobindcache, frames in
+# the cache and once with G4VK_DEBUG=nostatecache, frames in
 # <outdir>/{cache,nocache}/<case>.ppm and the outputs (counters with
 # G4VK_PERF=1 on stderr) next to them.  Cases:
 #   toggle-<class>     the toggle classes that change descriptors (desc
@@ -35,7 +35,7 @@ compare() {
   env "${envs[@]}" G4VK_PERF=${G4VK_PERF:-1} G4B_DUMP="$OUT/cache/$name.ppm" \
     "$HERE/g4bench" "$@" > "$OUT/cache/$name.txt" 2>&1
   local r1=$?
-  env "${envs[@]}" G4VK_DEBUG=nobindcache G4VK_PERF=${G4VK_PERF:-1} \
+  env "${envs[@]}" G4VK_DEBUG=nostatecache G4VK_PERF=${G4VK_PERF:-1} \
     G4B_DUMP="$OUT/nocache/$name.ppm" \
     "$HERE/g4bench" "$@" > "$OUT/nocache/$name.txt" 2>&1
   local r2=$?

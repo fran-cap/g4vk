@@ -4,7 +4,7 @@
  *
  * Owner: P5.  Differential mode: compares two .g4rec files, one recorded
  * with the driver's caches on (A) and one with G4VK_DEBUG=nostatecache,
- * noprogcache,forcereloc,nobindcache (B) (docs/design/batch-validator.md
+ * forcereloc (B) (docs/design/batch-validator.md
  * sections 4.4, 4.6 and 11).
  *
  * Matching: execbufs pair in file order when their event-type sequences

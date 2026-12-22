@@ -47,7 +47,7 @@ Paths are relative to the repository root unless they start with `src/` (then re
    rule plus one test. 62 initial rules are listed in section 3.
 5. **Differential mode** compares a canonical, address-free per-draw record of the
    *resolved* state between a normal run and a run with
-   `G4VK_DEBUG=nostatecache,nobindcache,noprogcache,forcereloc`. It needs no hardware rule
+   `G4VK_DEBUG=nostatecache,forcereloc`. It needs no hardware rule
    and is the main defence against missed invalidations.
 6. **A small in-process annotation channel** from the driver to the shim (found with
    `dlsym`, off by default) gives the emitting source line per packet, the exact extent of
@@ -623,7 +623,7 @@ section 6 means: zero unwaived findings of severity other than W after those rul
 Run the same workload twice under the shim with the same seed:
 
 - run A: the driver as shipped;
-- run B: `G4VK_DEBUG=nostatecache,nobindcache,noprogcache,forcereloc`.
+- run B: `G4VK_DEBUG=nostatecache,forcereloc`.
 
 In both runs the validator writes, for every draw, a **canonical record** of the state the
 hardware would use for that draw: what the tracker and resolver hold at the `3DPRIMITIVE`,
@@ -843,7 +843,7 @@ Environment per workload process:
 LD_PRELOAD=$MESA/lib/libg4vk_sim_drm_shim.so
 INTEL_STUB_GPU_PLATFORM=g4x
 VK_DRIVER_FILES=$MESA/share/vulkan/icd.d/intel_gen4_icd.x86_64.json   (name as installed)
-G4VK_DEBUG=annotate[,nostatecache,nobindcache,noprogcache,forcereloc][,stress knobs]
+G4VK_DEBUG=annotate[,nostatecache,forcereloc][,stress knobs]
 G4SIM_MOVE=...  G4SIM_SEED=1
 G4VAL_FINDINGS=$OUT/findings-%p.jsonl  G4VAL_RECORD=$OUT/<mode>/<chunk>.g4rec
 G4VAL_WAIVERS=/driver/ci/g4val-waivers.txt  [G4VAL_ABORT=1]

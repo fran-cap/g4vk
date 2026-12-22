@@ -16,7 +16,7 @@ applies `N-*.patch` (and `Nb-*.patch`) with `patch -p1`, builds it with
 `build-mesa.sh --driver <copy> --build /work/build/mesa-core2-g4val-p5fault`
 (tarball to a scratch `X200_OUT`, not to `artifacts/`), and runs the
 fault's workloads twice under the validating shim: caches on (A) and
-`G4VK_DEBUG=nostatecache,noprogcache,forcereloc,nobindcache` (B). The stage
+`G4VK_DEBUG=nostatecache,forcereloc` (B). The stage
 tree under `/work/stage` is overwritten by each build, so the run ends with
 `restore`: the clean tree built into the normal build directory again, with
 the sha256 of `libvulkan_intel_gen4.so` printed for comparison with the

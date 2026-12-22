@@ -111,7 +111,6 @@ genX(cmd_buffer_emit_barrier)(struct g4vk_cmd_buffer *cmd)
     * draw runs.
     */
    const struct g4vk_batch_bo *batch = cmd->current;
-   const uint32_t start = batch != NULL ? batch->used : 0;
    /* Writes ordered before a later read: shadows copied so far may be
     * stale (genX_draw.c "Shadow copies").
     */
@@ -120,10 +119,9 @@ genX(cmd_buffer_emit_barrier)(struct g4vk_cmd_buffer *cmd)
     * between in the same batch BO, is the same flush and invalidate again
     * (the end of a render pass, then the runtime's barrier for its final
     * layouts and external dependency): left out, unless the texture cache
-    * invalidate the earlier one lacked is due now.  G4VK_DEBUG=noflushtrim
-    * emits it.
+    * invalidate the earlier one lacked is due now.
     */
-   if (g4vk_flush_trim(0) && batch != NULL &&
+   if (batch != NULL &&
        cmd->state.barrier_at.batch == batch &&
        cmd->state.barrier_at.end == batch->used &&
        (cmd->state.barrier_at.tex || !cmd->state.render_ready)) {
@@ -134,12 +132,9 @@ genX(cmd_buffer_emit_barrier)(struct g4vk_cmd_buffer *cmd)
    if (cmd->state.render_ready)
       g4vk_emit_texture_cache_invalidate(cmd);
    g4vk_stat_cmd(cmd, barriers, 1);
-   /* Where it ends: the trim above and G4VK_DEBUG=xtailflush
-    * (g4vk_EndCommandBuffer).
-    */
+   /* Where it ends, for the trim above. */
    const bool same = batch != NULL && cmd->current == batch;
    cmd->state.barrier_at.batch = same ? batch : NULL;
-   cmd->state.barrier_at.start = start;
    cmd->state.barrier_at.end = same ? batch->used : 0;
    cmd->state.barrier_at.tex = cmd->state.render_ready;
 }

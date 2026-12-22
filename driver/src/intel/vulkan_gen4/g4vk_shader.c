@@ -187,8 +187,7 @@ variant_cache_init(struct g4vk_variant_cache *cache)
  * are disjoint, the CPU writes are drained (sfence) before the execbuf
  * that first uses them, and every segment starts with the instruction
  * cache invalidation of emit_render_context.  A kernel larger than a heap
- * BO, and every kernel with G4VK_DEBUG=nokernelheap, gets a BO of its own
- * (offset 0, as before).
+ * BO gets a BO of its own (offset 0).
  */
 #define G4VK_KERNEL_HEAP_SIZE (64 * 1024)
 
@@ -197,8 +196,7 @@ kernel_alloc(struct g4vk_device *device, uint32_t size,
              struct g4vk_bo **bo_out, uint32_t *offset_out)
 {
    VkResult result;
-   if (size > G4VK_KERNEL_HEAP_SIZE / 2 ||
-       unlikely(g4vk_debug & G4VK_DEBUG_NOKERNELHEAP)) {
+   if (size > G4VK_KERNEL_HEAP_SIZE / 2) {
       struct g4vk_bo *bo;
       result = g4vk_bo_create(device, align(size, 4096), &bo);
       if (result != VK_SUCCESS)
@@ -1074,13 +1072,12 @@ variant_build(struct g4vk_device *device, const struct variant_job *job,
 
       /* Jumps beyond the 16-bit Jump Count (open item 22, jump_mismatch):
        * patch 0009 reroutes them; a kernel whose jumps still do not
-       * match its structure is refused.  G4VK_DEBUG=xbigkernel lets it
-       * through (experiment).
+       * match its structure is refused.
        */
       char jump_msg[128];
       const char *jump_bad = jump_mismatch(program, program_size, jump_msg,
                                            sizeof(jump_msg));
-      if (jump_bad != NULL && !(g4vk_debug & G4VK_DEBUG_XBIGKERNEL)) {
+      if (jump_bad != NULL) {
          mesa_loge("g4vk: %s shader of %u bytes: %s",
                    job->kind == VARIANT_VS ? "vertex" : "fragment",
                    program_size, jump_bad);
@@ -1529,8 +1526,7 @@ stored_kernel_valid(const uint32_t *code, uint32_t size)
    int depths[2];
    char msg[128];
    return mask_stack_overflow(code, size, depths) == NULL &&
-          ((g4vk_debug & G4VK_DEBUG_XBIGKERNEL) ||
-           jump_mismatch(code, size, msg, sizeof(msg)) == NULL);
+          jump_mismatch(code, size, msg, sizeof(msg)) == NULL;
 }
 
 /* Reads one stored variant into @shader's cache.  False: the data is wrong.
@@ -1843,7 +1839,7 @@ prebuild_programs(struct g4vk_device *device, struct g4vk_shader *vs,
    memset(&key, 0, sizeof(key));
    if (g4vk_shader_get_vs(device, vs, &key) == NULL)
       return prebuild_failed(device, "vertex");
-   if (fs != NULL && !(g4vk_debug & G4VK_DEBUG_NOVARYLINK)) {
+   if (fs != NULL) {
       const uint64_t generic = ~BITFIELD64_MASK(VARYING_SLOT_VAR0);
       key.drop_outputs = vs->nir->info.outputs_written & generic &
                          ~fs->nir->info.inputs_read;
@@ -2240,7 +2236,7 @@ g4vk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
  * Every other bind is the runtime's copy.  To see a change made after a
  * bind even when its bit was already set, a bind moves the dirty bits out
  * of the runtime's set into state.dyn.pending; g4vk_cmd_dyn_fold() merges
- * them back before the draw path reads them.  G4VK_DEBUG=nodynskip: the
+ * them back before the draw path reads them.  G4VK_DEBUG=nostatecache: the
  * runtime's copy at every bind; checkdirty: the runtime's copy into a
  * shadow of the state before every skipped or narrowed bind, compared with
  * the result (abort on a difference).
@@ -2333,7 +2329,7 @@ g4vk_cmd_set_dynamic_graphics_state(struct vk_command_buffer *vk_cmd,
    struct g4vk_dyn_track *t = &cmd->state.dyn;
    STATIC_ASSERT(ARRAY_SIZE(dyn->dirty) == DYN_WORDS);
 
-   if (unlikely(g4vk_debug & G4VK_DEBUG_NODYNSKIP)) {
+   if (unlikely(g4vk_debug & G4VK_DEBUG_NOSTATECACHE)) {
       vk_cmd_set_dynamic_graphics_state(vk_cmd, src);
       g4vk_stat_cmd(cmd, dyn_full, 1);
       return;

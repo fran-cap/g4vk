@@ -10,7 +10,7 @@
 # execbuf as a capture.  Per workload, three checks:
 #   1. rules: g4vk-batchcheck over every capture of every mode;
 #   2. differential: mode A (caches on) against mode B
-#      (G4VK_DEBUG=nostatecache,noprogcache,forcereloc,nobindcache), both
+#      (G4VK_DEBUG=nostatecache,forcereloc), both
 #      with G4VAL_MOVE=none, compared with g4vk-batchcheck diff;
 #   3. movement: mode E, caches on with G4VAL_MOVE=evict:7 (objects move
 #      between execbufs: relocations and NO_RELOC paths), rules only.
