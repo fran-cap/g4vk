@@ -17,8 +17,10 @@
  * the descriptor words).  A key that needs one more input can only get it
  * through a new field here, which is then compared as well.
  *
- * Nothing here depends on the hardware generation or on a command buffer:
- * the keys can be built wherever the inputs are known.
+ * Nothing here depends on the hardware generation or on a command buffer.
+ * Pipeline creation goes through the same two steps with inputs predicted
+ * from the pipeline state (g4vk_prog_predict_inputs), so that the draws
+ * find their variants compiled.
  */
 
 #ifndef G4VK_PROG_KEY_H
@@ -27,6 +29,9 @@
 #include "compiler/elk/elk_compiler.h"
 
 #include "g4vk_private.h"
+
+struct vk_descriptor_set_layout;
+struct vk_graphics_pipeline_state;
 
 enum g4vk_prog_stage {
    G4VK_PROG_VS,
@@ -114,6 +119,38 @@ g4vk_prog_texture_word(const struct g4vk_view_key *key, bool emu)
           (emu ? key->tex_emu : key->tex);
 }
 
+/* Unfilled triangles, polygon mode LINE/POINT: the CLIP kernel draws the
+ * polygon edges or vertices.
+ */
+static inline bool
+g4vk_prog_sig_unfilled(const struct g4vk_prog_sig *sig)
+{
+   return sig->reduced == MESA_PRIM_TRIANGLES &&
+          sig->polygon_mode != VK_POLYGON_MODE_FILL;
+}
+
+/* The CLIP kernel's depth offset of unfilled triangles: left zero in @sig
+ * for every other draw.  After the primitive, polygon mode, depth_bias and
+ * has_depth of @sig; @vp and @slope in physical pixels (a 4-sample
+ * rendering: scaled).
+ */
+static inline void
+g4vk_prog_sig_set_bias(struct g4vk_prog_sig *sig, VkFormat ds_format,
+                       float constant, float slope, float clamp,
+                       const VkViewport *vp)
+{
+   if (!g4vk_prog_sig_unfilled(sig) || !sig->depth_bias || !sig->has_depth)
+      return;
+   sig->ds_format = ds_format;
+   sig->bias_constant = constant;
+   sig->bias_slope = slope;
+   sig->bias_clamp = clamp;
+   sig->vp_width = vp->width;
+   sig->vp_height = vp->height;
+   sig->min_depth = vp->minDepth;
+   sig->max_depth = vp->maxDepth;
+}
+
 void g4vk_prog_vs_key(const struct g4vk_prog_inputs *in,
                       struct g4vk_vs_key *key);
 
@@ -139,5 +176,61 @@ void g4vk_prog_sf_key(const struct g4vk_prog_inputs *in,
                       const struct elk_vs_prog_data *vs_pd,
                       const struct elk_fs_prog_data *fs_pd,
                       struct elk_sf_prog_key *key);
+
+/* The programs of a draw. */
+struct draw_programs {
+   struct g4vk_variant *vs, *fs, *clip, *sf;
+   const struct elk_vs_prog_data *vs_pd;
+   const struct elk_fs_prog_data *fs_pd;
+   const struct elk_clip_prog_data *clip_pd;
+   const struct elk_sf_prog_data *sf_pd;
+   uint32_t color_outputs;   /* render targets the FS variant writes */
+   bool depth_test, depth_write, stencil_test, stencil_write;
+   /* CLIP_STATE UserClipDistanceClipTestEnableBitmask: the VS's
+    * gl_ClipDistance elements, or 0 when the FS clips them by discard.
+    */
+   uint8_t clip_test_mask;
+};
+
+enum g4vk_prog_result {
+   G4VK_PROG_OK,
+   G4VK_PROG_NO_VS,       /* the first program that does not compile */
+   G4VK_PROG_NO_FS,
+   G4VK_PROG_NO_CLIP,
+   G4VK_PROG_NO_SF,
+};
+
+/* Finds or compiles the programs for @in, whose shaders are @vs and @fs.
+ * Takes neither a command buffer nor a draw state, so that nothing but the
+ * inputs can select a program.
+ */
+enum g4vk_prog_result
+g4vk_prog_build(struct g4vk_device *device, struct g4vk_shader *vs,
+                struct g4vk_shader *fs, const struct g4vk_prog_inputs *in,
+                struct draw_programs *p);
+
+/* The keys of the samplers a prediction assumes (struct g4vk_prog_inputs
+ * points at them).
+ */
+struct g4vk_prog_typical_samplers {
+   struct g4vk_sampler_key plain, shadow;
+};
+
+/* The inputs the draws of a pipeline of @vs and @fs will most likely have,
+ * from what is known at its creation (g4vk_prog_key.c "Prediction").  False
+ * if @state lacks a part it needs.
+ */
+bool g4vk_prog_predict_inputs(const struct g4vk_shader *vs,
+                              const struct g4vk_shader *fs,
+                              const struct vk_graphics_pipeline_state *state,
+                              uint32_t set_layout_count,
+                              struct vk_descriptor_set_layout *const *set_layouts,
+                              struct g4vk_prog_inputs *in,
+                              struct g4vk_prog_typical_samplers *typical);
+
+/* Drops from predicted inputs what was assumed about descriptors: no
+ * texture or sampler state, every UBO read pulled.
+ */
+void g4vk_prog_inputs_drop_descriptors(struct g4vk_prog_inputs *in);
 
 #endif /* G4VK_PROG_KEY_H */

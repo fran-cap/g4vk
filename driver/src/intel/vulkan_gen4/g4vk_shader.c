@@ -39,6 +39,7 @@
  * (docs/research/07 D11). */
 
 #include "g4vk_private.h"
+#include "g4vk_prog_key.h"
 #include <stdarg.h>
 #include "compiler/elk/elk_compiler.h"
 #include "compiler/elk/elk_nir.h"
@@ -1730,12 +1731,6 @@ shader_unsupported(const nir_shader *nir)
    return NULL;
 }
 
-static void
-default_vs_key(struct g4vk_vs_key *key)
-{
-   memset(key, 0, sizeof(*key));
-}
-
 static VkResult
 compile_one(struct g4vk_device *device, struct vk_shader_compile_info *info,
             const struct vk_graphics_pipeline_state *state,
@@ -1773,18 +1768,90 @@ compile_one(struct g4vk_device *device, struct vk_shader_compile_info *info,
    if (result != VK_SUCCESS)
       return result;
 
-   if (info->stage == MESA_SHADER_VERTEX) {
-      struct g4vk_vs_key key;
-      default_vs_key(&key);
-      if (g4vk_shader_get_vs(device, shader, &key) == NULL) {
-         vk_shader_destroy(&device->vk, &shader->vk, pAllocator);
-         return g4vk_loud_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
-                                 "the vertex shader does not compile for "
-                                 "Gen4.5 (see the elk message above)");
+   *out = &shader->vk;
+   return VK_SUCCESS;
+}
+
+static VkResult
+prebuild_failed(struct g4vk_device *device, const char *stage)
+{
+   return g4vk_loud_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                           "the %s shader does not compile for Gen4.5 (see "
+                           "the elk message above)", stage);
+}
+
+/* Compiles the programs the draws of a new pipeline of @vs and @fs (NULL:
+ * none) will need, so that the first draw does not, and so that a shader
+ * elk cannot compile fails the pipeline creation: one FS variant, one VS
+ * variant (two if it has UBO ranges to push) and the CLIP and SF kernels,
+ * for the inputs predicted from @state (g4vk_prog_key.c "Prediction").
+ *
+ * A failure rejects the pipeline only if it does not come from a guess: a
+ * VS or FS that fails is compiled again for the same pipeline state without
+ * the assumed descriptor state, and only if that fails too no draw can be
+ * expected to work.  A CLIP or SF kernel that does not compile is left to
+ * the draw, which refuses it, as before.
+ */
+static VkResult
+prebuild_programs(struct g4vk_device *device, struct g4vk_shader *vs,
+                  struct g4vk_shader *fs,
+                  const struct vk_graphics_pipeline_state *state,
+                  const struct vk_shader_compile_info *info)
+{
+   /* Without a fragment shader the draws use the empty one.  (@fs is also
+    * NULL when the FS is compiled apart from the VS.)
+    */
+   struct g4vk_shader *draw_fs = fs;
+   if (fs == NULL && state != NULL &&
+       !(state->shader_stages & VK_SHADER_STAGE_FRAGMENT_BIT))
+      draw_fs = device->empty_fs;
+
+   struct g4vk_prog_inputs in;
+   struct g4vk_prog_typical_samplers typical;
+   if (draw_fs != NULL &&
+       g4vk_prog_predict_inputs(vs, draw_fs, state, info->set_layout_count,
+                                info->set_layouts, &in, &typical)) {
+      struct draw_programs p;
+      enum g4vk_prog_result result =
+         g4vk_prog_build(device, vs, draw_fs, &in, &p);
+      if (result == G4VK_PROG_NO_VS || result == G4VK_PROG_NO_FS) {
+         g4vk_prog_inputs_drop_descriptors(&in);
+         result = g4vk_prog_build(device, vs, draw_fs, &in, &p);
       }
+      if (result == G4VK_PROG_NO_VS)
+         return prebuild_failed(device, "vertex");
+      if (result == G4VK_PROG_NO_FS)
+         return prebuild_failed(device, "fragment");
+      /* Small draws may pull (genX_draw.c "Adaptive UBO push"), the first
+       * one already if it also sets push constants: that VS too.  (Not the
+       * FS, whose variants take most of the compile time.)
+       */
+      if (in.sig.ubo_push[G4VK_PROG_VS] != 0) {
+         in.sig.ubo_push[G4VK_PROG_VS] = 0;
+         struct g4vk_vs_key key;
+         g4vk_prog_vs_key(&in, &key);
+         (void)g4vk_shader_get_vs(device, vs, &key);
+      }
+      return VK_SUCCESS;
    }
 
-   *out = &shader->vk;
+   /* Nothing to predict from: the VS alone, with the default key and, if
+    * the FS is known, the outputs it does not read left out (varying
+    * linking) and every UBO range pushed.
+    */
+   struct g4vk_vs_key key;
+   memset(&key, 0, sizeof(key));
+   if (g4vk_shader_get_vs(device, vs, &key) == NULL)
+      return prebuild_failed(device, "vertex");
+   if (fs != NULL && !(g4vk_debug & G4VK_DEBUG_NOVARYLINK)) {
+      const uint64_t generic = ~BITFIELD64_MASK(VARYING_SLOT_VAR0);
+      key.drop_outputs = vs->nir->info.outputs_written & generic &
+                         ~fs->nir->info.inputs_read;
+      if (!(g4vk_debug & G4VK_DEBUG_NOUBOPUSH))
+         key.ubo_push = BITFIELD_MASK(vs->ubo_cand_count);
+      if (key.drop_outputs != 0 || key.ubo_push != 0)
+         (void)g4vk_shader_get_vs(device, vs, &key);
+   }
    return VK_SUCCESS;
 }
 
@@ -1804,49 +1871,40 @@ g4vk_compile_shaders(struct vk_device *vk_device, uint32_t shader_count,
    for (i = 0; i < shader_count; i++) {
       result = compile_one(device, &infos[i], state, pAllocator,
                            &shaders_out[i]);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         /* (compile_one consumed the NIR of @i.) */
+         for (uint32_t j = i + 1; j < shader_count; j++)
+            ralloc_free(infos[j].nir);
          break;
+      }
+   }
+
+   if (result == VK_SUCCESS) {
+      struct g4vk_shader *vs = NULL, *fs = NULL;
+      const struct vk_shader_compile_info *vs_info = NULL;
+      for (uint32_t j = 0; j < shader_count; j++) {
+         if (infos[j].stage == MESA_SHADER_VERTEX) {
+            vs = container_of(shaders_out[j], struct g4vk_shader, vk);
+            vs_info = &infos[j];
+         } else if (infos[j].stage == MESA_SHADER_FRAGMENT) {
+            fs = container_of(shaders_out[j], struct g4vk_shader, vk);
+         }
+      }
+      if (vs != NULL) {
+         const uint64_t compiles = g4vk_stat_dev_read(device, variant_compiles);
+         result = prebuild_programs(device, vs, fs, state, vs_info);
+         g4vk_stat_dev(device, pipeline_compiles,
+                       g4vk_stat_dev_read(device, variant_compiles) - compiles);
+      }
    }
 
    if (result != VK_SUCCESS) {
-      for (uint32_t j = 0; j < i; j++) {
+      for (uint32_t j = 0; j < i; j++)
          vk_shader_destroy(vk_device, shaders_out[j], pAllocator);
+      for (uint32_t j = 0; j < shader_count; j++)
          shaders_out[j] = NULL;
-      }
-      shaders_out[i] = NULL;
-      for (uint32_t j = i + 1; j < shader_count; j++) {
-         ralloc_free(infos[j].nir);
-         shaders_out[j] = NULL;
-      }
-      return result;
    }
-
-   /* Varying linking: a VS compiled with an FS gets the variant the draws
-    * of the pair use (default key otherwise, as compile_one) at creation
-    * rather than at the first draw.
-    */
-   struct g4vk_shader *vs = NULL, *fs = NULL;
-   for (i = 0; i < shader_count; i++) {
-      if (infos[i].stage == MESA_SHADER_VERTEX)
-         vs = container_of(shaders_out[i], struct g4vk_shader, vk);
-      else if (infos[i].stage == MESA_SHADER_FRAGMENT)
-         fs = container_of(shaders_out[i], struct g4vk_shader, vk);
-   }
-   if (vs != NULL && fs != NULL && !(g4vk_debug & G4VK_DEBUG_NOVARYLINK)) {
-      const uint64_t generic = ~BITFIELD64_MASK(VARYING_SLOT_VAR0);
-      struct g4vk_vs_key key;
-      default_vs_key(&key);
-      key.drop_outputs = vs->nir->info.outputs_written & generic &
-                         ~fs->nir->info.inputs_read;
-      /* With every UBO range pushed, the usual case (genX_draw_programs.c
-       * ubo_push_mask).
-       */
-      if (!(g4vk_debug & G4VK_DEBUG_NOUBOPUSH))
-         key.ubo_push = BITFIELD_MASK(vs->ubo_cand_count);
-      if (key.drop_outputs != 0 || key.ubo_push != 0)
-         (void)g4vk_shader_get_vs(device, vs, &key);
-   }
-   return VK_SUCCESS;
+   return result;
 }
 
 static VkResult
@@ -2109,9 +2167,12 @@ g4vk_hash_state(struct vk_physical_device *device,
                 const struct vk_features *enabled_features,
                 VkShaderStageFlags stages, blake3_hash blake3_out)
 {
-   /* compile() uses only the FS's sample shading enable (a bind-map
-    * flag); everything else state-dependent is in the draw-time variant
-    * keys.
+   /* The shaders compile() makes depend only on the FS's sample shading
+    * enable (a bind-map flag); everything else state-dependent is in the
+    * variant keys.  The state also picks the variants compiled ahead
+    * (prebuild_programs), but not hashed: pipelines that differ only there
+    * share their shaders, and the variants the later ones need are compiled
+    * at their first draw.
     */
    const bool sample_shading = (stages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
                                state != NULL && state->ms != NULL &&

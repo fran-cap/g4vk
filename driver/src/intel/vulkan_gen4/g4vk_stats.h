@@ -263,6 +263,13 @@
  *   wait_poll_ns        time spent polling
  *   wait_backoff        waits predicted to end soon that blocked at once
  *                       because recent adaptive waits mostly missed
+ *   pipeline_compiles   of variant_compiles, those at pipeline creation
+ *                       (g4vk_shader.c prebuild_programs)
+ *   draw_compiles       of variant_compiles, those while a draw was recorded
+ *                       (internal draws included): what the prediction at
+ *                       creation missed.  Both are differences of the device
+ *                       counter, so compiles of other threads at the same
+ *                       time are counted too
  */
 #define G4VK_DEV_STATS(X)                                                   \
    X(cmd_submits) X(cmd_resubmits)                                          \
@@ -277,7 +284,8 @@
    X(execbuf_ns) X(gem_waits) X(gem_wait_ns) X(cpu_job_ns)                 \
    X(ubo_push_bytes) X(ubo_push_waits) X(ubo_push_ns) X(ubo_push_flushes)  \
    X(wait_spins) X(wait_spin_hits) X(wait_sleeps) X(wait_late)              \
-   X(wait_blocked) X(wait_poll_ns) X(wait_backoff)
+   X(wait_blocked) X(wait_poll_ns) X(wait_backoff)                          \
+   X(pipeline_compiles) X(draw_compiles)
 
 /* One index space: the command-buffer counters first, at the same index in
  * the device totals.
@@ -486,6 +494,11 @@ struct g4vk_device_stats {
       if (unlikely(g4vk_perf))                                              \
          p_atomic_add(&(dev)->stats.v[G4VK_STAT_##name], (uint64_t)(n));    \
    } while (0)
+
+/* The value of a device counter now (0 without G4VK_PERF). */
+#define g4vk_stat_dev_read(dev, name)                                       \
+   (unlikely(g4vk_perf) ? p_atomic_read(&(dev)->stats.v[G4VK_STAT_##name]) : \
+                          0)
 
 struct g4vk_device;
 struct g4vk_cmd_buffer;

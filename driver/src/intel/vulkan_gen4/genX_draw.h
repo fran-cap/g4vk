@@ -31,6 +31,7 @@
 #include "vk_format.h"
 #include "vk_graphics_state.h"
 
+#include "g4vk_prog_key.h"
 #include "genX_emit.h"
 
 struct draw_vb {
@@ -187,21 +188,6 @@ lookup_descriptor(struct g4vk_cmd_buffer *cmd,
       *bl_out = bl;
    return &set->descriptors[bl->descriptor_index + e->element];
 }
-
-/* The programs of a draw (genX_draw_programs.c). */
-struct draw_programs {
-   struct g4vk_variant *vs, *fs, *clip, *sf;
-   const struct elk_vs_prog_data *vs_pd;
-   const struct elk_fs_prog_data *fs_pd;
-   const struct elk_clip_prog_data *clip_pd;
-   const struct elk_sf_prog_data *sf_pd;
-   uint32_t color_outputs;   /* render targets the FS variant writes */
-   bool depth_test, depth_write, stencil_test, stencil_write;
-   /* CLIP_STATE UserClipDistanceClipTestEnableBitmask: the VS's
-    * gl_ClipDistance elements, or 0 when the FS clips them by discard.
-    */
-   uint8_t clip_test_mask;
-};
 
 /* Picks or compiles the VS and FS variants and the CLIP and SF kernels
  * for @ds.  False (and the draw refused on @cmd) on failure.

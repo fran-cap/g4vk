@@ -11,8 +11,6 @@
 
 #include "genX_draw.h"
 
-#include "g4vk_prog_key.h"
-
 /* The descriptor a bind-map entry refers to, or NULL, without refusing
  * (lookup_descriptor() refuses).
  */
@@ -236,18 +234,8 @@ gather_inputs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
    sig->statistics = ds->statistics;
 
    /* The CLIP kernel's depth offset of unfilled triangles. */
-   const bool unfilled = ds->reduced == MESA_PRIM_TRIANGLES &&
-                         ds->polygon_mode != VK_POLYGON_MODE_FILL;
-   if (unfilled && ds->depth_bias && r->has_depth) {
-      sig->ds_format = r->ds.format;
-      sig->bias_constant = ds->bias_constant;
-      sig->bias_slope = ds->bias_slope;
-      sig->bias_clamp = ds->bias_clamp;
-      sig->vp_width = ds->viewport.width;
-      sig->vp_height = ds->viewport.height;
-      sig->min_depth = ds->viewport.minDepth;
-      sig->max_depth = ds->viewport.maxDepth;
-   }
+   g4vk_prog_sig_set_bias(sig, r->ds.format, ds->bias_constant,
+                          ds->bias_slope, ds->bias_clamp, &ds->viewport);
 
    sig->ubo_push[G4VK_PROG_VS] = ubo_push_mask(cmd, ds, ds->vs);
    sig->ubo_push[G4VK_PROG_FS] = ubo_push_mask(cmd, ds, ds->fs);
@@ -283,97 +271,25 @@ genX(draw_programs_read_descriptors)(const struct draw_state *ds, bool push)
  * The programs for gathered inputs
  * ------------------------------------------------------------------------ */
 
-/* Finds or compiles the programs for @in, whose shaders are @vs and @fs.
- * Takes neither the command buffer nor the draw state, so that nothing but
- * the gathered inputs can select a program.  NULL, or what is refused.
- */
-static const char *
-build_programs(struct g4vk_device *device, struct g4vk_shader *vs,
-               struct g4vk_shader *fs, const struct g4vk_prog_inputs *in,
-               struct draw_programs *p)
-{
-   static const char no_vs[] = "the vertex shader does not compile";
-   static const char no_fs[] = "the fragment shader does not compile";
-   static const char no_clip[] = "the CLIP kernel does not compile";
-   static const char no_sf[] = "the SF kernel does not compile";
-   assert(vs == in->sig.vs && fs == in->sig.fs);
-
-   struct g4vk_vs_key vs_key;
-   g4vk_prog_vs_key(in, &vs_key);
-   p->vs = g4vk_shader_get_vs(device, vs, &vs_key);
-   if (p->vs == NULL)
-      return no_vs;
-   p->vs_pd = p->vs->prog_data;
-   const struct intel_vue_map *vue_map = &p->vs_pd->base.vue_map;
-
-   struct g4vk_fs_key fs_key;
-   g4vk_prog_fs_key(in, vue_map, &fs_key);
-   /* Render targets and depth/stencil as the FS variant has them. */
-   const uint32_t iz = fs_key.elk.iz_lookup;
-   p->color_outputs = fs_key.elk.color_outputs_valid;
-   p->depth_test = iz & ELK_WM_IZ_DEPTH_TEST_ENABLE_BIT;
-   p->depth_write = iz & ELK_WM_IZ_DEPTH_WRITE_ENABLE_BIT;
-   p->stencil_test = iz & ELK_WM_IZ_STENCIL_TEST_ENABLE_BIT;
-   p->stencil_write = iz & ELK_WM_IZ_STENCIL_WRITE_ENABLE_BIT;
-   p->fs = g4vk_shader_get_fs(device, fs, &fs_key, vue_map);
-   if (p->fs == NULL)
-      return no_fs;
-   p->fs_pd = p->fs->prog_data;
-
-   struct elk_clip_prog_key clip_key;
-   g4vk_prog_clip_key(in, p->vs_pd, p->fs_pd, false, &clip_key);
-   p->clip = g4vk_get_clip_kernel(device, &clip_key, vue_map);
-   if (p->clip == NULL)
-      return no_clip;
-   p->clip_pd = p->clip->prog_data;
-   p->clip_test_mask = p->vs_pd->base.clip_distance_mask & 0xff;
-
-   /* Clip distances by FS discard.  elk's kernel keeps every VUE slot of
-    * the 3 + 6 + nr_userclip vertices a clipped triangle can have in
-    * registers, and CLIP_STATE's GRF Register Count gives at most 128.
-    * Measured (g4vk-measure, gap-rest2): 1 + (6 + k + 1) / 2 + (9 + k) *
-    * ceil(slots / 2) + 12 GRFs for k user planes, 2 more with polygon mode
-    * LINE/POINT; with 8 clip distances a VUE of at most 12 slots fits (7
-    * generic outputs, 6 with the edge flag).  For a larger one the kernel
-    * clips against the view volume only (nr_userclip 1 for the CURBE
-    * planes with Vulkan's near plane, view_volume_only: 3 + 6 vertices,
-    * driver/patches/0008), the hardware clip test leaves the distances
-    * out, and the FS discards the fragments where an interpolated
-    * distance is negative (g4vk_nir_lower_fs_clip_discard).  That kernel
-    * fits every VUE g4vk can produce: 22 slots (16 generic outputs,
-    * gl_ClipDistance, the edge flag, the header) take 118 GRFs.
-    */
-   if (p->clip_pd->total_grf > 128 && p->clip_test_mask != 0) {
-      g4vk_prog_fs_key_clip_discard(&fs_key, p->clip_test_mask);
-      p->fs = g4vk_shader_get_fs(device, fs, &fs_key, vue_map);
-      if (p->fs == NULL)
-         return no_fs;
-      p->fs_pd = p->fs->prog_data;
-      g4vk_prog_clip_key(in, p->vs_pd, p->fs_pd, true, &clip_key);
-      p->clip = g4vk_get_clip_kernel(device, &clip_key, vue_map);
-      if (p->clip == NULL)
-         return no_clip;
-      p->clip_pd = p->clip->prog_data;
-      p->clip_test_mask = 0;
-   }
-
-   struct elk_sf_prog_key sf_key;
-   g4vk_prog_sf_key(in, p->vs_pd, p->fs_pd, &sf_key);
-   p->sf = g4vk_get_sf_kernel(device, &sf_key, vue_map);
-   if (p->sf == NULL)
-      return no_sf;
-   p->sf_pd = p->sf->prog_data;
-   return NULL;
-}
+static const char *const prog_refusal[] = {
+   [G4VK_PROG_NO_VS] = "the vertex shader does not compile",
+   [G4VK_PROG_NO_FS] = "the fragment shader does not compile",
+   [G4VK_PROG_NO_CLIP] = "the CLIP kernel does not compile",
+   [G4VK_PROG_NO_SF] = "the SF kernel does not compile",
+};
 
 static bool
 get_programs(struct g4vk_cmd_buffer *cmd, const struct draw_state *ds,
              const struct g4vk_prog_inputs *in, struct draw_programs *p)
 {
-   const char *refusal =
-      build_programs(g4vk_cmd_buffer_device(cmd), ds->vs, ds->fs, in, p);
-   if (refusal != NULL) {
-      refuse(cmd, refusal);
+   struct g4vk_device *device = g4vk_cmd_buffer_device(cmd);
+   const uint64_t compiles = g4vk_stat_dev_read(device, variant_compiles);
+   const enum g4vk_prog_result result =
+      g4vk_prog_build(device, ds->vs, ds->fs, in, p);
+   g4vk_stat_dev(device, draw_compiles,
+                 g4vk_stat_dev_read(device, variant_compiles) - compiles);
+   if (result != G4VK_PROG_OK) {
+      refuse(cmd, prog_refusal[result]);
       return false;
    }
    return true;

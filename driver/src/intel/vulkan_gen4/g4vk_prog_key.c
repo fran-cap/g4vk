@@ -5,7 +5,8 @@
  *
  * The VS and FS variant keys (texture swizzles and emulation bits,
  * depth/stencil, render targets, multisampling) and the CLIP and SF kernel
- * keys, built from struct g4vk_prog_inputs alone (g4vk_prog_key.h).
+ * keys, built from struct g4vk_prog_inputs alone (g4vk_prog_key.h); the
+ * programs they select; and the inputs predicted at pipeline creation.
  */
 
 #include "g4vk_prog_key.h"
@@ -14,16 +15,8 @@
 
 #include "compiler/nir/nir.h"
 #include "util/u_math.h"
-
-/* Polygon mode LINE/POINT: the CLIP kernel draws the polygon edges or
- * vertices.
- */
-static bool
-sig_unfilled(const struct g4vk_prog_sig *sig)
-{
-   return sig->reduced == MESA_PRIM_TRIANGLES &&
-          sig->polygon_mode != VK_POLYGON_MODE_FILL;
-}
+#include "vk_graphics_state.h"
+#include "vk_util.h"
 
 /* Varying linking (g4vk_nir_lower.c): generic VS outputs this FS does not
  * read are left out of the VS variant, and the FS reads the ones the VS
@@ -103,7 +96,7 @@ g4vk_prog_vs_key(const struct g4vk_prog_inputs *in, struct g4vk_vs_key *key)
     * (elk_clip_unfilled.c asserts VARYING_SLOT_EDGE); the VS variant writes
     * 1.0, every edge drawn (crocus_lower_default_edgeflags, g4vk_shader.c).
     */
-   key->elk.copy_edgeflag = sig_unfilled(sig);
+   key->elk.copy_edgeflag = g4vk_prog_sig_unfilled(sig);
    if (!(g4vk_debug & G4VK_DEBUG_NOVARYLINK)) {
       key->drop_outputs = sig->vs->nir->info.outputs_written &
                           GENERIC_VARYINGS & ~fs_generic_reads(sig);
@@ -213,7 +206,7 @@ g4vk_prog_clip_key(const struct g4vk_prog_inputs *in,
        (sig->cull_mode & VK_CULL_MODE_FRONT_AND_BACK) ==
        VK_CULL_MODE_FRONT_AND_BACK) {
       key->clip_mode = ELK_CLIP_MODE_REJECT_ALL;
-   } else if (sig_unfilled(sig)) {
+   } else if (g4vk_prog_sig_unfilled(sig)) {
       /* crocus_update_compiled_clip: every triangle goes through the
        * kernel, which culls by winding and emits lines or points.  elk's
        * "ccw" is a non-negative NDC cross product (dir.z >= 0,
@@ -286,7 +279,7 @@ g4vk_prog_sf_key(const struct g4vk_prog_inputs *in,
    case MESA_PRIM_POINTS: key->primitive = ELK_SF_PRIM_POINTS; break;
    case MESA_PRIM_LINES:  key->primitive = ELK_SF_PRIM_LINES; break;
    default:
-      key->primitive = sig_unfilled(sig) ? ELK_SF_PRIM_UNFILLED_TRIS :
+      key->primitive = g4vk_prog_sig_unfilled(sig) ? ELK_SF_PRIM_UNFILLED_TRIS :
                                            ELK_SF_PRIM_TRIANGLES;
       break;
    }
@@ -296,4 +289,340 @@ g4vk_prog_sf_key(const struct g4vk_prog_inputs *in,
    }
    key->contains_flat_varying = fs_pd->contains_flat_varying;
    memcpy(key->interp_mode, fs_pd->interp_mode, sizeof(key->interp_mode));
+}
+
+enum g4vk_prog_result
+g4vk_prog_build(struct g4vk_device *device, struct g4vk_shader *vs,
+                struct g4vk_shader *fs, const struct g4vk_prog_inputs *in,
+                struct draw_programs *p)
+{
+   assert(vs == in->sig.vs && fs == in->sig.fs);
+
+   struct g4vk_vs_key vs_key;
+   g4vk_prog_vs_key(in, &vs_key);
+   p->vs = g4vk_shader_get_vs(device, vs, &vs_key);
+   if (p->vs == NULL)
+      return G4VK_PROG_NO_VS;
+   p->vs_pd = p->vs->prog_data;
+   const struct intel_vue_map *vue_map = &p->vs_pd->base.vue_map;
+
+   struct g4vk_fs_key fs_key;
+   g4vk_prog_fs_key(in, vue_map, &fs_key);
+   /* Render targets and depth/stencil as the FS variant has them. */
+   const uint32_t iz = fs_key.elk.iz_lookup;
+   p->color_outputs = fs_key.elk.color_outputs_valid;
+   p->depth_test = iz & ELK_WM_IZ_DEPTH_TEST_ENABLE_BIT;
+   p->depth_write = iz & ELK_WM_IZ_DEPTH_WRITE_ENABLE_BIT;
+   p->stencil_test = iz & ELK_WM_IZ_STENCIL_TEST_ENABLE_BIT;
+   p->stencil_write = iz & ELK_WM_IZ_STENCIL_WRITE_ENABLE_BIT;
+   p->fs = g4vk_shader_get_fs(device, fs, &fs_key, vue_map);
+   if (p->fs == NULL)
+      return G4VK_PROG_NO_FS;
+   p->fs_pd = p->fs->prog_data;
+
+   struct elk_clip_prog_key clip_key;
+   g4vk_prog_clip_key(in, p->vs_pd, p->fs_pd, false, &clip_key);
+   p->clip = g4vk_get_clip_kernel(device, &clip_key, vue_map);
+   if (p->clip == NULL)
+      return G4VK_PROG_NO_CLIP;
+   p->clip_pd = p->clip->prog_data;
+   p->clip_test_mask = p->vs_pd->base.clip_distance_mask & 0xff;
+
+   /* Clip distances by FS discard.  elk's kernel keeps every VUE slot of
+    * the 3 + 6 + nr_userclip vertices a clipped triangle can have in
+    * registers, and CLIP_STATE's GRF Register Count gives at most 128.
+    * Measured (g4vk-measure, gap-rest2): 1 + (6 + k + 1) / 2 + (9 + k) *
+    * ceil(slots / 2) + 12 GRFs for k user planes, 2 more with polygon mode
+    * LINE/POINT; with 8 clip distances a VUE of at most 12 slots fits (7
+    * generic outputs, 6 with the edge flag).  For a larger one the kernel
+    * clips against the view volume only (nr_userclip 1 for the CURBE
+    * planes with Vulkan's near plane, view_volume_only: 3 + 6 vertices,
+    * driver/patches/0008), the hardware clip test leaves the distances
+    * out, and the FS discards the fragments where an interpolated
+    * distance is negative (g4vk_nir_lower_fs_clip_discard).  That kernel
+    * fits every VUE g4vk can produce: 22 slots (16 generic outputs,
+    * gl_ClipDistance, the edge flag, the header) take 118 GRFs.
+    */
+   if (p->clip_pd->total_grf > 128 && p->clip_test_mask != 0) {
+      g4vk_prog_fs_key_clip_discard(&fs_key, p->clip_test_mask);
+      p->fs = g4vk_shader_get_fs(device, fs, &fs_key, vue_map);
+      if (p->fs == NULL)
+         return G4VK_PROG_NO_FS;
+      p->fs_pd = p->fs->prog_data;
+      g4vk_prog_clip_key(in, p->vs_pd, p->fs_pd, true, &clip_key);
+      p->clip = g4vk_get_clip_kernel(device, &clip_key, vue_map);
+      if (p->clip == NULL)
+         return G4VK_PROG_NO_CLIP;
+      p->clip_pd = p->clip->prog_data;
+      p->clip_test_mask = 0;
+   }
+
+   struct elk_sf_prog_key sf_key;
+   g4vk_prog_sf_key(in, p->vs_pd, p->fs_pd, &sf_key);
+   p->sf = g4vk_get_sf_kernel(device, &sf_key, vue_map);
+   if (p->sf == NULL)
+      return G4VK_PROG_NO_SF;
+   p->sf_pd = p->sf->prog_data;
+   return G4VK_PROG_OK;
+}
+
+/* ------------------------------------------------------------------------
+ * Prediction (vkCreateGraphicsPipelines, g4vk_shader.c prebuild_programs)
+ *
+ * The inputs the first draw will most likely gather, so that its variants
+ * are compiled when the pipeline is created.  A wrong guess costs a compile
+ * nobody uses; the draw then compiles its own variant.  Known: the shaders,
+ * the static pipeline state, the attachments (render pass state) and
+ * immutable samplers.  Assumed:
+ *
+ *  - dynamic viewport: positive height (negative only matters for unfilled
+ *    triangles); a dynamic stencil write mask: writes; dynamic depth-bias
+ *    factors (unfilled triangles only): those of the state;
+ *  - no occlusion query active;
+ *  - every UBO push candidate pushed (its buffer has no device-writable
+ *    alias, and the adaptive choice starts with pushing);
+ *  - textures: views of the whole image with identity swizzle and a power-
+ *    of-two size, four 8-bit channels, integer or float as the shader
+ *    declares them, X8_D24 where it compares depth.  Of this, shaders
+ *    without G4VK_SHADER_TEX_EMU depend only on the swizzle, on integer
+ *    formats and on formats without alpha;
+ *  - samplers (for shaders with G4VK_SHADER_TEX_EMU, and for integer
+ *    borders): trilinear, REPEAT, no LOD limits; for depth compares
+ *    LESS_OR_EQUAL and CLAMP_TO_EDGE.
+ *
+ * The guesses about views and samplers are typical objects run through the
+ * functions that compute the key bits of real ones.
+ * ------------------------------------------------------------------------ */
+
+/* How a shader uses its textures, by surface and sampler key slot. */
+struct tex_usage {
+   uint64_t integer, shadow, cube, array;
+   uint32_t shadow_samplers;
+};
+
+static void
+gather_tex_usage(const struct g4vk_shader *shader, struct tex_usage *u)
+{
+   const struct g4vk_bind_map *map = &shader->bind;
+   memset(u, 0, sizeof(*u));
+   nir_foreach_function_impl(impl, shader->nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->texture_index < map->surface_start ||
+                tex->texture_index - map->surface_start >= map->surface_count)
+               continue;
+            const uint64_t bit =
+               BITFIELD64_BIT(tex->texture_index - map->surface_start);
+            /* (Size and level queries return integers of any texture.) */
+            if (!nir_tex_instr_is_query(tex) &&
+                nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
+               u->integer |= bit;
+            if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+               u->cube |= bit;
+            if (tex->is_array)
+               u->array |= bit;
+            if (tex->is_shadow) {
+               u->shadow |= bit;
+               const int slot = g4vk_sampler_key_slot(map, tex->sampler_index);
+               if (slot >= 0)
+                  u->shadow_samplers |= 1u << slot;
+            }
+         }
+      }
+   }
+}
+
+static uint64_t
+typical_texture_word(const struct tex_usage *u, uint32_t surface, bool emu)
+{
+   const uint64_t bit = BITFIELD64_BIT(surface);
+   const bool shadow = u->shadow & bit;
+   const bool cube = u->cube & bit, array = u->array & bit;
+   /* Colour cubes have the native layout (g4vk_image_native_cube). */
+   const struct g4vk_image image = {
+      .vk.mip_levels = 1,
+      .surf.usage = cube && !array && !shadow && !(u->integer & bit) ?
+                    ISL_SURF_USAGE_CUBE_BIT : 0,
+   };
+   const struct g4vk_image_view view = {
+      .vk = {
+         .image = (struct vk_image *)&image.vk,
+         .view_type = cube ? (array ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY :
+                                      VK_IMAGE_VIEW_TYPE_CUBE) :
+                             VK_IMAGE_VIEW_TYPE_2D,
+         .view_format = shadow ? VK_FORMAT_X8_D24_UNORM_PACK32 :
+                        u->integer & bit ? VK_FORMAT_R8G8B8A8_UINT :
+                                           VK_FORMAT_R8G8B8A8_UNORM,
+         .aspects = shadow ? VK_IMAGE_ASPECT_DEPTH_BIT :
+                             VK_IMAGE_ASPECT_COLOR_BIT,
+         .level_count = 1,
+         .layer_count = 1,
+         .extent = { 256, 256, 1 },
+      },
+   };
+   struct g4vk_view_key key;
+   g4vk_image_view_compute_key(&view, &key);
+   return g4vk_prog_texture_word(&key, emu);
+}
+
+static void
+typical_sampler_keys(struct g4vk_prog_typical_samplers *typical)
+{
+   struct g4vk_sampler s = {
+      .vk = {
+         .address_mode_u = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+         .address_mode_v = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+         .address_mode_w = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+      },
+      .mag_filter = VK_FILTER_LINEAR,
+      .min_filter = VK_FILTER_LINEAR,
+      .mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+      .max_lod = VK_LOD_CLAMP_NONE,
+   };
+   g4vk_sampler_compute_key(&s, &typical->plain);
+   s.compare_enable = true;
+   s.compare_op = VK_COMPARE_OP_LESS_OR_EQUAL;
+   s.vk.address_mode_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+   s.vk.address_mode_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+   s.vk.address_mode_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+   g4vk_sampler_compute_key(&s, &typical->shadow);
+}
+
+/* The immutable sampler of @e, or NULL. */
+static const struct g4vk_sampler *
+immutable_sampler(uint32_t set_layout_count,
+                  struct vk_descriptor_set_layout *const *set_layouts,
+                  const struct g4vk_bind_entry *e)
+{
+   if (e->set >= set_layout_count || set_layouts[e->set] == NULL)
+      return NULL;
+   const struct g4vk_descriptor_set_layout *layout =
+      container_of(set_layouts[e->set], struct g4vk_descriptor_set_layout, vk);
+   if (e->binding >= layout->binding_count)
+      return NULL;
+   const struct g4vk_descriptor_set_binding_layout *bl =
+      &layout->bindings[e->binding];
+   return bl->immutable_samplers != NULL && e->element < bl->descriptor_count ?
+          bl->immutable_samplers[e->element] : NULL;
+}
+
+bool
+g4vk_prog_predict_inputs(const struct g4vk_shader *vs,
+                         const struct g4vk_shader *fs,
+                         const struct vk_graphics_pipeline_state *state,
+                         uint32_t set_layout_count,
+                         struct vk_descriptor_set_layout *const *set_layouts,
+                         struct g4vk_prog_inputs *in,
+                         struct g4vk_prog_typical_samplers *typical)
+{
+   /* A pipeline library, a pipeline that never rasterizes, or attachments
+    * known only when the rendering begins: nothing is predicted.
+    */
+   if (state == NULL || state->ia == NULL || state->rs == NULL ||
+       state->ms == NULL || state->rp == NULL ||
+       !vk_render_pass_state_has_attachment_info(state->rp) ||
+       (state->pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
+       state->rs->rasterizer_discard_enable)
+      return false;
+   const enum mesa_prim prim =
+      vk_topology_to_mesa(state->ia->primitive_topology);
+   if (prim == MESA_PRIM_PATCHES || mesa_prim_has_adjacency(prim))
+      return false;    /* the draws are refused */
+
+   const struct vk_rasterization_state *rs = state->rs;
+   const struct vk_multisample_state *ms = state->ms;
+   const struct vk_depth_stencil_state *zs = state->ds;
+   const struct vk_render_pass_state *rp = state->rp;
+   struct g4vk_prog_sig *sig = &in->sig;
+
+   memset(sig, 0, sizeof(*sig));
+   sig->vs = vs;
+   sig->fs = fs;
+   sig->vs_serial = vs->serial;
+   sig->fs_serial = fs->serial;
+
+   const bool ms4 = ms->rasterization_samples == VK_SAMPLE_COUNT_4_BIT;
+   const float scale = ms4 ? 2.0f : 1.0f;
+   VkViewport vp = { .width = 1.0f, .height = 1.0f, .maxDepth = 1.0f };
+   if (state->vp != NULL && state->vp->viewport_count > 0 &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_VIEWPORTS))
+      vp = state->vp->viewports[0];
+   vp.width *= scale;
+   vp.height *= scale;
+
+   sig->reduced = u_reduced_prim(prim);
+   sig->polygon_mode = rs->polygon_mode;
+   sig->cull_mode = rs->cull_mode;
+   sig->front_ccw = rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+   sig->flip_y = vp.height < 0.0f;
+   sig->depth_bias = rs->depth_bias.enable;
+
+   sig->has_depth = !!(rp->attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT);
+   sig->has_stencil = !!(rp->attachments & MESA_VK_RP_ATTACHMENT_STENCIL_BIT);
+   if (zs != NULL) {
+      sig->depth_test = zs->depth.test_enable;
+      sig->depth_write = zs->depth.write_enable;
+      sig->stencil_test = zs->stencil.test_enable;
+      sig->stencil_write =
+         zs->stencil.front.write_mask || zs->stencil.back.write_mask ||
+         BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK);
+   }
+   sig->rt_valid = rp->attachments & MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS &
+                   BITFIELD_MASK(MIN2(rp->color_attachment_count,
+                                      fs->bind.surface_start));
+
+   sig->samples = ms4 ? 4 : 1;
+   sig->sample_mask = ms->sample_mask;
+   sig->alpha_to_coverage = ms->alpha_to_coverage_enable;
+   g4vk_prog_sig_set_bias(sig, rp->depth_attachment_format,
+                          rs->depth_bias.constant_factor,
+                          rs->depth_bias.slope_factor * scale,
+                          rs->depth_bias.clamp, &vp);
+
+   const struct g4vk_shader *stages[G4VK_PROG_STAGES] = {
+      [G4VK_PROG_VS] = vs,
+      [G4VK_PROG_FS] = fs,
+   };
+   typical_sampler_keys(typical);
+   uint32_t n = 0;
+   for (uint32_t s = 0; s < G4VK_PROG_STAGES; s++) {
+      const struct g4vk_bind_map *map = &stages[s]->bind;
+      const bool emu = map->flags & G4VK_SHADER_TEX_EMU;
+      if (!(g4vk_debug & G4VK_DEBUG_NOUBOPUSH))
+         sig->ubo_push[s] = BITFIELD_MASK(stages[s]->ubo_cand_count);
+
+      struct tex_usage usage;
+      gather_tex_usage(stages[s], &usage);
+      in->desc_start[s] = n;
+      for (uint32_t i = g4vk_next_key_texture(map, 0); i < map->surface_count;
+           i = g4vk_next_key_texture(map, i + 1)) {
+         in->desc[n++] = map->surface_start + i < ELK_MAX_SAMPLERS ?
+                         typical_texture_word(&usage, i, emu) : 0;
+      }
+      int slot;
+      for (uint32_t i = 0, done = 0;
+           (slot = g4vk_next_key_sampler(map, &i, &done)) >= 0; i++) {
+         const struct g4vk_sampler *sampler =
+            immutable_sampler(set_layout_count, set_layouts,
+                              &map->samplers[i]);
+         in->desc[n++] = sampler != NULL ? sampler->serial : 0;
+         in->samp[s][slot] =
+            sampler != NULL ? &sampler->key :
+            usage.shadow_samplers & (1u << slot) ? &typical->shadow :
+                                                   &typical->plain;
+      }
+   }
+   in->ndesc = n;
+   return true;
+}
+
+void
+g4vk_prog_inputs_drop_descriptors(struct g4vk_prog_inputs *in)
+{
+   memset(in->sig.ubo_push, 0, sizeof(in->sig.ubo_push));
+   memset(in->desc, 0, in->ndesc * sizeof(in->desc[0]));
+   memset(in->samp, 0, sizeof(in->samp));
 }
